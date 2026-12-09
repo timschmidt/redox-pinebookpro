@@ -19,7 +19,7 @@ modified.
 | Serial console | UART2, 1.5 Mbaud, login shell. Magic keys: 3× Ctrl-\\ resets the board, 3× Ctrl-] prints a per-CPU liveness report with CoreSight PC samples. |
 | Watchdog | RK3399 watchdog. Its first timeout prints the hang report on CPU 1; its second resets the board. |
 | Display | 1920×1080 firmware (GOP) framebuffer via `vesad`; Orbital desktop. Backlight brightness: `echo 50 > /scheme/power/backlight` (PWM0, percent). |
-| Keyboard / touchpad | Internal USB HID devices on the OHCI controller (`ohcid` + `usbhidd`). |
+| Keyboard / touchpad | Internal USB HID devices on the OHCI controller (`ohcid` + `usbhidd`). `ohcid` takes completion interrupts from the device tree (`/scheme/irq/phandle-1/0,28,4,0`), so input does not depend on polling. The kernel's GICv3 runs in EOImode 1: an interrupt waiting for its driver no longer blocks other interrupts on that CPU. |
 | USB 2 | `ohcid` drives both RK3399 USB2 host controllers (generic-ohci, from the device tree), with hubs. High-speed devices run at full speed; there is no EHCI driver. The webcam enumerates but has no driver. |
 | USB 3 ports | `xhcid --dt` drives both DWC3 controllers. The left USB-A port runs at USB 3 SuperSpeed: `xhcid` brings up its Type-C PHY (`tcphy.rs`). USB flash drives work through `usbscsid` (`/scheme/disk.usb-…+<port>-scsi`, port 2 at SuperSpeed and port 1 at high speed), reading at about 60 MB/s at SuperSpeed and 23–26 MB/s at high speed. The USB-C port runs at USB 2.0 high speed and needs a device that does not depend on PD negotiation (no FUSB302 driver, so plug orientation is unknown). |
 | SD card | `rk3399-mmcd` (DesignWare MMC): read/write, persistent root. |
@@ -28,7 +28,7 @@ modified.
 | Audio | `rk3399-audiod` drives the ES8316 codec over I2S1 with PL330 DMA and serves `/scheme/audiohw` for `audiod`: 16-bit stereo at 44.1 kHz, e.g. `cat file.pcm > /scheme/audio`, volume with `echo 80 > /scheme/audio/volume`. The speakers play unless the headphone-detect line is high, which it also is while the debug serial cable sits in the jack. Headphone output and recording are untested. Root can poke codec registers with `echo "17 66" > /scheme/audiohw/codec` (`dump` logs them all). |
 | Power key / lid | `rk3399-powerd` polls the device tree's `gpio-keys` every 100 ms. A short press of the power key shuts down like `shutdown`. Closing the lid turns the backlight off and opening restores it; `/scheme/power/lid` shows the state. On the test unit the lid sensor never changed state (the line stays high with the lid closed), so the lid path is untested. |
 | Shutdown / reboot | `shutdown` powers off through the RK808: TF-A's PSCI SYSTEM_OFF only halts on this board. Reboot uses PSCI SYSTEM_RESET. |
-| Not yet supported | USB-C SuperSpeed and power delivery and DisplayPort alt mode, Wi-Fi/BT (SDIO BCM4345), audio capture, GPU, suspend, PCIe/NVMe. Interrupts for device-tree drivers are not used yet; the USB and MMC drivers poll. |
+| Not yet supported | USB-C SuperSpeed and power delivery and DisplayPort alt mode, Wi-Fi/BT (SDIO BCM4345), audio capture, GPU, suspend, PCIe/NVMe. `xhcid` and `rk3399-mmcd` poll instead of using interrupts (mmcd spins while I/O is in flight). |
 
 ## Repositories
 
