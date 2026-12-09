@@ -60,14 +60,12 @@ def main():
     elif state.startswith(b"Hit"):
         pass
     else:
-        if state.startswith(b"login"):
-            send(b"root\r")
-            time.sleep(1)
-            send(b"password\r")
-            wait(rb"[#$] ?$", 10)
-        if state or True:
-            send(b"shutdown -r\r")
+        # Kernel serial magic key: three Ctrl-\\ force a PSCI reset. If the
+        # kernel is wedged, the hardware watchdog resets the board instead.
         start = os.path.getsize(LOG)
+        for _ in range(3):
+            send(b"\x1c")
+            time.sleep(0.2)
         if not wait(rb"Hit any key", max(1, deadline - time.time()), start):
             print("never saw U-Boot autoboot prompt", file=sys.stderr)
             return 1

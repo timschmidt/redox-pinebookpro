@@ -16,7 +16,11 @@ fi
 export CARGO_TARGET_DIR="$root/.build/kernel-target"
 export COOKBOOK_SOURCE_IDENT="${COOKBOOK_SOURCE_IDENT:-pinebookpro-$(git describe --always --dirty)}"
 mkdir -p "$root/.build/kernel"
-"${cargo_cmd[@]}" rustc --locked --release --bin kernel \
+features=()
+if [[ -n "${KERNEL_FEATURES:-}" ]]; then
+    features=(--features "$KERNEL_FEATURES")
+fi
+"${cargo_cmd[@]}" rustc --locked --release --bin kernel "${features[@]}" \
     --target "$root/kernel/targets/aarch64-unknown-kernel.json" \
     -Zjson-target-spec -Zbuild-std=core,alloc \
     -Zbuild-std-features=compiler-builtins-mem "${extra_args[@]}" -- \
