@@ -1,0 +1,22 @@
+{
+  "redox": {
+    "source": "https://gitlab.redox-os.org/redox-os/redox.git",
+    "mirror": "https://github.com/redox-os/redox.git",
+    "revision": "f71658dfca2b978bee55a4c19d95ab926a948c21"
+  },
+  "kernel": {
+    "source": "https://gitlab.redox-os.org/redox-os/kernel.git",
+    "mirror": "https://github.com/redox-os/kernel.git",
+    "revision": "8f0e965e99856fc6215294663fa1a9d1018a7eb2"
+  },
+  "bootloader": {
+    "source": "https://gitlab.redox-os.org/redox-os/bootloader.git",
+    "mirror": "https://github.com/redox-os/bootloader.git",
+    "revision": "f3d9261b5fc81418c259c5059f46ee7087e86ed8"
+  },
+  "relibc": {
+    "source": "https://gitlab.redox-os.org/redox-os/relibc.git",
+    "mirror": "https://github.com/redox-os/relibc.git",
+    "revision": "08c786e109aeb1d8eb9e8901957cf64942cd9f59"
+  }
+}

@@ -1,0 +1,11 @@
+[package]
+name = "redoxfs-image"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+redoxfs = { version = "=0.8.0", default-features = false }
+redox_syscall = { version = "=0.5.17", features = ["std"] }

@@ -1,0 +1,6 @@
+/.build/
+/kernel/
+/bootloader/
+/redox/
+__pycache__/
+/tools/*/target/

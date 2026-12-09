@@ -1,0 +1,5 @@
+{
+  "repository": "https://github.com/torvalds/linux",
+  "revision": "666539eecdf4db623f5e3c3e55cf9f2dfad24aa4",
+  "source": "arch/arm64/boot/dts/rockchip/rk3399-pinebook-pro.dts"
+}

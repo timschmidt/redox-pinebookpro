@@ -1,0 +1,185 @@
+#!/usr/bin/env python3
+"""Boot the port's live image in QEMU and verify serial login and timer wakeup."""
+import argparse
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import selectors
+import shutil
+import stat
+import subprocess
+import time
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--image", type=Path, default=ROOT / ".build/full-boot/redox-pinebookpro-live.img")
+    parser.add_argument("--firmware", type=Path, default=ROOT / ".build/firmware-local/usr/share/edk2/aarch64/QEMU_EFI.silent.fd")
+    parser.add_argument("--qemu", default=os.environ.get("QEMU_AARCH64") or shutil.which("qemu-system-aarch64")
+                        or str(ROOT / ".build/qemu-local/usr/bin/qemu-system-aarch64"))
+    parser.add_argument("--output", type=Path, default=ROOT / ".build/redox-qemu")
+    parser.add_argument("--seconds", type=int, default=90)
+    parser.add_argument("--gic-version", choices=("2", "3"), default="3")
+    parser.add_argument("--acpi", choices=("off", "on"), default="off")
+    parser.add_argument("--cpus", type=int, default=1, help="requested and required online CPU count")
+    debugger = parser.add_mutually_exclusive_group()
+    debugger.add_argument("--gdb-port", type=int, help="optional GDB server on 127.0.0.1")
+    debugger.add_argument("--gdb-pipe", action="store_true", help="optional GDB named pipes under the output directory")
+    parser.add_argument("--gdb-wait", action="store_true", help="halt the CPU until a connected debugger continues it")
+    parser.add_argument("--yield-probe", action="store_true",
+                        help="run the installed static port-yield-probe instead of the default uname/sleep test")
+    args = parser.parse_args()
+    if not args.image.is_file() or not args.firmware.is_file():
+        parser.error("image and firmware must exist")
+    if args.cpus < 1:
+        parser.error("CPU count must be positive")
+    if args.gdb_port is not None and not 1 <= args.gdb_port <= 65535:
+        parser.error("GDB port must be in 1..65535")
+    if args.gdb_wait and args.gdb_port is None and not args.gdb_pipe:
+        parser.error("--gdb-wait requires --gdb-port or --gdb-pipe")
+    args.output.mkdir(parents=True, exist_ok=True)
+    command = [args.qemu, "-machine", f"virt,gic-version={args.gic_version},virtualization=on,acpi={args.acpi}",
+               "-cpu", "cortex-a72", "-smp", str(args.cpus), "-m", "2048", "-bios", str(args.firmware),
+               "-drive", f"if=none,id=redox,file={args.image},format=raw,snapshot=on",
+               "-device", "virtio-blk-pci,drive=redox", "-device", "ramfb", "-display", "none",
+               "-serial", "stdio", "-monitor", "none", "-nic", "none", "-no-reboot"]
+    if args.gdb_port is not None:
+        command += ["-gdb", f"tcp:127.0.0.1:{args.gdb_port}"]
+    if args.gdb_pipe:
+        base = args.output.resolve() / "gdb"
+        for suffix in (".in", ".out"):
+            pipe = Path(str(base) + suffix)
+            if not pipe.exists():
+                os.mkfifo(pipe, 0o600)
+            elif not stat.S_ISFIFO(pipe.stat().st_mode):
+                parser.error(f"GDB pipe path is not a FIFO: {pipe}")
+        command += ["-chardev", f"pipe,id=gdb,path={base}", "-gdb", "chardev:gdb"]
+    if args.gdb_wait:
+        command += ["-S"]
+    data = bytearray()
+    stage = "firmware"
+    entered = False
+    password_time = None
+    command_time = None
+    queries = 0
+    success = False
+    started = time.monotonic()
+    ansi = re.compile(rb"\x1b\[[0-?]*[ -/]*[@-~]")
+    with (args.output / "qemu.log").open("wb") as stderr, (args.output / "serial.log").open("wb") as serial:
+        environment = os.environ.copy()
+        environment["TMPDIR"] = str(args.output.resolve())
+        process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr,
+                                   env=environment)
+        selector = selectors.DefaultSelector()
+        selector.register(process.stdout, selectors.EVENT_READ)
+
+        def send(value):
+            process.stdin.write(value)
+            process.stdin.flush()
+
+        try:
+            while process.poll() is None and time.monotonic() - started < args.seconds:
+                if password_time is not None and command_time is None and time.monotonic() - password_time >= 1:
+                    send(b"/usr/bin/port-yield-probe\r" if args.yield_probe else
+                         b"uname -a && sleep 2 && printf '%s_%s\\n' PBP SHELL_OK\r")
+                    command_time = time.monotonic()
+                    stage = "shell-command"
+                if not selector.select(0.2):
+                    continue
+                chunk = os.read(process.stdout.fileno(), 65536)
+                if not chunk:
+                    break
+                serial.write(chunk)
+                serial.flush()
+                data.extend(chunk)
+                # Answer the terminal cursor-position query over the same
+                # serial stream; no graphical display or external socket.
+                total_queries = data.count(b"\x1b[6n")
+                for _ in range(total_queries - queries):
+                    send(b"\x1b[24;1R")
+                queries = total_queries
+                clean = ansi.sub(b"", data).replace(b"\r", b"")
+                if not entered and b"Press e to edit boot environment" in clean:
+                    send(b"\r")
+                    entered = True
+                    stage = "kernel-boot"
+                if stage == "kernel-boot" and b"redox login:" in clean:
+                    send(b"root\r")
+                    stage = "login"
+                    print("Redox login prompt reached", flush=True)
+                if stage == "login" and re.search(rb"[Pp]assword:", clean):
+                    send(b"password\r")
+                    stage = "password-sent"
+                    password_time = time.monotonic()
+                if args.yield_probe and b"NAME /usr/bin/port-yield-probe" in clean:
+                    # The static probe deliberately traps after checking the
+                    # real kernel ABI. Its BRK immediate identifies success;
+                    # earlier driver exceptions must not satisfy this check.
+                    last_fault = clean[clean.rfind(b"ESR_EL1:"):]
+                    success = bool(re.search(rb"ESR_EL1:\s+00000000F200600D\b", last_fault))
+                    stage = "yield-probe"
+                    break
+                if not args.yield_probe and b"\nPBP_SHELL_OK\n" in clean and command_time is not None:
+                    success = time.monotonic() - command_time >= 2
+                    break
+                if b"KERNEL PANIC" in clean and b"\nHALT" in clean:
+                    break
+                if re.search(rb"UNHANDLED EXCEPTION[^\n]*NAME /usr/bin/(?:uname|sleep)[^\n]*\n", clean):
+                    break
+        finally:
+            process.terminate()
+            try:
+                process.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+            selector.close()
+    limitations = []
+    if b"MSI-X is not implemented on this architecture" in data:
+        limitations.append("The prebuilt PCI virtio-blk driver aborts on its unsupported AArch64 MSI-X path; root runs from RAM.")
+    if b"NAME /usr/bin/uname" in data:
+        limitations.append("uname aborted; the shell/timer test is incomplete.")
+        success = False
+    if b"NAME /usr/bin/sleep" in data:
+        limitations.append("sleep faulted; timed userspace wakeup remains unverified.")
+        success = False
+    gic_initialized = b"GICv3: 288 IRQs" in data
+    timer_initialized = b"architected timer virq = 27 (virtual)" in data
+    cpu_report = re.search(rb"BSP: ([0-9]+) CPUs", data)
+    online_cpus = int(cpu_report[1]) if cpu_report else None
+    ap_self_tests = sorted(set(int(match[1]) for match in re.finditer(
+        rb"CPU logical #?([0-9]+): local SGI/timer self-test passed", data)))
+    success = (success and timer_initialized and (args.gic_version != "3" or gic_initialized)
+               and online_cpus == args.cpus and ap_self_tests == list(range(1, args.cpus)))
+    report = {
+        "time_utc": datetime.now(timezone.utc).isoformat(),
+        "platform": f"QEMU virt, GICv{args.gic_version}, ACPI {args.acpi}, Cortex-A72, {args.cpus} CPUs, UEFI EL2 to EL1",
+        "requested_cpus": args.cpus,
+        "online_cpus": online_cpus,
+        "ap_sgi_timer_self_tests": ap_self_tests,
+        "status": "passed" if success else "failed",
+        "test": "static userspace yield/register probe" if args.yield_probe else "uname and timed sleep",
+        "last_stage": stage,
+        "elapsed_seconds": round(time.monotonic() - started, 2),
+        "serial_login_and_sleep_verified": success and not args.yield_probe,
+        "userspace_yield_probe_verified": success and args.yield_probe,
+        "gicv3_initialized": gic_initialized,
+        "virtual_timer_initialized": timer_initialized,
+        "limitations": limitations,
+        "image_sha256": hashlib.file_digest(args.image.open("rb"), "sha256").hexdigest(),
+        "command": command,
+    }
+    (args.output / "result.json").write_text(json.dumps(report, indent=2) + "\n")
+    print(json.dumps(report, indent=2))
+    if not success:
+        print(data.decode("utf-8", errors="replace")[-6000:])
+    return 0 if success else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

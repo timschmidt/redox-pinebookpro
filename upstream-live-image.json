@@ -1,0 +1,6 @@
+{
+  "url": "https://static.redox-os.org/img/aarch64/redox_server_aarch64_2026-11-16_586_livedisk.iso.zst",
+  "sha256": "8e792c65d37b8a7af836c7773c76a2087baf1614a78c32abe987c48bb8b2c6fb",
+  "checksum_source": "https://static.redox-os.org/img/aarch64/SHA256SUM",
+  "purpose": "Pinned AArch64 userspace baseline for live bring-up; kernel and EFI loader are replaced by local builds."
+}
