@@ -25,8 +25,9 @@ modified.
 | SD card | `rk3399-mmcd` (DesignWare MMC): read/write, persistent root. |
 | eMMC | `rk3399-mmcd` (SDHCI): read-only by design, to protect the installed Linux. |
 | Battery / AC / RTC | `rk3399-powerd`: CW2015 fuel gauge, DC-in detect, RK808 RTC. At boot the system clock is set from the RTC. Interface: `/scheme/power/{battery,ac,rtc}`; root can set the RTC with `echo time=2026-12-09T12:00:00Z > /scheme/power/rtc`. |
+| Audio | `rk3399-audiod` drives the ES8316 codec over I2S1 with PL330 DMA and serves `/scheme/audiohw` for `audiod`: 16-bit stereo at 44.1 kHz, e.g. `cat file.pcm > /scheme/audio`, volume with `echo 80 > /scheme/audio/volume`. The speakers play unless the headphone-detect line is high, which it also is while the debug serial cable sits in the jack. Headphone output and recording are untested. Root can poke codec registers with `echo "17 66" > /scheme/audiohw/codec` (`dump` logs them all). |
 | Shutdown / reboot | `shutdown` powers off through the RK808: TF-A's PSCI SYSTEM_OFF only halts on this board. Reboot uses PSCI SYSTEM_RESET. |
-| Not yet supported | USB-C SuperSpeed and power delivery and DisplayPort alt mode, Wi-Fi/BT (SDIO BCM4345), audio (ES8316/I2S), GPU, suspend, PCIe/NVMe, lid switch and power button. Interrupts for device-tree drivers are not used yet; the USB and MMC drivers poll. |
+| Not yet supported | USB-C SuperSpeed and power delivery and DisplayPort alt mode, Wi-Fi/BT (SDIO BCM4345), audio capture, GPU, suspend, PCIe/NVMe, lid switch and power button. Interrupts for device-tree drivers are not used yet; the USB and MMC drivers poll. |
 
 ## Repositories
 

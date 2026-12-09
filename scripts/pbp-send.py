@@ -108,7 +108,7 @@ def main():
         for i in range(0, len(data), a.chunk):
             p.s.write(data[i:i + a.chunk])
         p.s.flush()
-        p.read_until(rb"rc = 0x[0-9a-f]+", 30 + len(data) / 100000)
+        p.read_until(rb"rc = 0x[0-9a-fA-F]+", 30 + len(data) / 100000)
         dt = time.time() - t
         p.read_until(rb"=> ", 5)
         m = p.cmd("crc32 %x %x" % (dest, len(data)), rb"==> ([0-9a-f]{8})")
