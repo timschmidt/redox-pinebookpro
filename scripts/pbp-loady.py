@@ -18,8 +18,12 @@ STATE = os.path.expanduser("~/.cache/pbp-serial")
 
 
 def daemon_pids():
-    out = subprocess.run(["pgrep", "-f", "serial-daemon.py"], capture_output=True, text=True).stdout
-    return [int(p) for p in out.split()]
+    try:
+        pid = int(open(STATE + "/daemon.pid").read())
+        os.kill(pid, 0)
+        return [pid]
+    except (OSError, ValueError):
+        return []
 
 
 def main():
@@ -60,10 +64,8 @@ def main():
         sys.stdout.write(out.decode("latin1"))
         s.close()
     finally:
-        if pids:
-            subprocess.Popen([sys.executable, HERE + "/serial-daemon.py", "--baud", str(baud)],
-                             stdout=open(os.path.expanduser("~/.cache/pbp-serial-daemon.out"), "a"),
-                             stderr=subprocess.STDOUT, start_new_session=True)
+        if not os.environ.get("PBP_NO_RESTART"):
+            subprocess.run([HERE + "/serial-daemon-restart.sh", str(baud)], stdout=subprocess.DEVNULL)
     return rc
 
 

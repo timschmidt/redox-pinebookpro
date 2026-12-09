@@ -20,6 +20,8 @@ a = p.parse_args()
 os.makedirs(os.path.dirname(a.log), exist_ok=True)
 if not os.path.exists(a.fifo):
     os.mkfifo(a.fifo)
+with open(os.path.dirname(a.log) + "/daemon.pid", "w") as f:
+    f.write(str(os.getpid()))
 s = serial.Serial(a.port, a.baud, timeout=0)
 log = open(a.log, "ab", buffering=0)
 fd = os.open(a.fifo, os.O_RDWR | os.O_NONBLOCK)
@@ -56,4 +58,4 @@ while True:
             for i in range(0, len(chunk), 16):
                 s.write(chunk[i:i + 16])
                 s.flush()
-                time.sleep(0.002)
+                time.sleep(0.004)

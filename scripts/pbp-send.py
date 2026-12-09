@@ -25,8 +25,12 @@ RX_ADDR = 0x00280000
 
 
 def daemon_pids():
-    out = subprocess.run(["pgrep", "-f", "serial-daemon.py"], capture_output=True, text=True).stdout
-    return [int(p) for p in out.split() if int(p) != os.getpid()]
+    try:
+        pid = int(open(STATE + "/daemon.pid").read())
+        os.kill(pid, 0)
+        return [pid]
+    except (OSError, ValueError):
+        return []
 
 
 class Port:
@@ -66,7 +70,7 @@ def ensure_receiver(p, dev, baud):
         return
     p.s.close()
     rc = subprocess.run([sys.executable, HERE + "/pbp-loady.py", RX_BIN, "--addr", hex(RX_ADDR)],
-                        capture_output=True).returncode
+                        capture_output=True, env=dict(os.environ, PBP_NO_RESTART="1")).returncode
     p.s.open()
     if rc != 0:
         raise RuntimeError("ymodem load of receiver failed")
@@ -115,10 +119,8 @@ def main():
         ok = got == want
         print(("OK %d" if ok else "BAD %d") % len(data))
     finally:
-        if pids:
-            subprocess.Popen([sys.executable, HERE + "/serial-daemon.py", "--baud", str(baud)],
-                             stdout=open(os.path.expanduser("~/.cache/pbp-serial-daemon.out"), "a"),
-                             stderr=subprocess.STDOUT, start_new_session=True)
+        if not os.environ.get("PBP_NO_RESTART"):
+            subprocess.run([HERE + "/serial-daemon-restart.sh", str(baud)], stdout=subprocess.DEVNULL)
     return 0 if ok else 1
 
 
