@@ -4,3 +4,6 @@
 /redox/
 __pycache__/
 /tools/*/target/
+/relibc/
+/base/
+/wt-*/
