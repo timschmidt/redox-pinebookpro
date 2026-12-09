@@ -1,8 +1,9 @@
 # Redox on Pinebook Pro
 
 A Redox OS port to the PINE64 Pinebook Pro (Rockchip RK3399). On the physical
-laptop it boots from SD card to the Orbital desktop. All six CPUs run, the
-root filesystem is persistent, and the built-in keyboard and touchpad work.
+laptop it boots from SD card to the Orbital desktop. All six CPUs run at full
+speed, the root filesystem is persistent, and the built-in keyboard,
+touchpad, battery, backlight and USB ports work.
 
 Boot chain: the laptop's existing U-Boot (on eMMC) → UEFI → Redox bootloader
 → Redox kernel → initfs → RedoxFS root on the SD card. The eMMC is not
@@ -13,16 +14,19 @@ modified.
 | Area | State |
 | --- | --- |
 | CPU / SMP | All 6 cores (4× A53, 2× A72), GICv3, generic timer, PSCI. TLB shootdown uses broadcast `tlbi …is` (ARMv8.0 has no LSE; lock backoff avoids LL/SC livelock). |
+| CPU frequency | `rk3399-powerd` runs the clusters at the Linux OPPs: LITTLE 1416 MHz, big 1800 MHz (U-Boot leaves both at 600 MHz). It raises the supply first (RK808 BUCK2, SYR827) and steps down at 70/75/80 °C. `DRIVER_DISABLE=cpufreq` keeps 600 MHz. |
+| Thermal | TSADC CPU temperature in `/scheme/power/thermal`, checked every 2 s; powers off after two readings at or above 95 °C. Six busy cores settle around 55 °C at full speed. |
 | Serial console | UART2, 1.5 Mbaud, login shell. Magic keys: 3× Ctrl-\\ resets the board, 3× Ctrl-] prints a per-CPU liveness report with CoreSight PC samples. |
 | Watchdog | RK3399 watchdog. Its first timeout prints the hang report on CPU 1; its second resets the board. |
-| Display | 1920×1080 firmware (GOP) framebuffer via `vesad`; Orbital desktop. |
+| Display | 1920×1080 firmware (GOP) framebuffer via `vesad`; Orbital desktop. Backlight brightness: `echo 50 > /scheme/power/backlight` (PWM0, percent). |
 | Keyboard / touchpad | Internal USB HID devices on the OHCI controller (`ohcid` + `usbhidd`). |
 | USB 2 | `ohcid` drives both RK3399 USB2 host controllers (generic-ohci, from the device tree), with hubs. High-speed devices run at full speed; there is no EHCI driver. The webcam enumerates but has no driver. |
+| USB 3 ports | `xhcid --dt` drives both DWC3 controllers (left USB-A, USB-C) at USB 2.0 high speed; SuperSpeed needs the Type-C PHY, which is not initialized. USB flash drives work through `usbscsid` (`/scheme/disk.usb-…`), reading at 23–26 MB/s. USB-C needs a device that does not depend on PD negotiation (no FUSB302 driver). |
 | SD card | `rk3399-mmcd` (DesignWare MMC): read/write, persistent root. |
 | eMMC | `rk3399-mmcd` (SDHCI): read-only by design, to protect the installed Linux. |
 | Battery / AC / RTC | `rk3399-powerd`: CW2015 fuel gauge, DC-in detect, RK808 RTC. At boot the system clock is set from the RTC. Interface: `/scheme/power/{battery,ac,rtc}`; root can set the RTC with `echo time=2026-12-09T12:00:00Z > /scheme/power/rtc`. |
 | Shutdown / reboot | `shutdown` powers off through the RK808: TF-A's PSCI SYSTEM_OFF only halts on this board. Reboot uses PSCI SYSTEM_RESET. |
-| Not yet supported | USB 3 / USB-C (DWC3), Wi-Fi/BT (SDIO BCM4345), audio (ES8316/I2S), backlight control, thermal sensors, CPU frequency scaling, suspend, PCIe/NVMe. |
+| Not yet supported | USB SuperSpeed (Type-C PHY), USB-C power delivery and DisplayPort alt mode, Wi-Fi/BT (SDIO BCM4345), audio (ES8316/I2S), GPU, suspend, PCIe/NVMe, lid switch and power button. Interrupts for device-tree drivers are not used yet; the USB and MMC drivers poll. |
 
 ## Repositories
 
@@ -103,6 +107,12 @@ owns the port and logs to `~/.cache/pbp-serial/serial.log`.
 - DMA buffers are mapped uncached on aarch64. The kernel cleans and
   invalidates the cacheable linear-map alias of newly zeroed frames;
   otherwise evicted dirty lines corrupt descriptors.
+- AArch64 instruction caches are not coherent with data writes. The kernel
+  (rmm `Arch::sync_icache`) cleans and invalidates when user code pages are
+  mapped executable; without it, processes sporadically died with
+  undefined-instruction exceptions after migrating between cores.
+- xHCI bulk transfers over 64 KiB were built wrongly upstream (same buffer
+  address in every TRB, 16-entry rings); both are fixed in `xhcid`.
 - The RK808 RTC has a bogus November 31. Like Linux, the driver compensates
   for every 30 November → 1 December transition since 2016, so Linux and
   Redox agree on the time.
@@ -114,3 +124,5 @@ owns the port and logs to `~/.cache/pbp-serial/serial.log`.
 - [Linux Pinebook Pro device tree](https://github.com/torvalds/linux/blob/master/arch/arm64/boot/dts/rockchip/rk3399-pinebook-pro.dts)
 - [Linux RK3399 SoC device tree](https://github.com/torvalds/linux/blob/master/arch/arm64/boot/dts/rockchip/rk3399-base.dtsi)
 - RK3399 TRM (CRU, GRF, USB2 PHY, DesignWare MMC, rk3x I2C)
+- RK3399 datasheet V2.1: `docs/datasheets/` (overview, pinout and electrical
+  data; register details are in the TRM)
