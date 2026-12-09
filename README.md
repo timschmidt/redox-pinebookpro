@@ -21,12 +21,12 @@ modified.
 | Display | 1920×1080 firmware (GOP) framebuffer via `vesad`; Orbital desktop. Backlight brightness: `echo 50 > /scheme/power/backlight` (PWM0, percent). |
 | Keyboard / touchpad | Internal USB HID devices on the OHCI controller (`ohcid` + `usbhidd`). |
 | USB 2 | `ohcid` drives both RK3399 USB2 host controllers (generic-ohci, from the device tree), with hubs. High-speed devices run at full speed; there is no EHCI driver. The webcam enumerates but has no driver. |
-| USB 3 ports | `xhcid --dt` drives both DWC3 controllers (left USB-A, USB-C) at USB 2.0 high speed; SuperSpeed needs the Type-C PHY, which is not initialized. USB flash drives work through `usbscsid` (`/scheme/disk.usb-…`), reading at 23–26 MB/s. USB-C needs a device that does not depend on PD negotiation (no FUSB302 driver). |
+| USB 3 ports | `xhcid --dt` drives both DWC3 controllers. The left USB-A port runs at USB 3 SuperSpeed: `xhcid` brings up its Type-C PHY (`tcphy.rs`). USB flash drives work through `usbscsid` (`/scheme/disk.usb-…+<port>-scsi`, port 2 at SuperSpeed and port 1 at high speed), reading at about 60 MB/s at SuperSpeed and 23–26 MB/s at high speed. The USB-C port runs at USB 2.0 high speed and needs a device that does not depend on PD negotiation (no FUSB302 driver, so plug orientation is unknown). |
 | SD card | `rk3399-mmcd` (DesignWare MMC): read/write, persistent root. |
 | eMMC | `rk3399-mmcd` (SDHCI): read-only by design, to protect the installed Linux. |
 | Battery / AC / RTC | `rk3399-powerd`: CW2015 fuel gauge, DC-in detect, RK808 RTC. At boot the system clock is set from the RTC. Interface: `/scheme/power/{battery,ac,rtc}`; root can set the RTC with `echo time=2026-12-09T12:00:00Z > /scheme/power/rtc`. |
 | Shutdown / reboot | `shutdown` powers off through the RK808: TF-A's PSCI SYSTEM_OFF only halts on this board. Reboot uses PSCI SYSTEM_RESET. |
-| Not yet supported | USB SuperSpeed (Type-C PHY), USB-C power delivery and DisplayPort alt mode, Wi-Fi/BT (SDIO BCM4345), audio (ES8316/I2S), GPU, suspend, PCIe/NVMe, lid switch and power button. Interrupts for device-tree drivers are not used yet; the USB and MMC drivers poll. |
+| Not yet supported | USB-C SuperSpeed and power delivery and DisplayPort alt mode, Wi-Fi/BT (SDIO BCM4345), audio (ES8316/I2S), GPU, suspend, PCIe/NVMe, lid switch and power button. Interrupts for device-tree drivers are not used yet; the USB and MMC drivers poll. |
 
 ## Repositories
 
@@ -107,12 +107,24 @@ owns the port and logs to `~/.cache/pbp-serial/serial.log`.
 - DMA buffers are mapped uncached on aarch64. The kernel cleans and
   invalidates the cacheable linear-map alias of newly zeroed frames;
   otherwise evicted dirty lines corrupt descriptors.
+- Switching TTBR0 needs an ISB before the TLB flush. All address spaces
+  share ASID 0. Without the ISB, a Cortex-A72 can keep walking the previous
+  process's table after the flush, while speculatively fetching the
+  predicted ERET target. The process then dies with an undefined-instruction
+  exception on the instruction after `svc`, even though memory holds the
+  right code. The kernel prints a diagnostic for such exceptions: TTBR0, a
+  table walk, and what the data side reads at the PC.
 - AArch64 instruction caches are not coherent with data writes. The kernel
   (rmm `Arch::sync_icache`) cleans and invalidates when user code pages are
-  mapped executable; without it, processes sporadically died with
-  undefined-instruction exceptions after migrating between cores.
+  mapped executable. It does the same when exec unmaps the writable alias
+  it loaded a child's code through.
 - xHCI bulk transfers over 64 KiB were built wrongly upstream (same buffer
-  address in every TRB, 16-entry rings); both are fixed in `xhcid`.
+  address in every TRB, 16-entry rings). Link TRBs also lacked the chain
+  bit, so a TD that wrapped around the ring broke. Halted endpoints were
+  never recovered: `xhcid` now reports stalls, and `usbscsid` resets the
+  endpoint and clears the halt. All of these are fixed.
+- Many USB flash drives reject READ(16)/WRITE(16). `usbscsid` uses the
+  10-byte commands when the range fits, like Linux.
 - The RK808 RTC has a bogus November 31. Like Linux, the driver compensates
   for every 30 November → 1 December transition since 2016, so Linux and
   Redox agree on the time.
