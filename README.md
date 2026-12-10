@@ -21,7 +21,7 @@ card, then the eMMC, so a bootable Redox SD card still takes precedence.
 | Thermal | TSADC CPU temperature in `/scheme/power/thermal`, checked every 2 s; powers off after two readings at or above 95 °C. Six busy cores settle around 55 °C at full speed. |
 | Serial console | UART2, 1.5 Mbaud, login shell. Magic keys: 3× Ctrl-\\ resets the board, 3× Ctrl-] prints a per-CPU liveness report with CoreSight PC samples. |
 | Watchdog | RK3399 watchdog. Its first timeout prints the hang report on CPU 1; its second resets the board. |
-| Display | 1920×1080 firmware (GOP) framebuffer via `vesad`; Orbital desktop. Backlight brightness: `echo 50 > /scheme/power/backlight` (PWM0, percent). |
+| Display | 1920×1080 firmware (GOP) framebuffer via `vesad`; Orbital desktop. Backlight brightness: `echo 50 > /scheme/power/backlight` (PWM0, percent). OpenGL works through Mesa's software renderer (OSMesa/llvmpipe), e.g. `sdl2_gears` and Neverball; there is no GPU acceleration. |
 | Keyboard / touchpad | Internal USB HID devices on the OHCI controller (`ohcid` + `usbhidd`). `ohcid` takes completion interrupts from the device tree (`/scheme/irq/phandle-1/0,28,4,0`), so input does not depend on polling. The kernel's GICv3 runs in EOImode 1: an interrupt waiting for its driver no longer blocks other interrupts on that CPU. |
 | USB 2 | `ohcid` drives both RK3399 USB2 hosts from the device tree: the EHCI controllers (generic-ehci) for high speed, and the companion OHCI controllers (generic-ohci) for full/low speed devices on the root ports, which EHCI hands over (the internal keyboard). The right USB-A port and the webcam sit behind a GL850G hub at 480 Mbit/s. A USB flash drive there reads at about 30 MB/s. Full/low speed devices behind the hub use split transactions (not yet tested on hardware). Hub ports are enumerated one at a time. The webcam enumerates but has no driver. `DRIVER_DISABLE=ehcid` falls back to OHCI only. |
 | USB 3 ports | `xhcid --dt` drives both DWC3 controllers. The left USB-A port runs at USB 3 SuperSpeed: `xhcid` brings up its Type-C PHY (`tcphy.rs`). USB flash drives work through `usbscsid` (`/scheme/disk.usb-…+<port>-scsi`, port 2 at SuperSpeed and port 1 at high speed), reading at 65–95 MB/s at SuperSpeed and 27–33 MB/s at high speed. Completions are interrupt-driven (`DRIVER_DISABLE=xhcid-irq` polls instead). Root ports are debounced and retried on attach, and a SuperSpeed link stuck in SS.Inactive or Compliance mode gets a warm reset. The USB-C port runs at USB 2.0 high speed and needs a device that does not depend on PD negotiation (no FUSB302 driver, so plug orientation is unknown). |
@@ -61,11 +61,10 @@ make build/aarch64/full/harddrive.img CONFIG_NAME=full          # everything, 4 
 ```
 
 `full` (`config/aarch64/pinebookpro/full.toml`) is the eMMC install: the
-desktop plus every application that builds for aarch64 (COSMIC apps,
-NetSurf, nushell, Python, games such as PrBoom/Freedoom, DOSBox and
-Sopwith, demos), and the SD card mount described below. neverball,
-syobonaction and cosmic-reader are left out because they do not build for
-aarch64 yet.
+desktop plus the applications that build for aarch64 (COSMIC apps
+including COSMIC Reader, NetSurf, nushell, Python, games such as
+Neverball/Neverputt, PrBoom/Freedoom, DOSBox, Sopwith and Syobon Action,
+demos), and the SD card mount described below.
 
 `harddrive.img` uses the regular bootloader, so the root on disk is
 persistent. `make live` builds the live variant, which copies the root into
