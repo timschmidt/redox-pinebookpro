@@ -37,7 +37,13 @@ modified.
 Each component is a separate git checkout with a `pinebookpro` branch:
 `kernel/`, `bootloader/`, `base/` (drivers and init), `relibc/`, and `redox/`
 (the build system). The core recipes in `redox/recipes/core/*/recipe.toml`
-fetch those local branches, so commit a change before rebuilding the image.
+clone those local branches once and do not re-fetch them. After committing,
+update the recipe's copy and rebuild it before building an image:
+
+```sh
+git -C recipes/core/base/source pull --ff-only origin pinebookpro
+make cr.base
+```
 
 ## Building an image
 
