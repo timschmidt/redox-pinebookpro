@@ -15,7 +15,7 @@ The board runs Redox from the SD card and `pbp-recv /scheme/disk.emmc/0`
 4. reads everything back on the board and compares SHA-256 hashes.
 
 The RedoxFS keeps the image's size; grow it afterwards on the board with
-`redoxfs-resize /scheme/disk.emmc/0p2 max` (after a reboot, so that the
+`redoxfs-resize /scheme/disk.emmc/0p1 max` (after a reboot, so that the
 disk driver sees the new partition table).
 
 Usage: pbp-flash.py harddrive.img [--host 10.42.0.139] [--port 9000]

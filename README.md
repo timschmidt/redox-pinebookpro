@@ -1,13 +1,16 @@
 # Redox on Pinebook Pro
 
 A Redox OS port to the PINE64 Pinebook Pro (Rockchip RK3399). On the physical
-laptop it boots from SD card to the Orbital desktop. All six CPUs run at full
-speed, the root filesystem is persistent, and the built-in keyboard,
-touchpad, battery, backlight and USB ports work.
+laptop it is installed on the eMMC and boots to the Orbital desktop with the
+full set of Redox applications; the SD card slot is user storage. All six
+CPUs run at full speed, the root filesystem is persistent, and the built-in
+keyboard, touchpad, battery, backlight, audio, Wi-Fi, Bluetooth and USB
+ports work.
 
-Boot chain: the laptop's existing U-Boot (on eMMC) → UEFI → Redox bootloader
-→ Redox kernel → initfs → RedoxFS root on the SD card. The eMMC is not
-modified.
+Boot chain: the laptop's existing U-Boot (eMMC sectors 64–65535, never
+written) → UEFI → Redox bootloader on the eMMC's EFI partition → Redox
+kernel → initfs → RedoxFS root on the eMMC. U-Boot tries USB, then the SD
+card, then the eMMC, so a bootable Redox SD card still takes precedence.
 
 ## Current state (verified on hardware)
 
@@ -22,7 +25,7 @@ modified.
 | Keyboard / touchpad | Internal USB HID devices on the OHCI controller (`ohcid` + `usbhidd`). `ohcid` takes completion interrupts from the device tree (`/scheme/irq/phandle-1/0,28,4,0`), so input does not depend on polling. The kernel's GICv3 runs in EOImode 1: an interrupt waiting for its driver no longer blocks other interrupts on that CPU. |
 | USB 2 | `ohcid` drives both RK3399 USB2 hosts from the device tree: the EHCI controllers (generic-ehci) for high speed, and the companion OHCI controllers (generic-ohci) for full/low speed devices on the root ports, which EHCI hands over (the internal keyboard). The right USB-A port and the webcam sit behind a GL850G hub at 480 Mbit/s. A USB flash drive there reads at about 30 MB/s. Full/low speed devices behind the hub use split transactions (not yet tested on hardware). Hub ports are enumerated one at a time. The webcam enumerates but has no driver. `DRIVER_DISABLE=ehcid` falls back to OHCI only. |
 | USB 3 ports | `xhcid --dt` drives both DWC3 controllers. The left USB-A port runs at USB 3 SuperSpeed: `xhcid` brings up its Type-C PHY (`tcphy.rs`). USB flash drives work through `usbscsid` (`/scheme/disk.usb-…+<port>-scsi`, port 2 at SuperSpeed and port 1 at high speed), reading at 65–95 MB/s at SuperSpeed and 27–33 MB/s at high speed. Completions are interrupt-driven (`DRIVER_DISABLE=xhcid-irq` polls instead). Root ports are debounced and retried on attach, and a SuperSpeed link stuck in SS.Inactive or Compliance mode gets a warm reset. The USB-C port runs at USB 2.0 high speed and needs a device that does not depend on PD negotiation (no FUSB302 driver, so plug orientation is unknown). |
-| SD card | `rk3399-mmcd` (DesignWare MMC): read/write, persistent root. The card runs at 50 MHz high speed: the driver sets clk_sdmmc and the clock phases like Linux, and overrides U-Boot's 20 MHz `max-frequency` with `--max-khz 50000`. Block transfers use the controller's internal DMA, checked against PIO at startup on the card's last 128 KiB. The driver waits for DMA completion on the controller interrupt and sleeps through card busy periods, so I/O does not keep a CPU spinning. Cold file reads run at about 17-18 MB/s, writes at about 4 MB/s. No UHS modes (SDR50/104 need 1.8 V signalling and tuning). |
+| SD card | `rk3399-mmcd` (DesignWare MMC): read/write; storage mounted at `/scheme/sdcard` (`~/SD`), or the root when booting Redox from the card. The card runs at 50 MHz high speed: the driver sets clk_sdmmc and the clock phases like Linux, and overrides U-Boot's 20 MHz `max-frequency` with `--max-khz 50000`. Block transfers use the controller's internal DMA, checked against PIO at startup on the card's last 128 KiB. The driver waits for DMA completion on the controller interrupt and sleeps through card busy periods, so I/O does not keep a CPU spinning. Cold file reads run at about 17-18 MB/s, writes at about 4 MB/s. No UHS modes (SDR50/104 need 1.8 V signalling and tuning). |
 | eMMC | `rk3399-mmcd emmc --rw` (Arasan SDHCI 5.1) runs in the initfs, so the root filesystem can live on the eMMC. It uses ADMA2 with completion interrupts at High Speed timing: 49.5 MHz, 8 bits wide. The driver sets clk_emmc to 198 MHz like Linux; U-Boot leaves 24.75 MHz. Reads run at about 29 MB/s and writes at about 34 MB/s. Writes to sectors 34–65535 (idbloader and U-Boot) are always refused. Erase, write-protect and lock commands are never sent. Without `--rw` the device is read-only. |
 | Battery / AC / RTC | `rk3399-powerd`: CW2015 fuel gauge, DC-in detect, RK808 RTC. At boot the system clock is set from the RTC. Interface: `/scheme/power/{battery,ac,rtc}`; root can set the RTC with `echo time=2026-12-09T12:00:00Z > /scheme/power/rtc`. |
 | Audio | `rk3399-audiod` drives the ES8316 codec over I2S1 with PL330 DMA and serves `/scheme/audiohw` for `audiod`: 16-bit stereo at 44.1 kHz, e.g. `cat file.pcm > /scheme/audio`, volume with `echo 80 > /scheme/audio/volume`. The speakers play unless the headphone-detect line is high, which it also is while the debug serial cable sits in the jack. Headphone output and recording are untested. Root can poke codec registers with `echo "17 66" > /scheme/audiohw/codec` (`dump` logs them all). |
@@ -54,9 +57,17 @@ packages come prebuilt from the upstream aarch64 repository):
 export PATH="$PWD/../.build/bin:$PATH"
 make build/aarch64/desktop/harddrive.img CONFIG_NAME=desktop   # Orbital, 1 GiB
 make build/aarch64/minimal/harddrive.img                        # console only
+make build/aarch64/full/harddrive.img CONFIG_NAME=full          # everything, 4 GiB
 ```
 
-`harddrive.img` uses the regular bootloader, so the root on the SD card is
+`full` (`config/aarch64/pinebookpro/full.toml`) is the eMMC install: the
+desktop plus every application that builds for aarch64 (COSMIC apps,
+NetSurf, nushell, Python, games such as PrBoom/Freedoom, DOSBox and
+Sopwith, demos), and the SD card mount described below. neverball,
+syobonaction and cosmic-reader are left out because they do not build for
+aarch64 yet.
+
+`harddrive.img` uses the regular bootloader, so the root on disk is
 persistent. `make live` builds the live variant, which copies the root into
 RAM. Either bootloader toggles live mode with `l` at its 3-second prompt.
 
@@ -70,8 +81,8 @@ COOKBOOK_HOST_SYSROOT="$PWD/prefix/aarch64-unknown-redox/sysroot/" \
 ./target/release/repo cook --repo-binary --with-package-deps libxkbcommon
 ```
 
-Write the image to an SD card (e.g. `dd`), insert it and power on; U-Boot
-boots it before the eMMC system.
+To run an image from an SD card instead, write it to the card (e.g. `dd`),
+insert it and power on; U-Boot boots it before the eMMC system.
 
 Without a card reader, use the serial cable: stop U-Boot with
 `scripts/pbp-uboot.py`, then run:
@@ -84,6 +95,37 @@ scripts/sercmd.py "gzwrite mmc 1 0x10000000 <size of img.gz in hex>" -t 2400 --u
 
 `mmc 1` is the SD card. A 1 GiB image takes about 35 minutes.
 
+## Installing to the eMMC
+
+This replaces whatever OS is on the eMMC (U-Boot stays). It needs Redox
+running from an SD card with Wi-Fi configured, plus `pbp-recv`
+(`tools/pbp-recv`, built with `../../scripts/redox-cargo.sh build --release`
+and added with `mk-initfs.sh … overlay/usr/bin/pbp-recv=…`).
+
+1. On the board: `pbp-recv /scheme/disk.emmc/0 &`
+2. On the host: `scripts/pbp-flash.py redox/build/aarch64/full/harddrive.img`
+   (`--host` is the board's address). It writes a new GPT that leaves
+   sectors 64–65535 alone, the ESP at sector 65536 and the RedoxFS after
+   it, skips all-zero chunks and verifies everything by SHA-256 on the
+   board. 1 GiB of data takes about 9 minutes over Wi-Fi.
+3. On the board: `redoxfs-resize /scheme/disk.emmc/0p1 max` grows the root
+   to the whole eMMC (58 GiB). Copy `/etc/net/wifi.conf` into it if wanted
+   (mount it with `redoxfs /scheme/disk.emmc/0p1 emmc`).
+4. Test from U-Boot with `run bootcmd_mmc0` while the SD card is still in.
+
+To turn the SD card into storage afterwards, from U-Boot:
+
+```
+gpt write mmc 1 "name=STORAGE,start=1MiB,size=-,type=linux"
+mw.b 0x10000000 0 0x100000; mmc dev 1; mmc write 0x10000000 0x800 0x800
+```
+
+then `boot` (it falls through to the eMMC) and, as root,
+`redoxfs-mkfs /scheme/disk.sdmmc/0p0` and reboot. At boot the first
+partition of the card is mounted at `/scheme/sdcard` and linked from
+`~/SD`; `chown 1000:1000 /scheme/sdcard` once to let `user` write to it.
+A card without RedoxFS on its first partition is simply not mounted.
+
 ## Development loop (serial)
 
 The laptop's headphone-jack UART runs at 1.5 Mbaud. `scripts/serial-daemon.py`
@@ -93,7 +135,8 @@ owns the port and logs to `~/.cache/pbp-serial/serial.log`.
 
 - `scripts/pbp-uboot.py` resets into U-Boot from any state (magic key).
 - `scripts/pbp-esp-install.py LOCAL:ESP_PATH … [--rm ESP_PATH] --boot`
-  writes files to the SD card's EFI partition from U-Boot and boots. The
+  writes files to the eMMC's EFI partition from U-Boot and boots
+  (`--dev "mmc 1:2"` targets a bootable Redox SD card instead). The
   bootloader prefers `redox/kernel` and `redox/initfs` there over the image's
   copies, and appends lines of `redox/env` to the kernel environment, e.g.
   `DRIVER_HOST_LOG_LEVEL=debug` or `DRIVER_DISABLE=ohcid`.

@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
-"""Install files onto the Pinebook Pro SD card's EFI partition from U-Boot.
+"""Install files onto the Pinebook Pro's EFI partition from U-Boot.
 
   pbp-esp-install.py LOCAL:ESP_PATH [LOCAL:ESP_PATH ...] [--boot] [--rm ESP_PATH]
+                     [--dev "mmc 0:1"]
+
+The default target is the eMMC install's ESP (mmc 0:1). A bootable Redox SD
+card's ESP is "mmc 1:2".
 
 U-Boot must be at its prompt (scripts/pbp-uboot.py). Each file is gzip'd,
 sent with pbp-send.py, unzipped in RAM, written with fatwrite, read back and
@@ -20,7 +24,7 @@ import zlib
 HERE = os.path.dirname(os.path.abspath(__file__))
 D = os.path.expanduser("~/.cache/pbp-serial")
 LOG = D + "/serial.log"
-DEV = "mmc 1:2"
+DEV = "mmc 0:1"
 GZ_ADDR = 0x30000000
 RAM_ADDR = 0x10000000
 
@@ -71,11 +75,14 @@ def install(local, esp_path):
 
 
 def main():
+    global DEV
     ap = argparse.ArgumentParser()
     ap.add_argument("pairs", nargs="*")
     ap.add_argument("--rm", action="append", default=[])
     ap.add_argument("--boot", action="store_true")
+    ap.add_argument("--dev", default=DEV, help="U-Boot device:partition of the ESP")
     a = ap.parse_args()
+    DEV = a.dev
     cmd("")
     for p in a.rm:
         cmd(f"fatrm {DEV} {p}")
