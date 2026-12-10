@@ -20,6 +20,12 @@ disk driver sees the new partition table).
 
 Usage: pbp-flash.py harddrive.img [--host 10.42.0.139] [--port 9000]
                     [--sectors N] [--dry-run]
+
+`--storage --sectors N` instead prepares a disk (the SD card, with
+`pbp-recv /scheme/disk.sdmmc/0`) as storage: a GPT with one partition
+"STORAGE" from 1 MiB to the end, whose first MiB is zeroed. Format it on
+the board afterwards with `redoxfs-mkfs /scheme/disk.sdmmc/0p0` (after a
+reboot, so the driver sees the new table).
 """
 import argparse
 import hashlib
@@ -47,6 +53,24 @@ def image_partitions(image):
     esp = next(p for p in parts if p["type"].upper() == "C12A7328-F81F-11D2-BA4B-00A0C93EC93B")
     redox = next(p for p in parts if p.get("name") == "REDOX")
     return esp, redox
+
+
+def make_storage_gpt(sectors, workdir):
+    """Return (head, tail, partition start, partition end)."""
+    path = os.path.join(workdir, "storage-gpt.img")
+    with open(path, "wb") as f:
+        f.truncate(sectors * SECTOR)
+    end = ((sectors - 34) // 2048) * 2048 - 1
+    subprocess.run(["sgdisk", "-o", "-n", f"1:2048:{end}", "-t", "1:8300",
+                    "-c", "1:STORAGE", path], check=True, capture_output=True)
+    print(subprocess.run(["sgdisk", "-p", path], check=True, capture_output=True,
+                         text=True).stdout)
+    with open(path, "rb") as f:
+        head = f.read(34 * SECTOR)
+        f.seek((sectors - 33) * SECTOR)
+        tail = f.read(33 * SECTOR)
+    os.unlink(path)
+    return head, tail, 2048, end
 
 
 def make_gpt(sectors, esp_sectors, workdir):
@@ -99,12 +123,12 @@ class Source:
                 done += len(buf)
 
 
-def check_safe(src, sectors):
+def check_safe(src, sectors, protect):
     first = src.dst // SECTOR
     last = (src.dst + src.length - 1) // SECTOR
     assert src.dst % SECTOR == 0 and src.length % SECTOR == 0, src.name
     assert last < sectors, f"{src.name} beyond end of disk"
-    assert last < PROTECTED.start or first >= PROTECTED.stop, \
+    assert not protect or last < PROTECTED.start or first >= PROTECTED.stop, \
         f"{src.name} ({first}..{last}) overlaps the boot loader area"
 
 
@@ -120,7 +144,8 @@ def recv_exact(s, n):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("image")
+    ap.add_argument("image", nargs="?")
+    ap.add_argument("--storage", action="store_true")
     ap.add_argument("--host", default="10.42.0.139")
     ap.add_argument("--port", type=int, default=9000)
     ap.add_argument("--sectors", type=int, default=EMMC_SECTORS)
@@ -128,12 +153,28 @@ def main():
     ap.add_argument("--verify-only", action="store_true")
     args = ap.parse_args()
 
+    if args.storage:
+        if args.sectors == EMMC_SECTORS:
+            sys.exit("--storage needs --sectors of the target disk (not the eMMC)")
+        with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as wd:
+            head, tail, start, _ = make_storage_gpt(args.sectors, wd)
+        sources = [
+            Source("GPT", 0, data=head),
+            Source("backup GPT", (args.sectors - 33) * SECTOR, data=tail),
+            Source("partition start", start * SECTOR, data=bytes(1 << 20)),
+        ]
+    else:
+        sources = image_sources(args)
+    run(args, sources)
+
+
+def image_sources(args):
     esp, redox = image_partitions(args.image)
     with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as wd:
         head, tail, p2_start, p2_end = make_gpt(args.sectors, esp["size"], wd)
     if redox["size"] > p2_end - p2_start + 1:
         sys.exit("RedoxFS does not fit")
-    sources = [
+    return [
         Source("GPT", 0, data=head),
         Source("backup GPT", (args.sectors - 33) * SECTOR, data=tail),
         Source("ESP", ESP_START * SECTOR, path=args.image,
@@ -141,8 +182,12 @@ def main():
         Source("RedoxFS", p2_start * SECTOR, path=args.image,
                offset=redox["start"] * SECTOR, length=redox["size"] * SECTOR),
     ]
+
+
+def run(args, sources):
     for src in sources:
-        check_safe(src, args.sectors)
+        # The boot loader area only exists on the eMMC.
+        check_safe(src, args.sectors, protect=not args.storage)
         print(f"{src.name}: {src.length / 2**20:.1f} MiB -> sector {src.dst // SECTOR}")
     if args.dry_run:
         return
