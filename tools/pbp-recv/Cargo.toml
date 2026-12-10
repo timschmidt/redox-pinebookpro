@@ -1,0 +1,11 @@
+[package]
+name = "pbp-recv"
+version = "0.1.0"
+edition = "2021"
+description = "Receive disk image chunks over TCP and write them to a block device (Pinebook Pro installation helper)"
+
+[dependencies]
+sha2 = { version = "0.10", default-features = false }
+
+[profile.release]
+opt-level = 3
