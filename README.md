@@ -28,7 +28,8 @@ modified.
 | Audio | `rk3399-audiod` drives the ES8316 codec over I2S1 with PL330 DMA and serves `/scheme/audiohw` for `audiod`: 16-bit stereo at 44.1 kHz, e.g. `cat file.pcm > /scheme/audio`, volume with `echo 80 > /scheme/audio/volume`. The speakers play unless the headphone-detect line is high, which it also is while the debug serial cable sits in the jack. Headphone output and recording are untested. Root can poke codec registers with `echo "17 66" > /scheme/audiohw/codec` (`dump` logs them all). |
 | Power key / lid | `rk3399-powerd` polls the device tree's `gpio-keys` every 100 ms. A short press of the power key shuts down like `shutdown`. Closing the lid turns the backlight off and opening restores it; `/scheme/power/lid` shows the state. On the test unit the lid sensor never changed state (the line stays high with the lid closed), so the lid path is untested. |
 | Shutdown / reboot | `shutdown` powers off through the RK808: TF-A's PSCI SYSTEM_OFF only halts on this board. Reboot uses PSCI SYSTEM_RESET. |
-| Not yet supported | USB-C SuperSpeed and power delivery and DisplayPort alt mode, Wi-Fi/BT (SDIO BCM4345), audio capture, GPU, suspend, PCIe/NVMe. `xhcid` and `rk3399-mmcd` poll instead of using interrupts (mmcd spins while I/O is in flight). |
+| Wi-Fi | `rk3399-wifid` drives the BCM43456 (AP6256) on SDIO0 at 50 MHz, 4-bit. It loads the `brcmfmac43456-firmware` package, joins open and WPA2-PSK networks through the firmware supplicant, and registers `network.wifi` for `netstack`, so `dhcpd`, DNS, `curl` and `pkg` work over Wi-Fi. Write the network to `/etc/net/wifi.conf` (root-only) and reboot: `ssid=NAME` and `psk=PASSPHRASE` lines, without `psk` for an open network. Receive is interrupt-driven. Measured: HTTPS downloads at about 1.3 MB/s, pinging the AP takes 8–13 ms. The radio is not the limit (it reports 65 Mbit/s): netstack moves one frame per read call. Power save (PM_FAST) is on by default, so incoming connections can wait 1–3 s when the link is idle; `power_save=off` in the file brings that to a few ms. No 802.11 scan UI, WPA3 or enterprise auth. |
+| Not yet supported | USB-C SuperSpeed and power delivery and DisplayPort alt mode, Bluetooth (BCM4345C5 on UART0), audio capture, GPU, suspend, PCIe/NVMe. `xhcid` and `rk3399-mmcd` poll instead of using interrupts (mmcd spins while I/O is in flight). |
 
 ## Repositories
 
@@ -127,6 +128,14 @@ owns the port and logs to `~/.cache/pbp-serial/serial.log`.
   endpoint and clears the halt. All of these are fixed.
 - Many USB flash drives reject READ(16)/WRITE(16). `usbscsid` uses the
   10-byte commands when the range fits, like Linux.
+- The Wi-Fi module's 32 kHz sleep clock is the RK808's CLKOUT2, off after
+  reset. Without it the BCM43456 never answers on SDIO. `rk3399-powerd`
+  enables it for the device tree nodes that reference it.
+- Rockchip's dw_mshc reports the SDIO card interrupt on RINTSTS bit 24
+  (Linux: `sdio_id0 = 8`), not bit 16 as in the generic DesignWare docs.
+- Redox's `netstack` did not answer pings (smoltcp was built without
+  `auto-icmp-echo-reply`), and its 64 KiB TCP buffers ruled out window
+  scaling. Both are fixed.
 - The RK808 RTC has a bogus November 31. Like Linux, the driver compensates
   for every 30 November → 1 December transition since 2016, so Linux and
   Redox agree on the time.
