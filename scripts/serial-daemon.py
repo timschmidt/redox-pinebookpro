@@ -12,7 +12,10 @@ import serial
 import time
 
 p = argparse.ArgumentParser()
-p.add_argument("--port", default="/dev/ttyUSB0")
+# The CH340 adapter's ttyUSB number changes when it re-enumerates (e.g. after
+# a replug); its by-id link does not.
+BY_ID = "/dev/serial/by-id/usb-1a86_USB_Serial-if00-port0"
+p.add_argument("--port", default=BY_ID if os.path.exists(BY_ID) else "/dev/ttyUSB0")
 p.add_argument("--baud", type=int, default=1500000)
 p.add_argument("--log", default=os.path.expanduser("~/.cache/pbp-serial/serial.log"))
 p.add_argument("--fifo", default=os.path.expanduser("~/.cache/pbp-serial/in.fifo"))
