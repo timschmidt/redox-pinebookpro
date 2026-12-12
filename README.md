@@ -145,11 +145,11 @@ environment carries `REDOX_SLOT` (and `REDOX_SLOT_TRIAL=1`).
 - `redox-slot status`
 - `redox-slot install IMAGE`: copies the RedoxFS in IMAGE (a RedoxFS
   image, or a disk image such as `harddrive.img`) into the slot that is
-  not running, keeps `/home`, users, hostname and Wi-Fi networks of the
-  running system, and tries the new slot on the next boot.
+  not running, keeps `/home`, users, hostname, Wi-Fi networks and
+  Bluetooth bonds of the running system (not the image itself), and tries the new slot on the next boot.
   To prepare a small image on the host: cut partition 3 out of
   `harddrive.img`, `redoxfs-resize root.img min`, and truncate the file to
-  just above the reported size. 1.2 GiB installs in about 4 minutes.
+  just above the reported size. 1.2 GiB installs in about 2–3 minutes.
 - `redox-slot try SLOT [--tries N]`, `set-default SLOT`, `mark-good`
 - `redox-slot migrate`: converts a single-system eMMC in place. Put
   `REDOX_AB_MIGRATE=dry-run` (prints the plan) or `REDOX_AB_MIGRATE=1`
