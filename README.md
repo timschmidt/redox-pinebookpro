@@ -31,7 +31,7 @@ card, then the eMMC, so a bootable Redox SD card still takes precedence.
 | Audio | `rk3399-audiod` drives the ES8316 codec over I2S1 with PL330 DMA and serves `/scheme/audiohw` for `audiod`: 16-bit stereo at 44.1 kHz, e.g. `cat file.pcm > /scheme/audio`, volume with `echo 80 > /scheme/audio/volume`. The speakers play unless the headphone-detect line is high, which it also is while the debug serial cable sits in the jack. Headphone output is untested. Root can poke codec registers with `echo "17 66" > /scheme/audiohw/codec` (`dump` logs them all). The built-in microphone records through `/scheme/audio/record` (any user; 16-bit stereo at 44.1 kHz from the moment it is opened, e.g. `head -c 1764000 /scheme/audio/record > ten-seconds.pcm`); its codec path is powered only while something records. |
 | Power key / lid | `rk3399-powerd` polls the device tree's `gpio-keys` every 100 ms. A short press of the power key shuts down like `shutdown`. Closing the lid turns the backlight off and opening restores it; `/scheme/power/lid` shows the state. On the test unit the lid sensor never changed state (the line stays high with the lid closed), so the lid path is untested. |
 | Shutdown / reboot | `shutdown` powers off through the RK808: TF-A's PSCI SYSTEM_OFF only halts on this board. Reboot uses PSCI SYSTEM_RESET. |
-| Wi-Fi | `rk3399-wifid` drives the BCM43456 (AP6256) on SDIO0 at 50 MHz, 4-bit. It loads the `brcmfmac43456-firmware` package, joins open and WPA2-PSK networks through the firmware supplicant, and registers `network.wifi` for `netstack`, so `dhcpd`, DNS, `curl` and `pkg` work over Wi-Fi. Write the network to `/etc/net/wifi.conf` (root-only) and reboot: `ssid=NAME` and `psk=PASSPHRASE` lines, without `psk` for an open network. Receive is interrupt-driven. Measured: HTTPS downloads at about 1.3 MB/s, pinging the AP takes 8–13 ms. The radio is not the limit (it reports 65 Mbit/s): netstack moves one frame per read call. Power save (PM_FAST) is on by default, so incoming connections can wait 1–3 s when the link is idle; `power_save=off` in the file brings that to a few ms. No 802.11 scan UI, WPA3 or enterprise auth. |
+| Wi-Fi | `rk3399-wifid` drives the BCM43456 (AP6256) on SDIO0 at 50 MHz, 4-bit. It loads the `brcmfmac43456-firmware` package, joins open and WPA2-PSK networks through the firmware supplicant, and registers `network.wifi` for `netstack`, so `dhcpd`, DNS, `curl` and `pkg` work over Wi-Fi. Write the network to `/etc/net/wifi.conf` (root-only) and reboot: `ssid=NAME` and `psk=PASSPHRASE` lines, without `psk` for an open network. Receive is interrupt-driven. Measured: HTTPS downloads at about 1.3 MB/s, pinging the AP takes 8–13 ms. The radio is not the limit (it reports 65 Mbit/s): netstack moves one frame per read call. Power save (PM_FAST) is on by default, so incoming connections can wait 1–3 s when the link is idle; `power_save=off` in the file brings that to a few ms. `/scheme/wifi` (`status`, `scan`, `connect`, `disconnect`) backs the taskbar applet: a signal icon next to the clock opens `wifi-picker` to scan, join (WPA2 passphrase prompt) and disconnect; joined networks are saved to `/etc/net/wifi.conf`. No WPA3 or enterprise auth. |
 | Bluetooth | `rk3399-btd` drives the BCM4345C5 (AP6256) on UART0: it powers the controller from the device tree GPIOs and loads the `BCM4345C5.hcd` patch RAM at 1.5 Mbaud (0.7 s). It serves `/scheme/bluetooth`: `info` shows the address, firmware and line errors; reading `scan` runs a BR/EDR inquiry with remote names plus an LE scan (about 10 s); `devices` holds the last scan; root writes `0`/`1` to `power`. No pairing or profiles yet (Redox has no Bluetooth host stack). |
 | Not yet supported | USB-C SuperSpeed and power delivery and DisplayPort alt mode, Bluetooth pairing and profiles, GPU, suspend, PCIe/NVMe. |
 
@@ -108,7 +108,8 @@ and added with `mk-initfs.sh … overlay/usr/bin/pbp-recv=…`).
    it, skips all-zero chunks and verifies everything by SHA-256 on the
    board. 1 GiB of data takes about 9 minutes over Wi-Fi.
 3. On the board: `redoxfs-resize /scheme/disk.emmc/0p1 max` grows the root
-   to the whole eMMC (58 GiB). Copy `/etc/net/wifi.conf` into it if wanted
+   to the whole eMMC (58 GiB), or convert the disk to A/B system slots
+   instead (next section). Copy `/etc/net/wifi.conf` into it if wanted
    (mount it with `redoxfs /scheme/disk.emmc/0p1 emmc`).
 4. Test from U-Boot with `run bootcmd_mmc0` while the SD card is still in.
 
@@ -124,6 +125,44 @@ then `boot` (it falls through to the eMMC) and, as root,
 partition of the card is mounted at `/scheme/sdcard` and linked from
 `~/SD`; `chown 1000:1000 /scheme/sdcard` once to let `user` write to it.
 A card without RedoxFS on its first partition is simply not mounted.
+
+## A/B system slots and updates
+
+The eMMC can hold two complete systems: GPT partition 1 is the ESP,
+2 is slot A, 3 is slot B. The Redox bootloader boots the slot named in
+`redox/slot` on the ESP (a fixed 256-byte file: `default=a`, and while an
+update is on trial `try=b` and `tries=N`). Each trial boot counts down
+`tries`; the new system confirms itself late in boot
+(`init.d/35_redox-slot-good` runs `redox-slot mark-good`) and becomes the
+default. A trial that never confirms falls back to the default once its
+tries are used up, and a slot without a usable RedoxFS falls back to the
+other one. In the boot menu, `s` boots the other slot once. The kernel
+environment carries `REDOX_SLOT` (and `REDOX_SLOT_TRIAL=1`).
+
+`redox-slot` (base) manages it:
+
+- `redox-slot status`
+- `redox-slot install IMAGE`: copies the RedoxFS in IMAGE (a RedoxFS
+  image, or a disk image such as `harddrive.img`) into the slot that is
+  not running, keeps `/home`, users, hostname and Wi-Fi networks of the
+  running system, and tries the new slot on the next boot.
+  To prepare a small image on the host: cut partition 3 out of
+  `harddrive.img`, `redoxfs-resize root.img min`, and truncate the file to
+  just above the reported size. 1.2 GiB installs in about 4 minutes.
+- `redox-slot try SLOT [--tries N]`, `set-default SLOT`, `mark-good`
+- `redox-slot migrate`: converts a single-system eMMC in place. Put
+  `REDOX_AB_MIGRATE=dry-run` (prints the plan) or `REDOX_AB_MIGRATE=1`
+  into the ESP's `redox/env` and reboot: the initfs shrinks the root to
+  slot A (half the space), rewrites the GPT and copies A into a new slot
+  B before mounting the root, then clears the request. On the 58 GiB eMMC
+  the shrink took 12 minutes and the copy of 1.2 GiB 4.5 minutes. An
+  interrupted migration continues on the next boot.
+
+User data lives in each slot: `install` copies it into the new system,
+but changes made afterwards in one slot do not appear in the other. Files
+outside the kept paths (for example an update image) stay in their slot.
+The ESP's development overrides (`redox/kernel`, `redox/initfs`) apply to
+both slots; without them each slot boots its own kernel and initfs.
 
 ## Development loop (serial)
 
