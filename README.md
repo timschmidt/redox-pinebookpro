@@ -17,7 +17,7 @@ card, then the eMMC, so a bootable Redox SD card still takes precedence.
 | Area | State |
 | --- | --- |
 | CPU / SMP | All 6 cores (4× A53, 2× A72), GICv3, generic timer, PSCI. TLB shootdown uses broadcast `tlbi …is` (ARMv8.0 has no LSE; lock backoff avoids LL/SC livelock). |
-| CPU frequency | `rk3399-powerd` scales each cluster between the Linux OPPs every 100 ms from its load in `/scheme/sys/stat` (an ondemand governor). LITTLE runs from 600 to 1416 MHz and big from 600 to 1800 MHz; at idle both sit at 600 MHz. Supply voltages change with them: the driver raises the supply before speeding up (RK808 BUCK2, SYR827). The top speed steps down at 70/75/80 °C. `/scheme/power/thermal` shows the current clocks. `DRIVER_DISABLE=cpufreq` keeps U-Boot's 600 MHz. |
+| CPU frequency | `rk3399-powerd` scales each cluster between the Linux OPPs every 20 ms from its load in `/scheme/sys/stat` (an ondemand governor: top speed above 60% busy, slowing down after 300 ms). LITTLE runs from 600 to 1416 MHz and big from 600 to 1800 MHz; at idle both sit at 600 MHz. Supply voltages change with them: the driver raises the supply before speeding up (RK808 BUCK2, SYR827). The top speed steps down at 70/75/80 °C. `/scheme/power/thermal` shows the current clocks. `DRIVER_DISABLE=cpufreq` keeps U-Boot's 600 MHz. |
 | Thermal | TSADC CPU temperature in `/scheme/power/thermal`, checked every 2 s; powers off after two readings at or above 95 °C. Six busy cores settle around 55 °C at full speed. |
 | Serial console | UART2, 1.5 Mbaud, login shell. Magic keys: 3× Ctrl-\\ resets the board, 3× Ctrl-] prints a per-CPU liveness report with CoreSight PC samples. |
 | Watchdog | RK3399 watchdog. Its first timeout prints the hang report on CPU 1; its second resets the board. |
