@@ -7,8 +7,8 @@ CPUs run at full speed, the root filesystem is persistent, and the built-in
 keyboard, touchpad, battery, backlight, audio, Wi-Fi, Bluetooth and USB
 ports work.
 
-Boot chain: the laptop's existing U-Boot (eMMC sectors 64–65535, never
-written) → UEFI → Redox bootloader on the eMMC's EFI partition → Redox
+Boot chain: the laptop's existing U-Boot (eMMC sectors 64–65535; its
+`u-boot.itb` now carries TF-A v2.16.0, see [Firmware](#firmware)) → UEFI → Redox bootloader on the eMMC's EFI partition → Redox
 kernel → initfs → RedoxFS root on the eMMC. U-Boot tries USB, then the SD
 card, then the eMMC, so a bootable Redox SD card still takes precedence.
 
@@ -34,7 +34,8 @@ card, then the eMMC, so a bootable Redox SD card still takes precedence.
 | Shutdown / reboot | `shutdown` powers off through the RK808: TF-A's PSCI SYSTEM_OFF only halts on this board. Reboot uses PSCI SYSTEM_RESET. |
 | Wi-Fi | `rk3399-wifid` drives the BCM43456 (AP6256) on SDIO0 at 50 MHz, 4-bit. It loads the `brcmfmac43456-firmware` package, joins open and WPA2-PSK networks through the firmware supplicant, and registers `network.wifi` for `netstack`, so `dhcpd`, DNS, `curl` and `pkg` work over Wi-Fi. Write the network to `/etc/net/wifi.conf` (root-only) and reboot: `ssid=NAME` and `psk=PASSPHRASE` lines, without `psk` for an open network. Receive is interrupt-driven. Measured (2026-12-12, 65 Mbit/s link): TCP at 4.3 MB/s receiving and about 5 MB/s sending; pinging the AP takes 8–13 ms. (Earlier builds stalled board-to-host TCP after a few MB; no longer reproducible.) Power save (PM_FAST) is on by default, so incoming connections can wait 1–3 s when the link is idle; `power_save=off` in the file brings that to a few ms. `/scheme/wifi` (`status`, `scan`, `connect`, `disconnect`) backs the taskbar applet: a signal icon next to the clock opens `wifi-picker` to scan, join (WPA2 passphrase prompt) and disconnect; joined networks are saved to `/etc/net/wifi.conf`. No WPA3 or enterprise auth. |
 | Bluetooth | `rk3399-btd` drives the BCM4345C5 (AP6256) on UART0: it powers the controller from the device tree GPIOs and loads the `BCM4345C5.hcd` patch RAM at 1.5 Mbaud (0.7 s). It serves `/scheme/bluetooth`: `info` shows the address, firmware and line errors; reading `scan` runs a BR/EDR inquiry with remote names plus an LE scan (about 10 s); `devices` holds the last scan; root writes `0`/`1` to `power`. It is also a small LE host for keyboards and mice (HID over GATT). As root, `echo AA:BB:CC:DD:EE:FF > /scheme/bluetooth/connect` connects to an advertising device and pairs with it (LE legacy pairing, Just Works). It then subscribes to its input reports and starts `usbhidd --stream`, so input goes through the same code as USB HID. Bonds are kept in `/var/lib/bluetooth/le-bonds`. Bonded devices reconnect by themselves when they advertise; the background scan uses 10% of the shared radio, which costs Wi-Fi about 10% of its throughput while a bonded device is away. Classic (BR/EDR) keyboards and mice work too. `connect` uses BR/EDR for devices the last scan found by inquiry (or add `bredr`). It pairs with Secure Simple Pairing: Just Works, or for keyboards a passkey shown in the log and in `/scheme/bluetooth/pairing`, typed on the keyboard followed by Enter. It reads the HID descriptor over SDP and opens the HID control and interrupt channels. Link keys and descriptors are kept in `/var/lib/bluetooth/bredr-bonds`. The controller does page scan, so a bonded classic device reconnects by itself when it wakes up. Other files: `connections` (link type, encryption, battery, report count), `bonds`, `disconnect`, `unpair`. `BT_LOG=debug` or `trace` in the service environment logs more. Tested against BlueZ HID peripherals (LE and classic) on a USB dongle, not yet with real keyboards or mice. When the peer radio also carries 2.4 GHz Wi-Fi, BR/EDR inquiry and paging can miss it; retrying helps. Headphones and speakers work as an A2DP source: `connect` to a device without a HID service sets up an SBC stream (44.1 kHz, bitpool up to 53), or the device sets it up itself after connecting. While the stream runs, `rk3399-audiod` sends its output to `/scheme/bluetooth/audio` in place of the speakers, still paced by the I2S clock, and switches back when the stream ends. The board publishes an A2DP Source SDP record. Tested against BlueZ/PipeWire as the sink in both directions, with a bit-exact check of the decoded signal; not yet with real headphones. Hands-free calls (HFP) and AVRCP media keys are not supported. |
-| Not yet supported | USB-C SuperSpeed and power delivery and DisplayPort alt mode, Bluetooth hands-free calls, GPU, suspend, PCIe/NVMe. |
+| Suspend (partial) | Root writes `mem` to `/scheme/power/suspend` (or `/scheme/sys/suspend` directly). The kernel moves to CPU 0, parks the other five CPUs and calls PSCI SYSTEM_SUSPEND; TF-A powers down the SoC's power domains and resumes all six CPUs. `/scheme/sys/resume_count` counts resumes: drivers poll it and restore what the power-down lost. The eMMC driver re-initialises the card (HS200) before the next request; Wi-Fi reloads the chip's firmware and rejoins; the USB host controllers restart and enumerate again; audio re-initialises the codec, I2S and DMA. powerd keeps every RK808 output on in sleep and sets the clock from the RTC afterwards (the CPU counters stop while suspended). The panel picture can be restored by replaying the VOP registers and eDP link training (a Python prototype, not yet in a driver). **Waking by the power key does not work yet**: with the key interrupt armed, the board either wakes at once or not at all, and needs a forced power-off. The Wi-Fi, USB and audio resume paths are not yet tested on hardware. |
+| Not yet supported | USB-C SuperSpeed and power delivery and DisplayPort alt mode, Bluetooth hands-free calls, GPU, waking from suspend, PCIe/NVMe. |
 
 ## Repositories
 
@@ -189,6 +190,20 @@ owns the port and logs to `~/.cache/pbp-serial/serial.log`.
   persistent root these copies remain; reflash or delete them to undo.
 - `devmem ADDR [COUNT] | devmem -w ADDR VALUE` (root) reads and writes
   physical MMIO on the board.
+
+## Firmware
+
+The eMMC's `u-boot.itb` (sector 0x4000, 0x744 blocks) is Manjaro's U-Boot
+2021.10 with its TF-A BL31 replaced by mainline TF-A v2.16.0, for the
+suspend/resume fixes since v2.5. `scripts/rebuild-uboot-itb.py` builds it
+from a dump of eMMC sectors 0–65535 and `bl31.elf` (build command in the
+script). To flash it from the U-Boot prompt: `loady 0x10000000` (send the
+file with `scripts/pbp-loady.py`), `mmc dev 0`,
+`mmc write 0x10000000 0x4000 0x744`, then `mmc read 0x20000000 0x4000 0x744`
+and `crc32 0x20000000 0xe8800` must match the script's output. To go back,
+write the same blocks from the dump. A broken `u-boot.itb` leaves U-Boot
+SPL unable to boot from the eMMC; recovering then needs an SD card with
+U-Boot.
 
 ## Notes on RK3399 quirks handled
 
