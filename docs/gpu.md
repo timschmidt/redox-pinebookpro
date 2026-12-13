@@ -59,7 +59,10 @@ Limits and next steps:
   the window (1.6–7.8 ms). Rendering straight into the window's memory
   would remove the copy.
 - 300 back-to-back GL programs (each powering the GPU domain up and down)
-  ran without a failure.
+  ran without a failure, also while 2.6 GB were pulled off the board over
+  Wi-Fi at the same time. Before gpud 0ed1874d, 2 of 300 failed under that
+  load: the power-up wait gave up without re-reading the status register
+  after a sleep overran its 10 ms deadline.
 - Jobs run synchronously and the GPU is polled (no interrupts); one client
   at a time owns the job slots.
 - No tiler heap growth on faults (the heap is allocated up front by Mesa),
