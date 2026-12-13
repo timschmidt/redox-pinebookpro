@@ -1,4 +1,8 @@
-# Mali-T860 GPU on Redox: state and plan
+# Mali-T860 GPU on Redox
+
+OpenGL ES 3.1 and OpenGL 3.1 (compatibility) run on the Mali-T860 through
+Mesa 24.0.8 Panfrost (`GL_RENDERER` "Mali-T860 (Panfrost)"), in Orbital
+windows through EGL and SDL2.
 
 ## Done (`base/drivers/graphics/rk3399-gpud`)
 
@@ -20,7 +24,54 @@
   the clocks (Linux `rockchip_pd_power` sequence, QoS saved and restored);
   `12_rk3399-gpud.service` does it at boot.
 
-## Plan for OpenGL ES through Mesa Panfrost
+## The stack
+
+| Layer | Where | What it does |
+| --- | --- | --- |
+| `rk3399-gpud --serve` | base `drivers/graphics/rk3399-gpud` (`src/drm.rs`, `src/mem.rs`) | `/scheme/mali/render`, a Panfrost-compatible DRM render node. Per-client GPU VM (Mali LPAE tables, one address space switched per submit), BOs as zeroed uncached pages mapped at VA 32 MiB..4 GiB, `mmap` shares the pages, `SUBMIT` runs the chain synchronously (fragment jobs on slot 0, others on slot 1, 5 s timeout then reset), syncobjs are signalled at once. The GPU powers up on first open and powers down on last close. |
+| relibc | `src/header/sys_ioctl/redox/drm.rs` | forwards DRM driver ioctls `0x40`–`0x9f`, `GEM_CLOSE` and the syncobj ioctls as raw structs (`sys_call_rw`/`sys_call_wo`, the function number as metadata). |
+| Mesa | `recipes/libs/mesa/redox-panfrost.patch`, `-Dgallium-drivers=swrast,panfrost` | loader/EGL device fallbacks (no `drmGetDevice2` on Redox), Panfrost fences as signalled syncobjs (no sync files), and the Redox EGL platform's hardware path: a linear back buffer that follows the Orbital window, mapped and copied into the window on swap. Without a GPU (or with `LIBGL_ALWAYS_SOFTWARE=1`) it uses swrast as before; `REDOX_GPU_RENDER_NODE` picks another node, `REDOX_EGL_TIMING=1` prints swap timings. |
+| SDL2 | `recipes/libs/sdl2/redox-egl.patch` | the Orbital GL backend creates an EGL context when `/scheme/mali/render` exists (`SDL_ORBITAL_OSMESA=1` keeps OSMesa). Apps need no relinking: the `gl*` they import from libOSMesa are libglapi dispatch stubs. |
+| config | `config/base.toml` | `mali` in the desktop users' schemes. |
+
+Tests (`rk3399-gpud/tests`, cross-compiled against the Mesa stage, see the
+file headers): `gltri` (GBM + surfaceless EGL, GLES2 triangle, `glReadPixels`
+check), `glwin` (GLES2 in an Orbital window through EGL), `sdlgl` (legacy
+immediate-mode GL through SDL2). `rk3399-gpud --client-test` checks the render
+node without Mesa.
+
+Measured on the Pinebook Pro (frames per second):
+
+| Test | Mali-T860 | llvmpipe |
+| --- | --- | --- |
+| glwin 64×64 | 1518 | |
+| glwin 320×240 | 485 (40 000 frames) | 166 |
+| glwin 640×480 | 81 | |
+| sdlgl 320×240 | 429 | 243 |
+
+sdl2-gears and Neverball (800×600, desktop GL) render correctly on the GPU
+from the installed image (slot A, 2026-12-13).
+
+Limits and next steps:
+
+- The swap copies the back buffer out of uncached memory (≈12 ms at
+  640×480). Cacheable BOs with cache maintenance, or handing the buffer to
+  Orbital, would remove most of it.
+- Jobs run synchronously and the GPU is polled (no interrupts); one client
+  at a time owns the job slots.
+- No tiler heap growth on faults (the heap is allocated up front by Mesa),
+  no `PRIME`/dma-buf, no sync files.
+- Software-only programs linked against OSMesa directly (not through SDL)
+  still render on the CPU.
+- Twice on 2026-12-13 the board stopped responding (network and console)
+  during GPU testing: once three minutes into an sdl2-gears run, once about
+  a second after the GPU powered down following a passing `gltri`. gpud
+  logged nothing unusual either time, and the NVMe Optane is known to stall
+  the CPU on its own (see the PCIe notes). A 4.5-minute gears run, an
+  82-second 40 000-frame glwin run and dozens of power cycles of the GPU
+  domain went through without trouble. Cause unknown.
+
+## Original plan for OpenGL ES through Mesa Panfrost
 
 Mesa 24.0 (Redox fork, `recipes/libs/mesa`) contains Panfrost, including the
 Midgard compiler. It talks to the kernel only through libdrm/`drmIoctl`:
