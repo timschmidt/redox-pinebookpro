@@ -46,7 +46,7 @@ Measured on the Pinebook Pro (frames per second):
 | --- | --- | --- |
 | glwin 64×64 | 1518 | |
 | glwin 320×240 | 485 (40 000 frames) | 166 |
-| glwin 640×480 | 131 | |
+| glwin 640×480 | 88–191 (copy 1.9 ms/frame; the rest varies with Orbital's compositing and the CPU clock) | |
 | sdlgl 320×240 | 429 | 243 |
 
 sdl2-gears and Neverball (800×600, desktop GL) render correctly on the GPU
