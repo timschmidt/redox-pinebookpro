@@ -63,6 +63,15 @@ Limits and next steps:
   Wi-Fi at the same time. Before gpud 0ed1874d, 2 of 300 failed under that
   load: the power-up wait gave up without re-reading the status register
   after a sleep overran its 10 ms deadline.
+- Until relibc b7b86b34, every program that shut EGL down (gltri, glwin)
+  crashed at exit, after its last frame: Mesa's DRI driver registers an
+  `atexit` handler, `eglTerminate` unloads the driver, and relibc's
+  `dlclose` left the handler in place, so `exit()` jumped into unmapped
+  memory. The tests above counted PASS lines, so this went unnoticed; the
+  300-program run above "passed" with the same exit crash every time.
+  `dlclose` now runs a library's exit handlers before unmapping it, as
+  glibc does. SDL programs were not affected. The second board hang below
+  came about a second after one of these exit crashes.
 - Jobs run synchronously and the GPU is polled (no interrupts); one client
   at a time owns the job slots.
 - No tiler heap growth on faults (the heap is allocated up front by Mesa),
