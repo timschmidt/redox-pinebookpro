@@ -253,9 +253,11 @@ U-Boot.
   the socket goes. accept also handed out connections before the
   handshake had completed, and their first read returned end of stream;
   with Wi-Fi power save this hit the first connection after an idle
-  period. Both are fixed. Still open: `connect` returns before the
-  handshake, so a peer that silently drops the SYN hangs the first write
-  rather than failing `connect`.
+  period. And `connect` returned before the handshake, so it never failed:
+  a refused connection only showed up at the first read or write. A
+  blocking `connect` now waits for the handshake and returns
+  ECONNREFUSED on a reset (relibc asks netstack for a `connected` dup);
+  non-blocking sockets still return at once. All of these are fixed.
 - A futex wait that timed out stayed on the futex's queue in the kernel. A
   later wake on that address then cut short whatever the thread waited on
   by then (a sleep or event queue read returned EINTR), and the real waiter
@@ -272,7 +274,8 @@ U-Boot.
   called itself: `diff -u` and `diff -c` overflowed the stack and printed
   nothing. diffutils is now built from source with
   `gl_cv_func_gettimeofday_clobber=no gl_cv_func_tzset_clobber=no`; the
-  upstream binary package has the bug.
+  upstream binary package has the bug. sed is built from source with the
+  same values, so `s/äpfel/X/I` matches non-ASCII letters too.
 - The RK808 RTC has a bogus November 31. Like Linux, the driver compensates
   for every 30 November → 1 December transition since 2016, so Linux and
   Redox agree on the time.
