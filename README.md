@@ -245,6 +245,18 @@ U-Boot.
 - Redox's `netstack` did not answer pings (smoltcp was built without
   `auto-icmp-echo-reply`), and its 64 KiB TCP buffers ruled out window
   scaling. Both are fixed.
+- A futex wait that timed out stayed on the futex's queue in the kernel. A
+  later wake on that address then cut short whatever the thread waited on
+  by then (a sleep or event queue read returned EINTR), and the real waiter
+  could miss the wake. The desktop taskbar died from such an EINTR, which
+  logged the user out. Fixed in the kernel (timed-out waiters leave the
+  queue); the taskbar also retries on EINTR now.
+- relibc's "C" locale is UTF-8. Cross-compiled GNU programs guess
+  otherwise, and gnulib's replacement `mbrtowc` then treats bytes
+  0x80–0xff as characters: `grep -i` with several patterns aborted. The
+  grep recipe now tells configure the truth
+  (`gl_cv_C_locale_sans_EILSEQ=yes`); other gnulib-based recipes may need
+  the same.
 - The RK808 RTC has a bogus November 31. Like Linux, the driver compensates
   for every 30 November → 1 December transition since 2016, so Linux and
   Redox agree on the time.
