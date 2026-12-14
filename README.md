@@ -245,6 +245,17 @@ U-Boot.
 - Redox's `netstack` did not answer pings (smoltcp was built without
   `auto-icmp-echo-reply`), and its 64 KiB TCP buffers ruled out window
   scaling. Both are fixed.
+- `netstack` never closed an accepted TCP connection: accept counted a
+  reference to its socket twice, so the socket outlived its file. No FIN
+  was sent (a client reading to end of stream waited forever), and each
+  connection leaked 320 KiB of buffers, slowing the stack down over a
+  long uptime. Closing now sends what is still buffered and a FIN before
+  the socket goes. accept also handed out connections before the
+  handshake had completed, and their first read returned end of stream;
+  with Wi-Fi power save this hit the first connection after an idle
+  period. Both are fixed. Still open: `connect` returns before the
+  handshake, so a peer that silently drops the SYN hangs the first write
+  rather than failing `connect`.
 - A futex wait that timed out stayed on the futex's queue in the kernel. A
   later wake on that address then cut short whatever the thread waited on
   by then (a sleep or event queue read returned EINTR), and the real waiter
