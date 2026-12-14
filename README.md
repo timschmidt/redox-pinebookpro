@@ -267,7 +267,12 @@ U-Boot.
   0x80–0xff as characters: `grep -i` with several patterns aborted. The
   grep recipe now tells configure the truth
   (`gl_cv_C_locale_sans_EILSEQ=yes`); other gnulib-based recipes may need
-  the same.
+  the same. A second wrong guess (that `gettimeofday` and `tzset` clobber
+  `localtime`'s buffer) made gnulib wrap `localtime` with a wrapper that
+  called itself: `diff -u` and `diff -c` overflowed the stack and printed
+  nothing. diffutils is now built from source with
+  `gl_cv_func_gettimeofday_clobber=no gl_cv_func_tzset_clobber=no`; the
+  upstream binary package has the bug.
 - The RK808 RTC has a bogus November 31. Like Linux, the driver compensates
   for every 30 November → 1 December transition since 2016, so Linux and
   Redox agree on the time.
