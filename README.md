@@ -48,8 +48,9 @@ card, then the eMMC, so a bootable Redox SD card still takes precedence.
 ## Repositories
 
 Each component is a separate git checkout with a `pinebookpro` branch:
-`kernel/`, `bootloader/`, `base/` (drivers and init), `relibc/`, and `redox/`
-(the build system). The core recipes in `redox/recipes/core/*/recipe.toml`
+`kernel/`, `bootloader/`, `base/` (drivers and init), `relibc/`, `extrautils/`
+(`less`, `gzip`, `tar` and other Rust utilities), and `redox/` (the build system).
+Prefer Rust utilities and fix them in place (see `CLAUDE.md`). The core recipes in `redox/recipes/core/*/recipe.toml`
 clone those local branches once and do not re-fetch them. After committing,
 update the recipe's copy and rebuild it before building an image:
 
