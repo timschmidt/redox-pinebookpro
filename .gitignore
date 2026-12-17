@@ -9,3 +9,5 @@ __pycache__/
 /extrautils/
 /wt-*/
 backups/
+/uutils-diffutils/
+/uutils-sed/
