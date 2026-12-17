@@ -50,7 +50,8 @@ card, then the eMMC, so a bootable Redox SD card still takes precedence.
 Each component is a separate git checkout with a `pinebookpro` branch:
 `kernel/`, `bootloader/`, `base/` (drivers and init), `relibc/`, `extrautils/`
 (`less`, `gzip`, `tar` and other Rust utilities), `uutils-diffutils/` (`diff`,
-`cmp`), `uutils-sed/`, and `redox/` (the build system). `grep` is uutils grep
+`cmp`), `uutils-sed/`, `uutils-findutils/` (`find`, `xargs`), and `redox/` (the build
+system). `grep` is uutils grep
 as published.
 Prefer Rust utilities and fix them in place (see `CLAUDE.md`). The core recipes in `redox/recipes/core/*/recipe.toml`
 clone those local branches once and do not re-fetch them. After committing,
