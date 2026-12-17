@@ -52,8 +52,10 @@ Each component is a separate git checkout with a `pinebookpro` branch:
 (`less`, `gzip`, `tar` and other Rust utilities), `uutils-diffutils/` (`diff`,
 `sdiff`, `cmp`), `uutils-sed/`, `uutils-findutils/` (`find`, `xargs`),
 `uutils-util-linux/` (`cal`, `dmesg`, `hexdump`, `renice`, ...),
+`uutils-procps/` (`top`, `free`, `w`, `pgrep`, `pkill`, `watch`, ...),
 `uutils-hostname/`, and `redox/` (the build system). `grep` is uutils grep as
-published. The `filetime/` fork is a library that extrautils uses. Prefer Rust
+published. The `filetime/` and `sysinfo/` forks are libraries that extrautils
+and uutils-procps use. Prefer Rust
 utilities and fix them in place (see `CLAUDE.md`). The core recipes in
 `redox/recipes/core/*/recipe.toml` clone those local branches once and do not
 re-fetch them. After committing,
