@@ -299,6 +299,18 @@ U-Boot.
   `gl_cv_func_gettimeofday_clobber=no gl_cv_func_tzset_clobber=no`; the
   upstream binary package has the bug. sed is built from source with the
   same values, so `s/äpfel/X/I` matches non-ASCII letters too.
+- The board slowed down over hours of uptime (pings of 50–1400 ms, a
+  transfer crawling at 0.2 MB/s). The kernel's timeout registry, which it
+  scans on every timer interrupt, only dropped an entry when it expired:
+  every write to a `/scheme/time` handle added one, and `netstack` re-arms
+  its timer on every poll. The registry grew from 13 entries to 177 in
+  50 idle minutes, and to thousands under load. Re-arming now replaces the
+  handle's entry and closing removes it: after 2 GB over Wi-Fi it holds
+  13. Two smaller process fixes from the same hunt: when a process exited,
+  the process manager moved each child's own exit statuses to init (a live
+  child lost them) and dropped the exiting process's (init could never
+  reap those zombies); and a scheme without `fcntl` made `F_GETFL` fail on
+  all of its files, so `cat` and `awk` could not read `/scheme/proc/ps`.
 - The RK808 RTC has a bogus November 31. Like Linux, the driver compensates
   for every 30 November → 1 December transition since 2016, so Linux and
   Redox agree on the time.
