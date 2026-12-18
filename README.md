@@ -311,6 +311,20 @@ U-Boot.
   child lost them) and dropped the exiting process's (init could never
   reap those zombies); and a scheme without `fcntl` made `F_GETFL` fail on
   all of its files, so `cat` and `awk` could not read `/scheme/proc/ps`.
+- Terminal signals: ptyd sent Ctrl-C, Ctrl-\\ and Ctrl-Z to the process
+  group named when the terminal was acquired (relibc sends it from a
+  helper process that exits at once), not to the foreground group set
+  with `tcsetpgrp`. A program in a pty without a job control shell got
+  nothing, and window size changes sent no SIGWINCH at all. ptyd now
+  signals the `tcsetpgrp` group and sends SIGWINCH when the size
+  changes; relibc's `TIOCSCTTY` makes the caller's group the foreground
+  group, as on Linux. Separately, the `libc` crate's Redox `struct termios`
+  had a `c_line` byte that relibc's lacks, shifting every control
+  character by one for Rust programs (`stty -a` printed `intr = ^\\`,
+  and `stty min 1` set `time`). uutils is built against a fork
+  (`libc/`, branch `pinebookpro-0.2.189`) with the layout fixed; other
+  Rust programs that touch `c_cc` through `libc` or `nix` need the same
+  `[patch.crates-io]`.
 - The RK808 RTC has a bogus November 31. Like Linux, the driver compensates
   for every 30 November → 1 December transition since 2016, so Linux and
   Redox agree on the time.
