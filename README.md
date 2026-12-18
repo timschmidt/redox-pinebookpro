@@ -320,7 +320,7 @@ U-Boot.
   changes; relibc's `TIOCSCTTY` makes the caller's group the foreground
   group, as on Linux. Separately, the `libc` crate's Redox `struct termios`
   had a `c_line` byte that relibc's lacks, shifting every control
-  character by one for Rust programs (`stty -a` printed `intr = ^\\`,
+  character by one for Rust programs (`stty -a` printed `intr = ^\`,
   and `stty min 1` set `time`). uutils is built against a fork
   (`libc/`, branch `pinebookpro-0.2.189`) with the layout fixed; other
   Rust programs that touch `c_cc` through `libc` or `nix` need the same
