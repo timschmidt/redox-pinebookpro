@@ -1,4 +1,4 @@
-From 3a8ae0501fa6f2a85de676fa5562c2796dd12698 Mon Sep 17 00:00:00 2001
+From bdcf115f97aa25d151ab02396ba4d0911350116e Mon Sep 17 00:00:00 2001
 From: Timothy Schmidt <timschmidt@gmail.com>
 Date: Wed, 16 Dec 2026 23:22:42 -0500
 Subject: [PATCH] Redox: pgrep/ps process information from /scheme/sys/context
@@ -7,13 +7,37 @@ The redox.patch of Redox's uutils-procps recipe (written for upstream
 ee98c0a), applied to a4a6772.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
-Adapted-by: OpenAI Codex (RunState character conversion)
+Adapted-by: OpenAI Codex (RunState character conversion and import guards)
 
 diff --git a/src/uu/pgrep/src/process.rs b/src/uu/pgrep/src/process.rs
-index 91e2588764a95ab6bcfd273848ea5397e51b4187..7189b0d4d705b6f455e4952b51976bb0e9b76a6e 100644
+index 91e2588764a95ab6bcfd273848ea5397e51b4187..e57aa6f8623ec5ec75e2b55e17ed76f4e75cd952 100644
 --- a/src/uu/pgrep/src/process.rs
 +++ b/src/uu/pgrep/src/process.rs
-@@ -421,6 +421,7 @@ impl Namespace {
+@@ -3,12 +3,15 @@
+ // For the full copyright and license information, please view the LICENSE
+ // file that was distributed with this source code.
+ 
++#[cfg(not(target_os = "redox"))]
+ use regex::Regex;
++#[cfg(not(target_os = "redox"))]
+ use std::fs::read_link;
+ use std::hash::Hash;
+ #[cfg(target_os = "linux")]
+ use std::ops::RangeInclusive;
+ use std::str::FromStr;
++#[cfg(not(target_os = "redox"))]
+ use std::sync::{LazyLock, OnceLock};
+ use std::{
+     collections::HashMap,
+@@ -16,6 +19,7 @@ use std::{
+     fs, io,
+     path::PathBuf,
+ };
++#[cfg(not(target_os = "redox"))]
+ use walkdir::{DirEntry, WalkDir};
+ 
+ /// Represents a TTY driver entry from /proc/tty/drivers
+@@ -421,6 +425,7 @@ impl Namespace {
  }
  
  /// Process ID and its information
@@ -21,7 +45,7 @@ index 91e2588764a95ab6bcfd273848ea5397e51b4187..7189b0d4d705b6f455e4952b51976bb0
  #[derive(Debug, Clone, Default)]
  pub struct ProcessInformation {
      pub pid: usize,
-@@ -439,6 +440,21 @@ pub struct ProcessInformation {
+@@ -439,6 +444,21 @@ pub struct ProcessInformation {
      thread_ids: OnceLock<Vec<usize>>,
  }
  
@@ -43,7 +67,7 @@ index 91e2588764a95ab6bcfd273848ea5397e51b4187..7189b0d4d705b6f455e4952b51976bb0
  impl ProcessInformation {
      /// Try new with pid path such as `/proc/self`
      ///
-@@ -728,6 +744,165 @@ impl ProcessInformation {
+@@ -728,6 +748,165 @@ impl ProcessInformation {
          Namespace::from_pid(self.pid)
      }
  }
@@ -209,7 +233,7 @@ index 91e2588764a95ab6bcfd273848ea5397e51b4187..7189b0d4d705b6f455e4952b51976bb0
  impl TryFrom<DirEntry> for ProcessInformation {
      type Error = io::Error;
  
-@@ -750,6 +925,7 @@ impl Hash for ProcessInformation {
+@@ -750,6 +929,7 @@ impl Hash for ProcessInformation {
  /// Parsing `/proc/self/stat` file.
  ///
  /// TODO: If possible, test and use regex to replace this algorithm.
@@ -217,7 +241,7 @@ index 91e2588764a95ab6bcfd273848ea5397e51b4187..7189b0d4d705b6f455e4952b51976bb0
  fn stat_split(stat: &str) -> Vec<String> {
      let stat = String::from(stat);
  
-@@ -766,6 +942,7 @@ fn stat_split(stat: &str) -> Vec<String> {
+@@ -766,6 +946,7 @@ fn stat_split(stat: &str) -> Vec<String> {
      }
  }
  
@@ -225,7 +249,7 @@ index 91e2588764a95ab6bcfd273848ea5397e51b4187..7189b0d4d705b6f455e4952b51976bb0
  /// Iterating pid in current system
  pub fn walk_process() -> impl Iterator<Item = ProcessInformation> {
      WalkDir::new("/proc/")
-@@ -777,10 +954,12 @@ pub fn walk_process() -> impl Iterator<Item = ProcessInformation> {
+@@ -777,10 +958,12 @@ pub fn walk_process() -> impl Iterator<Item = ProcessInformation> {
          .flat_map(ProcessInformation::try_from)
  }
  
@@ -238,7 +262,7 @@ index 91e2588764a95ab6bcfd273848ea5397e51b4187..7189b0d4d705b6f455e4952b51976bb0
  pub fn walk_threads() -> impl Iterator<Item = ProcessInformation> {
      WalkDir::new("/proc/")
          .min_depth(1)
-@@ -793,6 +972,38 @@ pub fn walk_threads() -> impl Iterator<Item = ProcessInformation> {
+@@ -793,6 +976,38 @@ pub fn walk_threads() -> impl Iterator<Item = ProcessInformation> {
          .flat_map(ProcessInformation::try_from)
  }
  

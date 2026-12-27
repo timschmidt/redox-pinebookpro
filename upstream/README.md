@@ -13,6 +13,18 @@ serve different API versions. The unchanged dlmalloc-rs gitlink, diagnostic
 branches outside the installed histories and image assembly helpers are
 outside this inventory.
 
+## Review map
+
+| Location | Material | Validation |
+| --- | --- | --- |
+| [External](external/README.md) | 44 mail patches in nine series, including one legacy backport | All nine applied with `git am` in clean checkouts and matched their recorded trees. Eight passed AArch64 Redox type checking. |
+| [Downstream](downstream/README.md) | 872 technical diffs in 19 series, including the build system | All 19 replayed against the recorded bases or empty trees. Review related diffs together. |
+| [Excluded](inventory.json) | uutils-awk and the Rust libc ABI change | Kept out of both sets. |
+
+These checks cover complete series. They do not certify every intermediate
+revision or boot a new image. The [reproducible port](../README.md) uses
+the original snapshots independently of this staging area.
+
 ## Eligibility
 
 * **Downstream only.** Every non-merge commit in the Redox component

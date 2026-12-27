@@ -1,0 +1,22 @@
+From 0cd2eb59e160b8d54ea68e653f712859332a7cb8 Mon Sep 17 00:00:00 2001
+From: Timothy Schmidt <timschmidt@gmail.com>
+Date: Wed, 16 Dec 2026 23:56:11 -0500
+Subject: [PATCH] build: reconcile the stale thiserror lock reference
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+Adapted-by: OpenAI Codex (Cargo dependency resolution)
+
+diff --git a/Cargo.lock b/Cargo.lock
+index c0c6f9a263f72c5f20752940c30ddf03c237f291..73090d81f84bf0e389dcbf880732eb8d215e0c66 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -2567,7 +2567,7 @@ checksum = "db5a80feb3b4d6ca5e7f2075904e6ef26d335a888f28c453f94efafbc9d0e5cb"
+ dependencies = [
+  "cfg-if",
+  "libc",
+- "thiserror 2.0.21",
++ "thiserror 2.0.24",
+  "time",
+  "utmp-classic-raw",
+  "zerocopy",

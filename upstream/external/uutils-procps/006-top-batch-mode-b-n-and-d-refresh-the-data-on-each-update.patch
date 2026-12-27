@@ -1,4 +1,4 @@
-From 4c5a8b04f3469cf3768c5896f32e170d507e598d Mon Sep 17 00:00:00 2001
+From 5b71ad998339cc06a79bd30b07c71f2a90b0edf1 Mon Sep 17 00:00:00 2001
 From: Timothy Schmidt <timschmidt@gmail.com>
 Date: Wed, 16 Dec 2026 23:56:11 -0500
 Subject: [PATCH] top: batch mode (-b), -n and -d; refresh the data on each

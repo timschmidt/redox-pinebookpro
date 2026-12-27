@@ -1,0 +1,105 @@
+From 959e9493e4e5cfb50a0ff22cf05ca77db7c83ada Mon Sep 17 00:00:00 2001
+From: Timothy Schmidt <timschmidt@gmail.com>
+Date: Wed, 16 Dec 2026 23:56:11 -0500
+Subject: [PATCH] w: get Redox uptime from the monotonic clock
+
+Uucore's uptime and utmpx features need utmpx and getloadavg,
+  which Redox lacks; on Redox they are left out and w supplies the
+  same functions: uptime from CLOCK_MONOTONIC (since boot), no login
+  records, no load average.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Adapted-by: OpenAI Codex (split by utility, Duration API)
+
+diff --git a/src/uu/w/Cargo.toml b/src/uu/w/Cargo.toml
+index 9d28e9fb7564584c61642eb995127486dcda2693..b8871f0ccb2c61d4f87a1c5be9226ee45cb27519 100644
+--- a/src/uu/w/Cargo.toml
++++ b/src/uu/w/Cargo.toml
+@@ -14,10 +14,14 @@ version.workspace = true
+ workspace = true
+ 
+ [dependencies]
+-uucore = { workspace = true, features = ["utmpx", "uptime", "libc"] }
++uucore = { workspace = true, features = ["libc"] }
+ clap = { workspace = true }
+ jiff = { workspace = true }
+ 
++# uucore's utmpx and uptime need utmpx and getloadavg, which Redox has not.
++[target.'cfg(not(target_os = "redox"))'.dependencies]
++uucore = { workspace = true, features = ["utmpx", "uptime", "libc"] }
++
+ [lib]
+ path = "src/w.rs"
+ 
+diff --git a/src/uu/w/src/w.rs b/src/uu/w/src/w.rs
+index 1da5cba9ae533c8891e8075b89feceaa30da5b6d..a540f8d849a086ead631b343f37a92eb56c9d7b5 100644
+--- a/src/uu/w/src/w.rs
++++ b/src/uu/w/src/w.rs
+@@ -13,10 +13,58 @@ use std::{process, time::Duration};
+ use uucore::error::UResult;
+ #[cfg(target_os = "linux")]
+ use uucore::libc::{sysconf, _SC_CLK_TCK};
++#[cfg(not(target_os = "redox"))]
+ use uucore::uptime::{get_formatted_time, get_loadavg, get_nusers, get_uptime, UptimeError};
++#[cfg(target_os = "redox")]
++use redox::{get_formatted_time, get_loadavg, get_nusers, get_uptime, UptimeError};
+ #[cfg(target_os = "linux")]
+ use uucore::utmpx::Utmpx;
+ 
++/// uucore's uptime feature needs utmpx and getloadavg, which Redox does not
++/// have: the same functions from what Redox does have.
++#[cfg(target_os = "redox")]
++pub mod redox {
++    use jiff::ZonedDateTime;
++    use uucore::error::{UResult, USimpleError};
++
++    pub enum UptimeError {
++        SystemUptime,
++    }
++
++    impl From<UptimeError> for Box<dyn uucore::error::UError> {
++        fn from(_: UptimeError) -> Self {
++            USimpleError::new(1, "could not retrieve system uptime")
++        }
++    }
++
++    pub fn get_formatted_time() -> String {
++        ZonedDateTime::now().strftime("%H:%M:%S").to_string()
++    }
++
++    /// Seconds since boot: Redox's monotonic clock starts at boot.
++    pub fn get_uptime(_boot_time: Option<i64>) -> UResult<std::time::Duration> {
++        let mut time = uucore::libc::timespec {
++            tv_sec: 0,
++            tv_nsec: 0,
++        };
++        // SAFETY: time is a valid timespec to write to.
++        if unsafe { uucore::libc::clock_gettime(uucore::libc::CLOCK_MONOTONIC, &mut time) } != 0 {
++            Err(UptimeError::SystemUptime)?;
++        }
++        Ok(std::time::Duration::from_secs(time.tv_sec as u64))
++    }
++
++    /// There are no login records (utmp) on Redox.
++    pub fn get_nusers() -> usize {
++        0
++    }
++
++    /// The kernel keeps no load average.
++    pub fn get_loadavg() -> UResult<(f64, f64, f64)> {
++        Err(USimpleError::new(1, "no load average on Redox"))
++    }
++}
++
+ struct UserInfo {
+     user: String,
+     terminal: String,
+@@ -266,7 +314,7 @@ fn print_uptime(from_container: bool) {
+     println!();
+ }
+ 
+-#[cfg(any(target_os = "macos", target_os = "windows"))]
++#[cfg(any(target_os = "macos", target_os = "windows", target_os = "redox"))]
+ fn fetch_user_info() -> Result<Vec<UserInfo>, std::io::Error> {
+     Ok(Vec::new())
+ }

@@ -1,0 +1,44 @@
+From 89df9e87f84c2e74af9bb49692638e7c770143a1 Mon Sep 17 00:00:00 2001
+From: Timothy Schmidt <timschmidt@gmail.com>
+Date: Wed, 16 Dec 2026 23:56:11 -0500
+Subject: [PATCH] free: read Redox memory totals through sysinfo
+
+Memory from sysinfo, in KiB like /proc/meminfo (Redox has no
+  swap or page cache figures).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Adapted-by: OpenAI Codex (split by utility)
+
+diff --git a/src/uu/free/src/free.rs b/src/uu/free/src/free.rs
+index 296a635b43aae8209d457189814612798a1a482a..1d131b3a2b849f2ef60bc4c2092d26860a9bca7d 100644
+--- a/src/uu/free/src/free.rs
++++ b/src/uu/free/src/free.rs
+@@ -115,6 +115,28 @@ fn parse_meminfo() -> Result<MemInfo, Box<dyn std::error::Error>> {
+     Ok(mem_info)
+ }
+ 
++/// Redox reports physical memory through `statvfs("/scheme/memory")`, which
++/// sysinfo reads; it has no swap, page cache or kernel memory classes. The
++/// fields are in KiB, as /proc/meminfo's.
++#[cfg(target_os = "redox")]
++fn parse_meminfo() -> Result<MemInfo, Box<dyn std::error::Error>> {
++    let mut sys = sysinfo::System::new();
++    sys.refresh_memory();
++    if sys.total_memory() == 0 {
++        return Err("/scheme/memory reports no memory".into());
++    }
++
++    Ok(MemInfo {
++        total: sys.total_memory() / 1024,
++        free: sys.free_memory() / 1024,
++        available: sys.available_memory() / 1024,
++        swap_total: sys.total_swap() / 1024,
++        swap_free: sys.free_swap() / 1024,
++        swap_used: sys.used_swap() / 1024,
++        ..Default::default()
++    })
++}
++
+ #[cfg(target_os = "windows")]
+ fn parse_meminfo() -> Result<MemInfo, Box<dyn std::error::Error>> {
+     use std::mem::size_of;

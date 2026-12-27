@@ -1,4 +1,4 @@
-From bbadffdb57ca9d0c838896663f69763f19ee6c0e Mon Sep 17 00:00:00 2001
+From 782d4bf4c92c8095f9c74cc56700f5ceaeffcd21 Mon Sep 17 00:00:00 2001
 From: Timothy Schmidt <timschmidt@gmail.com>
 Date: Thu, 17 Dec 2026 14:58:40 -0500
 Subject: [PATCH] killall: kill processes by name
