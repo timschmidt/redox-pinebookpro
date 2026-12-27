@@ -1,0 +1,133 @@
+diff --git a/recipes/wip/web/webkitgtk3/recipe.toml b/recipes/wip/web/webkitgtk3/recipe.toml
+index 2db5ce32144a39eeb08dd510da9ade1233c538ba..ed4b889d104a8361071738f99872848a9d06d306 100644
+--- a/recipes/wip/web/webkitgtk3/recipe.toml
++++ b/recipes/wip/web/webkitgtk3/recipe.toml
+@@ -2,7 +2,7 @@
+ [source]
+ tar = "https://webkitgtk.org/releases/webkitgtk-2.49.1.tar.xz"
+ blake3 = "7f04acb2f909ad334fc623afb297ebca1d5a5005bda1682946fb37e044e45ecb"
+-patches = ["redox.patch"]
++patches = ["redox.patch", "redox-aarch64.patch"]
+ 
+ [build]
+ template = "custom"
+@@ -23,6 +23,8 @@ dependencies = [
+ ]
+ dev-dependencies = [
+     "host:gperf",
++    "host:patchelf",
++    "host:unifdef",
+     "libstdcxx",
+ ]
+ script = """
+diff --git a/recipes/wip/web/webkitgtk3/redox-aarch64.patch b/recipes/wip/web/webkitgtk3/redox-aarch64.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..3503077cc05f315aba7f102e325791e4ef1aa1c4
+--- /dev/null
++++ b/recipes/wip/web/webkitgtk3/redox-aarch64.patch
+@@ -0,0 +1,105 @@
++diff -ruN source/Source/JavaScriptCore/runtime/MachineContext.h source-new/Source/JavaScriptCore/runtime/MachineContext.h
++--- source/Source/JavaScriptCore/runtime/MachineContext.h	2026-12-24 21:51:11.300869173 -0500
+++++ source-new/Source/JavaScriptCore/runtime/MachineContext.h	2026-12-24 21:51:22.965202598 -0500
++@@ -161,6 +161,8 @@
++ #elif OS(HAIKU) || defined(__redox__)
++ #if CPU(X86_64)
++     return reinterpret_cast<void*&>(machineContext.rsp);
+++#elif CPU(ARM64) && defined(__redox__)
+++    return reinterpret_cast<void*&>((uintptr_t&) machineContext.sp);
++ #else
++ #error Unknown Architecture
++ #endif
++@@ -290,6 +292,8 @@
++ #elif OS(HAIKU) || defined(__redox__)
++ #if CPU(X86_64)
++     return reinterpret_cast<void*&>(machineContext.rbp);
+++#elif CPU(ARM64) && defined(__redox__)
+++    return reinterpret_cast<void*&>((uintptr_t&) machineContext.x29);
++ #else
++ #error Unknown Architecture
++ #endif
++@@ -458,6 +462,8 @@
++ #elif OS(HAIKU) || defined(__redox__)
++ #if CPU(X86_64)
++     return reinterpret_cast<void*&>((uintptr_t&) machineContext.rip);
+++#elif CPU(ARM64) && defined(__redox__)
+++    return reinterpret_cast<void*&>((uintptr_t&) machineContext.pc);
++ #else
++ #error Unknown Architecture
++ #endif
++@@ -652,6 +658,8 @@
++ #elif OS(HAIKU) || defined(__redox__)
++ #if CPU(X86_64)
++     return reinterpret_cast<void*&>((uintptr_t&) machineContext.rsi);
+++#elif CPU(ARM64) && defined(__redox__)
+++    return reinterpret_cast<void*&>((uintptr_t&) machineContext.x1);
++ #else
++ #error Unknown Architecture
++ #endif
++@@ -763,6 +771,8 @@
++ #elif defined(__redox__)
++ #if CPU(X86_64)
++     return reinterpret_cast<void*>((uintptr_t) machineContext.rbx);
+++#elif CPU(ARM64) && defined(__redox__)
+++    return reinterpret_cast<void*>((uintptr_t) machineContext.x19);
++ #else
++ #error Unknown Architecture
++ #endif
++@@ -844,6 +854,8 @@
++ #elif OS(HAIKU) || defined(__redox__)
++ #if CPU(X86_64)
++     return reinterpret_cast<void*&>((uintptr_t&) machineContext.r8);
+++#elif CPU(ARM64) && defined(__redox__)
+++    return reinterpret_cast<void*&>((uintptr_t&) machineContext.x4);
++ #else
++ #error Unknown Architecture
++ #endif
++diff -ruN source/Source/WTF/wtf/PlatformEnable.h source-new/Source/WTF/wtf/PlatformEnable.h
++--- source/Source/WTF/wtf/PlatformEnable.h	2026-12-24 21:51:11.300945887 -0500
+++++ source-new/Source/WTF/wtf/PlatformEnable.h	2026-12-24 21:51:38.911356946 -0500
++@@ -703,7 +703,7 @@
++ #endif
++ 
++ /* Enable the DFG JIT on ARMv7.  Only tested on iOS, Linux, and FreeBSD. */
++-#if (CPU(ARM_THUMB2) || CPU(ARM64)) && (OS(DARWIN) || OS(LINUX) || OS(FREEBSD))
+++#if (CPU(ARM_THUMB2) || CPU(ARM64)) && (OS(DARWIN) || OS(LINUX) || OS(FREEBSD) || defined(__redox__))
++ #define ENABLE_DFG_JIT 1
++ #endif
++ 
++diff -ruN source/Source/JavaScriptCore/assembler/ARM64Assembler.h source-new/Source/JavaScriptCore/assembler/ARM64Assembler.h
++--- source/Source/JavaScriptCore/assembler/ARM64Assembler.h	2026-12-25 00:32:03.196389547 -0500
+++++ source-new/Source/JavaScriptCore/assembler/ARM64Assembler.h	2026-12-25 00:32:03.202319746 -0500
++@@ -3734,7 +3734,7 @@
++     
++     unsigned debugOffset() { return m_buffer.debugOffset(); }
++ 
++-#if OS(LINUX)
+++#if OS(LINUX) || defined(__redox__)
++     static inline void linuxPageFlush(uintptr_t begin, uintptr_t end)
++     {
++         __builtin___clear_cache(reinterpret_cast<char*>(begin), reinterpret_cast<char*>(end));
++@@ -3747,7 +3747,7 @@
++         sys_icache_invalidate(code, size);
++ #elif OS(FUCHSIA)
++         zx_cache_flush(code, size, ZX_CACHE_FLUSH_INSN);
++-#elif OS(LINUX)
+++#elif OS(LINUX) || defined(__redox__)
++         size_t page = pageSize();
++         uintptr_t current = reinterpret_cast<uintptr_t>(code);
++         uintptr_t end = current + size;
++diff -ruN source/Source/JavaScriptCore/offlineasm/arm64.rb source-new/Source/JavaScriptCore/offlineasm/arm64.rb
++--- source/Source/JavaScriptCore/offlineasm/arm64.rb	2026-12-25 00:39:47.270305033 -0500
+++++ source-new/Source/JavaScriptCore/offlineasm/arm64.rb	2026-12-25 00:39:47.289559160 -0500
++@@ -1375,8 +1375,9 @@
++             $asm.puts "ldr #{operands[1].arm64Operand(:quad)}, [#{operands[1].arm64Operand(:quad)}, #{operands[0].asmLabel}@GOTPAGEOFF]"
++             $asm.putStr("#endif")
++ 
++-            # On Linux, use ELF GOT relocation specifiers.
++-            $asm.putStr("#elif OS(LINUX)")
+++            # On Linux (and other ELF targets such as Redox), use ELF GOT
+++            # relocation specifiers.
+++            $asm.putStr("#elif OS(LINUX) || defined(__redox__)")
++ 
++             $asm.puts "adrp #{operands[1].arm64Operand(:quad)}, :got:#{operands[0].asmLabel}"
++             $asm.putStr("#if CPU(ADDRESS32)")

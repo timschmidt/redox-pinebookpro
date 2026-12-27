@@ -1,0 +1,24 @@
+diff --git a/recipes/wip/x11/mesa-demos-x11/recipe.toml b/recipes/wip/x11/mesa-demos-x11/recipe.toml
+index 42115c79197a21a2203701af8c93e511c9c7feec..8b1d10b97a212ba6d84843276d447447e2944d1a 100644
+--- a/recipes/wip/x11/mesa-demos-x11/recipe.toml
++++ b/recipes/wip/x11/mesa-demos-x11/recipe.toml
+@@ -4,8 +4,18 @@ same_as = "../../demos/mesa-demos"
+ [build]
+ dependencies = [
+     "mesa-glu-x11",
++    "mesa-x11",
+ ]
+ dev-dependencies = [
+     "libstdcxx",
+ ]
+-template = "meson"
++template = "custom"
++script = """
++DYNAMIC_INIT
++# mesa-demos asks for libglvnd's "opengl"; Mesa without glvnd ships gl.pc.
++pc="${COOKBOOK_SYSROOT}/usr/lib/pkgconfig"
++if [ ! -e "${pc}/opengl.pc" ] && [ -e "${pc}/gl.pc" ]; then
++    sed 's/^Name:.*/Name: opengl/' "${pc}/gl.pc" > "${pc}/opengl.pc"
++fi
++cookbook_meson
++"""

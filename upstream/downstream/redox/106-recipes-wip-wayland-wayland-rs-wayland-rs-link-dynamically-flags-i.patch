@@ -1,0 +1,14 @@
+diff --git a/recipes/wip/wayland/wayland-rs/recipe.toml b/recipes/wip/wayland/wayland-rs/recipe.toml
+index 354cefd792635c936b13ba3c3909486e13d48b47..e102539ebe6220d2c71cc0330c1d61d17a7be9f9 100644
+--- a/recipes/wip/wayland/wayland-rs/recipe.toml
++++ b/recipes/wip/wayland/wayland-rs/recipe.toml
+@@ -11,6 +11,8 @@ dependencies = [
+ ]
+ script = """
+ DYNAMIC_INIT
+-export RUSTFLAGS="${RUSTFLAGS} -lffi"
++# The target-specific variable: a plain RUSTFLAGS would override the
++# DYNAMIC_INIT flags (and link statically).
++export "${REDOXER_RUSTFLAGS_KEY}=${!REDOXER_RUSTFLAGS_KEY} -lffi"
+ cookbook_cargo_examples list_globals_no_dispatch list_globals simple_window
+ """

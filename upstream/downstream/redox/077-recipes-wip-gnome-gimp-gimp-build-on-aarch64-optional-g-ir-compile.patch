@@ -1,0 +1,28 @@
+diff --git a/recipes/wip/gnome/gimp/recipe.toml b/recipes/wip/gnome/gimp/recipe.toml
+index 9a912d8252d44197e2a48535d4368fc2e811359c..b5e99475a9b4a1cdbb297562f70f18474ca29864 100644
+--- a/recipes/wip/gnome/gimp/recipe.toml
++++ b/recipes/wip/gnome/gimp/recipe.toml
+@@ -6,6 +6,11 @@ tar = "https://download.gimp.org/gimp/v3.2/gimp-3.2.4.tar.xz"
+ patches = [
+     "redox.patch"
+ ]
++script = """
++# typelibs are only built natively (can-crosscompile-gir=false)
++sed -i "s/^g_ir_compiler = find_program('g-ir-compiler')$/g_ir_compiler = find_program('g-ir-compiler', required: false)/" meson.build
++grep -q "find_program('g-ir-compiler', required: false)" meson.build
++"""
+ [build]
+ template = "custom"
+ script = """
+@@ -20,6 +25,11 @@ COOKBOOK_MESON_FLAGS+=(
+     -Dprint=false
+     -Dshmem-type=posix
+ )
++# The cross linker does not find in-tree libraries that other in-tree
++# libraries need (libgimpui -> libgimpmodule, ...); point it at them.
++for d in libgimp libgimpbase libgimpcolor libgimpconfig libgimpmath libgimpmodule libgimpthumb libgimpwidgets; do
++    export LDFLAGS="${LDFLAGS} -Wl,-rpath-link,${COOKBOOK_BUILD}/${d}"
++done
+ cookbook_meson
+ 
+ # plugins causes hang (undo these mv to test)

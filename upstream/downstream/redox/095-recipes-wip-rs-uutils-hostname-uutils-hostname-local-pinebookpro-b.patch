@@ -1,0 +1,11 @@
+diff --git a/recipes/wip/rs/uutils-hostname/recipe.toml b/recipes/wip/rs/uutils-hostname/recipe.toml
+index 89a6886fd5adb580925af8b0825da91f4f0c15f1..d0cc6f95dde9492540d64515292c06c69f60cf85 100644
+--- a/recipes/wip/rs/uutils-hostname/recipe.toml
++++ b/recipes/wip/rs/uutils-hostname/recipe.toml
+@@ -4,3 +4,6 @@ git = "https://github.com/uutils/hostname"
+ shallow_clone = true
+ [build]
+ template = "cargo"
++cargoflags = [
++    "--bin hostname",
++]

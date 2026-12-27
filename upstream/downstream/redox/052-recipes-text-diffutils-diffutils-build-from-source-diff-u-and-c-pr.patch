@@ -1,0 +1,20 @@
+diff --git a/recipes/text/diffutils/recipe.toml b/recipes/text/diffutils/recipe.toml
+index a13fe9a8dd7f40278e9c4cb4026b934fa91e0b74..a1d70eba7e8138478286ab5e956e82c1f030b30f 100644
+--- a/recipes/text/diffutils/recipe.toml
++++ b/recipes/text/diffutils/recipe.toml
+@@ -19,6 +19,15 @@ COOKBOOK_CONFIGURE_FLAGS+=(
+     gt_cv_locale_ja=false
+     gt_cv_locale_tr_utf8=false
+     gt_cv_locale_zh_CN=false
++    # Cross-compiling, gnulib guesses that gettimeofday and tzset clobber
++    # localtime's buffer and wraps localtime. Its wrapper then calls itself
++    # (gnulib's time.h renames localtime inside it too): `diff -u` and
++    # `diff -c` overflowed the stack at the first file timestamp and
++    # exited 1 without output. relibc clobbers nothing.
++    gl_cv_func_gettimeofday_clobber=no
++    gl_cv_func_tzset_clobber=no
++    # relibc's "C" locale is UTF-8 (see gnu-grep).
++    gl_cv_C_locale_sans_EILSEQ=yes
+ )
+ cookbook_configure
+ """

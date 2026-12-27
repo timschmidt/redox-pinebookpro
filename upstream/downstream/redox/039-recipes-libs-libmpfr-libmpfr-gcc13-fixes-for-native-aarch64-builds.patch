@@ -1,0 +1,13 @@
+diff --git a/recipes/libs/libmpfr/recipe.toml b/recipes/libs/libmpfr/recipe.toml
+index 0a736e885c41fd2a9079baa097874b0023f65442..09474644141cc420ce5bd574ad983b9c6985257a 100644
+--- a/recipes/libs/libmpfr/recipe.toml
++++ b/recipes/libs/libmpfr/recipe.toml
+@@ -16,5 +16,8 @@ dependencies = [
+ ]
+ script = """
+ DYNAMIC_STATIC_INIT
++# Decimal floats need libgcc's __bid_* routines, which the aarch64 libgcc_s
++# lacks: programs linking libmpfr.so failed with undefined __bid_* symbols.
++COOKBOOK_CONFIGURE_FLAGS+=(--disable-decimal-float)
+ cookbook_configure
+ """

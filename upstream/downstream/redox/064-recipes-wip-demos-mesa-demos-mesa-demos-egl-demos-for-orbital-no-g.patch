@@ -1,0 +1,397 @@
+diff --git a/recipes/wip/demos/mesa-demos/recipe.toml b/recipes/wip/demos/mesa-demos/recipe.toml
+index b5c8924a1fa1700fc775ba056092baa2b45ba85e..dfc9bbdb2ac23e741f016c29befc8dc49b493999 100644
+--- a/recipes/wip/demos/mesa-demos/recipe.toml
++++ b/recipes/wip/demos/mesa-demos/recipe.toml
+@@ -1,22 +1,45 @@
+-#TODO wayland only
+ [source]
+ tar = "https://archive.mesa3d.org/demos/mesa-demos-9.0.0.tar.xz"
++# redox.patch adds an EGLUT backend for Orbital (eglut_orbital.c): Mesa's
++# Redox EGL platform renders into an Orbital window given its fd.
+ patches = [
+     "redox.patch"
+ ]
+ [build]
+-template = "meson"
++template = "custom"
+ dependencies = [
+-    "freeglut",
++    "liborbital",
+     "mesa",
+-    #this is possible, but demos remain using wayland (freeglut)
+-    #"mesa-x11",
++    "mesa-glu",
++    "libwayland",
++    "libxkbcommon",
+     "wayland-protocols",
+     "libdecor",
+ ]
+ dev-dependencies = [
+     "libstdcxx",
+ ]
++# No GLUT: freeglut here is Wayland-only and Mesa has no Wayland EGL
++# platform. The EGLUT demos are built for Orbital (*_orbital) and Wayland
++# (*_wayland); X11 and the GLUT demos come with mesa-demos-x11. No OSMesa
++# demos: the osdemo package already installs /usr/bin/osdemo.
++script = """
++DYNAMIC_INIT
++cookbook_meson \
++    -Dglut=disabled \
++    -Dx11=disabled \
++    -Dorbital=enabled \
++    -Dwayland=enabled \
++    -Degl=enabled \
++    -Dgles1=enabled \
++    -Dgles2=enabled \
++    -Dosmesa=disabled \
++    -Dlibdrm=disabled \
++    -Dvulkan=disabled
++# The GLUT demos' data files: none of these demos read them, and
++# mesa-demos-x11 installs the same files.
++rm -rf "${COOKBOOK_STAGE}/usr/share/mesa-demos"
++"""
+ 
+ [package]
+-description = "Mesa demos (wayland only)"
++description = "Mesa EGL demos for Orbital and Wayland"
+diff --git a/recipes/wip/demos/mesa-demos/redox.patch b/recipes/wip/demos/mesa-demos/redox.patch
+index f19607216bb9b60e436df9c49b42c7f5a21ddcf3..8e24e74ee48a2f53db44522720d838af5947cce7 100644
+--- a/recipes/wip/demos/mesa-demos/redox.patch
++++ b/recipes/wip/demos/mesa-demos/redox.patch
+@@ -1,16 +1,35 @@
+ diff -ruwN source/meson.build source-new/meson.build
+---- source/meson.build	2023-03-22 19:13:43.000000000 +0700
+-+++ source-new/meson.build	2026-06-12 05:37:17.049652059 +0700
+-@@ -39,7 +39,7 @@
++--- source/meson.build	2023-03-22 08:13:43.000000000 -0400
+++++ source-new/meson.build	2026-12-24 21:48:39.086344541 -0500
++@@ -39,7 +39,12 @@
+  dep_m = cc.find_library('m', required : false)
+  dep_winmm = cc.find_library('winmm', required : false)
+  
+ -dep_gl = dependency('gl')
+-+dep_gl = dependency('opengl')
+++dep_gl = dependency('opengl', required : false)
+++if not dep_gl.found()
+++  # Mesa without GLX or libglvnd has no libGL; libOSMesa exports the GL
+++  # entry points, which reach the current context (EGL's too).
+++  dep_gl = dependency('osmesa')
+++endif
+  
+  dep_epoll = dependency('epoll-shim', required : false)
+  dep_gles1 = dependency('glesv1_cm', required : get_option('gles1'))
+-@@ -99,7 +99,7 @@
++@@ -68,6 +73,13 @@
++   )
++ endif
++ 
+++# Redox's Orbital window server (EGL demos through Mesa's Redox platform).
+++dep_orbital = cc.find_library('orbital',
+++  has_headers : 'orbital.h',
+++  required : get_option('orbital'),
+++  disabler : true
+++)
+++
++ dep_libdecor = null_dep
++ if dep_wayland.found()
++   dep_wl_scanner = dependency('wayland-scanner', native: true)
++@@ -99,7 +111,7 @@
+  endif
+  
+  dep_glx = dependency('glx', required: false, disabler : true)
+@@ -19,9 +38,195 @@ diff -ruwN source/meson.build source-new/meson.build
+    # xquartz doesn't have a glx.pc, but it does have the header. And all the
+    # symbols reside in libGL, so let's just use that.
+    if cc.check_header('GL/glx.h', dependencies: dep_x11)
++diff -ruwN source/meson_options.txt source-new/meson_options.txt
++--- source/meson_options.txt	2023-03-22 08:13:43.000000000 -0400
+++++ source-new/meson_options.txt	2026-12-24 21:48:39.086134245 -0500
++@@ -8,4 +8,5 @@
++ option('x11',                    type : 'feature')
++ option('vulkan',                 type : 'feature')
++ option('wayland',                type : 'feature')
+++option('orbital',                type : 'feature', value : 'disabled')
++ option('with-system-data-files', type : 'boolean', value : false)
++diff -ruwN source/src/egl/eglut/eglut_orbital.c source-new/src/egl/eglut/eglut_orbital.c
++--- source/src/egl/eglut/eglut_orbital.c	1969-12-31 19:00:00.000000000 -0500
+++++ source-new/src/egl/eglut/eglut_orbital.c	2026-12-24 21:57:46.100529907 -0500
++@@ -0,0 +1,173 @@
+++/*
+++ * EGLUT backend for Redox's Orbital window server.
+++ *
+++ * Mesa's Redox EGL platform takes the Orbital window's file descriptor as
+++ * the native window and draws into the window itself; this backend only
+++ * creates the window and turns Orbital events into EGLUT callbacks.
+++ */
+++
+++#include <stdint.h>
+++#include <stdlib.h>
+++#include <time.h>
+++
+++#include <orbital.h>
+++
+++#include "eglutint.h"
+++
+++/* EGLUT supports a single window. */
+++static void *orb_win;
+++
+++void
+++_eglutNativeInitDisplay(void)
+++{
+++   _eglut->native_dpy = EGL_DEFAULT_DISPLAY;
+++   _eglut->surface_type = EGL_WINDOW_BIT;
+++}
+++
+++void
+++_eglutNativeFiniDisplay(void)
+++{
+++}
+++
+++void
+++_eglutNativeInitWindow(struct eglut_window *win, const char *title,
+++                       int x, int y, int w, int h)
+++{
+++   if (x == 0 && y == 0) {
+++      uint32_t dw = orb_display_width();
+++      uint32_t dh = orb_display_height();
+++      if (dw > (uint32_t) w)
+++         x = (dw - w) / 2;
+++      if (dh > (uint32_t) h)
+++         y = (dh - h) / 2;
+++   }
+++
+++   /* Not resizable: Mesa reads the size from its own handle on the window,
+++    * which does not see the resize events this backend consumes. */
+++   orb_win = orb_window_new_flags(x, y, w, h, title, ORB_WINDOW_ASYNC);
+++   if (!orb_win)
+++      _eglutFatal("failed to create an Orbital window");
+++
+++   win->native.u.window = (EGLNativeWindowType) (intptr_t) orb_window_fd(orb_win);
+++   win->native.width = orb_window_width(orb_win);
+++   win->native.height = orb_window_height(orb_win);
+++}
+++
+++void
+++_eglutNativeFiniWindow(struct eglut_window *win)
+++{
+++   (void) win;
+++   if (orb_win) {
+++      orb_window_destroy(orb_win);
+++      orb_win = NULL;
+++   }
+++}
+++
+++static int
+++lookup_special(uint8_t scancode)
+++{
+++   switch (scancode) {
+++   case ORB_KEY_F1: return EGLUT_KEY_F1;
+++   case ORB_KEY_F2: return EGLUT_KEY_F2;
+++   case ORB_KEY_F3: return EGLUT_KEY_F3;
+++   case ORB_KEY_F4: return EGLUT_KEY_F4;
+++   case ORB_KEY_F5: return EGLUT_KEY_F5;
+++   case ORB_KEY_F6: return EGLUT_KEY_F6;
+++   case ORB_KEY_F7: return EGLUT_KEY_F7;
+++   case ORB_KEY_F8: return EGLUT_KEY_F8;
+++   case ORB_KEY_F9: return EGLUT_KEY_F9;
+++   case ORB_KEY_F10: return EGLUT_KEY_F10;
+++   case ORB_KEY_F11: return EGLUT_KEY_F11;
+++   case ORB_KEY_F12: return EGLUT_KEY_F12;
+++   case ORB_KEY_LEFT: return EGLUT_KEY_LEFT;
+++   case ORB_KEY_UP: return EGLUT_KEY_UP;
+++   case ORB_KEY_RIGHT: return EGLUT_KEY_RIGHT;
+++   case ORB_KEY_DOWN: return EGLUT_KEY_DOWN;
+++   default: return -1;
+++   }
+++}
+++
+++static void
+++quit(struct eglut_window *win)
+++{
+++   eglutDestroyWindow(win->index);
+++   eglTerminate(_eglut->dpy);
+++   exit(0);
+++}
+++
+++/* Handles the pending events; returns whether there were any. */
+++static int
+++dispatch_events(struct eglut_window *win)
+++{
+++   int got = 0;
+++   void *iter = orb_window_events(orb_win);
+++
+++   for (;;) {
+++      struct OrbEventOption ev = orb_events_next(iter);
+++      if (ev.tag == OrbEventOption_None)
+++         break;
+++      got = 1;
+++
+++      switch (ev.tag) {
+++      case OrbEventOption_Key: {
+++         int special;
+++
+++         if (!ev.key.pressed)
+++            break;
+++         special = lookup_special(ev.key.scancode);
+++         if (special >= 0) {
+++            if (win->special_cb)
+++               win->special_cb(special);
+++         } else if (win->keyboard_cb) {
+++            uint32_t c = ev.key.character;
+++            if (ev.key.scancode == ORB_KEY_ESC)
+++               c = 27;
+++            if (c > 0 && c < 128)
+++               win->keyboard_cb((unsigned char) c);
+++         }
+++         _eglut->redisplay = 1;
+++         break;
+++      }
+++      case OrbEventOption_Quit:
+++         orb_events_destroy(iter);
+++         quit(win);
+++         break;
+++      case OrbEventOption_Focus:
+++      case OrbEventOption_Screen:
+++         _eglut->redisplay = 1;
+++         break;
+++      default:
+++         break;
+++      }
+++   }
+++
+++   orb_events_destroy(iter);
+++   return got;
+++}
+++
+++void
+++_eglutNativeEventLoop(void)
+++{
+++   /* Orbital sends no expose event: draw the first frame unasked. */
+++   _eglut->redisplay = 1;
+++
+++   while (1) {
+++      struct eglut_window *win = _eglut->current;
+++      int got = dispatch_events(win);
+++
+++      if (_eglut->idle_cb)
+++         _eglut->idle_cb();
+++
+++      if (_eglut->redisplay) {
+++         _eglut->redisplay = 0;
+++
+++         if (win->display_cb)
+++            win->display_cb();
+++         eglSwapBuffers(_eglut->dpy, win->surface);
+++      } else if (!got && !_eglut->idle_cb) {
+++         /* The window is asynchronous: wait a little instead of spinning. */
+++         struct timespec ts = { 0, 10 * 1000 * 1000 };
+++         nanosleep(&ts, NULL);
+++      }
+++   }
+++}
+ diff -ruwN source/src/egl/eglut/eglut_wayland.c source-new/src/egl/eglut/eglut_wayland.c
+---- source/src/egl/eglut/eglut_wayland.c	2023-03-22 19:13:43.000000000 +0700
+-+++ source-new/src/egl/eglut/eglut_wayland.c	2026-06-12 06:13:45.751910615 +0700
++--- source/src/egl/eglut/eglut_wayland.c	2023-03-22 08:13:43.000000000 -0400
+++++ source-new/src/egl/eglut/eglut_wayland.c	2026-12-24 21:48:09.059220655 -0500
+ @@ -7,7 +7,7 @@
+  #include <string.h>
+  #include <stdbool.h>
+@@ -72,9 +277,68 @@ diff -ruwN source/src/egl/eglut/eglut_wayland.c source-new/src/egl/eglut/eglut_w
+     } else if (!(caps & WL_SEAT_CAPABILITY_KEYBOARD)) {
+        wl_keyboard_destroy(d->seat.keyboard);
+        d->seat.keyboard = NULL;
++diff -ruwN source/src/egl/eglut/meson.build source-new/src/egl/eglut/meson.build
++--- source/src/egl/eglut/meson.build	2023-03-22 08:13:43.000000000 -0400
+++++ source-new/src/egl/eglut/meson.build	2026-12-24 21:48:39.086428145 -0500
++@@ -29,6 +29,15 @@
++   link_with: _libeglut_x11,
++   include_directories: inc_glut)
++ 
+++_libeglut_orbital = static_library(
+++  'eglut_orbital',
+++  files('eglut.c', 'eglut_orbital.c'),
+++  dependencies: [dep_orbital, dep_egl])
+++
+++idep_eglut_orbital = declare_dependency(
+++  link_with: _libeglut_orbital,
+++  include_directories: inc_glut)
+++
++ _wayland_sources = files('eglut.c', 'eglut_wayland.c')
++ 
++ _libeglut_wayland = static_library(
++diff -ruwN source/src/egl/opengl/meson.build source-new/src/egl/opengl/meson.build
++--- source/src/egl/opengl/meson.build	2023-03-22 08:13:43.000000000 -0400
+++++ source-new/src/egl/opengl/meson.build	2026-12-24 21:48:39.086505240 -0500
++@@ -53,6 +53,17 @@
++ )
++ 
++ executable(
+++  'eglgears_orbital', files('eglgears.c'),
+++  dependencies: [_deps, dep_glu, idep_eglut_orbital],
+++  install: true
+++)
+++executable(
+++  'egltri_orbital', files('egltri.c'),
+++  dependencies: [_deps, dep_glu, idep_eglut_orbital],
+++  install: true
+++)
+++
+++executable(
++   'eglkms', 'eglkms.c',
++   dependencies: [_deps, dep_drm, dep_gbm, dep_egl],
++   install: true
++diff -ruwN source/src/egl/opengles1/meson.build source-new/src/egl/opengles1/meson.build
++--- source/src/egl/opengles1/meson.build	2023-03-22 08:13:43.000000000 -0400
+++++ source-new/src/egl/opengles1/meson.build	2026-12-24 21:48:44.837302409 -0500
++@@ -56,6 +56,15 @@
++     ])
++ endforeach
++ 
+++foreach p : progs_x11
+++  executable(
+++    p + '_orbital', files(p + '.c'),
+++    dependencies: [
+++      dep_gles1, dep_m, idep_glad, idep_util, idep_eglut_orbital
+++    ],
+++    install: true)
+++endforeach
+++
++ if host_machine.system() == 'linux'
++ executable(
++   'eglfbdev', files('eglfbdev.c'),
+ diff -ruwN source/src/egl/opengles2/es2gears.c source-new/src/egl/opengles2/es2gears.c
+---- source/src/egl/opengles2/es2gears.c	2023-03-22 19:13:43.000000000 +0700
+-+++ source-new/src/egl/opengles2/es2gears.c	2026-06-12 06:16:40.759435351 +0700
++--- source/src/egl/opengles2/es2gears.c	2023-03-22 08:13:43.000000000 -0400
+++++ source-new/src/egl/opengles2/es2gears.c	2026-12-24 21:48:09.059322857 -0500
+ @@ -155,6 +155,13 @@
+     gear->vertices = calloc(gear->nvertices, sizeof(*gear->vertices));
+     v = gear->vertices;
+@@ -89,9 +353,24 @@ diff -ruwN source/src/egl/opengles2/es2gears.c source-new/src/egl/opengles2/es2g
+     for (i = 0; i < teeth; i++) {
+        /* Calculate needed sin/cos for varius angles */
+        sincos(i * 2.0 * M_PI / teeth, &s[0], &c[0]);
++diff -ruwN source/src/egl/opengles2/meson.build source-new/src/egl/opengles2/meson.build
++--- source/src/egl/opengles2/meson.build	2023-03-22 08:13:43.000000000 -0400
+++++ source-new/src/egl/opengles2/meson.build	2026-12-24 21:48:39.086582134 -0500
++@@ -35,6 +35,11 @@
++   install: true
++ )
++ executable(
+++  'es2gears_orbital', files('es2gears.c'),
+++  dependencies: [dep_gles2, idep_eglut_orbital, idep_util],
+++  install: true
+++)
+++executable(
++   'es2gears_wayland', files('es2gears.c'),
++   dependencies: [dep_gles2, idep_eglut_wayland, idep_util],
++   install: true
+ diff -ruwN source/src/vulkan/wsi/wayland.c source-new/src/vulkan/wsi/wayland.c
+---- source/src/vulkan/wsi/wayland.c	2023-03-22 19:13:43.000000000 +0700
+-+++ source-new/src/vulkan/wsi/wayland.c	2026-06-12 06:14:03.701669367 +0700
++--- source/src/vulkan/wsi/wayland.c	2023-03-22 08:13:43.000000000 -0400
+++++ source-new/src/vulkan/wsi/wayland.c	2026-12-24 21:48:09.059428040 -0500
+ @@ -35,7 +35,7 @@
+  #include <string.h>
+  

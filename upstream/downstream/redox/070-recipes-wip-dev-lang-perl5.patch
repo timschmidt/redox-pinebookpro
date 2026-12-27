@@ -1,0 +1,21 @@
+diff --git a/recipes/wip/dev/lang/perl5/recipe.toml b/recipes/wip/dev/lang/perl5/recipe.toml
+index c31a2ef5d0ab8f7af92d35fbc41b300be13c4a31..5e1d9b8b93774462bd878da59426e6d2db96f4bf 100644
+--- a/recipes/wip/dev/lang/perl5/recipe.toml
++++ b/recipes/wip/dev/lang/perl5/recipe.toml
+@@ -30,4 +30,16 @@ sed -i "s|^/.#define I_GRP.*|#define I_GRP|" config.h
+ echo "#define HAS_GROUP" >> config.h
+ make -j${COOKBOOK_MAKE_JOBS} 
+ make install.perl DESTDIR="${COOKBOOK_STAGE}"
++# perl installs its extension libraries read-only (0555); the cookbook's
++# strip step must rewrite them.
++chmod -R u+w "${COOKBOOK_STAGE}"
++# The installed Config describes this cross build: drop the build
++# machine's --sysroot so XS modules can be built with the board's gcc.
++sed -i -e "s|--sysroot=${COOKBOOK_HOST_SYSROOT}/${GNU_TARGET} *||g" \
++    -e "s|^sysroot='.*'$|sysroot=''|" \
++    "${COOKBOOK_STAGE}"/usr/lib/perl5/*/*/Config_heavy.pl
++if grep -rqaF "${COOKBOOK_HOST_SYSROOT}" "${COOKBOOK_STAGE}"; then
++    echo "perl5: build paths left in the package" >&2
++    exit 1
++fi
+ """

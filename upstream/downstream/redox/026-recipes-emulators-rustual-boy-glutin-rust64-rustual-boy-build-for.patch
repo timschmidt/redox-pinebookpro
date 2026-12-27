@@ -1,0 +1,22 @@
+diff --git a/recipes/emulators/rustual-boy/recipe.toml b/recipes/emulators/rustual-boy/recipe.toml
+index 341c7235ccac24aadbbabce9f0b4f52d12dd5da5..6f3d5a932808986651644e368f29952836c373aa 100755
+--- a/recipes/emulators/rustual-boy/recipe.toml
++++ b/recipes/emulators/rustual-boy/recipe.toml
+@@ -2,6 +2,17 @@
+ git = "https://gitlab.redox-os.org/redox-os/rustual-boy.git"
+ upstream = "https://github.com/emu-rs/rustual-boy.git"
+ branch = "redox"
++script = """
++# minifb 0.10 enables its Orbital backend's orbclient dependency only for
++# x86_64-unknown-redox: patch in a copy that enables it for any Redox target.
++curl -sSfL -o minifb.crate https://static.crates.io/crates/minifb/minifb-0.10.7.crate
++echo "8cebe353532532dd30eaab68ece91e624ccf6f97453f2da84042f5915450a137  minifb.crate" | sha256sum -c -
++rm -rf rustual-boy-cli/redox-minifb && mkdir rustual-boy-cli/redox-minifb
++tar xzf minifb.crate -C rustual-boy-cli/redox-minifb --strip-components=1 && rm minifb.crate
++sed -i "s/^\\[target.x86_64-unknown-redox.dependencies.orbclient\\]/[target.'cfg(target_os = \\"redox\\")'.dependencies.orbclient]/" rustual-boy-cli/redox-minifb/Cargo.toml
++grep -q "target_os = \\"redox\\")'.dependencies.orbclient" rustual-boy-cli/redox-minifb/Cargo.toml
++printf '\\n[patch.crates-io]\\nminifb = { path = "redox-minifb" }\\n' >> rustual-boy-cli/Cargo.toml
++"""
+ 
+ [build]
+ template = "custom"

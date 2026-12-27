@@ -1,0 +1,12 @@
+diff --git a/recipes/games/openjazz/recipe.toml b/recipes/games/openjazz/recipe.toml
+index 27dc8bfe9f64b9790fd9fecface399824874db3d..36374548b1358407e2d17368851ef09e2b534783 100644
+--- a/recipes/games/openjazz/recipe.toml
++++ b/recipes/games/openjazz/recipe.toml
+@@ -30,6 +30,7 @@ COOKBOOK_CONFIGURE_FLAGS=(
+     -DCMAKE_VERBOSE_MAKEFILE=ON
+     -DLEGACY_SDL=ON
+     -DSDL_LIBRARY="-lSDL -lorbital"
++    -DSDL_INCLUDE_DIR="${COOKBOOK_SYSROOT}/include/SDL"
+     -DNETWORK=ON
+     "${COOKBOOK_SOURCE}"
+ )

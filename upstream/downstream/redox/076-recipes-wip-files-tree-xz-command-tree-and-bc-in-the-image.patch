@@ -1,0 +1,10 @@
+diff --git a/recipes/wip/files/tree/recipe.toml b/recipes/wip/files/tree/recipe.toml
+index 79963612b18ff9263ba328d9cd3ed162c35c6755..21c3377f6963c8e245f98ef47a5220e705340c2c 100644
+--- a/recipes/wip/files/tree/recipe.toml
++++ b/recipes/wip/files/tree/recipe.toml
+@@ -1,4 +1,4 @@
+-#TODO compiled but untested
++# Tested on the Pinebook Pro (aarch64).
+ [source]
+ tar = "https://gitlab.com/OldManProgrammer/unix-tree/-/archive/2.3.2/unix-tree-2.3.2.tar.bz2"
+ [build]

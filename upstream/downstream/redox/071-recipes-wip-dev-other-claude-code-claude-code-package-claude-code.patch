@@ -1,0 +1,38 @@
+diff --git a/recipes/wip/dev/other/claude-code/recipe.toml b/recipes/wip/dev/other/claude-code/recipe.toml
+new file mode 100644
+index 0000000000000000000000000000000000000000..1424f7bb55fc07674a5c7f623672d6ee3d5befd0
+--- /dev/null
++++ b/recipes/wip/dev/other/claude-code/recipe.toml
+@@ -0,0 +1,32 @@
++#TODO promote
++# Claude Code, Anthropic's terminal coding assistant, run on nodejs-21.
++# Only cli.js is used: the package's vendored ripgrep, audio-capture and
++# seccomp helpers are Linux binaries, so the wrapper points Claude Code at
++# the system ripgrep instead. Licensed under Anthropic's terms (see
++# LICENSE.md in the package); the recipe downloads it from npm.
++[source]
++tar = "https://registry.npmjs.org/@anthropic-ai/claude-code/-/claude-code-2.1.112.tgz"
++blake3 = "fca337d999f36c98d5256a073add7652817c531e232835c86285220a2a7c38d0"
++
++[build]
++template = "custom"
++script = """
++dest="${COOKBOOK_STAGE}/usr/lib/claude-code"
++mkdir -p "${dest}" "${COOKBOOK_STAGE}/usr/bin"
++cp "${COOKBOOK_SOURCE}/cli.js" "${COOKBOOK_SOURCE}/package.json" \\
++   "${COOKBOOK_SOURCE}/LICENSE.md" "${COOKBOOK_SOURCE}/README.md" "${dest}/"
++cat > "${COOKBOOK_STAGE}/usr/bin/claude" <<'WRAPPER'
++#!/bin/sh
++# The ripgrep bundled with Claude Code is a Linux binary; use /usr/bin/rg.
++export USE_BUILTIN_RIPGREP=0
++exec /usr/bin/node /usr/lib/claude-code/cli.js "$@"
++WRAPPER
++chmod 755 "${COOKBOOK_STAGE}/usr/bin/claude"
++"""
++
++[package]
++description = "Claude Code, Anthropic's AI coding assistant for the terminal"
++dependencies = [
++    "nodejs-21",
++    "ripgrep",
++]

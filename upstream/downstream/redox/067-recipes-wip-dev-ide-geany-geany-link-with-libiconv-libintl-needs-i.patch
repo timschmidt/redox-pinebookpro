@@ -1,0 +1,26 @@
+diff --git a/recipes/wip/dev/ide/geany/recipe.toml b/recipes/wip/dev/ide/geany/recipe.toml
+index bdfe8133e7106b289f7a87c61cf1c00f00941671..def11e95c7929a37dd33ad6e8d85fb7eea74ec63 100644
+--- a/recipes/wip/dev/ide/geany/recipe.toml
++++ b/recipes/wip/dev/ide/geany/recipe.toml
+@@ -1,9 +1,9 @@
+-#TODO compile and test
++#TODO test
+ # build instructions: https://github.com/geany/geany#installation-from-sources
+ [source]
+ tar = "https://download.geany.org/geany-2.1.tar.bz2"
+ [build]
+-template = "configure"
++template = "custom"
+ dependencies = [
+     "gtk3",
+     "pango",
+@@ -11,3 +11,9 @@ dependencies = [
+     "atk",
+     #"geany-plugins",
+ ]
++script = """
++DYNAMIC_INIT
++# libintl uses libiconv, which the link does not name.
++export LIBS="-liconv"
++cookbook_configure
++"""

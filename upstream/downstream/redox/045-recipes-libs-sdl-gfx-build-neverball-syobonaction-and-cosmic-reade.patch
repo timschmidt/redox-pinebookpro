@@ -1,0 +1,31 @@
+diff --git a/recipes/libs/sdl-gfx/recipe.toml b/recipes/libs/sdl-gfx/recipe.toml
+index e8970e6e3f3d270d8532a76a1857dfbcf6bca61e..8d2a11c183f9fe3b2c2077a8f4641c70fd8edde1 100644
+--- a/recipes/libs/sdl-gfx/recipe.toml
++++ b/recipes/libs/sdl-gfx/recipe.toml
+@@ -6,13 +6,24 @@ tar = "https://sourceforge.net/projects/sdlgfx/files/SDL_gfx-2.0.27.tar.gz"
+ blake3 = "6fe0ff88b5084d56e2c9259e50ef2eab14db4c8bc2fa7a4719a3adb4178e266f"
+ script = """
+ GNU_CONFIG_GET config.sub
+-./autogen.sh
++# Not autogen.sh: it expects sdl.m4 in /usr/local and does not install the
++# compile/missing helpers that newer automake requires.
++autotools_recursive_regenerate
+ """
+ 
+ [build]
+-template = "configure"
++template = "custom"
+ dependencies = [
+     "sdl1",
+     "liborbital",
+     "libiconv",
+ ]
++script = """
++DYNAMIC_INIT
++COOKBOOK_CONFIGURE_FLAGS+=(
++  --disable-mmx
++  --disable-sdltest
++  --with-sdl-prefix="${COOKBOOK_SYSROOT}/usr"
++)
++cookbook_configure
++"""

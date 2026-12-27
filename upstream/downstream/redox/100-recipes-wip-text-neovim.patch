@@ -1,0 +1,60 @@
+diff --git a/recipes/wip/text/neovim/recipe.toml b/recipes/wip/text/neovim/recipe.toml
+index d278e05f4ddb88f4dfc20a6e4824480273aa6e12..b784a97b0c3bc36e8a08dda9fb162ba84e7389ea 100644
+--- a/recipes/wip/text/neovim/recipe.toml
++++ b/recipes/wip/text/neovim/recipe.toml
+@@ -22,6 +22,7 @@ dependencies = [
+ ]
+ dev-dependencies = [
+   "host:luajit",
++  "host:patchelf",
+ ]
+ script = """
+ DYNAMIC_INIT
+@@ -34,8 +35,17 @@ COOKBOOK_CMAKE_FLAGS+=(-DLUA_GEN_PRG=luajit)
+ export DEPS_BUILD_DIR=$COOKBOOK_SYSROOT/usr
+ (export COOKBOOK_NINJA=true && cookbook_cmake) 
+ 
+-${CC_WRAPPER} gcc -shared -I${COOKBOOK_SOURCE}/src ${COOKBOOK_SOURCE}/src/nlua0.c \
+-  -o ./libnlua0.so -lluajit-5.1 -I${COOKBOOK_TOOLCHAIN}/include/luajit-2.1 -L${COOKBOOK_TOOLCHAIN}/lib
++# Let ninja build its own (target) nlua0 first, then replace it with the
++# host build: being newer, it is kept. Otherwise a rebuild after a sysroot
++# change (relibc) overwrites the host library and the generators fail
++# ("error loading module 'nlua0'").
++"${COOKBOOK_NINJA}" -j"${COOKBOOK_MAKE_JOBS}" nlua0
++mkdir -p lib
++# nlua0 also needs mpack and LPeg for the host (what src/nvim/CMakeLists.txt
++# links into it); LPeg comes from the lpeg recipe's source (lpeg is a target dependency, so it is fetched).
++LPEG_SRC="${COOKBOOK_ROOT}/recipes/wip/libs/lua/lpeg/source"
++${CC_WRAPPER} gcc -shared -fPIC -I${COOKBOOK_SOURCE}/src -I./cmake.config ${COOKBOOK_SOURCE}/src/nlua0.c ${COOKBOOK_SOURCE}/src/mpack/*.c "${LPEG_SRC}"/lp*.c -I"${LPEG_SRC}" \
++  -o ./lib/libnlua0.so -lluajit-5.1 -I${COOKBOOK_TOOLCHAIN}/include/luajit-2.1 -L${COOKBOOK_TOOLCHAIN}/lib
+ 
+ "${COOKBOOK_NINJA}" -j"${COOKBOOK_MAKE_JOBS}"
+ DESTDIR="${COOKBOOK_STAGE}" "${COOKBOOK_NINJA}" install -j"${COOKBOOK_MAKE_JOBS}"
+diff --git a/recipes/wip/text/neovim/redox.patch b/recipes/wip/text/neovim/redox.patch
+index 25d9fa14137528921d6df17cda2de356a9f4686e..cb753f0fe2d5e01a930eb06b5928f633d395e5b5 100644
+--- a/recipes/wip/text/neovim/redox.patch
++++ b/recipes/wip/text/neovim/redox.patch
+@@ -94,23 +94,6 @@ index b8160fea..c9a2857b 100644
+  # Compiler specific options
+  if(MSVC)
+    target_compile_options(main_lib INTERFACE -W3)
+-diff --git a/src/nvim/main.c b/src/nvim/main.c
+-index 62500066..6478fcd6 100644
+---- a/src/nvim/main.c
+-+++ b/src/nvim/main.c
+-@@ -751,6 +751,12 @@ void getout(int exitval)
+-   assert(!ui_client_channel_id);
+-   exiting = true;
+- 
+-+  // parent doesn't notice SIGCHILD
+-+  pid_t ppid = getppid();
+-+  if (ppid > 1) {
+-+      kill(ppid, SIGKILL); 
+-+  }
+-+
+-   // make sure startuptimes have been flushed
+-   time_finish();
+- 
+ diff --git a/src/nvim/os/os_defs.h b/src/nvim/os/os_defs.h
+ index db575e00..b42cee2a 100644
+ --- a/src/nvim/os/os_defs.h

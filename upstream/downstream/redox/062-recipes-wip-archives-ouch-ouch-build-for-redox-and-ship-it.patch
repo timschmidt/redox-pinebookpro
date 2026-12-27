@@ -1,0 +1,25 @@
+diff --git a/recipes/wip/archives/ouch/recipe.toml b/recipes/wip/archives/ouch/recipe.toml
+index 57b57260fa4e98a5e666d1ab70c8f75282b559f4..94b6abe8cf9dcf8ba0da1a9457c0c0953a956cce 100644
+--- a/recipes/wip/archives/ouch/recipe.toml
++++ b/recipes/wip/archives/ouch/recipe.toml
+@@ -1,11 +1,12 @@
+-#TODO unrar-ng-sys crate error
++# ouch: compress and decompress zip, 7z, tar and tar.{gz,xz,bz2,zst,lz4,sz,br}
++# and the single-file formats. Without unrar (unrar-ng-sys does not build
++# for Redox) and bzip3 (C); everything else is Rust but zstd.
+ [source]
+ git = "https://github.com/ouch-org/ouch"
+-shallow_clone = true
++rev = "3c3518a5a9e0f91e6f67dea9bacd321e731a4d3d"
++
+ [build]
+-template = "cargo"
+-dependencies = [
+-    "zlib",
+-    "bzip2",
+-    "xz",
+-]
++template = "custom"
++script = """
++cookbook_cargo --no-default-features --features use_zlib,use_zstd_thin
++"""

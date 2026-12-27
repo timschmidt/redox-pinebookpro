@@ -1,0 +1,22 @@
+diff --git a/recipes/emulators/rust64/recipe.toml b/recipes/emulators/rust64/recipe.toml
+index ac00aa56c8414122eda650bdf353bdfd8dde97bf..478978d4562cd9c5b73d7a60ad7497e7a77d59d3 100755
+--- a/recipes/emulators/rust64/recipe.toml
++++ b/recipes/emulators/rust64/recipe.toml
+@@ -4,6 +4,17 @@ description = "Commodore 64 emulator written in Rust"
+ [source]
+ git = "https://gitlab.redox-os.org/redox-os/rust64.git"
+ #git_upstream = "https://github.com/kondrak/rust64.git"
++script = """
++# minifb 0.10 enables its Orbital backend's orbclient dependency only for
++# x86_64-unknown-redox: patch in a copy that enables it for any Redox target.
++curl -sSfL -o minifb.crate https://static.crates.io/crates/minifb/minifb-0.10.7.crate
++echo "8cebe353532532dd30eaab68ece91e624ccf6f97453f2da84042f5915450a137  minifb.crate" | sha256sum -c -
++rm -rf ./redox-minifb && mkdir ./redox-minifb
++tar xzf minifb.crate -C ./redox-minifb --strip-components=1 && rm minifb.crate
++sed -i "s/^\\[target.x86_64-unknown-redox.dependencies.orbclient\\]/[target.'cfg(target_os = \\"redox\\")'.dependencies.orbclient]/" ./redox-minifb/Cargo.toml
++grep -q "target_os = \\"redox\\")'.dependencies.orbclient" ./redox-minifb/Cargo.toml
++printf '\\n[patch.crates-io]\\nminifb = { path = "redox-minifb" }\\n' >> ./Cargo.toml
++"""
+ [build]
+ template = "cargo"
+ dependencies = [

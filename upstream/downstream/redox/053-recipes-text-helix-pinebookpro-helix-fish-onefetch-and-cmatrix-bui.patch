@@ -1,0 +1,16 @@
+diff --git a/recipes/text/helix/recipe.toml b/recipes/text/helix/recipe.toml
+index a440e76a5ceac3539e917d2c5be91281b867e77e..193c601684ccd02f6a538c2cb1bda2cb222f8a77 100644
+--- a/recipes/text/helix/recipe.toml
++++ b/recipes/text/helix/recipe.toml
+@@ -13,6 +13,11 @@ template = "custom"
+ script = """
+ DYNAMIC_INIT
+ export CFLAGS="$CFLAGS -D__redox__"
++# Build scripts run on the host: use the host compiler, and keep the
++# target-only flags (-mno-outline-atomics) for the target.
++export CC_x86_64_unknown_linux_gnu=cc
++reexport_flags
++unset CPPFLAGS CFLAGS CXXFLAGS
+ COOKBOOK_CARGO_PATH="helix-term" cookbook_cargo
+ mv "${COOKBOOK_STAGE}/usr/bin/hx" "${COOKBOOK_STAGE}/usr/bin/helix"
+ mkdir -p "${COOKBOOK_STAGE}/usr/lib/helix/runtime/grammars"

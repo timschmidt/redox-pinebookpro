@@ -1,0 +1,14 @@
+diff --git a/recipes/wip/libs/security/gnutls3/recipe.toml b/recipes/wip/libs/security/gnutls3/recipe.toml
+index 1ac2c3fd1a82c5abf0cbae2ca05e9ecbe8084e04..b750149cc28988f0577166bc38bde78fcbf43d19 100644
+--- a/recipes/wip/libs/security/gnutls3/recipe.toml
++++ b/recipes/wip/libs/security/gnutls3/recipe.toml
+@@ -4,6 +4,9 @@ tar = "https://www.gnupg.org/ftp/gcrypt/gnutls/v3.7/gnutls-3.7.10.tar.xz"
+ blake3 = "edcd8a505867226722ae50e0e9bb2bf57a1f38b5674a3028e26f69d2d61957e6"
+ patches = ["redox.patch"]
+ script = """
++# gtk-doc.make and gtk-doc.m4 come with the release: gtkdocize (gtk-doc)
++# is not needed on the build machine
++export GTKDOCIZE=true
+ autotools_recursive_regenerate
+ """
+ [build]

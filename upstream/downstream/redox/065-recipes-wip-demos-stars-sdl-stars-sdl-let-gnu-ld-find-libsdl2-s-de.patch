@@ -1,0 +1,15 @@
+diff --git a/recipes/wip/demos/stars-sdl/recipe.toml b/recipes/wip/demos/stars-sdl/recipe.toml
+index 21407f8f861d80ef1be28bce8f2331f56670b939..56401f972573d8bb4a3a7ae9dba63792514e52bd 100644
+--- a/recipes/wip/demos/stars-sdl/recipe.toml
++++ b/recipes/wip/demos/stars-sdl/recipe.toml
+@@ -10,6 +10,10 @@ dev-dependencies = ["libstdcxx"]
+ script = """
+ DYNAMIC_INIT
+ export PATH="$COOKBOOK_RECIPE:$PATH"
++# GNU ld needs to find libSDL2.so's own dependencies (liborbital, OSMesa);
++# the Makefiles set LDFLAGS and CFLAGS themselves and link with CFLAGS, to
++# which sdl2-config --cflags (the one next to this recipe) adds CPPFLAGS.
++export CPPFLAGS="$CPPFLAGS -Wl,-rpath-link,${COOKBOOK_SYSROOT}/usr/lib"
+ rsync -av --delete "${COOKBOOK_SOURCE}/" ./
+ "${COOKBOOK_MAKE}" all -j "${COOKBOOK_MAKE_JOBS}"
+ 

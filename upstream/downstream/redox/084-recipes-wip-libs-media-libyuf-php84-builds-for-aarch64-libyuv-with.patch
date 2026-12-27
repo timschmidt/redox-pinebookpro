@@ -1,0 +1,18 @@
+diff --git a/recipes/wip/libs/media/libyuf/recipe.toml b/recipes/wip/libs/media/libyuf/recipe.toml
+index b6ac9c38751bd1ca1d7f6b3ac6e3269599f935bf..df2b98db26219a3403158b8b121c8d7bd010d3d5 100644
+--- a/recipes/wip/libs/media/libyuf/recipe.toml
++++ b/recipes/wip/libs/media/libyuf/recipe.toml
+@@ -4,4 +4,12 @@ branch = "stable"
+ shallow_clone = true
+ 
+ [build]
+-template = "cmake"
++template = "custom"
++script = """
++# libyuv's aarch64 NEON inline assembly is written for clang; GNU as
++# rejects it ("mov v0.8h, v4.8h", "ld1 {v4.16b},[x3,80]"). Use the
++# portable C paths.
++export CFLAGS="${CFLAGS} -DLIBYUV_DISABLE_NEON"
++export CXXFLAGS="${CXXFLAGS} -DLIBYUV_DISABLE_NEON"
++cookbook_cmake
++"""

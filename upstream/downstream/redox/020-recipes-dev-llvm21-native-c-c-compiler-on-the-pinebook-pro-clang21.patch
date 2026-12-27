@@ -1,0 +1,37 @@
+diff --git a/recipes/dev/llvm21/recipe.toml b/recipes/dev/llvm21/recipe.toml
+index 68f9a7573d7a3435b8d0562d064daa5a526df634..743ba2f66edef5e21f57b1e4807fc5671ce64c3a 100644
+--- a/recipes/dev/llvm21/recipe.toml
++++ b/recipes/dev/llvm21/recipe.toml
+@@ -6,6 +6,7 @@ git = "https://gitlab.redox-os.org/redox-os/llvm-project.git"
+ upstream = "https://github.com/rust-lang/llvm-project.git"
+ branch = "redox-2025-10-03"
+ shallow_clone = true
++patches = ["redox-ld-so.patch"]
+ 
+ [build]
+ template = "custom"
+diff --git a/recipes/dev/llvm21/redox-ld-so.patch b/recipes/dev/llvm21/redox-ld-so.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..cc7fdb6f173af3e7bb8ee577417a0d4268401a49
+--- /dev/null
++++ b/recipes/dev/llvm21/redox-ld-so.patch
+@@ -0,0 +1,19 @@
++diff --git a/clang/lib/Driver/ToolChains/Redox.cpp b/clang/lib/Driver/ToolChains/Redox.cpp
++index 7290e768f4..e1234898e0 100644
++--- a/clang/lib/Driver/ToolChains/Redox.cpp
+++++ b/clang/lib/Driver/ToolChains/Redox.cpp
++@@ -119,11 +119,12 @@ std::string Redox::computeSysRoot() const {
++ 
++ std::string Redox::getDynamicLinker(const ArgList &Args) const {
++   switch (getTriple().getArch()) {
+++  // relibc installs its loader as ld64.so.1 on x86_64 only (config.mk).
++   case llvm::Triple::x86:
++-    return "/lib/ld.so.1";
++-  case llvm::Triple::x86_64:
++   case llvm::Triple::aarch64:
++   case llvm::Triple::riscv64:
+++    return "/lib/ld.so.1";
+++  case llvm::Triple::x86_64:
++     return "/lib/ld64.so.1";
++   default:
++     llvm_unreachable("unsupported architecture");

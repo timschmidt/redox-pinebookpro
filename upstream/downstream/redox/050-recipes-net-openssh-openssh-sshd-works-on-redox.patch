@@ -1,0 +1,106 @@
+diff --git a/recipes/net/openssh/recipe.toml b/recipes/net/openssh/recipe.toml
+index 21a170c3d9bff03428a742eead552ae83162fb36..3eada4384ab66dbcb738510d42beee5eaa5cbceb 100644
+--- a/recipes/net/openssh/recipe.toml
++++ b/recipes/net/openssh/recipe.toml
+@@ -6,6 +6,9 @@ tar = "https://cdn.openbsd.org/pub/OpenBSD/OpenSSH/portable/openssh-10.5p1.tar.g
+ blake3 = "60c9bdc9997dbd78d6011b4d52705fb9cd412104078020832c0f0154403615c1"
+ patches = [
+     "redox.patch",
++    # sshd: Redox has no chroot(); the pre-auth child skips it and still
++    # drops to the sshd user.
++    "redox-privsep.patch",
+ ]
+ [build]
+ template = "custom"
+@@ -23,7 +26,6 @@ COOKBOOK_CONFIGURE_FLAGS+=(
+     --with-ldns
+     --with-libedit
+     --sysconfdir=/etc/ssh
+-    --disable-utmpx
+ )
+ export CFLAGS+=" -DSYSTEMD_NOTIFY=1"
+ cookbook_configure
+@@ -41,4 +43,52 @@ CONFIG_FILE="${COOKBOOK_STAGE}"/etc/ssh/sshd_config
+ 
+ # ipv6 is not working yet
+ sed -i "s/#AddressFamily any/AddressFamily inet/g" "${CONFIG_FILE}"
++
++# The privilege separation directory (sshd-auth runs there as user sshd).
++mkdir -p "${COOKBOOK_STAGE}"/var/empty
++
++# sshd-start: host keys on first use, the sshd user if missing (A/B slot
++# installs keep the old /etc/passwd), then the daemon. At boot it runs only
++# when /etc/ssh/sshd_enabled exists.
++mkdir -p "${COOKBOOK_STAGE}"/usr/lib/init.d
++cat > "${COOKBOOK_STAGE}"/usr/bin/sshd-start <<'SCRIPT'
++#!/usr/bin/env bash
++# sshd-start [boot]: start the OpenSSH server.
++#   touch /etc/ssh/sshd_enabled   start it at every boot
++#   sshd-start                    start it now
++# Root logs in with a key only (~/.ssh/authorized_keys); other users with
++# a key or their password.
++set -e
++if [ "$1" = boot ] && [ ! -e /etc/ssh/sshd_enabled ]; then
++    exit 0
++fi
++if [ "$EUID" != 0 ]; then
++    echo "sshd-start: run as root" >&2
++    exit 1
++fi
++if ! grep -q '^sshd;' /etc/passwd; then
++    echo 'sshd;74;74;Privilege-separated SSH;/var/empty;/usr/bin/false' >> /etc/passwd
++fi
++if ! grep -q '^sshd;' /etc/group; then
++    echo 'sshd;x;74;' >> /etc/group
++fi
++mkdir -p /var/empty
++chmod 755 /var/empty
++ssh-keygen -A
++exec /usr/bin/sshd
++SCRIPT
++chmod 755 "${COOKBOOK_STAGE}"/usr/bin/sshd-start
++cat > "${COOKBOOK_STAGE}"/usr/lib/init.d/45_sshd.service <<'SERVICE'
++# OpenSSH server: only when /etc/ssh/sshd_enabled exists (see sshd-start).
++[unit]
++description = "OpenSSH server"
++requires_weak = [
++    "10_dhcpd.service",
++]
++
++[service]
++cmd = "sshd-start"
++args = ["boot"]
++type = "oneshot_async"
++SERVICE
+ """
+diff --git a/recipes/net/openssh/redox-privsep.patch b/recipes/net/openssh/redox-privsep.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..d7c747e54b04c5f5be9c7765fe4cdb5e25f119be
+--- /dev/null
++++ b/recipes/net/openssh/redox-privsep.patch
+@@ -0,0 +1,25 @@
++--- source/sshd-auth.c	2026-12-18 01:25:24.653534830 -0500
+++++ source-new/sshd-auth.c	2026-12-18 01:25:33.131728742 -0500
++@@ -186,12 +186,22 @@
++ #endif
++ 	/* Demote the child */
++ 	if (privsep_chroot) {
+++#ifndef __redox__
++ 		/* Change our root directory */
++ 		if (chroot(_PATH_PRIVSEP_CHROOT_DIR) == -1)
++ 			fatal("chroot(\"%s\"): %s", _PATH_PRIVSEP_CHROOT_DIR,
++ 			    strerror(errno));
++ 		if (chdir("/") == -1)
++ 			fatal("chdir(\"/\"): %s", strerror(errno));
+++#else
+++		/*
+++		 * Redox has no chroot(): the pre-authentication child keeps
+++		 * "/" but still drops to the unprivileged privsep user below.
+++		 */
+++		if (chdir(_PATH_PRIVSEP_CHROOT_DIR) == -1)
+++			fatal("chdir(\"%s\"): %s", _PATH_PRIVSEP_CHROOT_DIR,
+++			    strerror(errno));
+++#endif
++ 
++ 		/*
++ 		 * Drop our privileges

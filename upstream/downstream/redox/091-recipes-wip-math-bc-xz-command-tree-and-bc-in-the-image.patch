@@ -1,0 +1,10 @@
+diff --git a/recipes/wip/math/bc/recipe.toml b/recipes/wip/math/bc/recipe.toml
+index 40173e37820f50425408b996cf3d323a068adf5c..58658120874f9f17b9cecae614ae4d6a67d40a93 100644
+--- a/recipes/wip/math/bc/recipe.toml
++++ b/recipes/wip/math/bc/recipe.toml
+@@ -1,4 +1,4 @@
+-#TODO compiled but not tested
++# Tested on the Pinebook Pro (aarch64): bc -l, dc.
+ [source]
+ tar = "https://ftp.gnu.org/gnu/bc/bc-1.08.2.tar.gz"
+ blake3 = "3b1391fbcea440b4abd0c7296a97f6de9b564659320038ff4c3bc7cbc9f5dcee"

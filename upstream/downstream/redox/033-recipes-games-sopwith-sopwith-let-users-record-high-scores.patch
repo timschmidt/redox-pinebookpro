@@ -1,0 +1,12 @@
+diff --git a/recipes/games/sopwith/recipe.toml b/recipes/games/sopwith/recipe.toml
+index 06e7c7ed38ee1cbc9c3b10e6ce8207d35dfda0e4..869d7cedf600b3da83abe7b6394fb93961ec701f 100644
+--- a/recipes/games/sopwith/recipe.toml
++++ b/recipes/games/sopwith/recipe.toml
+@@ -30,4 +30,7 @@ COOKBOOK_CONFIGURE_FLAGS+=(
+     --with-sdl-prefix="${COOKBOOK_SYSROOT}"
+ )
+ cookbook_configure
++# Linux distributions make the score file group-writable for a setgid
++# games group; Redox has none, so let every user record scores.
++chmod 666 "${COOKBOOK_STAGE}/var/games/sopwith/hiscores.txt"
+ """

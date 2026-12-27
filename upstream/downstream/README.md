@@ -77,3 +77,24 @@ replays against its own base. No new runtime tests were run for these.
   [pop-os/freedesktop-icons](https://github.com/pop-os/freedesktop-icons)
   and preserves upstream benchmarks. Check invalidation after theme
   changes and measure cold and repeated lookups.
+
+## Build system and image profiles
+
+[Build-system index](redox/) starts with the cookbook script and shared
+configuration. Review packaging per recipe. Orbutils splits camera,
+login accounting and Wi-Fi before enabling them in the recipe. Review
+minimal, desktop and full in that order. Treat full as an integration
+example, including its package selection and postinstall scripts.
+
+The diffs assume the corresponding component changes have landed first.
+They restore public source declarations in place of workstation URLs,
+retain the old procps patch for its existing pin, and omit wiring for
+the private tool rewrites, excluded awk and local filetime and libc
+overrides. Go, lazygit, coreutils, RedoxFS and icon library changes are
+reviewed separately above. The redox-scheme patch is also retained in
+the recipe because its build script applies it. Superseded kernel,
+bootloader and relibc recipe patches are omitted.
+
+This series checks packaging scope and replay only. The public pins alone
+lack the port changes. Use the [image build instructions](../../README.md)
+and [complete recipes](../../sources/redox/) to reproduce the tested images.

@@ -1,0 +1,14 @@
+diff --git a/recipes/demos/glutin/recipe.toml b/recipes/demos/glutin/recipe.toml
+index 0b05d691ef28ded6e5df062994f3dabb731a6f6b..30add1738c52cd97799d2bef75cc5ff79340b057 100644
+--- a/recipes/demos/glutin/recipe.toml
++++ b/recipes/demos/glutin/recipe.toml
+@@ -19,6 +19,8 @@ script = """
+ DYNAMIC_INIT
+ COOKBOOK_CARGO_FLAGS=()
+ CARGOPATH="glutin_examples"
+-export RUSTFLAGS="$RUSTFLAGS -Clink-arg=-lOSMesa"
++# Add to the flags DYNAMIC_INIT set (cookbook_redoxer passes them in a
++# target-specific variable, which a plain RUSTFLAGS would override).
++export "${REDOXER_RUSTFLAGS_KEY}=${!REDOXER_RUSTFLAGS_KEY} -Clink-arg=-lOSMesa"
+ cookbook_cargo_examples window
+ """

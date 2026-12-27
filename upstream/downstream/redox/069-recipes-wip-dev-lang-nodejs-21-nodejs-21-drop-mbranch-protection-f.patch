@@ -1,0 +1,15 @@
+diff --git a/recipes/wip/dev/lang/nodejs-21/recipe.toml b/recipes/wip/dev/lang/nodejs-21/recipe.toml
+index 2e4d19a498d0288e8a732c3d8cf9427d1e74cec6..5da583ba9c73cd714e2060d3197ecd398a75de95 100644
+--- a/recipes/wip/dev/lang/nodejs-21/recipe.toml
++++ b/recipes/wip/dev/lang/nodejs-21/recipe.toml
+@@ -33,6 +33,10 @@ export CC_host="$CC_WRAPPER clang" CXX_host="$CC_WRAPPER clang++" LDFLAGS_host="
+ fi
+ 
+ rsync -av "${COOKBOOK_SOURCE}/" ./
++# Host tools (js2c, mksnapshot) are built with the host compiler, which
++# rejects this arm64 flag; the Pinebook Pro's A72/A53 lack pointer
++# authentication anyway.
++sed -i "s/'-mbranch-protection=standard'//" node.gyp tools/v8_gypfiles/toolchain.gypi
+ 
+ case "${TARGET}" in
+     x86_64-unknown-linux-gnu)  export NODE_CPU=x64 NODE_OS=linux;;

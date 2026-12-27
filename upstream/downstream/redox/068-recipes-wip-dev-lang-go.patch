@@ -1,0 +1,22 @@
+diff --git a/recipes/wip/dev/lang/go/recipe.toml b/recipes/wip/dev/lang/go/recipe.toml
+index 8d6e4151a030404968346695a5bf86ef46b82f7c..b6ac05b87abc8fb77f37b97dc4db99f06b10bb3d 100644
+--- a/recipes/wip/dev/lang/go/recipe.toml
++++ b/recipes/wip/dev/lang/go/recipe.toml
+@@ -2,6 +2,7 @@
+ [source]
+ git = "https://github.com/willnode/go"
+ branch = "go-1.27-redox"
++rev = "cb13d39c731cc7c793c8b23047547b67980115ee"
+ shallow_clone = true
+ 
+ [build]
+@@ -11,6 +12,9 @@ COOKBOOK_NOSTRIP=1
+ export PATH=$HOME/.local/go/bin:$PATH
+ 
+ export GOPATH=${COOKBOOK_BUILD}/gopath
++# This fork calls itself go1.27.3, as the bootstrap Go does: a shared
++# build cache mixes up their objects.
++export GOCACHE=${COOKBOOK_BUILD}/gocache
+ if ! command -v go &> /dev/null; then
+    mkdir -p "$HOME/.local"
+    GO_TARBALL=go1.27.3.linux-$( [ "$(uname -m)" = "aarch64" ] && echo "arm64" || echo "amd64" ).tar.gz

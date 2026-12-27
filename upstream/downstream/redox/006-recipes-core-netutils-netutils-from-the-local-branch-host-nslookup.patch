@@ -1,0 +1,14 @@
+diff --git a/recipes/core/netutils/recipe.toml b/recipes/core/netutils/recipe.toml
+index 76b5f897fdd3c7220df545c2d37eda0ac7249af3..d285c9cbeebe763a824959fa78876467942dab67 100644
+--- a/recipes/core/netutils/recipe.toml
++++ b/recipes/core/netutils/recipe.toml
+@@ -5,4 +5,8 @@ description = "Basic command-line networking utilities"
+ git = "https://gitlab.redox-os.org/redox-os/netutils.git"
+ 
+ [build]
+-template = "cargo"
++template = "custom"
++script = """
++cookbook_cargo
++ln -sf host "${COOKBOOK_STAGE}/usr/bin/nslookup"
++"""

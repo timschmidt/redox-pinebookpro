@@ -1,0 +1,154 @@
+diff --git a/recipes/wip/web/servo/mozjs-redox-aarch64.patch b/recipes/wip/web/servo/mozjs-redox-aarch64.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..c041a256b83459bedc028fee4705a60b970614a6
+--- /dev/null
++++ b/recipes/wip/web/servo/mozjs-redox-aarch64.patch
+@@ -0,0 +1,30 @@
++diff -ruN a/mozjs-sys/mozjs/js/src/jit/arm64/vixl/MozCpu-vixl.cpp b/mozjs-sys/mozjs/js/src/jit/arm64/vixl/MozCpu-vixl.cpp
++--- a/mozjs-sys/mozjs/js/src/jit/arm64/vixl/MozCpu-vixl.cpp	2026-12-24 22:12:11.637350253 -0500
+++++ b/mozjs-sys/mozjs/js/src/jit/arm64/vixl/MozCpu-vixl.cpp	2026-12-24 22:12:11.639324587 -0500
++@@ -115,7 +115,7 @@
++   FlushInstructionCache(GetCurrentProcess(), address, length);
++ #elif defined(XP_DARWIN)
++   sys_icache_invalidate(address, length);
++-#elif defined(__aarch64__) && (defined(__linux__) || defined(__android__) || defined(__FreeBSD__))
+++#elif defined(__aarch64__) && (defined(__linux__) || defined(__android__) || defined(__FreeBSD__) || defined(__redox__))
++   // Implement the cache synchronisation for all targets where AArch64 is the
++   // host, even if we're building the simulator for an AAarch64 host. This
++   // allows for cases where the user wants to simulate code as well as run it
++diff -ruN a/mozjs-sys/mozjs/js/src/wasm/WasmSignalHandlers.cpp b/mozjs-sys/mozjs/js/src/wasm/WasmSignalHandlers.cpp
++--- a/mozjs-sys/mozjs/js/src/wasm/WasmSignalHandlers.cpp	2026-12-24 21:57:37.258419991 -0500
+++++ b/mozjs-sys/mozjs/js/src/wasm/WasmSignalHandlers.cpp	2026-12-24 21:57:37.307185089 -0500
++@@ -263,8 +263,13 @@
++ #      define R13_sig(p) ((p)->uc_mcontext.r13)
++ #      define R14_sig(p) ((p)->uc_mcontext.r14)
++ #      define R15_sig(p) ((p)->uc_mcontext.r15)
+++#    elif defined(__aarch64__)
+++#      define EPC_sig(p) ((p)->uc_mcontext.pc)
+++#      define RFP_sig(p) ((p)->uc_mcontext.x29)
+++#      define RLR_sig(p) ((p)->uc_mcontext.x30)
+++#      define R31_sig(p) ((p)->uc_mcontext.sp)
++ #    else
++-#      error "Signal handlers on Redox is __x86_64__ only."
+++#      error "Signal handlers on Redox are __x86_64__ and __aarch64__ only."
++ #    endif
++ #  else
++ #    error \
+diff --git a/recipes/wip/web/servo/orbclient-surface-ftruncate.patch b/recipes/wip/web/servo/orbclient-surface-ftruncate.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..4ea94159cfdaf4144babbdfa57c59be6905b3db3
+--- /dev/null
++++ b/recipes/wip/web/servo/orbclient-surface-ftruncate.patch
+@@ -0,0 +1,16 @@
++--- a/src/sys/orbital.rs
+++++ b/src/sys/orbital.rs
++@@ -580,8 +580,12 @@
++         self.unmap();
++ 
++         let size = (self.w * self.h) as usize;
+++        let fd = self.file().as_raw_fd() as usize;
+++        // The shm object starts empty: size it before mapping (as
+++        // orbclient 0.4 does), or the mapping fails with ERANGE.
+++        let _ = redox::ftruncate(fd, size * mem::size_of::<Color>());
++         let address = redox::mmap(redox::MmapArgs {
++-            fd: self.file().as_raw_fd() as usize,
+++            fd,
++             offset: 0,
++             length: size * mem::size_of::<Color>(),
++             flags: flag::MAP_SHARED,
+diff --git a/recipes/wip/web/servo/recipe.toml b/recipes/wip/web/servo/recipe.toml
+index 418bca5c1e9739ba6ac596aacb5135f9a68b7528..c2022f16eee4fc62f60e561576c2cb9a920fc4d9 100644
+--- a/recipes/wip/web/servo/recipe.toml
++++ b/recipes/wip/web/servo/recipe.toml
+@@ -1,6 +1,7 @@
+ [source]
+ git = "https://gitlab.redox-os.org/redox-os/servo.git"
+ branch = "redox-0.7.0"
++shallow_clone = true
+ 
+ [build]
+ template = "custom"
+@@ -41,16 +42,62 @@ export CFLAGS="-L${COOKBOOK_SYSROOT}/usr/lib"
+ reexport_flags
+ 
+ # pkg-config crate can only recognize one path to pkgconfig
+-export PKG_CONFIG_PATH_x86_64_unknown_redox="${COOKBOOK_SYSROOT}/lib/pkgconfig"
+-export PKG_CONFIG_SYSROOT_DIR_x86_64_unknown_redox="${COOKBOOK_SYSROOT}/lib/pkgconfig"
++export PKG_CONFIG_PATH_${TARGET//-/_}="${COOKBOOK_SYSROOT}/lib/pkgconfig"
++export PKG_CONFIG_SYSROOT_DIR_${TARGET//-/_}="${COOKBOOK_SYSROOT}"
+ # rsync -a -v ${COOKBOOK_SYSROOT}/usr/share/pkgconfig/*.pc ${COOKBOOK_SYSROOT}/lib/pkgconfig/
+ 
++# aws-lc: it has no AArch64 CPU feature detection for Redox (no
++# OPENSSL_cpuid_setup); use the compile-time capabilities (NEON) instead.
++if [ "${TARGET%%-*}" = "aarch64" ]; then
++    export AWS_LC_SYS_CFLAGS_${TARGET//-/_}="-DOPENSSL_STATIC_ARMCAP"
++fi
++
++# bindgen: use the toolchain's libclang. The host one would load the
++# toolchain's libLLVM (same soname, fewer targets) from LD_LIBRARY_PATH.
++export LIBCLANG_PATH="${COOKBOOK_HOST_SYSROOT}lib"
++
+ #Mozjs specifics
+ export CCACHE="$CC_WRAPPER"
+ unset CC_WRAPPER
+ export CARGO_MAKEFLAGS="-j $COOKBOOK_MAKE_JOBS"
+ 
++# SpiderMonkey (mozjs_sys) from a patched copy of the redox-0.26.4 branch:
++# the branch only knows x86_64 Redox signal contexts and has no AArch64
++# instruction cache flush for Redox.
++MOZJS_URL="https://github.com/willnode/mozjs"
++MOZJS_REV="a6d0e04decf4fe5fc2fd55e2ce3149e1568c2f3d"
++MOZJS_DIR="${COOKBOOK_BUILD}/mozjs"
++if [ ! -f "${MOZJS_DIR}/.redox-patched-${MOZJS_REV}" ]; then
++    rm -rf "${MOZJS_DIR:?}"
++    git clone --filter=blob:none --no-checkout "${MOZJS_URL}" "${MOZJS_DIR}"
++    git -C "${MOZJS_DIR}" checkout -q "${MOZJS_REV}"
++    patch -d "${MOZJS_DIR}" -p1 < "${COOKBOOK_RECIPE}/mozjs-redox-aarch64.patch"
++    touch "${MOZJS_DIR}/.redox-patched-${MOZJS_REV}"
++fi
++MOZJS_PATCH="patch.'${MOZJS_URL}'.mozjs_sys.path='${MOZJS_DIR}/mozjs-sys'"
++
++# orbclient 0.3.55 (surfman's redox surfaces, winit): Surface::remap mapped
++# its shm object without sizing it, so every surfman software surface
++# (servoshell --headless) panicked with ERANGE. 0.4 sizes it first.
++ORB_VER="0.3.55"
++ORB_SHA="5df339f526ea9a60e371768d50efc2f2508c7203290731565d1f7a6f71d21747" # Cargo.lock checksum
++ORB_DIR="${COOKBOOK_BUILD}/orbclient-${ORB_VER}"
++if [ ! -f "${ORB_DIR}/.redox-patched" ]; then
++    rm -rf "${ORB_DIR:?}"
++    curl -sSfL -o "${COOKBOOK_BUILD}/orbclient.crate" "https://static.crates.io/crates/orbclient/orbclient-${ORB_VER}.crate"
++    echo "${ORB_SHA}  ${COOKBOOK_BUILD}/orbclient.crate" | sha256sum -c -
++    tar -xzf "${COOKBOOK_BUILD}/orbclient.crate" -C "${COOKBOOK_BUILD}"
++    patch -d "${ORB_DIR}" -p1 < "${COOKBOOK_RECIPE}/orbclient-surface-ftruncate.patch"
++    touch "${ORB_DIR}/.redox-patched"
++fi
++ORB_PATCH="patch.crates-io.orbclient.path='${ORB_DIR}'"
++
++# Point Cargo.lock at the copies (drops the source lines of their crates only)
++(cd "${COOKBOOK_SOURCE}" && cargo metadata --offline --format-version 1 --config "${MOZJS_PATCH}" --config "${ORB_PATCH}" > /dev/null)
++COOKBOOK_CARGO_FLAGS+=(--config "${MOZJS_PATCH}" --config "${ORB_PATCH}")
++
+ COOKBOOK_CARGO_PATH="ports/servoshell" cookbook_cargo
++git -C "${COOKBOOK_SOURCE}" checkout Cargo.lock
+ 
+ # resources packaging
+ mkdir -p "${COOKBOOK_STAGE}/usr/lib/servo/bin" "${COOKBOOK_STAGE}/usr/share/applications"
+@@ -62,5 +109,7 @@ cp "${COOKBOOK_RECIPE}/servo.sh" "${COOKBOOK_STAGE}/usr/bin/servo"
+ 
+ [package]
+ dependencies = [
+-    "mesa"
++    "libgcc",
++    "libstdcxx",
++    "mesa",
+ ]
+diff --git a/recipes/wip/web/servo/servo.sh b/recipes/wip/web/servo/servo.sh
+index 7ee4fc254e46b8c25031322d0de78952d0999020..f956a76f1fa925e3027016dbf79ac2ac64025209 100755
+--- a/recipes/wip/web/servo/servo.sh
++++ b/recipes/wip/web/servo/servo.sh
+@@ -3,4 +3,4 @@
+ # bug within egui/llvm causing broken fonts
+ export GALLIUM_DRIVER=softpipe
+ 
+-exec /usr/lib/servo/bin/servoshell
++exec /usr/lib/servo/bin/servoshell "$@"

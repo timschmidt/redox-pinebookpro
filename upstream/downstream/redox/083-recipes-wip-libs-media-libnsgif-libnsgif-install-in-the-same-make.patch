@@ -1,0 +1,12 @@
+diff --git a/recipes/wip/libs/media/libnsgif/recipe.toml b/recipes/wip/libs/media/libnsgif/recipe.toml
+index 2ba4cc0194aac310c70c1b16f6cde7d083e84c37..5bec949a05d8c09a092cddd3d6ce95792b35523e 100644
+--- a/recipes/wip/libs/media/libnsgif/recipe.toml
++++ b/recipes/wip/libs/media/libnsgif/recipe.toml
+@@ -17,6 +17,5 @@ export CC="${CC} ${CPPFLAGS}"
+ export NSSHARED=${COOKBOOK_SYSROOT}/usr/share/netsurf-buildsystem
+ export PREFIX=/usr
+ export COMPONENT_TYPE=lib-shared
+-"$COOKBOOK_MAKE" V=1 -j"$COOKBOOK_MAKE_JOBS"
+-"$COOKBOOK_MAKE" DESTDIR="$COOKBOOK_STAGE" install -j"$COOKBOOK_MAKE_JOBS"
++"$COOKBOOK_MAKE" V=1 DESTDIR="$COOKBOOK_STAGE" install -j"$COOKBOOK_MAKE_JOBS"
+ """

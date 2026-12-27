@@ -1,0 +1,14 @@
+diff --git a/recipes/dev/php84/recipe.toml b/recipes/dev/php84/recipe.toml
+index a1b76d6e4fcad15b71686fc3d9fb889a4ae0f553..3c9d4c086f146ec1b96839219e9ca7c2a9956bcc 100644
+--- a/recipes/dev/php84/recipe.toml
++++ b/recipes/dev/php84/recipe.toml
+@@ -41,6 +41,9 @@ DYNAMIC_INIT
+ export SUFFIX="84"
+ 
+ export CURL_LIBS="-lcurl -lnghttp2 -lssl -lcrypto"
++# libavif links libstdc++ (libyuv is C++); configure's link tests need to
++# find it as an indirect dependency, or "-lintl" etc. fail to link.
++export LDFLAGS="${LDFLAGS} -Wl,-rpath-link,$(dirname "$(${CC} -print-file-name=libstdc++.so.6)")"
+ COOKBOOK_CONFIGURE_FLAGS+=(
+     --program-suffix=${SUFFIX}
+     --sysconfdir=/etc/php/$SUFFIX

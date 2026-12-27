@@ -1,0 +1,25 @@
+diff --git a/recipes/dev/libtool/recipe.toml b/recipes/dev/libtool/recipe.toml
+index 016334fc126ab5c484640f8f042e99ef35b04ea1..e7e0889a0cba4af590a7553d49a6d66c3965a8a9 100644
+--- a/recipes/dev/libtool/recipe.toml
++++ b/recipes/dev/libtool/recipe.toml
+@@ -22,4 +22,20 @@ cp -r "${COOKBOOK_SOURCE}"/. ./
+     --gnulib-srcdir=./gnulib
+ COOKBOOK_CONFIGURE="./configure"
+ cookbook_configure
++
++# The generated libtool names the cross compiler's directories and tools;
++# on Redox gcc's files are in /usr/lib/gcc, the C library's in /usr/lib,
++# and the tools have their plain names (binutils has no prefixed ones).
++H="${COOKBOOK_HOST_SYSROOT%/}"
++sed -i \\
++    -e "s|${H}/bin/../lib/gcc/${GNU_TARGET}/[0-9.]*/../../../../${GNU_TARGET}/lib|/usr/lib|g" \\
++    -e "s|${H}/bin/../lib/gcc|/usr/lib/gcc|g" \\
++    -e "s|${H}/lib/gcc|/usr/lib/gcc|g" \\
++    -e "s|${H}/${GNU_TARGET}/lib|/usr/lib|g" \\
++    -e "s|^\\([A-Za-z_]*\\)=\\\"${GNU_TARGET}-|\\1=\\\"|" \\
++    "${COOKBOOK_STAGE}/usr/bin/libtool"
++if grep -qaF "${H}" "${COOKBOOK_STAGE}/usr/bin/libtool"; then
++    echo "libtool: host paths left" >&2
++    exit 1
++fi
+ """

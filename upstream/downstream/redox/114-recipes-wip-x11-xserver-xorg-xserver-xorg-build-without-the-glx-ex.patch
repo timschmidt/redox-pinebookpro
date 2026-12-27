@@ -1,0 +1,17 @@
+diff --git a/recipes/wip/x11/xserver-xorg/recipe.toml b/recipes/wip/x11/xserver-xorg/recipe.toml
+index 5181c6bd21a83d896c3877121800a674874affbe..5c7367d859b7a22cacb1bd8e8c49a7db5dd246c1 100644
+--- a/recipes/wip/x11/xserver-xorg/recipe.toml
++++ b/recipes/wip/x11/xserver-xorg/recipe.toml
+@@ -34,8 +34,11 @@ script = """
+ DYNAMIC_INIT
+ 
+ if [ "${COOKBOOK_DYNAMIC}" != "1" ]; then
+-    COOKBOOK_MESON_FLAGS+=(-Dglx=false -Dxnest=false)
++    COOKBOOK_MESON_FLAGS+=(-Dxnest=false)
+ fi
++# No GLX extension: mesa-x11 is the xlib GLX, which renders in the client
++# and does not install the DRI interface headers the extension needs.
++COOKBOOK_MESON_FLAGS+=(-Dglx=false)
+ 
+ cookbook_meson \
+     -Ddri1=false \

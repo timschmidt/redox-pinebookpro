@@ -1,0 +1,828 @@
+diff --git a/config/aarch64/pinebookpro/full.toml b/config/aarch64/pinebookpro/full.toml
+new file mode 100644
+index 0000000000000000000000000000000000000000..9716ca7d6d250831638ead9e45862347e55c77e4
+--- /dev/null
++++ b/config/aarch64/pinebookpro/full.toml
+@@ -0,0 +1,822 @@
++# Pinebook Pro full installation (installed on the eMMC with
++# scripts/pbp-flash.py): the Redox desktop and server sets plus the demo
++# applications, games and tools that build for aarch64.
++#
++# Packages published in the aarch64 binary repository are fetched; the
++# ones marked "source" are cross-compiled locally.
++include = ["desktop.toml", "../../desktop.toml"]
++
++[general]
++# Grown to fill the eMMC with redoxfs-resize after installation.
++filesystem_size = 8192
++efi_partition_size = 128
++
++[packages]
++# This port's own packages, built from the local branches. Repeated here
++# because a later include (../../desktop.toml) would otherwise turn them
++# back into upstream binaries.
++kernel = "source"
++bootloader = "source"
++base = "source"
++relibc = "source"
++mesa = "source"
++sdl2 = "source"
++brcmfmac43456-firmware = "source"
++
++# Binary repository: tools
++gawk = "binary"
++gnu-make = "binary"
++miniserve = "binary"
++nano = "binary"
++patch = "binary"
++pls = "binary"
++python312 = "source"
++sqlite3 = "source" # FTS3/4/5 and R*Tree (recipe CPPFLAGS)
++ripgrep = "binary"
++rsync = "binary"
++rustpython = "binary"
++# Rust toolchain on the machine (rustc, cargo); lld21 links for it through
++# the /usr/bin/cc wrapper below.
++rust = "binary"
++lld21 = "binary"
++# Native C/C++ compiler (cross-built here: upstream has no aarch64 package).
++clang21 = "source"
++# LLVM tools (llvm-ar, llvm-nm, llvm-objdump, ...): build scripts need an archiver.
++"llvm21.runtime" = "binary"
++# Build tools for C projects on the machine.
++pkg-config = "source"
++m4 = "source"
++autoconf = "source"
++automake = "source"
++libtool = "source"
++ncurses = "binary"
++# Git in Rust (gix, ein).
++gitoxide = "source"
++bash-completion = "binary"
++# Libraries for SDL2 and text-rendering ports.
++sdl2-image = "source"
++sdl2-mixer = "source"
++sdl2-ttf = "source"
++fontconfig = "source"
++harfbuzz = "source"
++sdl-gfx = "source"
++sdl1-image = "source"
++sdl1-mixer = "source"
++sdl1-ttf = "source"
++libsodium = "source"
++# Batch 4 (tested on the machine): JavaScript (duk), RISC-V emulator,
++# PDF tool (mutool), terminal games and demos, small CLI tools.
++duktape = "source"
++rvvm = "source"
++mupdf = "source"
++chess-tui = "source"
++balatro-tui = "source"
++twozero48 = "source"
++rusty-checkers = "source"
++tic-tac-toe-rs = "source"
++spinners = "source"
++stars-sdl = "source"
++rsille = "source"
++perg = "source"
++hf = "source"
++cleye = "source"
++dash = "binary"
++rldd = "binary"
++
++# Cross-compiled here (not in the aarch64 binary repository).
++jq = "source"
++lua54 = "source"
++ncdu = "source"
++lsd = "source"
++zoxide = "source"
++shellharden = "source"
++tokei = "source"
++onefetch = "source"
++helix = "source"
++fish-shell = "source"
++cmatrix = "source"
++openssh = "source"
++luajit = "source"
++nasm = "source"
++cmake = "source"
++timidity = "source"
++generaluser-gs = "source"
++ffmpeg6 = "source"
++goaccess = "source"
++lci = "source"
++pipes-rs = "source"
++rusty-rain = "source"
++ferris-says = "source"
++mdbook = "source"
++zola = "source"
++powerline = "source"
++procedural-wallpapers-rs = "source"
++rs-nes = "source"
++gigalomania = "source"
++classicube = "source"
++freeciv = "source"
++zsh = "source"
++simple-http-server = "source"
++tcl = "source"
++perl5 = "source"
++nginx = "source"
++php84 = "source"
++neovim = "source"
++raylib = "source"
++vttest = "source"
++opentyrian = "source"
++mgba = "source"
++scummvm = "source"
++openttd = "source"
++openttd-opengfx = "source"
++openttd-openmsx = "source"
++openttd-opensfx = "source"
++smith = "binary"
++terminfo = "binary"
++tmux = "source"
++vim = "source"
++# X11 (Xorg in an Orbital window, twm, xterm, xeyes, ...): x11-session.
++x11-full = "source"
++# GTK 3 (Orbital and X11 backends) with its demos, and GTK applications.
++gtk3 = "source"
++librsvg = "source"
++adwaita-icon-theme = "source"
++geany = "source"
++hitori = "source"
++gimp = "source"
++# Development: native gcc/g++ and GNU binutils, gdb, build tools
++gcc13 = "source"
++"gcc13.cxx" = "source"
++gnu-binutils = "source"
++binutils-gdb = "source"
++autotools = "source"
++groff = "source"
++meson = "source"
++cbindgen = "source"
++scriptisto = "source"
++composer = "source"
++luarocks = "source"
++wasmtime = "source"
++go = "source"
++lazygit = "source"
++
++# Redox tools, tests and docs
++binutils = "source"
++redox-fatfs = "source"
++profiled = "source"
++shellstorm = "source"
++book = "source"
++acid = "source"
++benchmarks = "source"
++libc-bench = "source"
++hello-redox = "source"
++relibc-tests = "source"
++redox-tests = "source"
++auto-test = "source"
++
++# Networking
++arti = "source"
++yadb = "source"
++
++# Demos
++cairo-demo = "source"
++rust-cairo-demo = "source"
++osdemo = "source"
++cosmic-text = "source"
++cpal = "source"
++exampled = "source"
++simdjson-rs = "source"
++taffy = "source"
++winit = "source"
++glutin = "source"
++# Wayland: smallvil (Smithay's small compositor, in an Orbital window) and
++# clients for it (examples of wayland-rs, winit and softbuffer).
++smallvil = "source"
++wayland-rs = "source"
++winit-wayland = "source"
++softbuffer-wayland = "source"
++ratzilla = "source"
++
++# Emulators and VMs
++qemu = "source"
++rust64 = "source"
++rustual-boy = "source"
++flycast = "source"
++mednaffe = "source"
++boxedwine = "source"
++
++# Games (data files not included where the game needs them)
++devilutionx = "source"
++eduke32 = "source"
++openjazz = "source"
++openjk = "source"
++quakespasm = "source"
++spadesx = "source"
++
++# Built here: the prebuilt aarch64 package needs libgcc __bid_* routines
++# (decimal floats) that libgcc_s lacks, so nothing could link it.
++libmpfr = "source"
++mesa-demos-x11 = "source"
++# Mesa EGL demos in Orbital windows (eglgears_orbital, es2gears_orbital,
++# ...), eglinfo, peglgears, and the same demos for Wayland.
++mesa-demos = "source"
++# Redox's editor, container and package archive tools, the Hack font, and
++# zenity (GTK dialogs for scripts).
++sodium = "source"
++contain = "source"
++pkgar = "source"
++ttf-hack = "source"
++zenity = "source"
++wget = "binary"
++
++# Cross-compiled locally: demo applications, games and tools
++dosbox = "source"
++freedoom = "source"
++freepats = "source"
++htop = "source"
++intel-one-mono = "source"
++orbclient = "source"
++periodictable = "source"
++pixelcannon = "source"
++prboom = "source"
++redox-games = "source"
++rodioplay = "source"
++softbuffer = "source"
++sopwith = "source"
++cosmic-monitor = "source"
++# Patched to list SD cards and USB storage (mountd) in the sidebar.
++cosmic-files = "source"
++# Patched to unmount at once on SIGTERM (mountd).
++redoxfs = "source"
++gears = "source"
++iced = "source"
++mednafen = "source"
++nushell = "source"
++ratatui = "source"
++sdl2-gears = "source"
++cosmic-reader = "source"
++neverball = "source"
++syobonaction = "source"
++# Claude Code, Anthropic's terminal coding assistant, and the Node.js it
++# runs on (with its libuv, c-ares, ngtcp2 and nghttp3).
++nodejs-21 = "source"
++claude-code = "source"
++# Web browsers: Servo (Rust engine; servoshell, run as `servo`).
++servo = "source"
++# WebKitGTK (GTK 3) with its MiniBrowser, run as `webkit`.
++webkitgtk3 = "source"
++# Firefox (GTK 3 on X11), run as `firefox` inside x11-session.
++firefox = "source"
++# xdg-open for Orbital (URLs in NetSurf, files with the launcher).
++orbital-xdg-open = "source"
++
++# Libraries the locally built packages depend on. Dependencies of "source"
++# packages are built from source too unless pinned to the binary
++# repository here.
++bzip2 = "binary"
++ca-certificates = "binary"
++expat = "binary"
++freetype2 = "binary"
++gettext = "binary"
++libevent = "source"
++libffi = "source"
++libgcc = "source"
++libiconv = "binary"
++libjpeg = "binary"
++libogg = "binary"
++libonig = "binary"
++liborbital = "binary"
++libpng = "binary"
++libpthread-stubs = "binary"
++libstdcxx = "source"
++libvorbis = "binary"
++libxau = "binary"
++libxcb = "binary"
++libxkbcommon = "binary"
++libxml2 = "binary"
++llvm21 = "binary"
++lz4 = "binary"
++ncursesw = "binary"
++nghttp2 = "binary"
++openssl3 = "source" # aarch64 assembly (redox.patch asm_arch)
++pcre2 = "binary"
++readline = "binary"
++sdl1 = "binary"
++x11proto = "binary"
++xcb-proto = "binary"
++xkeyboard-config = "binary"
++xxhash = "binary"
++# From source for the xz command (the binary package has only liblzma).
++xz = "source"
++zlib = "binary"
++zstd = "binary"
++bash = "binary"
++bottom = "binary"
++# From source: its free is left out for uutils-procps's.
++coreutils = "source"
++cosmic-edit = "source"
++cosmic-icons = "binary"
++cosmic-term = "source"
++curl = "binary"
++dejavu = "binary"
++extrautils = "source"
++file = "binary"
++freefont = "binary"
++git = "binary"
++hicolor-icon-theme = "binary"
++installer = "binary"
++installer-gui = "binary"
++ion = "binary"
++kibi = "binary"
++netdb = "binary"
++netsurf = "binary"
++# From source: host and nslookup (netutils branch).
++netutils = "source"
++orbdata = "binary"
++orbital = "binary"
++# From source for the taskbar Wi-Fi applet (recipes/gui/orbutils/wifi.patch).
++orbutils = "source"
++patchelf = "binary"
++pkgutils = "binary"
++pop-icon-theme = "binary"
++shared-mime-info = "binary"
++# From source: login writes login records (userutils branch).
++userutils = "source"
++uutils = "source"
++# top, free, w (and pgrep, pkill, watch, ...): requires the Redox procps changes.
++uutils-procps = "source"
++# Rust sed, grep, diff and cmp (uutils) in place of the GNU ones (see
++# CLAUDE.md: prefer Rust utilities, fix them where they fall short).
++uutils-sed = "source"
++uutils-grep = "source"
++uutils-diffutils = "source"
++# GNU diffutils comes in through ../../server.toml.
++diffutils = "ignore"
++# find and xargs: uutils findutils in place of Redox's older find-only
++# fork (which ../../server.toml asks for).
++uutils-findutils = "source"
++findutils = "ignore"
++# cal, hexdump, rev, renice, setsid, uuidgen and other util-linux tools
++# that do not need Linux's /proc, /sys or system calls.
++uutils-util-linux = "source"
++uutils-hostname = "source"
++# fd (Rust find alternative), v10.5.2 without jemalloc.
++fd = "source"
++# tree and GNU bc/dc: no Rust tool does their job.
++tree = "source"
++bc = "source"
++# ouch: compress/decompress zip, 7z, tar.* and more (Rust).
++ouch = "source"
++# strace: syscall tracing through the kernel's trace sessions (Rust).
++strace = "source"
++# gdbserver: remote debugging with gdb (hardware breakpoints, Rust).
++gdbserver = "source"
++# OpenSSH's privilege separation user; its home is the directory the
++# pre-login process works in (packages cannot carry an empty directory).
++# Slots updated from an older one keep their /etc/passwd: sshd-start adds
++# the user there.
++[users.sshd]
++uid = 74
++gid = 74
++name = "Privilege-separated SSH"
++home = "/var/empty"
++shell = "/usr/bin/false"
++
++[[files]]
++path = "/home/user/Welcome.txt"
++data = """
++Welcome to Redox OS on the Pinebook Pro!
++
++Installed on the eMMC. SD cards and USB storage are not mounted until you
++ask: open them in the file manager, or run `mountd list` and
++`mountd mount ID` (files appear at /scheme/media.ID; `mountd unmount ID`
++before pulling the card out).
++
++Games: prboom (with freedoom), sopwith, openttd, opentyrian, freeciv,
++classicube, gigalomania, dosbox, mednafen, mgba, scummvm and the
++redox-games collection. Demos: orbclient, pixelcannon, softbuffer, gears,
++sdl2-gears, iced, ratatui, raylib (/usr/share/raylib/examples). Tools: htop, nushell, fish, zsh, python3, perl,
++php, lua, luajit, tcl, vim, neovim (nvim), helix (hx), nano, tmux, ripgrep,
++rsync, wget, curl, git, ssh, sqlite3, jq, ncdu, lsd, zoxide, tokei,
++onefetch, cmatrix, ffmpeg, mdbook, zola, cosmic-monitor. Servers: nginx
++(nginx -p DIR -c CONF), simple-http-server.
++
++Rust: rustc and cargo work on the machine (`cargo new hello && cd hello &&
++cargo run`); crates that compile C code do not, as there is no C compiler.
++
++Claude Code: run `claude` in a terminal and log in with an Anthropic
++account (or set ANTHROPIC_API_KEY). Node.js 21 is installed as `node`.
++
++Bluetooth: cat /scheme/bluetooth/info, cat /scheme/bluetooth/scan
++"""
++
++# The installer extracts packages under the build host's umask, which
++# drops the score file's write bits (the sopwith recipe makes it 0666):
++# set it again after the packages, with sopwith's default scores.
++[[files]]
++path = "/var/games/sopwith/hiscores.txt"
++postinstall = true
++mode = 0o666
++data = """
++# Sopwith high scores file (default scores)
++DLC    6500 6 63
++DG     6000 6 63
++JHC    5500 6 43
++JS     5000 6 59
++JH     4500 6 46
++CR     4000 4  5
++AMJ    3500 6 49
++HJM    3000 4 52
++BMB    2500 2  7
++SDH    2000 2 56
++"""
++
++# Plain names for the LLVM binutils, which build scripts (the cc crate,
++# make) look for.
++[[files]]
++path = "/usr/bin/ar"
++data = "llvm-ar"
++symlink = true
++
++
++# `python` is Python 3, as with python-is-python3 on Debian: scripts such as
++# libevent's event_rpcgen.py and clang's scan-view start with
++# "#!/usr/bin/env python".
++[[files]]
++path = "/usr/bin/python"
++data = "python3"
++symlink = true
++postinstall = true
++
++# The login shells chsh offers (and that other programs, sshd and ftp
++# daemons among them, accept as real shells).
++[[files]]
++path = "/etc/shells"
++data = """
++/usr/bin/ion
++/usr/bin/bash
++/usr/bin/sh
++/usr/bin/dash
++/usr/bin/zsh
++/usr/bin/fish
++/usr/bin/nu
++/bin/sh
++"""
++
++# Set the clock from NTP once the network is up (retrying every 30 s
++# until it is), then the RK808 RTC from it, as the RTC drifts.
++[[files]]
++path = "/etc/init.d/31_ntpdate.service"
++data = """
++[unit]
++description = "Set the clock from NTP"
++requires_weak = ["10_net.target"]
++
++[service]
++cmd = "/usr/bin/sh"
++args = ["-c", "until ntpdate -b pool.ntp.org 2>/dev/null; do sleep 30; done; if test -e /scheme/power/rtc; then echo epoch=$(date +%s) > /scheme/power/rtc; fi"]
++type = "oneshot_async"
++"""
++
++# X11: Xorg draws into a full-screen Orbital window (the patched dummy
++# driver); x11-session starts it with twm and an xterm, and stops it when
++# that xterm exits. The mode is the panel's, 1920x1080 (cvt 1920 1080).
++[[files]]
++path = "/usr/share/X11/xorg.conf.d/orbital.conf"
++data = """
++Section "Device"
++    Identifier  "Configured Video Device"
++    Driver      "dummy"
++    VideoRam 256000
++EndSection
++
++Section "Monitor"
++    Identifier  "Configured Monitor"
++    HorizSync 5.0 - 1000.0
++    VertRefresh 5.0 - 200.0
++    Modeline "1920x1080_60.00"  173.00  1920 2048 2248 2576  1080 1083 1088 1120 -hsync +vsync
++EndSection
++
++Section "Screen"
++    Identifier  "Default Screen"
++    Monitor     "Configured Monitor"
++    Device      "Configured Video Device"
++    DefaultDepth 24
++    SubSection "Display"
++    Depth 24
++    Modes "1920x1080_60.00"
++    EndSubSection
++EndSection
++"""
++
++[[files]]
++path = "/usr/bin/x11-session"
++mode = 0o755
++data = """
++#!/usr/bin/env bash
++# X11 session inside Orbital: Xorg, twm and an xterm; Xorg stops when the
++# xterm (or the command given) exits.
++export DISPLAY="${X11_DISPLAY:-:0}"
++n="${DISPLAY#:}"
++mkdir -p /tmp/.X11-unix
++X "${DISPLAY}" -nolisten tcp &
++xpid=$!
++for _ in $(seq 50); do
++    [ -e "/tmp/.X11-unix/X${n}" ] && break
++    kill -0 "${xpid}" 2>/dev/null || { echo "x11-session: X failed to start" >&2; exit 1; }
++    sleep 0.2
++done
++unset ORBITAL_DISPLAY
++if [ -e "${HOME}/.twmrc" ]; then twm & else twm -f /usr/share/X11/twm/redox.twmrc & fi
++if [ $# -gt 0 ]; then "$@"; else xterm -fa Monospace -fs 11; fi
++kill "${xpid}" 2>/dev/null
++wait "${xpid}" 2>/dev/null
++"""
++
++[[files]]
++path = "/usr/share/X11/twm/redox.twmrc"
++data = '''
++# twm configuration for Redox (x11-session): the stock system.twmrc with
++# the server's built-in "fixed" font (no bitmap font packages are
++# installed), windows placed without asking, and xterm with a TrueType font.
++#
++# Default twm configuration file; needs to be kept small to conserve string
++# space in systems whose compilers don't handle medium-sized strings.
++#
++# Sites should tailor this file, providing any extra title buttons, menus, etc.
++# that may be appropriate for their environment.  For example, if most of the
++# users were accustomed to uwm, the defaults could be set up not to decorate
++# any windows and to use meta-keys.
++#
++
++NoGrabServer
++RandomPlacement
++UsePPosition "on"
++RestartPreviousState
++DecorateTransients
++TitleFont "fixed"
++ResizeFont "fixed"
++MenuFont "fixed"
++IconFont "fixed"
++IconManagerFont "fixed"
++#ClientBorderWidth
++
++Color
++{
++    BorderColor "slategrey"
++    DefaultBackground "rgb:2/a/9"
++    DefaultForeground "gray85"
++    TitleBackground "rgb:2/a/9"
++    TitleForeground "gray85"
++    MenuBackground "rgb:2/a/9"
++    MenuForeground "gray85"
++    MenuBorderColor "slategrey"
++    MenuTitleBackground "gray70"
++    MenuTitleForeground "rgb:2/a/9"
++    IconBackground "rgb:2/a/9"
++    IconForeground "gray85"
++    IconBorderColor "gray85"
++    IconManagerBackground "rgb:2/a/9"
++    IconManagerForeground "gray85"
++}
++
++#
++# Define some useful functions for motion-based actions.
++#
++MoveDelta 3
++Function "move-or-lower" { f.move f.deltastop f.lower }
++Function "move-or-raise" { f.move f.deltastop f.raise }
++Function "move-or-iconify" { f.move f.deltastop f.iconify }
++
++#
++# Set some useful bindings.  Sort of uwm-ish, sort of simple-button-ish
++#
++Button1 = : root : f.menu "defops"
++
++Button1 = m : window|icon : f.function "move-or-lower"
++Button2 = m : window|icon : f.iconify
++Button3 = m : window|icon : f.function "move-or-raise"
++
++Button1 = : title : f.function "move-or-raise"
++Button2 = : title : f.raiselower
++
++Button1 = : icon : f.function "move-or-iconify"
++Button2 = : icon : f.iconify
++
++Button1 = : iconmgr : f.iconify
++Button2 = : iconmgr : f.iconify
++
++#
++# And a menus with the usual things
++#
++menu "defops"
++{
++"Twm"	f.title
++"Iconify"	f.iconify
++"Resize"	f.resize
++"Move"		f.move
++"Raise"		f.raise
++"Lower"		f.lower
++""		f.nop
++"Focus"		f.focus
++"Unfocus"	f.unfocus
++"Show Iconmgr"	f.showiconmgr
++"Hide Iconmgr"	f.hideiconmgr
++""		f.nop
++"Xterm"		f.exec "exec xterm -fa Monospace -fs 11 &"
++""		f.nop
++"Kill"		f.destroy
++"Delete"	f.delete
++""		f.nop
++"Restart"	f.restart
++"Exit"		f.quit
++}
++'''
++
++# GTK caches the packages cannot ship: gsettings schemas, the SVG loader
++# (librsvg) for gdk-pixbuf, and the icon theme index.
++[[files]]
++path = "/etc/init.d/12_gtk-caches.service"
++data = """
++[unit]
++description = "Compile GTK schemas and caches"
++requires_weak = ["00_base.target"]
++
++[service]
++cmd = "/usr/bin/sh"
++args = ["-c", "glib-compile-schemas /usr/share/glib-2.0/schemas; gdk-pixbuf-query-loaders --update-cache; gtk-update-icon-cache -q /usr/share/icons/Adwaita; gtk-update-icon-cache -q /usr/share/icons/hicolor"]
++type = "oneshot_async"
++"""
++
++[[files]]
++path = "/usr/share/ui/apps/71_gtk3-widget-factory"
++data = """
++name=GTK Widget Factory
++binary=/usr/bin/gtk3-widget-factory
++icon=/usr/share/icons/apps/preferences-desktop-gaming.png
++author=The GTK Team
++description=GTK 3 widgets
++"""
++
++[[files]]
++path = "/usr/share/ui/apps/31_geany"
++data = """
++name=Geany
++binary=/usr/bin/geany
++icon=/usr/share/icons/hicolor/48x48/apps/geany.png
++accept=*.c
++accept=*.h
++accept=*.rs
++accept=*.py
++accept=*.txt
++author=The Geany contributors
++description=Text editor and IDE (GTK)
++"""
++
++[[files]]
++path = "/usr/share/ui/apps/hitori"
++data = """
++name=Hitori
++binary=/usr/bin/hitori
++icon=/usr/share/icons/apps/preferences-desktop-gaming.png
++author=The GNOME Project
++description=Logic puzzle (GTK)
++"""
++
++[[files]]
++path = "/usr/share/ui/apps/gimp"
++data = """
++name=GIMP
++binary=/usr/bin/gimp
++icon=/usr/share/icons/hicolor/48x48/apps/gimp.png
++accept=*.png
++accept=*.jpg
++accept=*.jpeg
++accept=*.xcf
++author=The GIMP Team
++description=Image editor (GTK)
++"""
++
++[[files]]
++path = "/usr/share/ui/apps/70_x11"
++data = """
++name=X11
++binary=/usr/bin/x11-session
++icon=/usr/share/icons/apps/utilities-terminal.png
++author=X.Org
++description=X11 session (twm, xterm)
++"""
++
++# vi starts vim (as on most Linux systems).
++[[files]]
++path = "/usr/bin/vi"
++data = "vim"
++symlink = true
++
++# strings: LLVM's (installed with clang).
++[[files]]
++path = "/usr/bin/strings"
++data = "llvm-strings"
++symlink = true
++
++[[files]]
++path = "/usr/bin/ranlib"
++data = "llvm-ranlib"
++symlink = true
++
++# strip (install -s runs it): LLVM's.
++[[files]]
++path = "/usr/bin/strip"
++data = "llvm-strip"
++symlink = true
++
++[[files]]
++path = "/usr/bin/c++"
++data = "clang++"
++symlink = true
++
++# cc: compiles with clang21; links rustc's gcc-style link commands with
++# ld.lld (lld21) directly, as before clang was on the system.
++[[files]]
++path = "/usr/bin/cc"
++mode = 0o755
++data = '''
++#!/bin/bash
++# cc: the C compiler driver for Redox. Anything that compiles (-c, -S, -E
++# or a source file) goes to clang (clang21). A link-only command, which is
++# what rustc and cargo run, is translated into an ld.lld command (from the
++# lld21 package) against relibc, as it was before clang was on the system.
++#
++# Programs are always linked dynamically (libc.so, libgcc_s.so.1), also
++# when rustc asks for a static link (its default on Redox): the static
++# unwinder (libgcc_eh.a) is not installed.
++#
++# CC_VERBOSE=1 prints the ld.lld command.
++
++for a in "$@"; do
++    case "$a" in
++        -c|-S|-E|-|*.c|*.cc|*.cpp|*.cxx|*.s|*.S|*.i)
++            exec clang "$@" ;;
++    esac
++done
++
++LIBDIR=/usr/lib
++args=()
++shared=0
++pie=0
++
++die() {
++    echo "cc: $*" >&2
++    exit 1
++}
++
++while [ $# -gt 0 ]; do
++    a="$1"
++    shift
++    case "$a" in
++        -Wl,*)
++            IFS=, read -r -a parts <<< "${a#-Wl,}"
++            args+=("${parts[@]}") ;;
++        -o|-L|-T)
++            [ $# -gt 0 ] || die "missing argument to $a"
++            args+=("$a" "$1")
++            shift ;;
++        -shared)
++            shared=1
++            args+=(-shared) ;;
++        -pie|-static-pie)
++            pie=1
++            args+=(-pie) ;;
++        -no-pie|-static|-nodefaultlibs|-nostartfiles|-nostdlib|-rdynamic|-pthread)
++            ;;
++        -fuse-ld=*|-f*|-m*|-g*|-O*|-W*|-std=*|-B*|--target=*|-target)
++            [ "$a" = -target ] && shift ;;
++        -lgcc|-lgcc_eh)
++            ;;
++        -lc|-lgcc_s)
++            args+=(-Bdynamic "$a") ;;
++        *)
++            args+=("$a") ;;
++    esac
++done
++
++cmd=(ld.lld -L"$LIBDIR" --eh-frame-hdr)
++if [ $shared = 1 ]; then
++    cmd+=("$LIBDIR/crti.o" "${args[@]}" -Bdynamic -lc -lgcc_s "$LIBDIR/crtn.o")
++else
++    crt1="$LIBDIR/crt1.o"
++    [ $pie = 1 ] && crt1="$LIBDIR/Scrt1.o"
++    cmd+=(--dynamic-linker=/lib/ld.so.1 "$crt1" "$LIBDIR/crti.o" "${args[@]}"
++        -Bdynamic -lc -lgcc_s "$LIBDIR/crtn.o")
++fi
++
++[ -n "$CC_VERBOSE" ] && echo "${cmd[*]}" >&2
++exec "${cmd[@]}"
++'''
++
++# orbfont 0.1 (orbtk 0.2 applications such as periodictable) loads fonts
++# from the old /ui/fonts location; they live in /usr/share/fonts now.
++[[files]]
++path = "/ui/fonts"
++data = "../usr/share/fonts"
++symlink = true

@@ -1,0 +1,60 @@
+diff --git a/src/cook/script.rs b/src/cook/script.rs
+index 14f2b7874cf12a2de54c67edafd20fa8e09f6163..0059eebf7986f3615da671918a8f86ae17ac0272 100644
+--- a/src/cook/script.rs
++++ b/src/cook/script.rs
+@@ -413,6 +413,9 @@ function PYTHON_INIT {
+     ARCH="${TARGET%%-*}"
+     OS=$(echo "${TARGET}" | cut -d - -f3-4)
+     SYSTEM=$(echo "${TARGET}" | cut -d - -f3)
++    # Don't load packages from the build user's ~/.local (a setuptools_scm
++    # there broke setuptools' own build).
++    export PYTHONNOUSERSITE=1
+     export PYTHONPYCACHEPREFIX="${COOKBOOK_BUILD}" _PYTHON_HOST_PLATFORM="$OS-$ARCH"
+     export PYTHONPATH="${PYTHONPATH:+$PYTHONPATH:}${COOKBOOK_SYSROOT}/usr/lib/${COOKBOOK_PYTHON_V}"
+     export PYTHONPATH="${PYTHONPATH:+$PYTHONPATH:}${COOKBOOK_SYSROOT}/usr/lib/${COOKBOOK_PYTHON_V}/site-packages"
+@@ -434,6 +437,18 @@ function cookbook_python {
+     "./source${COOKBOOK_PYTHON_PYPROJECT_PATH:+/$COOKBOOK_PYTHON_PYPROJECT_PATH}" \
+     "${COOKBOOK_PYTHON_PIP_FLAGS[@]}" "$@"
+     rsync -av "${COOKBOOK_BUILD}/${COOKBOOK_STAGE}/usr/" "${COOKBOOK_STAGE}/usr"
++    # pip points the scripts it installs at the python it ran with, the
++    # build's (through a /bin/sh trampoline when the path is too long for
++    # #!). Point them at the target's.
++    for script in "${COOKBOOK_STAGE}/usr/bin/"*; do
++        [ -f "${script}" ] || continue
++        if [ "$(head -n 1 "${script}")" = '#!/bin/sh' ] &&
++            sed -n 2p "${script}" | grep -qF "'''exec' ${COOKBOOK_PYTHON} "; then
++            sed -i '1,3c #!/usr/bin/python3' "${script}"
++        elif [ "$(head -n 1 "${script}")" = '#!'"${COOKBOOK_PYTHON}" ]; then
++            sed -i '1c #!/usr/bin/python3' "${script}"
++        fi
++    done
+ }
+ "#;
+ 
+@@ -473,6 +488,26 @@ if [ -z "${COOKBOOK_NOSTRIP}" ]; then
+     [ -z "${COOKBOOK_VERBOSE}" ] || echo "DEBUG: stripping binaries and libraries"
+ fi
+ 
++# *-config and *Config.sh scripts (ncursesw6-config, php-config,
++# tclConfig.sh, ...) keep the build's sysroot from LDFLAGS and CPPFLAGS;
++# on Redox their files are in /usr, which the compiler searches anyway.
++for dir in "${COOKBOOK_STAGE}/bin" "${COOKBOOK_STAGE}/usr/bin" "${COOKBOOK_STAGE}/lib" "${COOKBOOK_STAGE}/usr/lib"
++do
++    [ -d "${dir}" ] || continue
++    for f in "${dir}"/*-config* "${dir}"/*Config.sh
++    do
++        if [ -f "${f}" ] && [ ! -L "${f}" ] && grep -Iq . "${f}" && grep -qF "${COOKBOOK_SYSROOT}" "${f}"
++        then
++            sed -i \
++                -e "s|-Wl,-rpath-link,${COOKBOOK_SYSROOT}/[^ '\"]*||g" \
++                -e "s|-[LI]${COOKBOOK_SYSROOT}/[^ '\"]*||g" \
++                -e "s|${COOKBOOK_SYSROOT}/usr|/usr|g" \
++                -e "s|${COOKBOOK_SYSROOT}|/usr|g" \
++                "${f}"
++        fi
++    done
++done
++
+ # Strip binaries
+ for dir in "${COOKBOOK_STAGE}/bin" "${COOKBOOK_STAGE}/usr/bin" "${COOKBOOK_STAGE}/libexec" "${COOKBOOK_STAGE}/usr/libexec"
+ do

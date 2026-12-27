@@ -1,0 +1,12 @@
+diff --git a/recipes/wip/rs/uutils-findutils/recipe.toml b/recipes/wip/rs/uutils-findutils/recipe.toml
+index 841104506b8a10bd0f26fac39873c9a1d7637799..d9acbee3443dbe069141e7709f474a985a8219a5 100644
+--- a/recipes/wip/rs/uutils-findutils/recipe.toml
++++ b/recipes/wip/rs/uutils-findutils/recipe.toml
+@@ -4,3 +4,7 @@ git = "https://github.com/uutils/findutils"
+ shallow_clone = true
+ [build]
+ template = "cargo"
++cargoflags = [
++    "--bin find",
++    "--bin xargs",
++]

@@ -1,0 +1,14 @@
+diff --git a/recipes/wip/dev/git-tools/lazygit/recipe.toml b/recipes/wip/dev/git-tools/lazygit/recipe.toml
+index a9b60975c3cb50de2c6e636f00713572834f4857..67c6d738f16974c6f3b2234fc5b57f5c5244f96a 100644
+--- a/recipes/wip/dev/git-tools/lazygit/recipe.toml
++++ b/recipes/wip/dev/git-tools/lazygit/recipe.toml
+@@ -11,6 +11,9 @@ dev-dependencies = [
+ ]
+ script = """
+ export GOTOOLCHAIN=local
++# The Redox Go fork calls itself go1.27.3, as stock Go does: keep its
++# build cache apart.
++export GOCACHE="${COOKBOOK_BUILD}/gocache"
+ case "${TARGET}" in
+     x86_64-unknown-linux-gnu)  export GOARCH=amd64 GOOS=linux;;
+     aarch64-unknown-linux-gnu) export GOARCH=arm64 GOOS=linux;;

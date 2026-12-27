@@ -1,0 +1,61 @@
+diff --git a/recipes/wip/tools/orbital-xdg-open/recipe.toml b/recipes/wip/tools/orbital-xdg-open/recipe.toml
+new file mode 100644
+index 0000000000000000000000000000000000000000..e08485a94661ec644c1035cbcccef8531616f036
+--- /dev/null
++++ b/recipes/wip/tools/orbital-xdg-open/recipe.toml
+@@ -0,0 +1,12 @@
++#TODO promote
++# A Redox xdg-open for programs that open URLs or files (Claude Code runs it
++# for its login page): URLs go to NetSurf, files to the Orbital launcher.
++[build]
++template = "custom"
++script = """
++mkdir -p "${COOKBOOK_STAGE}/usr/bin"
++install -m 755 "${COOKBOOK_RECIPE}/xdg-open" "${COOKBOOK_STAGE}/usr/bin/xdg-open"
++"""
++
++[package]
++description = "xdg-open for Orbital: URLs in NetSurf, files with the launcher"
+diff --git a/recipes/wip/tools/orbital-xdg-open/xdg-open b/recipes/wip/tools/orbital-xdg-open/xdg-open
+new file mode 100644
+index 0000000000000000000000000000000000000000..65a86f2bf94d859a12f83cc6b9aeb8a572f87829
+--- /dev/null
++++ b/recipes/wip/tools/orbital-xdg-open/xdg-open
+@@ -0,0 +1,37 @@
++#!/bin/sh
++# xdg-open for Redox: open a URL in NetSurf, or a file with the Orbital
++# launcher (which picks the application from /usr/share/ui/apps). Returns
++# at once, like xdg-open elsewhere; the application keeps running.
++# Exit codes follow xdg-utils: 1 usage, 2 file not found, 3 no desktop.
++
++if [ $# -ne 1 ]; then
++    echo "usage: xdg-open { file | URL }" >&2
++    exit 1
++fi
++target=$1
++
++if [ -z "$ORBITAL_DISPLAY" ]; then
++    echo "xdg-open: no desktop session; open it yourself: $target" >&2
++    exit 3
++fi
++
++case "$target" in
++    file://*)
++        target=${target#file://}
++        ;;
++    *://*)
++        if ! command -v netsurf-fb >/dev/null 2>&1; then
++            echo "xdg-open: no web browser installed; open it yourself: $target" >&2
++            exit 3
++        fi
++        netsurf-fb "$target" >/dev/null 2>&1 &
++        exit 0
++        ;;
++esac
++
++if [ ! -e "$target" ]; then
++    echo "xdg-open: $target: no such file" >&2
++    exit 2
++fi
++launcher "$target" >/dev/null 2>&1 &
++exit 0

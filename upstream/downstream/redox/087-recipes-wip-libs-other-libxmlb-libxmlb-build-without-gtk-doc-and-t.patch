@@ -1,0 +1,15 @@
+diff --git a/recipes/wip/libs/other/libxmlb/recipe.toml b/recipes/wip/libs/other/libxmlb/recipe.toml
+index 5b24aa8d5c5b4f51ae3f74b080fd4c0f27c326d7..e436e7a7b77933d7a158267eb219b2bb6cf632dc 100644
+--- a/recipes/wip/libs/other/libxmlb/recipe.toml
++++ b/recipes/wip/libs/other/libxmlb/recipe.toml
+@@ -5,7 +5,9 @@ tar = "https://github.com/hughsie/libxmlb/releases/download/0.3.29/libxmlb-0.3.2
+ [build]
+ template = "meson"
+ mesonflags = [
+-    "-Dintrospection=false"
++    "-Dintrospection=false",
++    "-Dgtkdoc=false",
++    "-Dtests=false",
+ ]
+ dependencies = [
+     "glib",

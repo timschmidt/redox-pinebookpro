@@ -1,0 +1,501 @@
+diff --git a/recipes/libs/mesa/recipe.toml b/recipes/libs/mesa/recipe.toml
+index b5007d6a1f8b0d4341921e4bbf7b83b459fcf38d..561310710d3f0331b8dd836c06ca0e0f2259f484 100644
+--- a/recipes/libs/mesa/recipe.toml
++++ b/recipes/libs/mesa/recipe.toml
+@@ -6,6 +6,8 @@ git = "https://gitlab.redox-os.org/redox-os/mesa.git"
+ upstream = "https://gitlab.freedesktop.org/mesa/mesa"
+ branch = "redox-24.0"
+ shallow_clone = true
++# Panfrost (Mali-T860 on the Pinebook Pro) on Redox: ioctl macros, alloca.
++patches = ["redox-panfrost.patch"]
+ [build]
+ template = "custom"
+ dependencies = [
+@@ -42,7 +44,18 @@ cookbook_meson \
+     -Dllvm=enabled \
+     -Dosmesa=true \
+     -Dshader-cache=disabled \
+-    -Dgallium-drivers=swrast
++    -Dgallium-drivers=swrast,panfrost
++
++# Meson installs the megadriver under ~35 hard-linked names (one per kmsro
++# display driver); the image would hold a 17 MB copy of each. Keep swrast and
++# make the two other names Redox can use symlinks to it.
++if [ -e "${COOKBOOK_STAGE}/usr/lib/dri/swrast_dri.so" ]; then
++    for f in "${COOKBOOK_STAGE}"/usr/lib/dri/*_dri.so; do
++        [ "$(basename "$f")" = swrast_dri.so ] || rm -f "$f"
++    done
++    ln -s swrast_dri.so "${COOKBOOK_STAGE}/usr/lib/dri/kms_swrast_dri.so"
++    ln -s swrast_dri.so "${COOKBOOK_STAGE}/usr/lib/dri/panfrost_dri.so"
++fi
+ 
+ # Hack to add LLVM libs, the list can be seen from meson log and check for matches $("${LLVM_CONFIG}" --libs)
+ LLVMLIBS="-lLLVMBitReader -lLLVMCore -lLLVMExecutionEngine -lLLVMInstCombine -lLLVMMCDisassembler" 
+diff --git a/recipes/libs/mesa/redox-panfrost.patch b/recipes/libs/mesa/redox-panfrost.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..58c0def3cdbe03e216a294bbae95b8e4a4498abb
+--- /dev/null
++++ b/recipes/libs/mesa/redox-panfrost.patch
+@@ -0,0 +1,462 @@
++diff --git a/include/drm-uapi/drm.h b/include/drm-uapi/drm.h
++index 9604c8c2a..762f09637 100644
++--- a/include/drm-uapi/drm.h
+++++ b/include/drm-uapi/drm.h
++@@ -44,7 +44,9 @@ typedef unsigned int drm_handle_t;
++ #else /* One of the BSDs */
++ 
++ #include <stdint.h>
++-#if !defined(__redox__)
+++#if defined(__redox__)
+++#include <sys/ioctl.h>
+++#else
++ #include <sys/ioccom.h>
++ #endif
++ #include <sys/types.h>
++diff --git a/src/egl/drivers/dri2/egl_dri2.h b/src/egl/drivers/dri2/egl_dri2.h
++index ceb6ea0f4..4250e6b90 100644
++--- a/src/egl/drivers/dri2/egl_dri2.h
+++++ b/src/egl/drivers/dri2/egl_dri2.h
++@@ -333,6 +333,10 @@ struct dri2_egl_surface {
++ #ifdef HAVE_REDOX_PLATFORM
++    void *orb_window;
++    void *orb_surface;
+++   /* Hardware rendering: the window's back buffer, copied into the
+++    * Orbital window on swap. */
+++   __DRIimage *redox_back;
+++   int redox_back_width, redox_back_height;
++ #endif
++ 
++ #ifdef HAVE_X11_PLATFORM
++diff --git a/src/egl/drivers/dri2/platform_redox.c b/src/egl/drivers/dri2/platform_redox.c
++index e619d3edd..a7d6efd84 100644
++--- a/src/egl/drivers/dri2/platform_redox.c
+++++ b/src/egl/drivers/dri2/platform_redox.c
++@@ -36,6 +36,7 @@
++ #include <sys/types.h>
++ 
++ #include <orbital.h>
+++#include <time.h>
++ 
++ #include "egl_dri2.h"
++ #include "eglglobals.h"
++@@ -61,6 +62,10 @@ redox_free_images(struct dri2_egl_surface *dri2_surf)
++        dri2_dpy->image->destroyImage(dri2_surf->front);
++        dri2_surf->front = NULL;
++     }
+++    if (dri2_surf->redox_back) {
+++       dri2_dpy->image->destroyImage(dri2_surf->redox_back);
+++       dri2_surf->redox_back = NULL;
+++    }
++ 
++     free(dri2_surf->swrast_device_buffer);
++     dri2_surf->swrast_device_buffer = NULL;
++@@ -200,8 +205,10 @@ dri2_redox_create_window_surface(_EGLDisplay *disp, _EGLConfig *conf,
++        return NULL;
++     }
++ 
+++    /* No out-fences: Redox has no sync files, and asking for one costs
+++     * ~125 ms per swap on Panfrost. */
++     if (!dri2_init_surface(&dri2_surf->base, disp, EGL_WINDOW_BIT, conf, attrib_list,
++-                           true, native_window)) {
+++                           false, native_window)) {
++         goto cleanup_surface;
++     }
++ 
++@@ -216,6 +223,8 @@ dri2_redox_create_window_surface(_EGLDisplay *disp, _EGLConfig *conf,
++        goto cleanup_orbital;
++     }
++ 
+++    dri2_surf->visual = dri2_image_format_for_pbuffer_config(dri2_dpy, config);
+++
++     if (!dri2_create_drawable(dri2_dpy, config, dri2_surf, dri2_surf)) {
++         goto cleanup_orbital;
++     }
++@@ -316,6 +325,87 @@ redox_swrast_get_drawable_info(__DRIdrawable *draw, int *x, int *y, int *w, int
++     *h = cur_h;
++ }
++ 
+++/* REDOX_EGL_TIMING=1 prints where the time of each swap goes. */
+++static double
+++redox_now_ms(void)
+++{
+++    struct timespec ts;
+++    clock_gettime(CLOCK_MONOTONIC, &ts);
+++    return ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6;
+++}
+++
+++static int
+++redox_timing(void)
+++{
+++    static int enabled = -1;
+++    if (enabled < 0)
+++        enabled = getenv("REDOX_EGL_TIMING") != NULL;
+++    return enabled;
+++}
+++
+++/* Copies a row out of uncached GPU memory. Every load from uncached memory
+++ * is its own bus transaction, so the widest loads win: 64 bytes at a time
+++ * with NEON (several times faster than a generic memcpy there). */
+++#if defined(__aarch64__)
+++#include <arm_neon.h>
+++#endif
+++static void
+++redox_copy_from_uncached(void *dst, const void *src, size_t n)
+++{
+++#if defined(__aarch64__)
+++    uint8_t *d = dst;
+++    const uint8_t *s = src;
+++    while (n >= 64) {
+++        uint8x16x4_t v = vld1q_u8_x4(s);
+++        vst1q_u8_x4(d, v);
+++        s += 64; d += 64; n -= 64;
+++    }
+++    if (n)
+++        memcpy(d, s, n);
+++#else
+++    memcpy(dst, src, n);
+++#endif
+++}
+++
+++/* Hardware rendering: copies the finished back buffer into the Orbital
+++ * window (both 32-bit ARGB, top row first). */
+++static void
+++redox_copy_back_to_window(_EGLDisplay *disp, struct dri2_egl_surface *dri2_surf)
+++{
+++    struct dri2_egl_display *dri2_dpy = dri2_egl_display(disp);
+++    _EGLContext *ctx = _eglGetCurrentContext();
+++
+++    if (!ctx || !dri2_surf->redox_back || !dri2_surf->orb_window)
+++        return;
+++
+++    __DRIcontext *dri_ctx = dri2_egl_context(ctx)->dri_context;
+++    char *dst = (char *)orb_window_data(dri2_surf->orb_window);
+++    int win_w = orb_window_width(dri2_surf->orb_window);
+++    int win_h = orb_window_height(dri2_surf->orb_window);
+++    int w = dri2_surf->redox_back_width < win_w ? dri2_surf->redox_back_width : win_w;
+++    int h = dri2_surf->redox_back_height < win_h ? dri2_surf->redox_back_height : win_h;
+++    if (!dst || w <= 0 || h <= 0)
+++        return;
+++
+++    int stride = 0;
+++    void *map_data = NULL;
+++    double t0 = redox_now_ms();
+++    char *src = dri2_dpy->image->mapImage(dri_ctx, dri2_surf->redox_back, 0, 0, w, h,
+++                                          __DRI_IMAGE_TRANSFER_READ, &stride, &map_data);
+++    if (!src) {
+++        _eglLog(_EGL_WARNING, "redox: mapping the back buffer failed");
+++        return;
+++    }
+++    double t1 = redox_now_ms();
+++    for (int y = 0; y < h; y++)
+++        redox_copy_from_uncached(dst + (size_t)y * win_w * 4, src + (size_t)y * stride, (size_t)w * 4);
+++    double t2 = redox_now_ms();
+++    dri2_dpy->image->unmapImage(dri_ctx, dri2_surf->redox_back, map_data);
+++    if (redox_timing())
+++        fprintf(stderr, "redox-egl: map %.2f ms, copy %.2f ms, unmap %.2f ms\n",
+++                t1 - t0, t2 - t1, redox_now_ms() - t2);
+++}
+++
++ static EGLBoolean
++ redox_swap_buffers(_EGLDisplay *disp, _EGLSurface *draw)
++ {
++@@ -334,11 +424,18 @@ redox_swap_buffers(_EGLDisplay *disp, _EGLSurface *draw)
++         /* aka the swrast path, which does the swap in the gallium driver. */
++         dri2_dpy->core->swapBuffers(dri2_surf->dri_drawable);
++     } else {
+++        double t0 = redox_now_ms();
++         dri2_flush_drawable_for_swapbuffers(disp, draw);
+++        if (redox_timing())
+++            fprintf(stderr, "redox-egl: flush %.2f ms\n", redox_now_ms() - t0);
+++        redox_copy_back_to_window(disp, dri2_surf);
++     }
++ 
++     if (dri2_surf->orb_window) {
+++        double t0 = redox_now_ms();
++         orb_window_sync(dri2_surf->orb_window);
+++        if (redox_timing())
+++            fprintf(stderr, "redox-egl: orb_window_sync %.2f ms\n", redox_now_ms() - t0);
++     }
++ 
++     return EGL_TRUE;
++@@ -362,6 +459,7 @@ redox_swap_buffers_with_damage(_EGLDisplay *disp, _EGLSurface *draw,
++         dri2_dpy->core->swapBuffers(dri2_surf->dri_drawable);
++     } else {
++         dri2_flush_drawable_for_swapbuffers(disp, draw);
+++        redox_copy_back_to_window(disp, dri2_surf);
++     }
++ 
++     if (!orb_window) {
++@@ -460,6 +558,114 @@ static const __DRIextension *redox_swrast_loader_extensions[] = {
++     NULL,
++ };
++ 
+++/* Hardware rendering: window surfaces get a linear back buffer that follows
+++ * the Orbital window's size, pbuffers a front buffer (as on the
+++ * surfaceless platform). */
+++static int
+++redox_image_get_buffers(__DRIdrawable *driDrawable, unsigned int format,
+++                        uint32_t *stamp, void *loaderPrivate,
+++                        uint32_t buffer_mask, struct __DRIimageList *buffers)
+++{
+++    struct dri2_egl_surface *dri2_surf = loaderPrivate;
+++    struct dri2_egl_display *dri2_dpy =
+++       dri2_egl_display(dri2_surf->base.Resource.Display);
+++
+++    buffers->image_mask = 0;
+++    buffers->front = NULL;
+++    buffers->back = NULL;
+++
+++    if (dri2_surf->orb_window) {
+++        dri2_surf->base.Width = orb_window_width(dri2_surf->orb_window);
+++        dri2_surf->base.Height = orb_window_height(dri2_surf->orb_window);
+++    }
+++
+++    if (buffer_mask & __DRI_IMAGE_BUFFER_BACK) {
+++        if (dri2_surf->redox_back &&
+++            (dri2_surf->redox_back_width != dri2_surf->base.Width ||
+++             dri2_surf->redox_back_height != dri2_surf->base.Height)) {
+++            dri2_dpy->image->destroyImage(dri2_surf->redox_back);
+++            dri2_surf->redox_back = NULL;
+++        }
+++        if (!dri2_surf->redox_back) {
+++            dri2_surf->redox_back = dri2_dpy->image->createImage(
+++               dri2_dpy->dri_screen_render_gpu, dri2_surf->base.Width,
+++               dri2_surf->base.Height, dri2_surf->visual,
+++               __DRI_IMAGE_USE_LINEAR, NULL);
+++            dri2_surf->redox_back_width = dri2_surf->base.Width;
+++            dri2_surf->redox_back_height = dri2_surf->base.Height;
+++        }
+++        if (!dri2_surf->redox_back)
+++            return 0;
+++        buffers->image_mask |= __DRI_IMAGE_BUFFER_BACK;
+++        buffers->back = dri2_surf->redox_back;
+++    }
+++
+++    if (buffer_mask & __DRI_IMAGE_BUFFER_FRONT) {
+++        if (!dri2_surf->front)
+++            dri2_surf->front = redox_alloc_image(dri2_dpy, dri2_surf);
+++        if (!dri2_surf->front)
+++            return 0;
+++        buffers->image_mask |= __DRI_IMAGE_BUFFER_FRONT;
+++        buffers->front = dri2_surf->front;
+++    }
+++
+++    return 1;
+++}
+++
+++static const __DRIimageLoaderExtension redox_image_loader_extension = {
+++    .base = {__DRI_IMAGE_LOADER, 2},
+++    .getBuffers = redox_image_get_buffers,
+++    .flushFrontBuffer = redox_flush_front_buffer,
+++    .getCapability = redox_get_capability,
+++};
+++
+++static const __DRIextension *redox_image_loader_extensions[] = {
+++    &redox_image_loader_extension.base,
+++    &image_lookup_extension.base,
+++    &use_invalidate.base,
+++    NULL,
+++};
+++
+++/* GPU render node (rk3399-gpud on the Pinebook Pro); REDOX_GPU_RENDER_NODE
+++ * overrides it, LIBGL_ALWAYS_SOFTWARE skips it. */
+++static bool
+++redox_probe_device_hw(_EGLDisplay *disp)
+++{
+++    struct dri2_egl_display *dri2_dpy = dri2_egl_display(disp);
+++    const char *node = getenv("REDOX_GPU_RENDER_NODE");
+++
+++    if (disp->Options.ForceSoftware || disp->Options.Zink)
+++        return false;
+++    if (!node)
+++        node = "/scheme/mali/render";
+++
+++    int fd = loader_open_device(node);
+++    if (fd < 0)
+++        return false;
+++
+++    char *driver_name = loader_get_driver_for_fd(fd);
+++    if (!driver_name || strcmp(driver_name, "kms_swrast") == 0 ||
+++        strcmp(driver_name, "swrast") == 0) {
+++        free(driver_name);
+++        close(fd);
+++        return false;
+++    }
+++
+++    dri2_dpy->fd_render_gpu = fd;
+++    dri2_dpy->driver_name = driver_name;
+++    if (!dri2_load_driver_dri3(disp)) {
+++        free(dri2_dpy->driver_name);
+++        dri2_dpy->driver_name = NULL;
+++        close(fd);
+++        dri2_dpy->fd_render_gpu = -1;
+++        return false;
+++    }
+++    dri2_dpy->loader_extensions = redox_image_loader_extensions;
+++    disp->Device = _eglFindDevice(fd, false);
+++    _eglLog(_EGL_DEBUG, "redox: using %s on %s", driver_name, node);
+++    return true;
+++}
+++
++ static bool
++ redox_probe_device_sw(_EGLDisplay *disp)
++ {
++@@ -574,18 +780,37 @@ dri2_initialize_redox(_EGLDisplay *disp)
++ 
++     disp->DriverData = (void *)dri2_dpy;
++ 
++-      driver_loaded = redox_probe_device_sw(disp);
+++    dri2_dpy->fd_render_gpu = -1;
+++    if (redox_probe_device_hw(disp)) {
+++        dri2_dpy->fd_display_gpu = dri2_dpy->fd_render_gpu;
+++        if (dri2_create_screen(disp)) {
+++            driver_loaded = true;
+++        } else {
+++            _eglLog(_EGL_WARNING, "redox: GPU screen failed, using software rendering");
+++            dri2_display_destroy(disp);
+++            dri2_dpy = dri2_display_create();
+++            if (!dri2_dpy) {
+++                err = "dri2_display_create failed";
+++                goto cleanup;
+++            }
+++            disp->DriverData = (void *)dri2_dpy;
+++            dri2_dpy->fd_render_gpu = -1;
+++        }
+++    }
++ 
++     if (!driver_loaded) {
++-       err = "DRI2: failed to load driver";
++-       goto cleanup;
++-    }
+++        driver_loaded = redox_probe_device_sw(disp);
+++        if (!driver_loaded) {
+++           err = "DRI2: failed to load driver";
+++           goto cleanup;
+++        }
++ 
++-    dri2_dpy->fd_display_gpu = dri2_dpy->fd_render_gpu;
+++        dri2_dpy->fd_display_gpu = dri2_dpy->fd_render_gpu;
++ 
++-    if (!dri2_create_screen(disp)) {
++-       err = "DRI2: failed to create screen";
++-       goto cleanup;
+++        if (!dri2_create_screen(disp)) {
+++           err = "DRI2: failed to create screen";
+++           goto cleanup;
+++        }
++     }
++ 
++     if (!dri2_setup_extensions(disp)) {
++diff --git a/src/egl/main/egldevice.c b/src/egl/main/egldevice.c
++index daa2aa0a2..f611eb224 100644
++--- a/src/egl/main/egldevice.c
+++++ b/src/egl/main/egldevice.c
++@@ -176,8 +176,15 @@ _eglFindDevice(int fd, bool software)
++    drmDevicePtr device;
++ 
++    if (drmGetDevice2(fd, 0, &device) != 0) {
+++#ifdef __redox__
+++      /* No DRM device enumeration on Redox: keep the first (software)
+++       * device, which only affects EGL_EXT_device_query.
+++       */
+++      goto out;
+++#else
++       dev = NULL;
++       goto out;
+++#endif
++    }
++ 
++    while (dev->Next) {
++diff --git a/src/gallium/drivers/panfrost/pan_cmdstream.c b/src/gallium/drivers/panfrost/pan_cmdstream.c
++index 3565588f1..706ae3bcc 100644
++--- a/src/gallium/drivers/panfrost/pan_cmdstream.c
+++++ b/src/gallium/drivers/panfrost/pan_cmdstream.c
++@@ -24,6 +24,7 @@
++  * SOFTWARE.
++  */
++ 
+++#include <alloca.h>
++ #include "gallium/auxiliary/util/u_blend.h"
++ #include "pipe/p_defines.h"
++ #include "pipe/p_state.h"
++diff --git a/src/gallium/drivers/panfrost/pan_context.c b/src/gallium/drivers/panfrost/pan_context.c
++index 1acbc850e..2de1f079d 100644
++--- a/src/gallium/drivers/panfrost/pan_context.c
+++++ b/src/gallium/drivers/panfrost/pan_context.c
++@@ -25,6 +25,7 @@
++  *
++  */
++ 
+++#include <alloca.h>
++ #include <errno.h>
++ #include <poll.h>
++ 
++diff --git a/src/gallium/drivers/panfrost/pan_fence.c b/src/gallium/drivers/panfrost/pan_fence.c
++index 1390ddfe4..818c559a3 100644
++--- a/src/gallium/drivers/panfrost/pan_fence.c
+++++ b/src/gallium/drivers/panfrost/pan_fence.c
++@@ -129,6 +129,26 @@ panfrost_fence_create(struct panfrost_context *ctx)
++    struct panfrost_device *dev = pan_device(ctx->base.screen);
++    int fd = -1, ret;
++ 
+++#ifdef __redox__
+++   /* Redox has no sync files. rk3399-gpud runs job chains synchronously,
+++    * so everything submitted so far has finished: a signalled syncobj is
+++    * an exact snapshot.
+++    */
+++   struct pipe_fence_handle *rf = calloc(1, sizeof(*rf));
+++   if (!rf)
+++      return NULL;
+++   if (drmSyncobjCreate(panfrost_device_fd(dev), DRM_SYNCOBJ_CREATE_SIGNALED,
+++                        &rf->syncobj)) {
+++      free(rf);
+++      return NULL;
+++   }
+++   pipe_reference_init(&rf->reference, 1);
+++   rf->signaled = true;
+++   (void)fd;
+++   (void)ret;
+++   return rf;
+++#endif
+++
++    /* Snapshot the last rendering out fence. We'd rather have another
++     * syncobj instead of a sync file, but this is all we get.
++     * (HandleToFD/FDToHandle just gives you another syncobj ID for the
++diff --git a/src/loader/loader.c b/src/loader/loader.c
++index 19c456c70..ce9d8a0ef 100644
++--- a/src/loader/loader.c
+++++ b/src/loader/loader.c
++@@ -198,8 +198,17 @@ loader_is_device_render_capable(int fd)
++    drmDevicePtr dev_ptr;
++    bool ret;
++ 
++-   if (drmGetDevice2(fd, 0, &dev_ptr) != 0)
+++   if (drmGetDevice2(fd, 0, &dev_ptr) != 0) {
+++#ifdef __redox__
+++      /* Redox has no DRM device enumeration. Callers only ask for fds
+++       * that a hardware (non-software) driver was loaded for, and on
+++       * Redox those are render nodes (e.g. /scheme/mali/render).
+++       */
+++      return true;
+++#else
++       return false;
+++#endif
+++   }
++ 
++    ret = (dev_ptr->available_nodes & (1 << DRM_NODE_RENDER));
++ 
++@@ -559,7 +568,13 @@ drm_get_pci_id_for_fd(int fd, int *vendor_id, int *chip_id)
++    drmDevicePtr device;
++ 
++    if (drmGetDevice2(fd, 0, &device) != 0) {
+++#ifdef __redox__
+++      /* Expected: Redox render nodes (e.g. /scheme/mali/render) are not
+++       * PCI devices and libdrm cannot describe them. */
+++      log_(_LOADER_DEBUG, "MESA-LOADER: failed to retrieve device information\n");
+++#else
++       log_(_LOADER_WARNING, "MESA-LOADER: failed to retrieve device information\n");
+++#endif
++       return false;
++    }
++ 

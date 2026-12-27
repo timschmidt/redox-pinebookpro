@@ -1,0 +1,49 @@
+diff --git a/recipes/libs/openssl3/redox.patch b/recipes/libs/openssl3/redox.patch
+index 7ec0c276e6ee4c61489b36e714d284e841a6dfdc..78d0539584c93a07241e571dca2f0f9ef2035e3d 100644
+--- a/recipes/libs/openssl3/redox.patch
++++ b/recipes/libs/openssl3/redox.patch
+@@ -13,7 +13,7 @@ diff -ruwN source/apps/lib/apps.c source-new/apps/lib/apps.c
+ diff -ruwN source/Configurations/10-main.conf source-new/Configurations/10-main.conf
+ --- source/Configurations/10-main.conf	2026-09-29 14:05:00.000000000 +0000
+ +++ source-new/Configurations/10-main.conf	2026-11-02 13:09:11.387128346 +0000
+-@@ -209,6 +209,40 @@
++@@ -209,6 +209,44 @@
+          shared_extension => ".so",
+      },
+  
+@@ -21,6 +21,9 @@ diff -ruwN source/Configurations/10-main.conf source-new/Configurations/10-main.
+ +    "redox-common" => {
+ +        inherit_from     => [ "BASE_unix" ],
+ +        cc               => "gcc",
+++        CFLAGS           => picker(default => "-Wall",
+++                                   debug   => "-O0 -g",
+++                                   release => "-O3"),
+ +        thread_scheme    => "pthreads",
+ +        dso_scheme       => "dlfcn",
+ +        shared_target    => "linux-shared",
+@@ -34,6 +37,7 @@ diff -ruwN source/Configurations/10-main.conf source-new/Configurations/10-main.
+ +    },
+ +    "redox-aarch64" => {
+ +        inherit_from     => [ "redox-generic64" ],
+++        asm_arch         => 'aarch64',
+ +        perlasm_scheme   => "linux64",
+ +    },
+ +    "redox-i586" => {
+@@ -54,7 +58,7 @@ diff -ruwN source/Configurations/10-main.conf source-new/Configurations/10-main.
+  #### Solaris configurations
+      "solaris-common" => {
+          inherit_from     => [ "BASE_unix" ],
+-@@ -694,7 +728,6 @@
++@@ -694,7 +732,6 @@
+          shared_target    => "linux-shared",
+          shared_cflag     => "-fPIC",
+          shared_ldflag    => sub { $disabled{pinshared} ? () : "-Wl,-znodelete" },
+@@ -62,7 +66,7 @@ diff -ruwN source/Configurations/10-main.conf source-new/Configurations/10-main.
+      },
+      "linux-latomic" => {
+          inherit_from     => [ "linux-generic32" ],
+-@@ -891,7 +924,6 @@
++@@ -891,7 +928,6 @@
+          bn_ops           => "SIXTY_FOUR_BIT_LONG",
+          asm_arch         => 'x86_64',
+          perlasm_scheme   => "elf",

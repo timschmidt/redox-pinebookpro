@@ -1,0 +1,59 @@
+diff --git a/recipes/cosmic/cosmic-reader/recipe.toml b/recipes/cosmic/cosmic-reader/recipe.toml
+index 8336a0d16aec1688aa01530348b2f3bb374718c5..155496da85a8f2bbf5d04edb15cd3df7c970d982 100644
+--- a/recipes/cosmic/cosmic-reader/recipe.toml
++++ b/recipes/cosmic/cosmic-reader/recipe.toml
+@@ -1,5 +1,8 @@
+ [source]
+ git = "https://github.com/pop-os/cosmic-reader.git"
++rev = "34e36871d628cb35db7dcf89d6066593c2568382"
++# Icon lookups from cached directory listings (see cosmic-files).
++patches = ["redox-icons.patch"]
+ 
+ [build]
+ template = "custom"
+@@ -12,6 +15,9 @@ dependencies = [
+ ]
+ script = """
+ DYNAMIC_INIT
++# Use the toolchain's libclang: the host one would pick up the toolchain's
++# libLLVM (same soname, fewer targets) from LD_LIBRARY_PATH and fail to load.
++export LIBCLANG_PATH="${COOKBOOK_HOST_SYSROOT}/lib"
+ export BINDGEN_EXTRA_CLANG_ARGS="--sysroot=${COOKBOOK_HOST_SYSROOT}/${GNU_TARGET} -I${COOKBOOK_HOST_SYSROOT}/${GNU_TARGET}/include"
+ # Define endianness for mupdf
+ export CFLAGS="${CFLAGS} -D__LITTLE_ENDIAN__"
+diff --git a/recipes/cosmic/cosmic-reader/redox-icons.patch b/recipes/cosmic/cosmic-reader/redox-icons.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..c531990397249c3f4a5f3e827612e9cf0c8a71c3
+--- /dev/null
++++ b/recipes/cosmic/cosmic-reader/redox-icons.patch
+@@ -0,0 +1,30 @@
++diff --git a/Cargo.lock b/Cargo.lock
++index 8c69156..8aecc53 100644
++--- a/Cargo.lock
+++++ b/Cargo.lock
++@@ -1087,12 +1087,10 @@ dependencies = [
++ [[package]]
++ name = "cosmic-freedesktop-icons"
++ version = "0.4.0"
++-source = "git+https://github.com/pop-os/freedesktop-icons#cb0a2f299dbc443697ce1674065e0d4f82915c02"
++ dependencies = [
++  "bstr",
++  "btoi",
++  "memchr",
++- "memmap2",
++  "thiserror 2.0.18",
++  "tracing",
++  "xdg",
++diff --git a/Cargo.toml b/Cargo.toml
++index 522ea10..8d6f619 100644
++--- a/Cargo.toml
+++++ b/Cargo.toml
++@@ -52,3 +52,8 @@ wgpu = ["libcosmic/wgpu"]
++ [profile.release-with-debug]
++ inherits = "release"
++ debug = true
+++
+++# Redox: icon lookups from cached directory listings (vendored in the
+++# cosmic-files recipe).
+++[patch."https://github.com/pop-os/freedesktop-icons"]
+++cosmic-freedesktop-icons = { path = "../../cosmic-files/freedesktop-icons" }

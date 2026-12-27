@@ -1,0 +1,12 @@
+diff --git a/recipes/text/vim/recipe.toml b/recipes/text/vim/recipe.toml
+index 539fbc27710d7195cb5d6543bcdbba06de444a86..85f27476903d7f8ef6c33890e0ed155246e8b2e0 100644
+--- a/recipes/text/vim/recipe.toml
++++ b/recipes/text/vim/recipe.toml
+@@ -26,4 +26,7 @@ COOKBOOK_CONFIGURE_FLAGS+=(
+     --with-tlib=ncursesw
+ )
+ cookbook_configure
++# Built without a GUI, but upstream installs gvim.desktop anyway, which
++# gives the launcher an entry that cannot start.
++rm -f "${COOKBOOK_STAGE}/usr/share/applications/gvim.desktop"
+ """

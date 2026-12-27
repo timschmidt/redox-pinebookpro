@@ -1,0 +1,10 @@
+diff --git a/recipes/dev/autoconf/recipe.toml b/recipes/dev/autoconf/recipe.toml
+index a41c33188342109f58ca8b563f597d6c2faed806..6e55f0367c5d8ed84f6ad1947e8a514ab84fb31f 100644
+--- a/recipes/dev/autoconf/recipe.toml
++++ b/recipes/dev/autoconf/recipe.toml
+@@ -7,4 +7,4 @@ template = "configure"
+ 
+ [package]
+ description = "Tools for self-configuring software source code (creates \"configure\" script)"
+-dependencies = ["perl5"]
++dependencies = ["perl5", "m4"]

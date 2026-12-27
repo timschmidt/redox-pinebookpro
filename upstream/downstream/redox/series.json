@@ -1,0 +1,873 @@
+{
+  "base": "f71658dfca2b978bee55a4c19d95ab926a948c21",
+  "tree": "7c08ae476d13217614a450ed4a4643328775ba38",
+  "patches": [
+    {
+      "file": "001-src-cook-script-rs.patch",
+      "source": [
+        "6cbd7d82656a211cd9e92c8cf0048795599933ea",
+        "a7d27f3fa2880eadab8b551088b3e62a81fa9d0a",
+        "f3c55d50e5bd5a008cf377d79f27ef1d246747d0",
+        "2edda471049d53af74bd5b917aa8eb38d6776f33"
+      ]
+    },
+    {
+      "file": "002-config-base-toml.patch",
+      "source": [
+        "8a73ccfd88933c3af18b9af7128a9c1b042f3f53",
+        "2c33ec539a1bae7e4dc63865d7f6e9ad32435a29",
+        "6b4bc19cdbb81bd4bf84802a8634f1eadbabfd2e",
+        "ac7699d03117aed6f04114967bc105b29ef20fee",
+        "80d9d3fd5daaa5d4c1374f85be505fe749a55b9a",
+        "ddfad340fe16f72dfafa95888df43b9486d725de",
+        "c30f5aa744e94c275ec20418641b74b29c0e494a"
+      ]
+    },
+    {
+      "file": "003-recipes-archives-xz-xz-command-tree-and-bc-in-the-image.patch",
+      "source": [
+        "a169b872f09a301fced44d7ad67b7b2d3da019e1"
+      ]
+    },
+    {
+      "file": "004-recipes-core-coreutils.patch",
+      "source": [
+        "57f98f342dc6366d9f31069f6a454a1c38e07b0a",
+        "f4ee751f5298b791eedd1734f136ad9bec6f7e21",
+        "37e84721bd94099bb160b606c72a6b88c99727ff"
+      ]
+    },
+    {
+      "file": "005-recipes-core-extrautils.patch",
+      "source": [
+        "585f4d1aa87c9d69953c6765623100bbec9ffdee",
+        "ea0615c011446c97015321e020e37f58d5784645",
+        "1f80fad6defe5708010f547e5699420b35992a71"
+      ]
+    },
+    {
+      "file": "006-recipes-core-netutils-netutils-from-the-local-branch-host-nslookup.patch",
+      "source": [
+        "cc4ecbf3e25198034b9ae87073cdfe9e173ef7f6"
+      ]
+    },
+    {
+      "file": "007-recipes-core-redoxfs.patch",
+      "source": [
+        "d662918ba3e6c5c22afef485aa0d6a19204c7195",
+        "3c3d0971ad6fe8d4b7736ac9fd8595c97ce78c99",
+        "64f43f0959f08b92ce3d55d3926c39b6e4f02aa0",
+        "efe8ede5200c7c3047d18adf93d01f60c495d4af",
+        "f4ee751f5298b791eedd1734f136ad9bec6f7e21",
+        "e7a3a6cf32280af10b3a2a980a8e0328f26563ef",
+        "4ebc1982b0648d1cf086abcfc8217934b172f1b4",
+        "2f51be7748dc7945b5b4a3ef65119f409ade7c53",
+        "a33e1c285b8988882841c90cb60138e0a9d1cf06",
+        "9a6cccb213d817775229b9074e6741439b93fd71",
+        "4443f3b2f67645af838d6b4904bf64bd93a63bc8",
+        "4ad8dc7b58ff3f28b133a5fe6d77ed08e14964f1",
+        "892d3ef63f0b50cfd3ad8e2e0230739ca4b5586b",
+        "babec088ac1ec20fb21e6665ba180c4eb1ea098f",
+        "cc0e4669fc1c6828069e3dbcdd0e260b4e0edb39",
+        "d4b37ec1e9b817395c4aabb7ceae0686cb8e7647",
+        "5e9ad275ca04f8f1951ef8ab13fcc4001e7da77a",
+        "5f635d5a3035dc7006c972fa85521b583ecba32d",
+        "63efaddb5be826593212c0343fbd9c69fa3e7b2e",
+        "88ae0a6962256b9168b63ee7d2ecdbc46ad87776",
+        "50672115f37d3f353c86de7725515cc80f466ae0",
+        "d6c0bb877d0b2843624313eb81db26bffa363a3c"
+      ]
+    },
+    {
+      "file": "008-recipes-core-userutils.patch",
+      "source": [
+        "7fb58b6d90cee4db11bfccd84291d7b83407721c",
+        "430cef2740b20f8349521b32f660c6541a4d20af"
+      ]
+    },
+    {
+      "file": "009-recipes-core-uutils.patch",
+      "source": [
+        "73cb9015b020e7f3b31c5b3cbb18646b53b0905c",
+        "c981a2b1e560c5d534457b9614ba2123257e7d06",
+        "1b92313e3bcd0ac307edf4afade39b5a5e2b1b70",
+        "f4ee751f5298b791eedd1734f136ad9bec6f7e21",
+        "83e132cb6f428512493c42aa13b0cef50e8054b2",
+        "a7010aecae063d17429b49f7b557ff1a73104171",
+        "15ceead2d9109f48391be9445d9b8fa0ced35cfa",
+        "76b57d0f03b2767a207b8551a2bb8d1ffe5588e0",
+        "430cef2740b20f8349521b32f660c6541a4d20af"
+      ]
+    },
+    {
+      "file": "010-recipes-cosmic-cosmic-edit-cosmic-edit-cosmic-term-build-from-sour.patch",
+      "source": [
+        "89cb5812837b46041c60e6d1c8c65cf74e7605cd"
+      ]
+    },
+    {
+      "file": "011-recipes-cosmic-cosmic-files.patch",
+      "source": [
+        "a42dd50a27fd4a073faa7461b430bb929ea3c076",
+        "8a73ccfd88933c3af18b9af7128a9c1b042f3f53",
+        "ed03677f4d95c6e8ba1fb2bdcfaf6f813a397dc0"
+      ]
+    },
+    {
+      "file": "012-recipes-cosmic-cosmic-monitor-cosmic-monitor-cosmic-reader-use-the.patch",
+      "source": [
+        "b71adc6d5b71ba5efff6d4ee5f12cd6239bdc9af"
+      ]
+    },
+    {
+      "file": "013-recipes-cosmic-cosmic-reader.patch",
+      "source": [
+        "a64d42d71db4aa0d8431e8b8f17cec5317d9a00b",
+        "b71adc6d5b71ba5efff6d4ee5f12cd6239bdc9af"
+      ]
+    },
+    {
+      "file": "014-recipes-cosmic-cosmic-term.patch",
+      "source": [
+        "89cb5812837b46041c60e6d1c8c65cf74e7605cd",
+        "a77547fca8651cbe318329b1489b79f6492b4837"
+      ]
+    },
+    {
+      "file": "015-recipes-demos-cmatrix-pinebookpro-helix-fish-onefetch-and-cmatrix.patch",
+      "source": [
+        "e7ede1e63da33326ff0cfbf091562fd805f5628c"
+      ]
+    },
+    {
+      "file": "016-recipes-demos-glutin-glutin-rust64-rustual-boy-build-for-aarch64.patch",
+      "source": [
+        "b2c208d760046173008d833838965f4323b0f7bd"
+      ]
+    },
+    {
+      "file": "017-recipes-dev-autoconf-m4-tested-on-aarch64-autoconf-depends-on-it-a.patch",
+      "source": [
+        "31ad25f56cac6a1388fae066b6741e03ce649377"
+      ]
+    },
+    {
+      "file": "018-recipes-dev-gcc13.patch",
+      "source": [
+        "f78a13f984962d6d90e0d57ee8c8191484b9850b",
+        "2257bae5cc64e33f21bae7bcbae1193ab34444b4"
+      ]
+    },
+    {
+      "file": "019-recipes-dev-libtool-libtool-use-the-target-s-paths-and-tool-names.patch",
+      "source": [
+        "1ba52cb866c4eef01c189c2fc84a713029405290"
+      ]
+    },
+    {
+      "file": "020-recipes-dev-llvm21-native-c-c-compiler-on-the-pinebook-pro-clang21.patch",
+      "source": [
+        "97548ad512e00d10e44e27b146b084f7ff2b5e94"
+      ]
+    },
+    {
+      "file": "021-recipes-dev-luarocks-cookbook-luarocks-installed-scripts-run-the-t.patch",
+      "source": [
+        "a7d27f3fa2880eadab8b551088b3e62a81fa9d0a"
+      ]
+    },
+    {
+      "file": "022-recipes-dev-php84-php84-builds-for-aarch64-libyuv-without-neon-asm.patch",
+      "source": [
+        "396ddea314957ba1f69f86db3d65c028c5d93d0a"
+      ]
+    },
+    {
+      "file": "023-recipes-dev-python312.patch",
+      "source": [
+        "17ee27e0509ecf20d8938af61a9e8c40c351fe78",
+        "a8e2d00414c54bba67141ad136aa12cee47a6d48",
+        "33bd9316126cdc1d2115cb010fd49763510669ec"
+      ]
+    },
+    {
+      "file": "024-recipes-emulators-flycast-flycast-build-for-aarch64-redox.patch",
+      "source": [
+        "960814b8187c475cb2af13f0ffe5566b74f5b1c5"
+      ]
+    },
+    {
+      "file": "025-recipes-emulators-rust64-glutin-rust64-rustual-boy-build-for-aarch.patch",
+      "source": [
+        "b2c208d760046173008d833838965f4323b0f7bd"
+      ]
+    },
+    {
+      "file": "026-recipes-emulators-rustual-boy-glutin-rust64-rustual-boy-build-for.patch",
+      "source": [
+        "b2c208d760046173008d833838965f4323b0f7bd"
+      ]
+    },
+    {
+      "file": "027-recipes-firmware-brcmfmac43456-firmware.patch",
+      "source": [
+        "57fac8bb791d0df3415f46459f90357e3f22fbdc",
+        "488ba15849149df817316357271c6e182c96e6ad"
+      ]
+    },
+    {
+      "file": "028-recipes-games-classicube-classicube-fonts-libcurl-and-https-resour.patch",
+      "source": [
+        "f5ced7d01211941fb77584264b8384f30912d948"
+      ]
+    },
+    {
+      "file": "029-recipes-games-gigalomania-gigalomania-look-for-the-data-in-usr-gam.patch",
+      "source": [
+        "b9ffa6b8370c40d32c0ad556e93a329a5f1a76e1"
+      ]
+    },
+    {
+      "file": "030-recipes-games-neverball-sols-build-neverball-syobonaction-and-cosm.patch",
+      "source": [
+        "a64d42d71db4aa0d8431e8b8f17cec5317d9a00b"
+      ]
+    },
+    {
+      "file": "031-recipes-games-openjazz-openjazz-pass-the-sdl-include-directory-to.patch",
+      "source": [
+        "fa9b4ad56d6be851724a51bd07c06d17d74e605c"
+      ]
+    },
+    {
+      "file": "032-recipes-games-openjk-openjk-install-the-single-player-binary-of-th.patch",
+      "source": [
+        "8a9b5b0bee912953441044f576a68d04a013a3c9"
+      ]
+    },
+    {
+      "file": "033-recipes-games-sopwith-sopwith-let-users-record-high-scores.patch",
+      "source": [
+        "3abf6221f7770ec9b076dbd2c521a9928b29be11"
+      ]
+    },
+    {
+      "file": "034-recipes-gui-orbutils-camera-patch.patch",
+      "source": [
+        "6743dde1554df8572aa276fa05f6c7e54719a07c",
+        "76a0787866598c77aea2ce7781c2c3301006d286"
+      ]
+    },
+    {
+      "file": "035-recipes-gui-orbutils-utmp-patch-orbutils-orblogin-writes-login-rec.patch",
+      "source": [
+        "9f5ce599b2e2dd262d9b63f5854b047b42a35b7e"
+      ]
+    },
+    {
+      "file": "036-recipes-gui-orbutils-wifi-patch.patch",
+      "source": [
+        "bcc1646e9a50eabff07e18dc10d12cbb4167ee73",
+        "ee9c82909fe1c14a84af442f9fdd65edc8d0e985",
+        "8166f526848aecac3dacb928742689404487821f"
+      ]
+    },
+    {
+      "file": "037-recipes-libs-libffi-libffi-closures-in-executable-mappings-build-i.patch",
+      "source": [
+        "74611eb67fc020f0ad422f0fc2ea9736145dee09"
+      ]
+    },
+    {
+      "file": "038-recipes-libs-libgcc-native-c-c-compiler-on-the-pinebook-pro-clang2.patch",
+      "source": [
+        "97548ad512e00d10e44e27b146b084f7ff2b5e94"
+      ]
+    },
+    {
+      "file": "039-recipes-libs-libmpfr-libmpfr-gcc13-fixes-for-native-aarch64-builds.patch",
+      "source": [
+        "f78a13f984962d6d90e0d57ee8c8191484b9850b"
+      ]
+    },
+    {
+      "file": "040-recipes-libs-libpsl-gnutls3-libpsl-libtasn1-libsoup-unifdef-build.patch",
+      "source": [
+        "fcbdbdb02d282093a94842c0ddfc89b25d38c9e9"
+      ]
+    },
+    {
+      "file": "041-recipes-libs-libstdcxx-native-c-c-compiler-on-the-pinebook-pro-cla.patch",
+      "source": [
+        "97548ad512e00d10e44e27b146b084f7ff2b5e94"
+      ]
+    },
+    {
+      "file": "042-recipes-libs-libuv-libuv-report-cpus-memory-and-uptime-on-redox.patch",
+      "source": [
+        "4b7bf9cca60451440728282eccb9463b74ea3458"
+      ]
+    },
+    {
+      "file": "043-recipes-libs-mesa.patch",
+      "source": [
+        "0a4150bebfea6fac57946caf39cc7919e811ef27",
+        "5070e9d5e392c5c1fb1191ca21d751ee2e1cf74e",
+        "bd20a785593a5fa7091eb8ea36e5f8341bf34769",
+        "0ddbe25764673fd71690499c381ce41305d384bf",
+        "a95e17329fc0d2b97acaeb870305a2f2aec8369c",
+        "e387127a343b853cb287309f5ff6f93a55b2d4de"
+      ]
+    },
+    {
+      "file": "044-recipes-libs-openssl3.patch",
+      "source": [
+        "ef1a7a7c15d5d4f522d42bd787da7d93cd0daed1",
+        "99d430a874d567e3e4d1f93b1dbbb50cb8b4d3d0"
+      ]
+    },
+    {
+      "file": "045-recipes-libs-sdl-gfx-build-neverball-syobonaction-and-cosmic-reade.patch",
+      "source": [
+        "a64d42d71db4aa0d8431e8b8f17cec5317d9a00b"
+      ]
+    },
+    {
+      "file": "046-recipes-libs-sdl2.patch",
+      "source": [
+        "9509d2c927bdc707b49a6ea408917a0613480f93",
+        "d779e3e6f270be56299f6df2af7c53bca7e0f967"
+      ]
+    },
+    {
+      "file": "047-recipes-libs-sdl2-gfx-pinebookpro-24-more-cross-compiled-packages.patch",
+      "source": [
+        "26050943e38a26fd6e849169412b608edcd3aaf9"
+      ]
+    },
+    {
+      "file": "048-recipes-net-http-simple-http-server-pinebookpro-24-more-cross-comp.patch",
+      "source": [
+        "26050943e38a26fd6e849169412b608edcd3aaf9"
+      ]
+    },
+    {
+      "file": "049-recipes-net-nginx-nginx-drop-mno-outline-atomics-from-the-host-typ.patch",
+      "source": [
+        "7ca8e1b3c179636d51e765d49b19c060574a65cc"
+      ]
+    },
+    {
+      "file": "050-recipes-net-openssh-openssh-sshd-works-on-redox.patch",
+      "source": [
+        "1870b20b9e4f28edccc8fec23c5ae7e24da8e61c"
+      ]
+    },
+    {
+      "file": "051-recipes-terminal-fish-shell.patch",
+      "source": [
+        "e7ede1e63da33326ff0cfbf091562fd805f5628c",
+        "23630c013ac0ab8acf06ccce6694fdc9ea9afa60"
+      ]
+    },
+    {
+      "file": "052-recipes-text-diffutils-diffutils-build-from-source-diff-u-and-c-pr.patch",
+      "source": [
+        "27e7e1e365f369af71deb9df0c9bb2fc010dbe07"
+      ]
+    },
+    {
+      "file": "053-recipes-text-helix-pinebookpro-helix-fish-onefetch-and-cmatrix-bui.patch",
+      "source": [
+        "e7ede1e63da33326ff0cfbf091562fd805f5628c"
+      ]
+    },
+    {
+      "file": "054-recipes-text-vim-vim-build-from-source-without-the-gvim-launcher-e.patch",
+      "source": [
+        "7b54a91ed62b8f44adee520990452b289313aaac"
+      ]
+    },
+    {
+      "file": "055-recipes-tools-fd-fd-v10-5-2-for-redox-in-the-image.patch",
+      "source": [
+        "6046cc30f3b69f8f5fcf9e7fcb2f0ddea61cab7d"
+      ]
+    },
+    {
+      "file": "056-recipes-tools-gnu-binutils-gcc13-gnu-binutils-native-toolchain-for.patch",
+      "source": [
+        "2257bae5cc64e33f21bae7bcbae1193ab34444b4"
+      ]
+    },
+    {
+      "file": "057-recipes-tools-gnu-grep-gnu-grep-stop-aborting-on-i-with-several-pa.patch",
+      "source": [
+        "8133bd54b99655242efd61d85a1c3abe61a41ea8"
+      ]
+    },
+    {
+      "file": "058-recipes-tools-onefetch-pinebookpro-helix-fish-onefetch-and-cmatrix.patch",
+      "source": [
+        "e7ede1e63da33326ff0cfbf091562fd805f5628c"
+      ]
+    },
+    {
+      "file": "059-recipes-tools-sed-sed-build-from-source-with-relibc-s-real-locale.patch",
+      "source": [
+        "0d50b31fccb98c8d5c2fa5476db32b1f5f92fccb"
+      ]
+    },
+    {
+      "file": "060-recipes-tools-tokei-pinebookpro-12-more-cross-compiled-programs.patch",
+      "source": [
+        "7b6213d6de1fdee9077c6543fb72ae40d7b73506"
+      ]
+    },
+    {
+      "file": "061-recipes-tools-uutils-grep-pinebookpro-uutils-sed-grep-diff-and-cmp.patch",
+      "source": [
+        "78178108ed148dc4eece96cc2d112b3ea4f26804"
+      ]
+    },
+    {
+      "file": "062-recipes-wip-archives-ouch-ouch-build-for-redox-and-ship-it.patch",
+      "source": [
+        "a443b3598f0f3ea562374e1b0b4e29a3edbcd434"
+      ]
+    },
+    {
+      "file": "063-recipes-wip-db-sqlite3-sqlite3-build-with-fts3-4-5-and-r-tree.patch",
+      "source": [
+        "fbb9392a6fb144d52e53455318f93d50421b7e76"
+      ]
+    },
+    {
+      "file": "064-recipes-wip-demos-mesa-demos-mesa-demos-egl-demos-for-orbital-no-g.patch",
+      "source": [
+        "5acd69beb3b2622076c8543599219f69fea36e4d"
+      ]
+    },
+    {
+      "file": "065-recipes-wip-demos-stars-sdl-stars-sdl-let-gnu-ld-find-libsdl2-s-de.patch",
+      "source": [
+        "48e3913b834620bf452d0d7c39f25e33fde57d6c"
+      ]
+    },
+    {
+      "file": "066-recipes-wip-dev-git-tools-lazygit-go-lazygit-redox-arm64.patch",
+      "source": [
+        "d52f94b160419c3f71ba1af79918ef0d389a02d6"
+      ]
+    },
+    {
+      "file": "067-recipes-wip-dev-ide-geany-geany-link-with-libiconv-libintl-needs-i.patch",
+      "source": [
+        "62298d21407dd95153008d309174326e0ffe5002"
+      ]
+    },
+    {
+      "file": "068-recipes-wip-dev-lang-go.patch",
+      "source": [
+        "d52f94b160419c3f71ba1af79918ef0d389a02d6",
+        "a7c00490d4d806c8358d9194fcb3baf2808ce3c4"
+      ]
+    },
+    {
+      "file": "069-recipes-wip-dev-lang-nodejs-21-nodejs-21-drop-mbranch-protection-f.patch",
+      "source": [
+        "84b861a0429861ddfea5cf032819e5c3f2528702"
+      ]
+    },
+    {
+      "file": "070-recipes-wip-dev-lang-perl5.patch",
+      "source": [
+        "57e378f8787ee4ca7ffa91415ad38b8ca031b4aa",
+        "cca62054789e83a28e1bb34bbfb0f5bb1bf29f0a"
+      ]
+    },
+    {
+      "file": "071-recipes-wip-dev-other-claude-code-claude-code-package-claude-code.patch",
+      "source": [
+        "355f1dde38831e658bf1437e7c74a157df02ab19"
+      ]
+    },
+    {
+      "file": "072-recipes-wip-dev-other-tcl.patch",
+      "source": [
+        "26050943e38a26fd6e849169412b608edcd3aaf9",
+        "2edda471049d53af74bd5b917aa8eb38d6776f33",
+        "f24c19dff7c4da352b0fbac6127b57f4d1732c97"
+      ]
+    },
+    {
+      "file": "073-recipes-wip-dev-other-unifdef-gnutls3-libpsl-libtasn1-libsoup-unif.patch",
+      "source": [
+        "fcbdbdb02d282093a94842c0ddfc89b25d38c9e9"
+      ]
+    },
+    {
+      "file": "074-recipes-wip-dev-python-python3-setuptools-cookbook-no-user-site-in.patch",
+      "source": [
+        "6cbd7d82656a211cd9e92c8cf0048795599933ea"
+      ]
+    },
+    {
+      "file": "075-recipes-wip-dev-rust-tools-scriptisto-scriptisto-update-libc-so-it.patch",
+      "source": [
+        "ae211d5104d1359d7bd8fa4ba96723db0f2f65fe"
+      ]
+    },
+    {
+      "file": "076-recipes-wip-files-tree-xz-command-tree-and-bc-in-the-image.patch",
+      "source": [
+        "a169b872f09a301fced44d7ad67b7b2d3da019e1"
+      ]
+    },
+    {
+      "file": "077-recipes-wip-gnome-gimp-gimp-build-on-aarch64-optional-g-ir-compile.patch",
+      "source": [
+        "621d58c974acf0276e48279ff5f5f3b11d71d0cf"
+      ]
+    },
+    {
+      "file": "078-recipes-wip-gnome-hitori-hitori-build-without-the-help-pages-they.patch",
+      "source": [
+        "f1840d25736ec2e692c5602f936c4156383a3eaa"
+      ]
+    },
+    {
+      "file": "079-recipes-wip-libs-gnome-gexiv2-gimp-build-on-aarch64-optional-g-ir.patch",
+      "source": [
+        "621d58c974acf0276e48279ff5f5f3b11d71d0cf"
+      ]
+    },
+    {
+      "file": "080-recipes-wip-libs-gnome-librsvg-librsvg-build-on-aarch64-libc-c-cha.patch",
+      "source": [
+        "753c80af13bea78253add2b91fe76764aa7d623a"
+      ]
+    },
+    {
+      "file": "081-recipes-wip-libs-gnome-libsoup-gnutls3-libpsl-libtasn1-libsoup-uni.patch",
+      "source": [
+        "fcbdbdb02d282093a94842c0ddfc89b25d38c9e9"
+      ]
+    },
+    {
+      "file": "082-recipes-wip-libs-media-exiv2.patch",
+      "source": [
+        "7f1ed4b4cfbf653fb765c571c6882a7047c672e2",
+        "621d58c974acf0276e48279ff5f5f3b11d71d0cf"
+      ]
+    },
+    {
+      "file": "083-recipes-wip-libs-media-libnsgif-libnsgif-install-in-the-same-make.patch",
+      "source": [
+        "8a222e76d44ea46d2e5821e2cf03672019500235"
+      ]
+    },
+    {
+      "file": "084-recipes-wip-libs-media-libyuf-php84-builds-for-aarch64-libyuv-with.patch",
+      "source": [
+        "396ddea314957ba1f69f86db3d65c028c5d93d0a"
+      ]
+    },
+    {
+      "file": "085-recipes-wip-libs-other-libpoppler-libpoppler-don-t-let-cmake-find.patch",
+      "source": [
+        "a75e679b0423548d3fd8f8ab7ff5cac435d4128f"
+      ]
+    },
+    {
+      "file": "086-recipes-wip-libs-other-libtasn1-gnutls3-libpsl-libtasn1-libsoup-un.patch",
+      "source": [
+        "fcbdbdb02d282093a94842c0ddfc89b25d38c9e9"
+      ]
+    },
+    {
+      "file": "087-recipes-wip-libs-other-libxmlb-libxmlb-build-without-gtk-doc-and-t.patch",
+      "source": [
+        "b90a267583794a221bbd53c00cad2877d0a9a1ce"
+      ]
+    },
+    {
+      "file": "088-recipes-wip-libs-other-m4-m4-tested-on-aarch64-autoconf-depends-on.patch",
+      "source": [
+        "31ad25f56cac6a1388fae066b6741e03ce649377"
+      ]
+    },
+    {
+      "file": "089-recipes-wip-libs-security-gnutls3-gnutls3-libpsl-libtasn1-libsoup.patch",
+      "source": [
+        "fcbdbdb02d282093a94842c0ddfc89b25d38c9e9"
+      ]
+    },
+    {
+      "file": "090-recipes-wip-libs-suite-raylib-raylib-build-for-redox-with-gl-2-1-a.patch",
+      "source": [
+        "b26ba4174fc7b6abb8aba5d2cad162b40b01940a"
+      ]
+    },
+    {
+      "file": "091-recipes-wip-math-bc-xz-command-tree-and-bc-in-the-image.patch",
+      "source": [
+        "a169b872f09a301fced44d7ad67b7b2d3da019e1"
+      ]
+    },
+    {
+      "file": "092-recipes-wip-net-other-nspr-nspr-build-for-aarch64.patch",
+      "source": [
+        "f14156119e83bbbc96bb5bea9ed375d2d2ab0f0f"
+      ]
+    },
+    {
+      "file": "093-recipes-wip-rs-uutils-diffutils.patch",
+      "source": [
+        "78178108ed148dc4eece96cc2d112b3ea4f26804",
+        "abef46b43bfafa0b94dbff0510530e35805a1c43",
+        "67e33c1e6df74e62f34ad6569bdb0894d23e4ad0"
+      ]
+    },
+    {
+      "file": "094-recipes-wip-rs-uutils-findutils-pinebookpro-uutils-findutils-find.patch",
+      "source": [
+        "efa260cf990102c6ddcc0d93ae9fcc0899ef451d"
+      ]
+    },
+    {
+      "file": "095-recipes-wip-rs-uutils-hostname-uutils-hostname-local-pinebookpro-b.patch",
+      "source": [
+        "105f593128c362e773ffa81656141ccc48f8a6b0"
+      ]
+    },
+    {
+      "file": "096-recipes-wip-rs-uutils-procps.patch",
+      "source": [
+        "57f98f342dc6366d9f31069f6a454a1c38e07b0a",
+        "9f8011913d08e7d59a5342b0ba30e055af7580b9",
+        "49cd9222ef2779c6f610dff10da95ab5c1ce3f62"
+      ]
+    },
+    {
+      "file": "097-recipes-wip-rs-uutils-util-linux.patch",
+      "source": [
+        "768da1ef1beb174402f603ff3154c019827bce30",
+        "1f80fad6defe5708010f547e5699420b35992a71",
+        "b93eac8ca751cfaea5ca7112e6c21e559097c98d",
+        "2efba3a2d88b685842b44d333e177bcaa8fcc87c",
+        "0ba59aa09d5ca3c9539028e292bce974e39d4802",
+        "eb62256f921f41bb9f9759079b397706b26392c3",
+        "1bba969a89abac6a6996574b75837a0e6913a06f",
+        "5094b290be0756c6bd03e3285f1fddc667431992"
+      ]
+    },
+    {
+      "file": "098-recipes-wip-shells-zsh-pinebookpro-24-more-cross-compiled-packages.patch",
+      "source": [
+        "26050943e38a26fd6e849169412b608edcd3aaf9"
+      ]
+    },
+    {
+      "file": "099-recipes-wip-term-tmux-tmux-use-poll-on-redox-as-on-linux.patch",
+      "source": [
+        "fac10820f14be5e8260c803854e38ba4547e84d9"
+      ]
+    },
+    {
+      "file": "100-recipes-wip-text-neovim.patch",
+      "source": [
+        "382e69332104db108a1356f826b9ddbe957a319c",
+        "e55c815378d717e4253b0cc21e6655432cf631df",
+        "f5afa39b4386be736ecc831af80b2f9d0a9395e2",
+        "949e54a1050053b9dac794a3a1dc7c220b84595c"
+      ]
+    },
+    {
+      "file": "101-recipes-wip-tools-less-less-gnu-less-633-replaces-the-extrautils-p.patch",
+      "source": [
+        "585f4d1aa87c9d69953c6765623100bbec9ffdee"
+      ]
+    },
+    {
+      "file": "102-recipes-wip-tools-orbital-xdg-open-orbital-xdg-open-add-an-xdg-ope.patch",
+      "source": [
+        "f915962d638cd9c4df6a3de573380f1ffb8f6ae6"
+      ]
+    },
+    {
+      "file": "103-recipes-wip-wasm-wasmtime-wasmtime-trap-handling-on-aarch64-redox.patch",
+      "source": [
+        "96894f876e18b93f396c491bb89586ae9ce258ca"
+      ]
+    },
+    {
+      "file": "104-recipes-wip-wayland-smallvil.patch",
+      "source": [
+        "a2da38b3c5c09f2725369d3d3bb1a02cc792bfd6",
+        "9a2b64d02246a0c1652dab8fc7317ddc6e620893"
+      ]
+    },
+    {
+      "file": "105-recipes-wip-wayland-softbuffer-wayland-softbuffer-wayland-link-dyn.patch",
+      "source": [
+        "0ee5652e8726852e00ab03f67b9d7f92c9b51d27"
+      ]
+    },
+    {
+      "file": "106-recipes-wip-wayland-wayland-rs-wayland-rs-link-dynamically-flags-i.patch",
+      "source": [
+        "0c8107c0eadae0cb5f75fb891bc3118396d9b792"
+      ]
+    },
+    {
+      "file": "107-recipes-wip-wayland-winit-wayland-winit-wayland-link-dynamically-d.patch",
+      "source": [
+        "eb3b6e555c32b77cddfe31878f3c23bbfcd7b226"
+      ]
+    },
+    {
+      "file": "108-recipes-wip-web-firefox.patch",
+      "source": [
+        "d304a8776882ba33de733a906f07d327edde837a",
+        "07d87c81689b46733c499174b22632ad9796dbce"
+      ]
+    },
+    {
+      "file": "109-recipes-wip-web-servo.patch",
+      "source": [
+        "1b2ade1274e780be083d0fbb9f4595a49a35f296",
+        "d41ab9d9d8c70337bd1afa3ba6b2d50cf8980aad",
+        "c32e58625b3c21ca1099aba8eecbedd4a0e16a39"
+      ]
+    },
+    {
+      "file": "110-recipes-wip-web-webkitgtk3-webkitgtk3-build-for-aarch64-pinebookpr.patch",
+      "source": [
+        "e1ccc7b8c433b6481ec1d7103e0eaf2118f75fb0"
+      ]
+    },
+    {
+      "file": "111-recipes-wip-x11-libxt-libxt-build-makestrs-without-the-target-s-cp.patch",
+      "source": [
+        "d6354a5f2e85be957b38e9c86e73e7ec822df452"
+      ]
+    },
+    {
+      "file": "112-recipes-wip-x11-mesa-demos-x11-mesa-demos-x11-build-against-mesa-s.patch",
+      "source": [
+        "301e06626be69aadd62828bb5363e403d61c6414"
+      ]
+    },
+    {
+      "file": "113-recipes-wip-x11-mesa-x11-mesa-x11-xlib-glx-so-glx-programs-no-long.patch",
+      "source": [
+        "251d67c0523de45ba28c3a80d9be452d1cb650ee"
+      ]
+    },
+    {
+      "file": "114-recipes-wip-x11-xserver-xorg-xserver-xorg-build-without-the-glx-ex.patch",
+      "source": [
+        "621a8a74db2e401fd1489cccb80b83fb327ebc4e"
+      ]
+    },
+    {
+      "file": "115-recipes-gui-orbutils.patch",
+      "source": [
+        "bcc1646e9a50eabff07e18dc10d12cbb4167ee73",
+        "6743dde1554df8572aa276fa05f6c7e54719a07c",
+        "9f5ce599b2e2dd262d9b63f5854b047b42a35b7e"
+      ]
+    },
+    {
+      "file": "116-config-aarch64-pinebookpro-minimal-toml.patch",
+      "source": [
+        "74474eed3048ffba340b4d92a107c95fbc02934f",
+        "c54b986d6f8510dadb0a58fe7526b5dbcbc7f545",
+        "57fac8bb791d0df3415f46459f90357e3f22fbdc"
+      ]
+    },
+    {
+      "file": "117-config-aarch64-pinebookpro-desktop-toml.patch",
+      "source": [
+        "c54b986d6f8510dadb0a58fe7526b5dbcbc7f545",
+        "57fac8bb791d0df3415f46459f90357e3f22fbdc"
+      ]
+    },
+    {
+      "file": "118-config-aarch64-pinebookpro-full-toml.patch",
+      "source": [
+        "488ba15849149df817316357271c6e182c96e6ad",
+        "a64d42d71db4aa0d8431e8b8f17cec5317d9a00b",
+        "a42dd50a27fd4a073faa7461b430bb929ea3c076",
+        "89cb5812837b46041c60e6d1c8c65cf74e7605cd",
+        "355f1dde38831e658bf1437e7c74a157df02ab19",
+        "f915962d638cd9c4df6a3de573380f1ffb8f6ae6",
+        "bcc1646e9a50eabff07e18dc10d12cbb4167ee73",
+        "0a4150bebfea6fac57946caf39cc7919e811ef27",
+        "9509d2c927bdc707b49a6ea408917a0613480f93",
+        "27e7e1e365f369af71deb9df0c9bb2fc010dbe07",
+        "0d50b31fccb98c8d5c2fa5476db32b1f5f92fccb",
+        "7b54a91ed62b8f44adee520990452b289313aaac",
+        "b27432d117dc0aaa06b70a2382c7fa5eb5085489",
+        "50de8bee565e979d66fbe018666b69da41b2499b",
+        "7b6213d6de1fdee9077c6543fb72ae40d7b73506",
+        "6fea66e322dd24e6edba01e747a7359583d0e582",
+        "e7ede1e63da33326ff0cfbf091562fd805f5628c",
+        "26050943e38a26fd6e849169412b608edcd3aaf9",
+        "6b5dc6bc4b9a4c3f4fb4c465ce08dfe6961e39c7",
+        "57e378f8787ee4ca7ffa91415ad38b8ca031b4aa",
+        "7ca8e1b3c179636d51e765d49b19c060574a65cc",
+        "396ddea314957ba1f69f86db3d65c028c5d93d0a",
+        "382e69332104db108a1356f826b9ddbe957a319c",
+        "a8ac7f858a90cf3315c3a31f46a689a61f1aaf08",
+        "b26ba4174fc7b6abb8aba5d2cad162b40b01940a",
+        "73cb9015b020e7f3b31c5b3cbb18646b53b0905c",
+        "97548ad512e00d10e44e27b146b084f7ff2b5e94",
+        "afd9fb10733b1c3c7c7fb63d1f4eba3bc1749352",
+        "1fec291f93d7bcf5aa2f701552ee6db08519bdf7",
+        "31ad25f56cac6a1388fae066b6741e03ce649377",
+        "a56b49e2dbea391c40fec1fd707b8cd35a3eeeba",
+        "48e3913b834620bf452d0d7c39f25e33fde57d6c",
+        "585f4d1aa87c9d69953c6765623100bbec9ffdee",
+        "ea0615c011446c97015321e020e37f58d5784645",
+        "78178108ed148dc4eece96cc2d112b3ea4f26804",
+        "efa260cf990102c6ddcc0d93ae9fcc0899ef451d",
+        "768da1ef1beb174402f603ff3154c019827bce30",
+        "adca394d303b764fb98dfacb4a46e27cd073f767",
+        "57f98f342dc6366d9f31069f6a454a1c38e07b0a",
+        "17ee27e0509ecf20d8938af61a9e8c40c351fe78",
+        "6046cc30f3b69f8f5fcf9e7fcb2f0ddea61cab7d",
+        "f0d9b1a7fc322ba855fc1c624d259022032333c0",
+        "a169b872f09a301fced44d7ad67b7b2d3da019e1",
+        "cc4ecbf3e25198034b9ae87073cdfe9e173ef7f6",
+        "7fb58b6d90cee4db11bfccd84291d7b83407721c",
+        "a443b3598f0f3ea562374e1b0b4e29a3edbcd434",
+        "2acb75172088eb10da4e230eda624d04698c042e",
+        "c53fa4c42feb85afef7801c73a75479c26a35739",
+        "bee91bc3570ed9b05ab8d44eda7c1a1af1f8ac40",
+        "1f65d2d16f2443d678143c17abce4497c9ca2e8b",
+        "0659df66d46cc980b1c4e37b791dff4210fbbc24",
+        "ef1a7a7c15d5d4f522d42bd787da7d93cd0daed1",
+        "790d028dde7dd57f234dadf2b7d8676bb70e9ffc",
+        "74611eb67fc020f0ad422f0fc2ea9736145dee09",
+        "059fd152b0d7f9e230d2452e76913b03a951da27",
+        "1ae4f40056b2ec91681325bd2351dc11b2148756",
+        "2bb0a7d06cc622e74022f360f51f65181c874f5b",
+        "00a8f26c92a9802eac8099a50e1a266d651a9381",
+        "643ce7fac496523d5fd0b296e391d9e2b4cbb049",
+        "0bbf61df3ee764fd02e5ae62879f69f322f5fc5f",
+        "05c38e117c5f2fc62b4b173738da11321c815391",
+        "06bd72dc2b76466b4041e1aa9021e6a987ae1cfe",
+        "8c7d7021466768fbcd362512d74d76f0f85be25e",
+        "6acf272be7c76049f39e674717c7f7b77a0e7829",
+        "249e176b0a7d2ba67b18e8f34c9ef3b19040fd3c",
+        "1b2ade1274e780be083d0fbb9f4595a49a35f296",
+        "e1ccc7b8c433b6481ec1d7103e0eaf2118f75fb0",
+        "06cdf27a51b80bd29b1f1303c2fa8cf0726d59d7",
+        "4e0a13d229dc502527207e1ba7b07e8be5116362",
+        "380bf0f82a95aa30dd7edee8fd6078cb094e107e"
+      ]
+    }
+  ]
+}

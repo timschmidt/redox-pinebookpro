@@ -1,0 +1,27 @@
+diff --git a/recipes/wip/dev/other/tcl/recipe.toml b/recipes/wip/dev/other/tcl/recipe.toml
+index 583764b2826c76dc249c6cab5d4fecd4eeaf306b..4537138bc5fb94651761351719307969f7bf7444 100644
+--- a/recipes/wip/dev/other/tcl/recipe.toml
++++ b/recipes/wip/dev/other/tcl/recipe.toml
+@@ -8,8 +8,13 @@ patches = [
+ 
+ [build]
+ template = "custom"
++dependencies = ["zlib"]
+ script = """
+ DYNAMIC_INIT
++# tclZipfs.c includes the bundled zutil.h, whose "zlib.h" is the bundled
++# one; it guards with ZLIB_H and zlib-rs's header with ZLIB_H_, so both
++# were included (redefinition of z_stream_s). Use the system one only.
++export CFLAGS="${CFLAGS} -DZLIB_H"
+ COOKBOOK_CONFIGURE="$COOKBOOK_SOURCE/unix/configure"
+ COOKBOOK_CONFIGURE_FLAGS+=(
+     ac_cv_func_memcmp_working=yes
+@@ -18,4 +23,8 @@ COOKBOOK_CONFIGURE_FLAGS+=(
+     --disable-zipfs
+ )
+ cookbook_configure
++# Not for extensions
++sed -i 's/ -DZLIB_H//' "${COOKBOOK_STAGE}/usr/lib/tclConfig.sh"
++# Tcl installs only tclsh9.1; scripts (sqlite3_analyzer, ...) run tclsh.
++ln -sf tclsh9.1 "${COOKBOOK_STAGE}/usr/bin/tclsh"
+ """

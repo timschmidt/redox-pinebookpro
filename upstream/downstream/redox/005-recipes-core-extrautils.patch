@@ -1,0 +1,13 @@
+diff --git a/recipes/core/extrautils/recipe.toml b/recipes/core/extrautils/recipe.toml
+index d0f68c67aaeded5a75cefd5739664cf6c50d2df7..899226698f8d232ffac8e05f14b34680e9e271cf 100644
+--- a/recipes/core/extrautils/recipe.toml
++++ b/recipes/core/extrautils/recipe.toml
+@@ -18,4 +18,8 @@ if [ "${COOKBOOK_DYNAMIC}" != "1" ]; then
+ fi
+ 
+ cookbook_cargo
++# dmesg comes from uutils-util-linux (level filters, JSON); this one
++# only ran less on /scheme/sys/log. Same-path files of two packages
++# overwrite each other in no fixed order.
++rm -f "${COOKBOOK_STAGE}/usr/bin/dmesg"
+ """

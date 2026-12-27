@@ -1,0 +1,45 @@
+diff --git a/recipes/games/classicube/manifest b/recipes/games/classicube/manifest
+index 062877102b102e94690c1c5577ea5b88d2ee4243..6210cc90ffad0ad3bd1d56842d37db5cadf4180b 100644
+--- a/recipes/games/classicube/manifest
++++ b/recipes/games/classicube/manifest
+@@ -1,4 +1,4 @@
+ name=ClassiCube
+ category=Games
+-binary=/usr/games/classicube/ClassiCube
++binary=/usr/bin/classicube
+ icon=/usr/share/icons/apps/classicube.png
+diff --git a/recipes/games/classicube/recipe.toml b/recipes/games/classicube/recipe.toml
+index ea3f51f2b2745af0d9a8e776aaf4c645d75a2ac1..c763fe93f057ad41ba17936717f13f3fbe157c4c 100644
+--- a/recipes/games/classicube/recipe.toml
++++ b/recipes/games/classicube/recipe.toml
+@@ -15,11 +15,30 @@ dependencies = [
+ script = """
+ rsync -av --delete "${COOKBOOK_SOURCE}/" ./
+ 
++# Fonts moved from /ui/fonts to /usr/share/fonts on Redox; without one the
++# game stops with "Failed to init default font".
++sed -i 's|"/ui/fonts"|"/usr/share/fonts"|' src/Platform_Posix.c
++# Redox's curl package ships libcurl.so only (no .so.4/.so.3); without
++# libcurl the game cannot download its resources.
++sed -i 's|String_FromConst("libcurl.so.3")|String_FromConst("libcurl.so")|' src/Http_Worker.c
++# The sound server answers plain HTTP with 400 now ("400 error when
++# downloading resources"); ask for HTTPS (curl handles it).
++sed -i 's|http://resources.download.minecraft.net|https://resources.download.minecraft.net|' src/Resources.c
++
+ "${COOKBOOK_MAKE}" -j "${COOKBOOK_MAKE_JOBS}" -C src redox
+ 
+ mkdir -pv "${COOKBOOK_STAGE}/usr/games/classicube"
+ cp -v "src/ClassiCube" "${COOKBOOK_STAGE}/usr/games/classicube"
+ 
++# Run it in a writable directory: started in $HOME it changes to its own
++# (read-only) directory and cannot save its downloaded assets or options.
++mkdir -pv "${COOKBOOK_STAGE}/usr/bin"
++cat > "${COOKBOOK_STAGE}/usr/bin/classicube" <<'EOF'
++#!/usr/bin/env bash
++mkdir -p "$HOME/.classicube" && cd "$HOME/.classicube" && exec /usr/games/classicube/ClassiCube "$@"
++EOF
++chmod 755 "${COOKBOOK_STAGE}/usr/bin/classicube"
++
+ mkdir -pv "${COOKBOOK_STAGE}/usr/share/ui/apps"
+ cp -v "${COOKBOOK_RECIPE}/manifest" "${COOKBOOK_STAGE}/usr/share/ui/apps/classicube"
+ 

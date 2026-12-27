@@ -1,0 +1,118 @@
+diff --git a/recipes/wip/web/firefox/mozconfig b/recipes/wip/web/firefox/mozconfig
+index a90224402b8e69e7b0f0e86bfdb2f9c531a26860..02dde312373def96bfd0285a7d08c2503501a142 100644
+--- a/recipes/wip/web/firefox/mozconfig
++++ b/recipes/wip/web/firefox/mozconfig
+@@ -2,6 +2,7 @@ mk_add_options MOZ_OBJDIR=COOKBOOK_BUILD
+ mk_add_options MOZ_PARALLEL_BUILD=NPROC
+ ac_add_options --target=TARGET
+ ac_add_options --disable-debug
++ac_add_options --disable-debug-symbols
+ ac_add_options --disable-tests
+ ac_add_options --disable-audio-backends
+ ac_add_options --disable-crashreporter
+@@ -27,7 +28,7 @@ ac_add_options --disable-tests
+ 
+ export MOZ_REQUIRE_SIGNING=
+ export MOZ_TELEMETRY_REPORTING=
+-export HOST_CC="sccache gcc"
+-export HOST_CXX="sccache g++"
++export HOST_CC="gcc"
++export HOST_CXX="g++"
+ export CC="TARGET_CC"
+ export CXX="TARGET_CXX"
+diff --git a/recipes/wip/web/firefox/recipe.toml b/recipes/wip/web/firefox/recipe.toml
+index da4d72e4be2fc6cd1e9fe8782fae944d5e44c4fa..e29e2df5a94778f8993f806974dbbdbf03277d2f 100644
+--- a/recipes/wip/web/firefox/recipe.toml
++++ b/recipes/wip/web/firefox/recipe.toml
+@@ -5,7 +5,12 @@
+ [source]
+ git = "https://github.com/willnode/firefox"
+ branch = "redox-150"
++# Pinned: a change to the patches makes the cookbook fetch the branch again.
++rev = "beb6126fad007f25741d8f0af7bab5b9af9546b4"
+ shallow_clone = true
++# AArch64 CPU feature detection, and (BinaryPath.h) child processes started
++# from the firefox executable instead of a nonexistent "dummy" next to it.
++patches = ["redox-aarch64.patch"]
+ [build]
+ template = "custom"
+ dependencies = [
+@@ -47,8 +52,11 @@ if [[ -z "$CI" ]]; then export MACH_NO_TERMINAL_FOOTER=1; fi;
+ PREFIX_INCLUDE="$COOKBOOK_HOST_SYSROOT/$TARGET/include"
+ export CLANGFLAGS="-I $PREFIX_INCLUDE/c++/13.2.0 -I $PREFIX_INCLUDE/c++/13.2.0/$TARGET -I $PREFIX_INCLUDE/c++/13.2.0/backward"
+ export CLANGFLAGS="$CLANGFLAGS -I $PREFIX_INCLUDE -I $COOKBOOK_SYSROOT/lib/clang/21/include -D__redox__"
+-export BINDGEN_EXTRA_CLANG_ARGS_x86_64_unknown_redox="-target x86_64-unknown-redox -nostdinc $CLANGFLAGS"
++export BINDGEN_EXTRA_CLANG_ARGS_${TARGET//-/_}="-target ${TARGET} -nostdinc $CLANGFLAGS"
+ export LLVM_CONFIG_PATH="$COOKBOOK_TOOLCHAIN/bin/llvm-config"
++# bindgen: use the toolchain's libclang. The host one would load the
++# toolchain's libLLVM (same soname, fewer targets) from LD_LIBRARY_PATH.
++export LIBCLANG_PATH="${COOKBOOK_HOST_SYSROOT}lib"
+ 
+ # Don't poison the stage1 compiler (host -> host)
+ unset AR AS CC CXX LD NM OBJCOPY OBJDUMP RANLIB READELF RUSTFLAGS STRIP
+diff --git a/recipes/wip/web/firefox/redox-aarch64.patch b/recipes/wip/web/firefox/redox-aarch64.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..fc6a151f1f3ed05a98d3395b1e261b0b8e2efa3f
+--- /dev/null
++++ b/recipes/wip/web/firefox/redox-aarch64.patch
+@@ -0,0 +1,60 @@
++diff --git a/media/libvpx/libvpx/vpx_ports/aarch64_cpudetect.c b/media/libvpx/libvpx/vpx_ports/aarch64_cpudetect.c
++index d69e8e757bb..2ebf8734958 100644
++--- a/media/libvpx/libvpx/vpx_ports/aarch64_cpudetect.c
+++++ b/media/libvpx/libvpx/vpx_ports/aarch64_cpudetect.c
++@@ -120,7 +120,7 @@ static int arm_get_cpu_caps(void) {
++   return flags;
++ }
++ 
++-#elif defined(__linux__)  // end defined(VPX_USE_ANDROID_CPU_FEATURES)
+++#elif defined(__linux__) || defined(__redox__)  // end defined(VPX_USE_ANDROID_CPU_FEATURES)
++ 
++ #include <sys/auxv.h>
++ 
++diff --git a/third_party/aom/aom_ports/aarch64_cpudetect.c b/third_party/aom/aom_ports/aarch64_cpudetect.c
++index 3b7c2d7c7af..07cbe6aa59e 100644
++--- a/third_party/aom/aom_ports/aarch64_cpudetect.c
+++++ b/third_party/aom/aom_ports/aarch64_cpudetect.c
++@@ -127,7 +127,7 @@ static int arm_get_cpu_caps(void) {
++   return flags;
++ }
++ 
++-#elif defined(__linux__)  // end defined(AOM_USE_ANDROID_CPU_FEATURES)
+++#elif defined(__linux__) || defined(__redox__)  // end defined(AOM_USE_ANDROID_CPU_FEATURES)
++ 
++ #include <sys/auxv.h>
++ 
++diff --git a/toolkit/moz.configure b/toolkit/moz.configure
++index 99cdcfe73d3..bcb5a2fa27e 100644
++--- a/toolkit/moz.configure
+++++ b/toolkit/moz.configure
++@@ -643,7 +643,11 @@ set_define("MOZ_ENABLE_VAAPI", True, when=toolkit_gtk)
++ def v4l2(target, toolkit_gtk):
++     # V4L2 decode is only used in GTK/Linux and generally only appears on
++     # embedded SOCs.
++-    if target.cpu in ("arm", "aarch64", "riscv64") and toolkit_gtk:
+++    if (
+++        target.cpu in ("arm", "aarch64", "riscv64")
+++        and target.kernel == "Linux"
+++        and toolkit_gtk
+++    ):
++         return True
++ 
++ 
++diff --git a/xpcom/build/BinaryPath.h b/xpcom/build/BinaryPath.h
++index 41d619efdd0..da183c85777 100644
++--- a/xpcom/build/BinaryPath.h
+++++ b/xpcom/build/BinaryPath.h
++@@ -147,7 +147,12 @@ class BinaryPath {
++       return NS_ERROR_FAILURE;
++     }
++ 
+++#if defined(XP_REDOX)
+++    // The executable itself: child processes are started from this path.
+++    snprintf(aResult, MAXPATHLEN, "%s/%s", libDir, "firefox");
+++#else
++     snprintf(aResult, MAXPATHLEN, "%s/%s", libDir, "dummy");
+++#endif
++     aResult[MAXPATHLEN - 1] = '\0';
++     return NS_OK;
++   }

@@ -1,0 +1,18 @@
+diff --git a/recipes/wip/rs/uutils-diffutils/recipe.toml b/recipes/wip/rs/uutils-diffutils/recipe.toml
+index aba854446f9ff19289151a3b676cb9d2daef4551..b58929c308007dc49c3846e1e39cc0fd24043a32 100644
+--- a/recipes/wip/rs/uutils-diffutils/recipe.toml
++++ b/recipes/wip/rs/uutils-diffutils/recipe.toml
+@@ -3,4 +3,12 @@
+ git = "https://github.com/uutils/diffutils"
+ shallow_clone = true
+ [build]
+-template = "cargo"
++template = "custom"
++script = """
++cookbook_cargo
++# One binary; it runs diff, diff3, sdiff or cmp by the name it is called by.
++for bin in diff diff3 sdiff cmp
++do
++  ln -sv diffutils "${COOKBOOK_STAGE}/usr/bin/$bin"
++done
++"""

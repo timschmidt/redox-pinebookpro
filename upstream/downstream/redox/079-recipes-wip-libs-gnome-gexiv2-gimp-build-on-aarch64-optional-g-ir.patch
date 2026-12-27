@@ -1,0 +1,10 @@
+diff --git a/recipes/wip/libs/gnome/gexiv2/recipe.toml b/recipes/wip/libs/gnome/gexiv2/recipe.toml
+index 799b237f2d22627c23bdf66ade24b5b1ad5b14bb..ae263ee3a9b615a8a02bcd0336c9045fc9301233 100644
+--- a/recipes/wip/libs/gnome/gexiv2/recipe.toml
++++ b/recipes/wip/libs/gnome/gexiv2/recipe.toml
+@@ -12,4 +12,5 @@ mesonflags = [
+ dependencies = [
+     "exiv2",
+     "glib",
++    "libstdcxx",
+ ]

@@ -1,0 +1,13 @@
+diff --git a/recipes/wip/x11/libxt/recipe.toml b/recipes/wip/x11/libxt/recipe.toml
+index 27cf29248f37aca408ef83190a50e27e4d18fab6..f0d524ffb466c132fac259f204fe2ec678cb810e 100644
+--- a/recipes/wip/x11/libxt/recipe.toml
++++ b/recipes/wip/x11/libxt/recipe.toml
+@@ -19,5 +19,8 @@ dependencies = [
+ template = "custom"
+ script = """
+ DYNAMIC_INIT
++# makestrs runs on the build machine: keep the target-only CPPFLAGS
++# (-mno-outline-atomics, the target sysroot) away from it.
++export CPPFLAGS_FOR_BUILD="-D_GNU_SOURCE"
+ cookbook_configure --enable-malloc0returnsnull
+ """

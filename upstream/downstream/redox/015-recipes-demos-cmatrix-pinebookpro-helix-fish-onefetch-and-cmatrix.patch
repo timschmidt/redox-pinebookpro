@@ -1,0 +1,12 @@
+diff --git a/recipes/demos/cmatrix/recipe.toml b/recipes/demos/cmatrix/recipe.toml
+index 2faffc9fdf046de8aa2c66d2c70a1aac2ad0454e..371225458e0a58f91dcd58a47d21075eaf00a5e0 100644
+--- a/recipes/demos/cmatrix/recipe.toml
++++ b/recipes/demos/cmatrix/recipe.toml
+@@ -10,6 +10,7 @@ dependencies = [
+     "ncursesw"
+ ]
+ script = """
++DYNAMIC_INIT
+ export LIBS="-lncursesw"
+ 
+ COOKBOOK_CONFIGURE_FLAGS+=(

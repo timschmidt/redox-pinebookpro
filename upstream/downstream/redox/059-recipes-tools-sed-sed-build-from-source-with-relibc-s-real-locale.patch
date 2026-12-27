@@ -1,0 +1,22 @@
+diff --git a/recipes/tools/sed/recipe.toml b/recipes/tools/sed/recipe.toml
+index a08bf55d746834e76fdf0b641af11c2a67d161b5..78cf81b5ba01842d5311c5c0bfb29eea42d2c2bc 100644
+--- a/recipes/tools/sed/recipe.toml
++++ b/recipes/tools/sed/recipe.toml
+@@ -9,4 +9,16 @@ patches = [
+ ]
+ 
+ [build]
+-template = "configure"
++template = "custom"
++script = """
++DYNAMIC_INIT
++COOKBOOK_CONFIGURE_FLAGS+=(
++    # Cross-compiling, gnulib guesses wrong about relibc (see gnu-grep and
++    # diffutils): its "C" locale is UTF-8, and gettimeofday/tzset don't
++    # clobber localtime's buffer.
++    gl_cv_C_locale_sans_EILSEQ=yes
++    gl_cv_func_gettimeofday_clobber=no
++    gl_cv_func_tzset_clobber=no
++)
++cookbook_configure
++"""

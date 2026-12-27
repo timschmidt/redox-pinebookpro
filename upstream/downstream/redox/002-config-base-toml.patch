@@ -1,0 +1,32 @@
+diff --git a/config/base.toml b/config/base.toml
+index 858988729a8a981722325a567546a6a17c7436a9..7bca05278e04914ddc0bc02910a5858ad481fe86 100644
+--- a/config/base.toml
++++ b/config/base.toml
+@@ -47,6 +47,10 @@ schemes = [
+   "udp",
+   # IPC schemes
+   "shm",
++  "sysvshm",
++  "sysvmsg",
++  "sysvsem",
++  "mqueue",
+   "chan",
+   "uds_stream",
+   "uds_dgram",
+@@ -60,6 +64,16 @@ schemes = [
+   "sudo",
+   "audio",
+   "orbital",
++  # Removable media: mountd's list/control, and the volumes it mounts
++  # (media.ID schemes appear after login; wildcards are resolved live)
++  "mount",
++  "media*",
++  # Wi-Fi status and network choice (rk3399-wifid; the taskbar's picker)
++  "wifi",
++  # Webcams (uvcd: camera, or camera1... when the name is taken)
++  "camera*",
++  # GPU render node (rk3399-gpud; Mesa Panfrost through EGL)
++  "mali",
+ ]
+ """
+ 

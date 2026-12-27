@@ -1,0 +1,41 @@
+diff --git a/recipes/wip/rs/uutils-procps/recipe.toml b/recipes/wip/rs/uutils-procps/recipe.toml
+index caf04ab1ef96403512d64547f3d858705a27d4d9..dcb2fc392170e784c526e1265d592bde498c039f 100644
+--- a/recipes/wip/rs/uutils-procps/recipe.toml
++++ b/recipes/wip/rs/uutils-procps/recipe.toml
+@@ -9,23 +9,21 @@ template = "custom"
+ script = """
+ DYNAMIC_INIT
+ 
++# pmap, pwdx, slabtop and sysctl read Linux's /proc (vmstat has a Redox port).
+ BINS=(
+-    #free
++    free
+     hugetop
++    killall
+     pgrep
+     pidof
+     pidwait
+     pkill
+-    pmap
+-    ps
+-    pwdx
+     skill
+     snice
+-    sysctl
+     tload
+-    #top
++    top
+     vmstat
+-    #w
++    w
+     watch
+ )
+ 
+@@ -35,7 +33,4 @@ for bin in "${BINS[@]}"
+ do
+   ln -sv procps "${COOKBOOK_STAGE}/usr/bin/$bin"
+ done
+-
+-# conflict with coreutils
+-rm "${COOKBOOK_STAGE}/usr/bin/ps"
+ """

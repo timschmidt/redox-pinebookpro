@@ -1,0 +1,10 @@
+diff --git a/recipes/wip/libs/other/m4/recipe.toml b/recipes/wip/libs/other/m4/recipe.toml
+index 5718f67f0fe8d415e95455d184f9a08ca108fcc6..d2f0bb2a93c4c6d18f212d2dc6d5ae2c0f443aea 100644
+--- a/recipes/wip/libs/other/m4/recipe.toml
++++ b/recipes/wip/libs/other/m4/recipe.toml
+@@ -1,4 +1,4 @@
+-#TODO compiled but not tested
++# Tested on aarch64 (Pinebook Pro): autoreconf, configure and make of an automake project.
+ [source]
+ tar = "https://ftp.gnu.org/gnu/m4/m4-1.4.19.tar.xz"
+ blake3 = "eadd696d929b0359bf7bd17390c2bcc3ad1cbf36126854eb545a50b86ca97e9e"

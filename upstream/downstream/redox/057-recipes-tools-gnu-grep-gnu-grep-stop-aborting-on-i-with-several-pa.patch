@@ -1,0 +1,23 @@
+diff --git a/recipes/tools/gnu-grep/recipe.toml b/recipes/tools/gnu-grep/recipe.toml
+index 0e9bc38130549cceac432b0adfd4e81f5e34493c..f24f15e64e0506ddc1276928f723d2c3784086e6 100644
+--- a/recipes/tools/gnu-grep/recipe.toml
++++ b/recipes/tools/gnu-grep/recipe.toml
+@@ -7,4 +7,17 @@ blake3 = "46b6e24dfa1b0f309f4eae3c450d612396c8faa6510b53a55f629e4f4c70b4a3"
+ patches = ["grep.patch"]
+ 
+ [build]
+-template = "configure"
++template = "custom"
++script = """
++DYNAMIC_INIT
++COOKBOOK_CONFIGURE_FLAGS+=(
++    # relibc's "C" locale is UTF-8: bytes 0x80-0xff on their own are
++    # invalid there, as in any UTF-8 locale. Cross-compiling, gnulib
++    # guesses otherwise and makes its mbrtowc map each such byte to the
++    # code point of the same value. With -i and several patterns grep
++    # then upper-cases 0xb5 (µ) to U+039C, which is two bytes in UTF-8,
++    # and aborts (searchutils.c kwsinit).
++    gl_cv_C_locale_sans_EILSEQ=yes
++)
++cookbook_configure
++"""

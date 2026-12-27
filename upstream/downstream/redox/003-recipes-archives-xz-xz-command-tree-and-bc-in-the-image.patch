@@ -1,0 +1,16 @@
+diff --git a/recipes/archives/xz/recipe.toml b/recipes/archives/xz/recipe.toml
+index 67008e32cf2c06370c95c3f74bb88fad9d72e991..bb482879505edfab6ec0315819f0fa005bb7d720 100644
+--- a/recipes/archives/xz/recipe.toml
++++ b/recipes/archives/xz/recipe.toml
+@@ -15,8 +15,10 @@ DYNAMIC_INIT
+ COOKBOOK_CONFIGURE_FLAGS+=(
+     --disable-lzmadec
+     --disable-lzmainfo
+-    --disable-xz
+     --disable-xzdec
++    # The xz command itself (with unxz, xzcat, lzma, ...): no Rust xz tool
++    # does its job.
++    --disable-scripts
+ )
+ cookbook_configure
+ """

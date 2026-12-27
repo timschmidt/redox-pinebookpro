@@ -1,0 +1,311 @@
+diff --git a/recipes/gui/orbutils/camera.patch b/recipes/gui/orbutils/camera.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..a1ab40817204d0d66045bf799defb413d2091668
+--- /dev/null
++++ b/recipes/gui/orbutils/camera.patch
+@@ -0,0 +1,305 @@
++diff --git a/desktop/camera.desktop b/desktop/camera.desktop
++new file mode 100644
++index 0000000..883596b
++--- /dev/null
+++++ b/desktop/camera.desktop
++@@ -0,0 +1,8 @@
+++[Desktop Entry]
+++Type=Application
+++Name=Camera
+++Comment=Show the webcam picture and take snapshots
+++Exec=camera
+++Icon=camera-web
+++Terminal=false
+++Categories=AudioVideo;Video;
++diff --git a/orbutils/Cargo.toml b/orbutils/Cargo.toml
++index c67c87a..1f07948 100644
++--- a/orbutils/Cargo.toml
+++++ b/orbutils/Cargo.toml
++@@ -20,6 +20,10 @@ path = "src/orblogin/main.rs"
++ name = "viewer"
++ path = "src/viewer/main.rs"
++ 
+++[[bin]]
+++name = "camera"
+++path = "src/camera/main.rs"
+++
++ [dependencies]
++ orbclient = { workspace = true }
++ orbfont = { workspace = true }
++diff --git a/orbutils/src/camera/main.rs b/orbutils/src/camera/main.rs
++new file mode 100644
++index 0000000..129080f
++--- /dev/null
+++++ b/orbutils/src/camera/main.rs
++@@ -0,0 +1,270 @@
+++//! Camera: shows the webcam picture from `/scheme/camera` (uvcd) and takes snapshots.
+++//!
+++//! Keys: S or Space saves a snapshot to ~/Pictures, M mirrors the picture, 1/2/3 switch
+++//! to 320x240, 640x480 and 1280x720, Esc closes the window.
+++
+++use std::fs::{self, File, OpenOptions};
+++use std::io::{Read, Write};
+++use std::path::PathBuf;
+++use std::thread;
+++use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+++
+++use orbclient::{
+++    Color, EventOption, Renderer, Window, WindowFlag, K_1, K_2, K_3, K_ESC, K_M, K_S, K_SPACE,
+++};
+++use orbfont::Font;
+++
+++/// uvcd serves `/scheme/camera`, or `camera1`... if that name is taken (by another camera,
+++/// or left behind by a driver that died).
+++const SCHEMES: [&str; 9] = [
+++    "/scheme/camera",
+++    "/scheme/camera1",
+++    "/scheme/camera2",
+++    "/scheme/camera3",
+++    "/scheme/camera4",
+++    "/scheme/camera5",
+++    "/scheme/camera6",
+++    "/scheme/camera7",
+++    "/scheme/camera8",
+++];
+++/// Large enough for every mode (1600x1200 YUYV), so that one read returns one whole frame.
+++const MAX_FRAME: usize = 1600 * 1200 * 2;
+++const BG: Color = Color::rgb(0x1B, 0x1B, 0x1B);
+++const TEXT: Color = Color::rgb(0xE7, 0xE7, 0xE7);
+++
+++struct Stream {
+++    scheme: &'static str,
+++    file: File,
+++    width: usize,
+++    height: usize,
+++}
+++
+++fn read_info(scheme: &str) -> Option<(usize, usize, String)> {
+++    let info = fs::read_to_string(format!("{scheme}/info")).ok()?;
+++    let mut words = info.split_whitespace();
+++    let w = words.next()?.parse().ok()?;
+++    let h = words.next()?.parse().ok()?;
+++    let format = words.next()?.to_string();
+++    Some((w, h, format))
+++}
+++
+++fn open_stream() -> Result<Stream, String> {
+++    let (scheme, (width, height, format)) = SCHEMES
+++        .iter()
+++        .find_map(|s| read_info(s).map(|info| (*s, info)))
+++        .ok_or("No camera found")?;
+++    if format != "YUYV" {
+++        return Err(format!("Unsupported camera format {format}"));
+++    }
+++    let file = File::open(format!("{scheme}/frame")).map_err(|e| format!("Camera: {e}"))?;
+++    Ok(Stream { scheme, file, width, height })
+++}
+++
+++fn set_mode(scheme: &str, mode: &str) {
+++    if let Ok(mut f) = OpenOptions::new().write(true).open(format!("{scheme}/mode")) {
+++        let _ = f.write_all(mode.as_bytes());
+++    }
+++}
+++
+++#[inline]
+++fn clamp(v: i32) -> u8 {
+++    v.clamp(0, 255) as u8
+++}
+++
+++/// BT.601 limited range YUV to RGB.
+++#[inline]
+++fn yuv_to_rgb(y: u8, u: u8, v: u8) -> (u8, u8, u8) {
+++    let c = 298 * (i32::from(y) - 16);
+++    let d = i32::from(u) - 128;
+++    let e = i32::from(v) - 128;
+++    (
+++        clamp((c + 409 * e + 128) >> 8),
+++        clamp((c - 100 * d - 208 * e + 128) >> 8),
+++        clamp((c + 516 * d + 128) >> 8),
+++    )
+++}
+++
+++/// Converts a YUYV frame, calling `put(index, r, g, b)` for every pixel (mirrored rows if
+++/// `mirror`).
+++#[inline]
+++fn convert(frame: &[u8], width: usize, height: usize, mirror: bool, mut put: impl FnMut(usize, u8, u8, u8)) {
+++    for (y, src) in frame.chunks_exact(width * 2).take(height).enumerate() {
+++        let row = y * width;
+++        for (pair, px) in src.chunks_exact(4).enumerate() {
+++            let (u, v) = (px[1], px[3]);
+++            let x = 2 * pair;
+++            let (a, b) = if mirror { (width - 1 - x, width - 2 - x) } else { (x, x + 1) };
+++            let (r, g, bl) = yuv_to_rgb(px[0], u, v);
+++            put(row + a, r, g, bl);
+++            let (r, g, bl) = yuv_to_rgb(px[2], u, v);
+++            put(row + b, r, g, bl);
+++        }
+++    }
+++}
+++
+++fn yuyv_to_rgb(frame: &[u8], width: usize, height: usize, mirror: bool) -> Vec<u8> {
+++    let mut rgb = vec![0u8; width * height * 3];
+++    convert(frame, width, height, mirror, |i, r, g, b| {
+++        rgb[i * 3..i * 3 + 3].copy_from_slice(&[r, g, b]);
+++    });
+++    rgb
+++}
+++
+++fn snapshot(rgb: &[u8], width: usize, height: usize) -> Result<PathBuf, String> {
+++    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+++    let dir = PathBuf::from(home).join("Pictures");
+++    fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+++    let secs = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+++    let mut path = dir.join(format!("camera-{secs}.png"));
+++    let mut n = 1;
+++    while path.exists() {
+++        path = dir.join(format!("camera-{secs}-{n}.png"));
+++        n += 1;
+++    }
+++    image::save_buffer(&path, rgb, width as u32, height as u32, image::ColorType::Rgb8)
+++        .map_err(|e| e.to_string())?;
+++    Ok(path)
+++}
+++
+++struct App {
+++    window: Window,
+++    font: Option<Font>,
+++    message: Option<(String, Instant)>,
+++}
+++
+++impl App {
+++    fn text(&mut self, s: &str, x: i32, y: i32) {
+++        if let Some(font) = &self.font {
+++            let t = font.render(s, 18.0);
+++            // Shadow for legibility on bright pictures.
+++            t.draw(&mut self.window, x + 1, y + 1, Color::rgb(0, 0, 0));
+++            t.draw(&mut self.window, x, y, TEXT);
+++        }
+++    }
+++
+++    fn show_message(&mut self) {
+++        if let Some((msg, since)) = self.message.clone() {
+++            if since.elapsed() < Duration::from_secs(3) {
+++                let y = self.window.height() as i32 - 30;
+++                self.text(&msg, 10, y);
+++            } else {
+++                self.message = None;
+++            }
+++        }
+++    }
+++
+++    fn blank(&mut self, msg: &str) {
+++        self.window.set(BG);
+++        self.text(msg, 20, 20);
+++        self.show_message();
+++        self.window.sync();
+++    }
+++
+++    fn draw_frame(&mut self, frame: &[u8], width: usize, height: usize, mirror: bool) {
+++        if self.window.width() as usize != width || self.window.height() as usize != height {
+++            self.window.set_size(width as u32, height as u32);
+++        }
+++        let data = self.window.data_mut();
+++        if data.len() >= width * height {
+++            convert(frame, width, height, mirror, |i, r, g, b| {
+++                data[i] = Color::rgb(r, g, b);
+++            });
+++        }
+++        self.show_message();
+++        self.window.sync();
+++    }
+++}
+++
+++fn main() {
+++    let window = Window::new_flags(200, 150, 640, 480, "Camera", &[WindowFlag::Async])
+++        .expect("camera: cannot open a window");
+++    let mut app = App {
+++        window,
+++        font: Font::find(Some("Sans"), None, None).ok(),
+++        message: None,
+++    };
+++    let mut stream: Option<Stream> = None;
+++    let mut frame = vec![0u8; MAX_FRAME];
+++    // The frame on screen: length and size.
+++    let mut shown = (0usize, 0usize, 0usize);
+++    let mut have_picture = false;
+++    let mut mirror = true;
+++    let mut status = String::from("Starting the camera...");
+++
+++    loop {
+++        for event in app.window.events() {
+++            match event.to_option() {
+++                EventOption::Quit(_) => return,
+++                EventOption::Key(key) if key.pressed => {
+++                    match key.scancode {
+++                        K_ESC => return,
+++                        K_S | K_SPACE if have_picture => {
+++                            let (n, w, h) = shown;
+++                            let rgb = yuyv_to_rgb(&frame[..n], w, h, mirror);
+++                            app.message = Some((
+++                                match snapshot(&rgb, w, h) {
+++                                    Ok(path) => format!("Saved {}", path.display()),
+++                                    Err(err) => format!("Saving failed: {err}"),
+++                                },
+++                                Instant::now(),
+++                            ));
+++                        }
+++                        K_M => mirror = !mirror,
+++                        K_1 | K_2 | K_3 => {
+++                            if let Some(s) = stream.as_ref() {
+++                                let mode = match key.scancode {
+++                                    K_1 => "320x240",
+++                                    K_2 => "640x480",
+++                                    _ => "1280x720",
+++                                };
+++                                set_mode(s.scheme, mode);
+++                            }
+++                        }
+++                        _ => {}
+++                    }
+++                }
+++                _ => {}
+++            }
+++        }
+++
+++        let Some(s) = stream.as_mut() else {
+++            match open_stream() {
+++                Ok(s) => stream = Some(s),
+++                Err(err) => {
+++                    status = err;
+++                    have_picture = false;
+++                    app.blank(&status);
+++                    thread::sleep(Duration::from_millis(500));
+++                }
+++            }
+++            continue;
+++        };
+++        if !have_picture {
+++            app.blank(&status);
+++        }
+++        match s.file.read(&mut frame) {
+++            Ok(n) if n > 0 => {
+++                if n != s.width * s.height * 2 {
+++                    // The mode changed.
+++                    match read_info(s.scheme) {
+++                        Some((w, h, _)) if w * h * 2 == n => {
+++                            s.width = w;
+++                            s.height = h;
+++                        }
+++                        _ => continue,
+++                    }
+++                }
+++                let (w, h) = (s.width, s.height);
+++                app.draw_frame(&frame[..n], w, h, mirror);
+++                shown = (n, w, h);
+++                have_picture = true;
+++            }
+++            Ok(_) | Err(_) => {
+++                status = String::from("The camera stopped sending pictures");
+++                have_picture = false;
+++                stream = None;
+++                thread::sleep(Duration::from_millis(500));
+++            }
+++        }
+++    }
+++}

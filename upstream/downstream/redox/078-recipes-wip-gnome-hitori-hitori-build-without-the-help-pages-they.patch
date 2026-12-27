@@ -1,0 +1,16 @@
+diff --git a/recipes/wip/gnome/hitori/recipe.toml b/recipes/wip/gnome/hitori/recipe.toml
+index 7bf7b7da7b13f720278e3968e499a24cdff08ba3..dd67926c537ebd0e09a716f2783054e2d926f0b5 100644
+--- a/recipes/wip/gnome/hitori/recipe.toml
++++ b/recipes/wip/gnome/hitori/recipe.toml
+@@ -1,6 +1,10 @@
+-#TODO compile and test
++#TODO test
+ [source]
+ tar = "https://download.gnome.org/sources/hitori/44/hitori-44.0.tar.xz"
++script = """
++# The help pages need itstool on the build machine; Redox has no help viewer.
++sed -i "/subdir('help')/d" meson.build
++"""
+ [build]
+ template = "meson"
+ dependencies = [

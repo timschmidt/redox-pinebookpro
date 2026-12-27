@@ -1,0 +1,14 @@
+diff --git a/recipes/libs/libpsl/recipe.toml b/recipes/libs/libpsl/recipe.toml
+index e7acd0df5fb11f582eb2bdb7930f5b30afad7f41..7d82099592bf7611a812afe133848311c638e7ee 100644
+--- a/recipes/libs/libpsl/recipe.toml
++++ b/recipes/libs/libpsl/recipe.toml
+@@ -5,6 +5,9 @@ description = "Library for parsing Public Suffix List of internet TLDs"
+ tar = "https://github.com/rockdaboot/libpsl/releases/download/0.21.5/libpsl-0.21.5.tar.lz"
+ blake3 = "91318b7b876b12ff4649b7a0d6f6ed4ab1ab44f48a49508c8978ab7b4ccf3298"
+ script = """
++# gtk-doc.make and gtk-doc.m4 come with the release: gtkdocize (gtk-doc)
++# is not needed on the build machine
++export GTKDOCIZE=true
+ autotools_recursive_regenerate
+ """
+ 

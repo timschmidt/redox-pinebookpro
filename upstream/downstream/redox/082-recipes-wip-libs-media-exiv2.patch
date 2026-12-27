@@ -1,0 +1,17 @@
+diff --git a/recipes/wip/libs/media/exiv2/recipe.toml b/recipes/wip/libs/media/exiv2/recipe.toml
+index c89c746ce0d05e0b1827f5c17ceef9a4260bc107..3db9ef4cf06ad40dc059d6badd0dfc74b1774200 100644
+--- a/recipes/wip/libs/media/exiv2/recipe.toml
++++ b/recipes/wip/libs/media/exiv2/recipe.toml
+@@ -9,9 +9,12 @@ cmakeflags = [
+     "-DEXIV2_ENABLE_XMP=OFF",
+     "-DEXIV2_ENABLE_BROTLI=OFF",
+     "-DBUILD_WITH_CCACHE=ON",
++    # The cross gcc links libssp for -fstack-protector, which Redox lacks.
++    "-DBUILD_WITH_STACK_PROTECTOR=OFF",
+ ]
+ dependencies = [
+     "zlib",
+     "libiconv",
+     "inih",
++    "libstdcxx",
+ ]

@@ -1,0 +1,81 @@
+diff --git a/recipes/libs/libffi/recipe.toml b/recipes/libs/libffi/recipe.toml
+index d90c46816c3055b3ec578eb299bfc1953e381894..cbc6125906bf5344a21b773acb5310d7a468a972 100644
+--- a/recipes/libs/libffi/recipe.toml
++++ b/recipes/libs/libffi/recipe.toml
+@@ -4,6 +4,8 @@ description = "Library for cross-language foreign function interfaces"
+ [source]
+ tar = "https://github.com/libffi/libffi/releases/download/v3.4.5/libffi-3.4.5.tar.gz"
+ blake3 = "f9a2cfe1d2ac8d211c18c99f9cfafe5537925101bfb92c2d44d844680dd82264"
++# Closures in executable mappings of their own: the heap is not executable.
++patches = ["redox-closures.patch"]
+ script = """
+ cp ${COOKBOOK_HOST_SYSROOT}/share/aclocal/libtool.m4 ./m4/
+ cp -fp ${COOKBOOK_HOST_SYSROOT}/share/libtool/build-aux/ltmain.sh ./
+diff --git a/recipes/libs/libffi/redox-closures.patch b/recipes/libs/libffi/redox-closures.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..e1a63b561532972e956815fc961089fd3b910160
+--- /dev/null
++++ b/recipes/libs/libffi/redox-closures.patch
+@@ -0,0 +1,62 @@
++--- a/src/closures.c
+++++ b/src/closures.c
++@@ -1062,6 +1062,59 @@
++   return seg != NULL && ffi_tramp_is_supported();
++ }
++ 
+++# elif defined(__redox__)
+++
+++/* Redox: the heap is not executable, so a closure from malloc crashed
+++   when called (every ctypes callback).  Give each closure a mapping of
+++   its own, writable and executable, its length stored in front.  */
+++
+++#include <stddef.h>
+++#include <sys/mman.h>
+++
+++#define FFI_REDOX_HEADER 16
+++
+++void *
+++ffi_closure_alloc (size_t size, void **code)
+++{
+++  size_t len;
+++  char *base;
+++
+++  if (!code)
+++    return NULL;
+++
+++  len = size + FFI_REDOX_HEADER;
+++  base = mmap (NULL, len, PROT_READ | PROT_WRITE | PROT_EXEC,
+++	       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+++  if (base == MAP_FAILED)
+++    return NULL;
+++  *(size_t *) base = len;
+++  *code = FFI_FN (base + FFI_REDOX_HEADER);
+++  return base + FFI_REDOX_HEADER;
+++}
+++
+++void
+++ffi_closure_free (void *ptr)
+++{
+++  char *base;
+++
+++  if (!ptr)
+++    return;
+++  base = (char *) ptr - FFI_REDOX_HEADER;
+++  munmap (base, *(size_t *) base);
+++}
+++
+++void *
+++ffi_data_to_code_pointer (void *data)
+++{
+++  return data;
+++}
+++
+++int
+++ffi_tramp_is_present (__attribute__((unused)) void *ptr)
+++{
+++  return 0;
+++}
+++
++ # else /* ! FFI_MMAP_EXEC_WRIT */
++ 
++ /* On many systems, memory returned by malloc is writable and

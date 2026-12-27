@@ -1,0 +1,21 @@
+diff --git a/config/aarch64/pinebookpro/minimal.toml b/config/aarch64/pinebookpro/minimal.toml
+new file mode 100644
+index 0000000000000000000000000000000000000000..d73db4f638a1bb10da4a8872f056064458763ab9
+--- /dev/null
++++ b/config/aarch64/pinebookpro/minimal.toml
+@@ -0,0 +1,15 @@
++# Pinebook Pro bring-up through U-Boot UEFI and the firmware console.
++# Device support beyond the serial console is still under development.
++include = ["../../minimal.toml"]
++
++[general]
++filesystem_size = 512
++efi_partition_size = 128
++
++[packages]
++kernel = "source"
++bootloader = "source"
++base = "source"
++relibc = "source"
++# Wi-Fi firmware for rk3399-wifid (recipes/firmware).
++brcmfmac43456-firmware = "source"

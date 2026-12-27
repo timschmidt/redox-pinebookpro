@@ -1,0 +1,25 @@
+diff --git a/recipes/dev/python312/recipe.toml b/recipes/dev/python312/recipe.toml
+index 3ae0adbd3511d2886d5585fece8ca6780ccb134a..093f5a1dc9019dae5dff342dedec64b40edc9672 100644
+--- a/recipes/dev/python312/recipe.toml
++++ b/recipes/dev/python312/recipe.toml
+@@ -40,13 +40,18 @@ if [ "$TARGET" != "$COOKBOOK_HOST_TARGET" ]; then
+         --build="$ARCH"
+         --with-build-python="${COOKBOOK_TOOLCHAIN}/usr/bin/python3.12"
+         --with-ensurepip=install
+-        --disable-test-modules
+         --with-ssl-default-suites=openssl
++        # configure cannot run its test when cross compiling; GCC has them
++        --with-computed-gotos
+         ac_cv_file__dev_ptmx=no
+         ac_cv_file__dev_ptc=no
+     )
+ else
+-    COOKBOOK_CONFIGURE_FLAGS=(--prefix=/usr)
++    # --libdir: Fedora's /usr/share/config.site moves libdir to lib64 for
++    # native --prefix=/usr builds, and this build python then cannot find
++    # its lib-dynload (cross builds fail in checksharedmods: "No module
++    # named 'math'").
++    COOKBOOK_CONFIGURE_FLAGS=(--prefix=/usr --libdir=/usr/lib)
+ fi
+ 
+ if [ "${COOKBOOK_DYNAMIC}" != "1" ]; then

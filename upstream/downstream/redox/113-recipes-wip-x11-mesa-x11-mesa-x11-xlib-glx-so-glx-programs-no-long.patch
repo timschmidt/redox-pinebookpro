@@ -1,0 +1,24 @@
+diff --git a/recipes/wip/x11/mesa-x11/recipe.toml b/recipes/wip/x11/mesa-x11/recipe.toml
+index 61595b3da57a758c8c272c97dc136dbab9060845..7ce40ec6db7d53633825b41f7a86e43f89d5bf0a 100644
+--- a/recipes/wip/x11/mesa-x11/recipe.toml
++++ b/recipes/wip/x11/mesa-x11/recipe.toml
+@@ -23,14 +23,13 @@ dev-dependencies = [
+ script = """
+ DYNAMIC_INIT
+ 
+-if [ "${COOKBOOK_DYNAMIC}" = "1" ]; then
+-    COOKBOOK_MESON_FLAGS+=(-Dglx=dri)
+-else
+-    COOKBOOK_MESON_FLAGS+=(-Dglx=xlib -Dshared-glapi=disabled)
+-fi
++# The xlib GLX (llvmpipe inside libGL) in both builds: with -Dglx=dri,
++# libGL loads /usr/lib/dri/swrast_dri.so and uses libglapi, which the
++# Orbital mesa package installs too, built differently, so GLX programs
++# crashed. This package now installs only libGL and gl.pc.
++COOKBOOK_MESON_FLAGS+=(-Dglx=xlib -Dshared-glapi=disabled -Dgbm=disabled)
+ 
+ cookbook_meson \
+-    -Ddri-drivers-path=/usr/lib/dri \
+     -Degl=disabled \
+     -Dllvm=enabled \
+     -Dgles1=disabled \

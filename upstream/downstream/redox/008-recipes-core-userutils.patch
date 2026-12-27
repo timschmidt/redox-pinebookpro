@@ -1,0 +1,12 @@
+diff --git a/recipes/core/userutils/recipe.toml b/recipes/core/userutils/recipe.toml
+index bc50be7accd0751da649c541fa103e8f532d9bef..a5234cc236f545ccbfa84a7497843e0ed504be4d 100644
+--- a/recipes/core/userutils/recipe.toml
++++ b/recipes/core/userutils/recipe.toml
+@@ -10,5 +10,6 @@ script = """
+ DYNAMIC_INIT
+ cookbook_cargo
+ cp -rv "${COOKBOOK_SOURCE}/res" "${COOKBOOK_STAGE}/etc"
+-ln -s id "${COOKBOOK_STAGE}/usr/bin/whoami"
++# id and whoami come from uutils (GNU-compatible: id USER, groups=, -G).
++rm -f "${COOKBOOK_STAGE}/usr/bin/id"
+ """

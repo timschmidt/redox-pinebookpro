@@ -1,0 +1,13 @@
+diff --git a/recipes/wip/db/sqlite3/recipe.toml b/recipes/wip/db/sqlite3/recipe.toml
+index 64a0c8f61cd19ca030cd014e71506ef354ed751e..73f5e5ac1ba55083bf0de82f4a3d02b8bd6536db 100644
+--- a/recipes/wip/db/sqlite3/recipe.toml
++++ b/recipes/wip/db/sqlite3/recipe.toml
+@@ -17,5 +17,8 @@ export CPPFLAGS="$CPPFLAGS -DSQLITE_MAX_MMAP_SIZE=0"
+ export CPPFLAGS="$CPPFLAGS -DSQLITE_THREADSAFE=1"
+ # our /tmp is slow
+ export CPPFLAGS="$CPPFLAGS -DSQLITE_TEMP_STORE=3"
++# full-text search and R*Tree, as distributions build it (CPython's
++# test_sqlite3 dump test creates an fts4 table)
++export CPPFLAGS="$CPPFLAGS -DSQLITE_ENABLE_FTS3 -DSQLITE_ENABLE_FTS3_PARENTHESIS -DSQLITE_ENABLE_FTS4 -DSQLITE_ENABLE_FTS5 -DSQLITE_ENABLE_RTREE"
+ cookbook_configure
+ """

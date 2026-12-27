@@ -1,0 +1,44 @@
+diff --git a/recipes/wip/net/other/nspr/recipe.toml b/recipes/wip/net/other/nspr/recipe.toml
+index c99dbaa3fc6d80dd8e0b9895e52ab4bfdbbcac5d..e4c48b99a3d7e7cceb0393ccd30edd8ca3ac4fa6 100644
+--- a/recipes/wip/net/other/nspr/recipe.toml
++++ b/recipes/wip/net/other/nspr/recipe.toml
+@@ -4,6 +4,7 @@
+ git = "https://github.com/willnode/mozjs"
+ branch = "redox"
+ shallow_clone = true
++patches = ["redox-aarch64.patch"]
+ [build]
+ template = "custom"
+ script = """
+diff --git a/recipes/wip/net/other/nspr/redox-aarch64.patch b/recipes/wip/net/other/nspr/redox-aarch64.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..64260a89de71a670a504040f9f65ba804a521242
+--- /dev/null
++++ b/recipes/wip/net/other/nspr/redox-aarch64.patch
+@@ -0,0 +1,26 @@
++diff --git a/mozjs-sys/mozjs/nsprpub/pr/include/md/_redox.cfg b/mozjs-sys/mozjs/nsprpub/pr/include/md/_redox.cfg
++index 3aace44..73ac7d9 100644
++--- a/mozjs-sys/mozjs/nsprpub/pr/include/md/_redox.cfg
+++++ b/mozjs-sys/mozjs/nsprpub/pr/include/md/_redox.cfg
++@@ -19,7 +19,7 @@
++ 
++ #define PR_AF_INET6 10  /* same as AF_INET6 */
++ 
++-#ifdef __x86_64__
+++#if defined(__x86_64__) || defined(__aarch64__)
++ 
++ #define IS_LITTLE_ENDIAN 1
++ #undef  IS_BIG_ENDIAN
++diff --git a/mozjs-sys/mozjs/nsprpub/pr/include/md/_redox.h b/mozjs-sys/mozjs/nsprpub/pr/include/md/_redox.h
++index 8a05f4f..fd4a348 100644
++--- a/mozjs-sys/mozjs/nsprpub/pr/include/md/_redox.h
+++++ b/mozjs-sys/mozjs/nsprpub/pr/include/md/_redox.h
++@@ -16,6 +16,8 @@
++ #define _PR_SI_SYSNAME  "REDOX"
++ #if defined(__x86_64__)
++ #define _PR_SI_ARCHITECTURE "x86-64"
+++#elif defined(__aarch64__)
+++#define _PR_SI_ARCHITECTURE "aarch64"
++ #else
++ #error "Unknown CPU architecture"
++ #endif

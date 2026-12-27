@@ -1,0 +1,79 @@
+diff --git a/recipes/wip/wasm/wasmtime/recipe.toml b/recipes/wip/wasm/wasmtime/recipe.toml
+index 9740a73a85039a6cee00fb0be6530795b02ba749..5fbc66ee25117b68fe89a4762a93b215d0b03ef2 100644
+--- a/recipes/wip/wasm/wasmtime/recipe.toml
++++ b/recipes/wip/wasm/wasmtime/recipe.toml
+@@ -4,6 +4,10 @@
+ git = "https://github.com/auronandace/wasmtime"
+ branch = "redox-49"
+ shallow_clone = true
++# Trap handling on aarch64 Redox: read and set registers in the signal frame.
++patches = [
++    "redox-aarch64-signals.patch",
++]
+ 
+ [build]
+ template = "cargo"
+diff --git a/recipes/wip/wasm/wasmtime/redox-aarch64-signals.patch b/recipes/wip/wasm/wasmtime/redox-aarch64-signals.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..f106b850017ebb2582b903187da9f57bae5c64b5
+--- /dev/null
++++ b/recipes/wip/wasm/wasmtime/redox-aarch64-signals.patch
+@@ -0,0 +1,58 @@
++diff --git a/crates/wasmtime/src/runtime/vm/sys/unix/signals.rs b/crates/wasmtime/src/runtime/vm/sys/unix/signals.rs
++index 72f34df6..43992b59 100644
++--- a/crates/wasmtime/src/runtime/vm/sys/unix/signals.rs
+++++ b/crates/wasmtime/src/runtime/vm/sys/unix/signals.rs
++@@ -343,6 +343,13 @@ unsafe fn get_trap_registers(cx: *mut libc::c_void, _signum: libc::c_int) -> Tra
++                 fp: cx.uc_mcontext.rbp as usize,
++             }
++         }
+++        all(target_os = "redox", target_arch = "aarch64") => {
+++            let regs = unsafe { redox_aarch64_regs(cx) };
+++            TrapRegisters {
+++                pc: regs[REDOX_AARCH64_PC],
+++                fp: regs[REDOX_AARCH64_X29],
+++            }
+++        }
++         _ => {
++             compile_error!("unsupported platform");
++             panic!();
++@@ -439,6 +446,14 @@ unsafe fn store_handler_in_ucontext(cx: *mut libc::c_void, handler: &Handler) {
++             cx.uc_mcontext.rax = 0;
++             cx.uc_mcontext.rdx = 0;
++         }
+++        all(target_os = "redox", target_arch = "aarch64") => {
+++            let regs = unsafe { redox_aarch64_regs(cx) };
+++            regs[REDOX_AARCH64_PC] = handler.pc;
+++            regs[REDOX_AARCH64_SP] = handler.sp;
+++            regs[REDOX_AARCH64_X29] = handler.fp;
+++            regs[REDOX_AARCH64_X0] = 0;
+++            regs[REDOX_AARCH64_X1] = 0;
+++        }
++         _ => {
++             compile_error!("unsupported platform");
++             panic!();
++@@ -626,3 +641,24 @@ pub fn lazy_per_thread_init() {
++         }
++     }
++ }
+++
+++// relibc's aarch64 mcontext is opaque in the libc crate. It is redox-rt's
+++// ArchIntRegs: x30 down to x1, then sp, nzcv, pc and x0, all 64-bit. The
+++// kernel reloads every register from it on SYS_SIGRETURN.
+++#[cfg(all(target_os = "redox", target_arch = "aarch64"))]
+++const REDOX_AARCH64_X29: usize = 1;
+++#[cfg(all(target_os = "redox", target_arch = "aarch64"))]
+++const REDOX_AARCH64_X1: usize = 29;
+++#[cfg(all(target_os = "redox", target_arch = "aarch64"))]
+++const REDOX_AARCH64_SP: usize = 30;
+++#[cfg(all(target_os = "redox", target_arch = "aarch64"))]
+++const REDOX_AARCH64_PC: usize = 32;
+++#[cfg(all(target_os = "redox", target_arch = "aarch64"))]
+++const REDOX_AARCH64_X0: usize = 33;
+++
+++#[cfg(all(target_os = "redox", target_arch = "aarch64"))]
+++unsafe fn redox_aarch64_regs<'a>(cx: *mut libc::c_void) -> &'a mut [usize; 34] {
+++    const _: () = assert!(core::mem::size_of::<libc::mcontext_t>() == 34 * 8);
+++    let cx = cx.cast::<libc::ucontext_t>();
+++    unsafe { &mut *core::ptr::addr_of_mut!((*cx).uc_mcontext).cast::<[usize; 34]>() }
+++}

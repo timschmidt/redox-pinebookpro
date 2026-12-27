@@ -1,0 +1,32 @@
+diff --git a/recipes/emulators/flycast/recipe.toml b/recipes/emulators/flycast/recipe.toml
+index f87b2fe7c895da11b5f8073f7c577a29a9bbd23e..27002d0ae3d25b47d764638a16b69984c34495fb 100644
+--- a/recipes/emulators/flycast/recipe.toml
++++ b/recipes/emulators/flycast/recipe.toml
+@@ -4,7 +4,8 @@ description = "Sega Dreamcast, Naomi, Naomi 2, and Atomiswave emulator"
+ [source]
+ git = "https://github.com/flyinghead/flycast.git"
+ rev = "v2.6"
+-patches = ["redox.patch"]
++# redox-aarch64: JIT fault handling reads pc and x0 from relibc's mcontext.
++patches = ["redox.patch", "redox-aarch64.patch"]
+ shallow_clone = true
+ 
+ [build]
+diff --git a/recipes/emulators/flycast/redox-aarch64.patch b/recipes/emulators/flycast/redox-aarch64.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..2349da6e48149f47db9be4ed44b0a66fc9fe7a1b
+--- /dev/null
++++ b/recipes/emulators/flycast/redox-aarch64.patch
+@@ -0,0 +1,12 @@
++--- a/core/linux/context.cpp	2026-12-24 12:41:53.156690185 -0500
+++++ b/core/linux/context.cpp	2026-12-24 12:41:53.157805118 -0500
++@@ -73,6 +73,9 @@
++ 	#elif defined(__OpenBSD__)
++ 		bicopy<ToSegfault>(hostctx->pc, MCTX(->sc_elr));
++ 		bicopy<ToSegfault>(hostctx->x0, MCTX(->sc_x[0]));
+++	#elif defined(__redox__)
+++		bicopy<ToSegfault>(hostctx->pc, MCTX(.pc));
+++		bicopy<ToSegfault>(hostctx->x0, MCTX(.x0));
++  	#else
++  		bicopy<ToSegfault>(hostctx->pc, MCTX(.pc));
++  		bicopy<ToSegfault>(hostctx->x0, MCTX(.regs[0]));

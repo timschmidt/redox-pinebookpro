@@ -1,0 +1,16 @@
+diff --git a/recipes/games/gigalomania/recipe.toml b/recipes/games/gigalomania/recipe.toml
+index 13bc4c8bb6dcdf789983ccea80cef4b8552fb666..0b74be004bb5e0d75fe2d40715533649ed1c4568 100644
+--- a/recipes/games/gigalomania/recipe.toml
++++ b/recipes/games/gigalomania/recipe.toml
+@@ -25,6 +25,11 @@ rsync -av --delete "${COOKBOOK_SOURCE}/" ./
+ 
+ export CPPHOST="${TARGET}-g++"
+ 
++# The Redox fork looks for its data in /games/gigalomania; it is installed
++# in /usr/games/gigalomania (the desktop launcher starts it in the user's
++# home, so the relative paths do not find it either).
++sed -i 's|"/games/gigalomania"|"/usr/games/gigalomania"|' game.h
++
+ "${COOKBOOK_MAKE}" all -j"${COOKBOOK_MAKE_JOBS}"
+ 
+ "${COOKBOOK_MAKE}" VERBOSE=1 DESTDIR="${COOKBOOK_STAGE}/usr" install

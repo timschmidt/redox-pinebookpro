@@ -1,0 +1,51 @@
+diff --git a/recipes/terminal/fish-shell/recipe.toml b/recipes/terminal/fish-shell/recipe.toml
+index 419e9850c2e067a26c3294db79b5d91cda6139c4..96ca6be36002e1340222a2a273cb15b3ec065ab5 100644
+--- a/recipes/terminal/fish-shell/recipe.toml
++++ b/recipes/terminal/fish-shell/recipe.toml
+@@ -12,8 +12,11 @@ dependencies = ["gettext", "ncursesw", "pcre"]
+ script = """
+ DYNAMIC_INIT
+ 
+-# The only default enabled feature is building the man pages.
+-# However, that requires sphinx so it can just be enabled later.
++# The default feature (embed-data) also embeds the man pages, which need
++# sphinx. Without it fish reads its own scripts from PREFIX/share/fish
++# (installed below): PREFIX must be set, or fish looks in
++# ~/.local/share/fish/install and refuses to read any configuration.
++export PREFIX=/usr
+ cookbook_cargo --no-default-features
+ mkdir -p "${COOKBOOK_STAGE}/usr/share/fish"
+ rsync -a "${COOKBOOK_SOURCE}/share/" "${COOKBOOK_STAGE}/usr/share/fish/"
+diff --git a/recipes/terminal/fish-shell/redox.patch b/recipes/terminal/fish-shell/redox.patch
+index f921363d0290b860b1e55069195e95013f94dd5c..94d0f7eac9107e95a86b93dc64d6215a44b5ea75 100644
+--- a/recipes/terminal/fish-shell/redox.patch
++++ b/recipes/terminal/fish-shell/redox.patch
+@@ -18,7 +18,7 @@ index 0dafbd643..cff1c438f 100644
+      "inotify",
+      "resource",
+ diff --git a/build.rs b/build.rs
+-index 72e536f81..0fcb6ba91 100644
++index 72e536f81..eb34b575b 100644
+ --- a/build.rs
+ +++ b/build.rs
+ @@ -130,7 +130,7 @@ fn detect_cfgs(target: &mut Target) {
+@@ -147,9 +147,18 @@ index 4eec100ab..c04ced9fe 100644
+  #include <sys/statvfs.h>  // ST_LOCAL
+  #include <unistd.h>       // _CS_PATH, _PC_CASE_SENSITIVE
+ diff --git a/src/path.rs b/src/path.rs
+-index 7d7339d37..4b1791ece 100644
++index 7d7339d37..0fd4243a4 100644
+ --- a/src/path.rs
+ +++ b/src/path.rs
++@@ -704,7 +704,7 @@ pub fn path_remoteness(path: &wstr) -> DirRemoteness {
++     #[cfg(not(any(target_os = "linux", cygwin)))]
++     {
++         fn remoteness_via_statfs<StatFS, Flags>(
++-            statfn: unsafe extern "C" fn(*const i8, *mut StatFS) -> libc::c_int,
+++            statfn: unsafe extern "C" fn(*const libc::c_char, *mut StatFS) -> libc::c_int,
++             flagsfn: fn(&StatFS) -> Flags,
++             is_local_flag: u64,
++             path: &std::ffi::CStr,
+ @@ -738,7 +738,9 @@ fn remoteness_via_statfs<StatFS, Flags>(
+              crate::libc::ST_LOCAL(),
+              &narrow,

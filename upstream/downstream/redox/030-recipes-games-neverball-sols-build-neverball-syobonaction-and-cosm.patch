@@ -1,0 +1,22 @@
+diff --git a/recipes/games/neverball-sols/recipe.toml b/recipes/games/neverball-sols/recipe.toml
+index 2fdd9fd015b589bd206aed5dd947e582a533d578..e1d855a7cf60e2ccc949668959d969a5a677eba5 100644
+--- a/recipes/games/neverball-sols/recipe.toml
++++ b/recipes/games/neverball-sols/recipe.toml
+@@ -15,7 +15,16 @@ DYNAMIC_INIT
+ 
+ rsync -av --delete "${COOKBOOK_SOURCE}/" ./
+ 
+-"${COOKBOOK_MAKE}" -j"${COOKBOOK_MAKE_JOBS}" ENABLE_FS=stdio PKG_CONFIG="pkg-config" CC="cc" mapc sols
++# mapc uses SDL2 only for its headers (SDL_endian.h) and links no SDL
++# library. Without host SDL2 development files, use the headers of the sdl2
++# recipe's source.
++SDL_CPPFLAGS="$(pkg-config sdl2 --cflags 2>/dev/null || true)"
++if [ -z "${SDL_CPPFLAGS}" ]
++then
++    SDL_CPPFLAGS="-I${COOKBOOK_ROOT}/recipes/libs/sdl2/source/include"
++fi
++
++"${COOKBOOK_MAKE}" -j"${COOKBOOK_MAKE_JOBS}" ENABLE_FS=stdio PKG_CONFIG="pkg-config" CC="cc" SDL_CPPFLAGS="${SDL_CPPFLAGS}" mapc sols
+ 
+ # Copy assets
+ mkdir -p "${COOKBOOK_STAGE}/usr/games/neverball"

@@ -1,0 +1,12 @@
+diff --git a/recipes/wip/libs/other/libpoppler/recipe.toml b/recipes/wip/libs/other/libpoppler/recipe.toml
+index 360f27a3472a02e95b9e0cddb7801e124a854c8d..d237bdc892ffb82ef639c97893688fe6380f5505 100644
+--- a/recipes/wip/libs/other/libpoppler/recipe.toml
++++ b/recipes/wip/libs/other/libpoppler/recipe.toml
+@@ -36,6 +36,7 @@ cookbook_cmake \
+     -DCMAKE_C_FLAGS="-I${COOKBOOK_SYSROOT}/include" \
+     -DCMAKE_CXX_FLAGS="-I${COOKBOOK_SYSROOT}/include" \
+     -DENABLE_BOOST=OFF \
++    -DCMAKE_DISABLE_FIND_PACKAGE_Boost=ON \
+     -DENABLE_GPGME=OFF \
+     -DENABLE_LCMS=OFF \
+     -DENABLE_LIBOPENJPEG=none \

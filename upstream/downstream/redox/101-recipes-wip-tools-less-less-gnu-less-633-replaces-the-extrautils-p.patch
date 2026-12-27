@@ -1,0 +1,18 @@
+diff --git a/recipes/wip/tools/less/recipe.toml b/recipes/wip/tools/less/recipe.toml
+index 8c1024a3ce1285f86507fd7405a6249ae5305e3e..7e57bdb646d47cf4b412c6e2b1b2089ccfffc384 100644
+--- a/recipes/wip/tools/less/recipe.toml
++++ b/recipes/wip/tools/less/recipe.toml
+@@ -1,9 +1,10 @@
+-#TODO waiting termcap fix
+ [source]
+ tar = "https://www.greenwoodsoftware.com/less/less-633.tar.gz"
+ [build]
+ template = "configure"
+ dependencies = [
+-    "termcap",
+-    "libvterm",
++    "ncurses",
++]
++configureflags = [
++    "--with-regex=posix",
+ ]

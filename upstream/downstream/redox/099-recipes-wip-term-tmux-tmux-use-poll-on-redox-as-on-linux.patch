@@ -1,0 +1,35 @@
+diff --git a/recipes/wip/term/tmux/redox.patch b/recipes/wip/term/tmux/redox.patch
+index 169e6b8e0030529b5c8f58856088a640b6ac3558..6b854f6f8e073cc5e8f60b53db4ae66f07f8be28 100644
+--- a/recipes/wip/term/tmux/redox.patch
++++ b/recipes/wip/term/tmux/redox.patch
+@@ -93,3 +93,30 @@ diff --color -ruwN source/tty-keys.c source-new/tty-keys.c
+  #include <stdlib.h>
+  #include <string.h>
+  #include <termios.h>
++diff --color -ruwN source/osdep-unknown.c source-new/osdep-unknown.c
++--- source/osdep-unknown.c	2022-04-25 15:25:13.000000000 +0700
+++++ source-new/osdep-unknown.c	2026-12-25 18:45:00.000000000 -0500
++@@ -18,6 +18,7 @@
++ 
++ #include <sys/types.h>
++ 
+++#include <stdlib.h>
++ #include "tmux.h"
++ 
++ char *
++@@ -35,5 +36,15 @@
++ struct event_base *
++ osdep_event_init(void)
++ {
+++#ifdef __redox__
+++	struct event_base	*base;
+++
+++	/* As on Linux, epoll refuses /dev/null and regular files (EPERM). */
+++	setenv("EVENT_NOEPOLL", "1", 1);
+++	base = event_init();
+++	unsetenv("EVENT_NOEPOLL");
+++	return (base);
+++#else
++ 	return (event_init());
+++#endif
++ }

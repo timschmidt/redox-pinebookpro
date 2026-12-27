@@ -1,0 +1,19 @@
+diff --git a/recipes/wip/rs/uutils-util-linux/recipe.toml b/recipes/wip/rs/uutils-util-linux/recipe.toml
+index 5a9e77bbad0b8dca156b4633c22c9c9799ce3e5c..45e6a10ee4a9280a65fac0ef484c2a642a155eb7 100644
+--- a/recipes/wip/rs/uutils-util-linux/recipe.toml
++++ b/recipes/wip/rs/uutils-util-linux/recipe.toml
+@@ -3,4 +3,13 @@
+ git = "https://github.com/uutils/util-linux"
+ shallow_clone = true
+ [build]
+-template = "cargo"
++template = "custom"
++script = """
++# The tools that do not depend on Linux's /proc, /sys or system calls.
++BINS=(cal column dmesg flock getopt hexdump last logger look lscpu mcookie mesg nologin rename renice rev script setpgid setsid uuidgen whereis)
++cookbook_cargo --no-default-features --features "${BINS[*]}"
++for bin in "${BINS[@]}"
++do
++  ln -sv util-linux "${COOKBOOK_STAGE}/usr/bin/$bin"
++done
++"""

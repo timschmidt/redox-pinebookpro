@@ -1,0 +1,19 @@
+diff --git a/recipes/libs/libgcc/recipe.toml b/recipes/libs/libgcc/recipe.toml
+index 35bf01f4a9e94c9234e377f71cdc1befa9f80adb..4a0cf0ee5ab9d96c0e222900b925dc6d54e8e72f 100644
+--- a/recipes/libs/libgcc/recipe.toml
++++ b/recipes/libs/libgcc/recipe.toml
+@@ -7,4 +7,14 @@ script = """
+ mkdir -p "${COOKBOOK_STAGE}/usr/lib"
+ cp -av ${COOKBOOK_HOST_SYSROOT}/${GNU_TARGET}/lib/libgcc_s.so* ${COOKBOOK_STAGE}/usr/lib/
+ chmod 644 ${COOKBOOK_STAGE}/usr/lib/libgcc_s.so*
++# What a native compiler (clang21) links with, in GCC's layout so clang
++# finds it as a GCC installation (/usr/lib/gcc/TARGET/VERSION/crtbegin.o):
++# start/end files and the static runtime (builtins, unwinder).
++GCC_LIB="$(dirname "$(${GNU_TARGET}-gcc -print-libgcc-file-name)")"
++GCC_DIR="${COOKBOOK_STAGE}/usr/lib/gcc/${GNU_TARGET}/$(${GNU_TARGET}-gcc -dumpversion)"
++mkdir -p "${GCC_DIR}"
++for f in crtbegin.o crtend.o crtbeginS.o crtendS.o libgcc.a libgcc_eh.a; do
++    cp -v "${GCC_LIB}/$f" "${GCC_DIR}/"
++    chmod 644 "${GCC_DIR}/$f"
++done
+ """

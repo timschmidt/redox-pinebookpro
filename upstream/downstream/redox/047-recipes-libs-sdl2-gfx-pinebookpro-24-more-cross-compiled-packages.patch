@@ -1,0 +1,13 @@
+diff --git a/recipes/libs/sdl2-gfx/recipe.toml b/recipes/libs/sdl2-gfx/recipe.toml
+index 65e146f1db305903b9c7a52ff36398ca0804a4d3..94d5f30365c9d173f5ffc4dc3799371b388e70d7 100644
+--- a/recipes/libs/sdl2-gfx/recipe.toml
++++ b/recipes/libs/sdl2-gfx/recipe.toml
+@@ -23,6 +23,8 @@ DYNAMIC_INIT
+ export SDL_LIBS="-lSDL2 -lorbital $("${PKG_CONFIG}" --libs osmesa) -lpng -lz -lm -lpthread -lstdc++"
+ COOKBOOK_CONFIGURE_FLAGS+=(
+     --disable-sdltest
++    # MMX is x86-only (mmintrin.h)
++    --disable-mmx
+ )
+ cookbook_configure
+ """

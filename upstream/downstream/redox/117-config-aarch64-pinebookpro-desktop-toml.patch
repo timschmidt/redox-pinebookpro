@@ -1,0 +1,21 @@
+diff --git a/config/aarch64/pinebookpro/desktop.toml b/config/aarch64/pinebookpro/desktop.toml
+new file mode 100644
+index 0000000000000000000000000000000000000000..c7451f9641a784bfe367642b2c3c78cea595a522
+--- /dev/null
++++ b/config/aarch64/pinebookpro/desktop.toml
+@@ -0,0 +1,15 @@
++# Pinebook Pro desktop: Orbital on the U-Boot/UEFI framebuffer, with the
++# internal USB keyboard and touchpad.
++include = ["../../desktop-minimal.toml"]
++
++[general]
++filesystem_size = 1024
++efi_partition_size = 128
++
++[packages]
++kernel = "source"
++bootloader = "source"
++base = "source"
++relibc = "source"
++# Wi-Fi firmware for rk3399-wifid (recipes/firmware).
++brcmfmac43456-firmware = "source"

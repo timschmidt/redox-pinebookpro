@@ -1,0 +1,23 @@
+diff --git a/recipes/wip/dev/other/unifdef/recipe.toml b/recipes/wip/dev/other/unifdef/recipe.toml
+new file mode 100644
+index 0000000000000000000000000000000000000000..ca815f4d5eaffe09f504aefee972486d97f89c85
+--- /dev/null
++++ b/recipes/wip/dev/other/unifdef/recipe.toml
+@@ -0,0 +1,17 @@
++# Selectively removes C preprocessor conditionals; WebKit's build runs it
++# (as host:unifdef) to strip platform blocks from the headers it installs.
++[source]
++tar = "https://dotat.at/prog/unifdef/unifdef-2.12.tar.gz"
++
++[build]
++template = "custom"
++script = """
++DYNAMIC_INIT
++# C23 made constexpr a keyword (unifdef uses it as a name)
++"${CC:-cc}" -std=gnu11 ${CFLAGS} ${LDFLAGS} -I"${COOKBOOK_SOURCE}" \\
++    -o unifdef "${COOKBOOK_SOURCE}/unifdef.c"
++mkdir -p "${COOKBOOK_STAGE}/usr/bin" "${COOKBOOK_STAGE}/usr/share/man/man1"
++install -m 755 unifdef "${COOKBOOK_STAGE}/usr/bin/unifdef"
++install -m 755 "${COOKBOOK_SOURCE}/unifdefall.sh" "${COOKBOOK_STAGE}/usr/bin/unifdefall"
++install -m 644 "${COOKBOOK_SOURCE}/unifdef.1" "${COOKBOOK_STAGE}/usr/share/man/man1/unifdef.1"
++"""

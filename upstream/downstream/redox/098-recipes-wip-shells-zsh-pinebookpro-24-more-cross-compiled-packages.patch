@@ -1,0 +1,53 @@
+diff --git a/recipes/wip/shells/zsh/recipe.toml b/recipes/wip/shells/zsh/recipe.toml
+index f8a67cd57dd5338112391b6e8a654fcf0963c7d8..e9a826ccd4d98eae8342ba628c85d797bfc3c486 100644
+--- a/recipes/wip/shells/zsh/recipe.toml
++++ b/recipes/wip/shells/zsh/recipe.toml
+@@ -1,24 +1,24 @@
+-#TODO: spammy getrusage() warning, or need times() support
+-[source]
+-tar = "https://github.com/zsh-users/zsh/archive/refs/tags/zsh-5.9.tar.gz"
+-blake3 = "a15b94fae03e87aba6fc6a27df3c98e610b85b0c7c0fc90248f07fdcb8816860"
+-patches = [
+-    "01_redox.patch"
+-]
+-script = """
+-DYNAMIC_INIT
+-autotools_recursive_regenerate
+-"""
+-
+-[build]
+-template = "custom"
+-dependencies = [
+-    "ncursesw",
+-]
+-script = """
+-DYNAMIC_INIT
+-
+-"${COOKBOOK_CONFIGURE}" "${COOKBOOK_CONFIGURE_FLAGS[@]}"
+-"${COOKBOOK_MAKE}" -j "${COOKBOOK_MAKE_JOBS}"
+-"${COOKBOOK_MAKE}" install.bin install.modules install.fns DESTDIR="${COOKBOOK_STAGE}"
+-"""
++#TODO: spammy getrusage() warning, or need times() support
++[source]
++tar = "https://github.com/zsh-users/zsh/archive/refs/tags/zsh-5.9.tar.gz"
++blake3 = "a15b94fae03e87aba6fc6a27df3c98e610b85b0c7c0fc90248f07fdcb8816860"
++patches = [
++    "01_redox.patch"
++]
++script = """
++DYNAMIC_INIT
++autotools_recursive_regenerate
++"""
++
++[build]
++template = "custom"
++dependencies = [
++    "ncursesw",
++]
++script = """
++DYNAMIC_INIT
++
++"${COOKBOOK_CONFIGURE}" "${COOKBOOK_CONFIGURE_FLAGS[@]}"
++"${COOKBOOK_MAKE}" -j "${COOKBOOK_MAKE_JOBS}"
++"${COOKBOOK_MAKE}" install.bin install.modules install.fns DESTDIR="${COOKBOOK_STAGE}"
++"""

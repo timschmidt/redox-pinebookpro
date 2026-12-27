@@ -1,0 +1,19 @@
+diff --git a/recipes/wip/dev/python/python3-setuptools/recipe.toml b/recipes/wip/dev/python/python3-setuptools/recipe.toml
+index 135b25ab4f6928b389cda85038b902cfad96779c..e3d8cce8633236298880de8230ffa3926d07ef3e 100644
+--- a/recipes/wip/dev/python/python3-setuptools/recipe.toml
++++ b/recipes/wip/dev/python/python3-setuptools/recipe.toml
+@@ -1,11 +1,10 @@
+ [source]
+-git = "https://github.com/pypa/setuptools"
+-rev = "v83.0.0"
+-shallow_clone = true
++# The sdist: a git checkout lacks the generated setuptools.egg-info that
++# registers its commands (pip failed with "invalid command 'dist_info'").
++tar = "https://files.pythonhosted.org/packages/source/s/setuptools/setuptools-83.0.0.tar.gz"
+ 
+ [build]
+ template = "python"
+-legacysetup = true
+ dev-dependencies = [
+     "host:python312",
+     "python312",

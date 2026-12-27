@@ -1,0 +1,74 @@
+diff --git a/recipes/wip/wayland/smallvil/recipe.toml b/recipes/wip/wayland/smallvil/recipe.toml
+index 390dedaa6838200e68a6d95eaaed6f75dd6ec2da..3df2739849b3782db480e8010bbb2f49d4a4960a 100644
+--- a/recipes/wip/wayland/smallvil/recipe.toml
++++ b/recipes/wip/wayland/smallvil/recipe.toml
+@@ -4,12 +4,41 @@ git = "https://github.com/jackpot51/smithay"
+ branch = "redox"
+ shallow_clone = true
+ [build]
+-template = "cargo"
++template = "custom"
+ dependencies = [
+     "libffi",
+     "libwayland",
+     "libxkbcommon",
+ ]
+-cargopackages = [
+-    "smallvil"
+-]
++script = """
++DYNAMIC_INIT
++
++# winit (jackpot51 redox-0.30, Orbital backend): a redraw requested while handling
++# RedrawRequested was redrawn in the same loop, so smallvil, which requests the next
++# frame from its redraw handler, never left winit and never served its clients.
++# Build against a patched copy of the locked revision.
++WINIT_GIT="https://github.com/jackpot51/winit.git"
++WINIT_REV="$(sed -n "s|^source = \\"git+${WINIT_GIT}?branch=redox-0.30#\\(.*\\)\\"$|\\1|p" "${COOKBOOK_SOURCE}/Cargo.lock" | head -n1)"
++[ -n "${WINIT_REV}" ] || { echo "winit revision not found in Cargo.lock" >&2; exit 1; }
++WINIT_DIR="${COOKBOOK_BUILD}/winit-${WINIT_REV}"
++if [ ! -f "${WINIT_DIR}/.redox-patched" ]; then
++    rm -rf "${WINIT_DIR:?}"
++    git clone -q "${WINIT_GIT}" "${WINIT_DIR}"
++    git -C "${WINIT_DIR}" checkout -q "${WINIT_REV}"
++    patch -d "${WINIT_DIR}" -p1 < "${COOKBOOK_RECIPE}/winit-orbital-redraw.patch"
++    touch "${WINIT_DIR}/.redox-patched"
++fi
++# smithay's Cargo.toml patches crates-io winit to the git branch; this overrides that.
++WINIT_PATCH="patch.crates-io.winit.path='${WINIT_DIR}'"
++# Point Cargo.lock at the copy (drops the source lines of its crates only).
++# Cargo.lock is not tracked in this source: keep the original to put back.
++[ -f "${COOKBOOK_BUILD}/Cargo.lock.orig" ] || cp "${COOKBOOK_SOURCE}/Cargo.lock" "${COOKBOOK_BUILD}/Cargo.lock.orig"
++(cd "${COOKBOOK_SOURCE}" && cargo metadata --format-version 1 --config "${WINIT_PATCH}" > /dev/null)
++COOKBOOK_CARGO_FLAGS+=(--config "${WINIT_PATCH}")
++cookbook_cargo_packages smallvil
++cp "${COOKBOOK_BUILD}/Cargo.lock.orig" "${COOKBOOK_SOURCE}/Cargo.lock"
++"""
++
++[package]
++# smithay loads libEGL.so.1 at run time (Mesa's Redox EGL platform).
++dependencies = ["mesa"]
+diff --git a/recipes/wip/wayland/smallvil/winit-orbital-redraw.patch b/recipes/wip/wayland/smallvil/winit-orbital-redraw.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..467b39d4139804399ac963b4f0789ffd708d3a12
+--- /dev/null
++++ b/recipes/wip/wayland/smallvil/winit-orbital-redraw.patch
+@@ -0,0 +1,18 @@
++--- a/src/platform_impl/orbital/event_loop.rs	2026-12-25 19:52:46.332650028 -0500
+++++ b/src/platform_impl/orbital/event_loop.rs	2026-12-25 19:52:46.379052089 -0500
++@@ -625,10 +625,11 @@
++         }
++ 
++         // To avoid deadlocks the redraws lock is not held during event processing.
++-        while let Some(window_id) = {
++-            let mut redraws = self.window_target.p.redraws.lock().unwrap();
++-            redraws.pop_front()
++-        } {
+++        // Only the windows queued so far are redrawn: a redraw requested while handling
+++        // RedrawRequested is for the next iteration (request_redraw wakes the event socket),
+++        // otherwise a window that redraws every frame keeps this loop from ever returning.
+++        let redraws = std::mem::take(&mut *self.window_target.p.redraws.lock().unwrap());
+++        for window_id in redraws {
++             event_handler(
++                 event::Event::WindowEvent {
++                     window_id: RootWindowId(window_id),

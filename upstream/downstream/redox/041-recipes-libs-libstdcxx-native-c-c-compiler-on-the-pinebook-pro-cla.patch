@@ -1,0 +1,15 @@
+diff --git a/recipes/libs/libstdcxx/recipe.toml b/recipes/libs/libstdcxx/recipe.toml
+index 850f9d304d83e34df30bad6dead78e5a5a680267..0dc1c02a31c65708d4943c60b496c718c969b808 100644
+--- a/recipes/libs/libstdcxx/recipe.toml
++++ b/recipes/libs/libstdcxx/recipe.toml
+@@ -9,5 +9,10 @@ if [ "$TARGET" != "$COOKBOOK_HOST_TARGET" ]; then
+ mkdir -p "${COOKBOOK_STAGE}/usr/lib"
+ cp -av ${COOKBOOK_HOST_SYSROOT}/${GNU_TARGET}/lib/libstdc++.so* ${COOKBOOK_STAGE}/usr/lib/
+ chmod 644 ${COOKBOOK_STAGE}/usr/lib/libstdc++.so*
++# Headers for a native C++ compiler (clang21 finds them through the GCC
++# installation that libgcc provides).
++VERSION="$(${GNU_TARGET}-gcc -dumpversion)"
++mkdir -p "${COOKBOOK_STAGE}/usr/include/c++"
++cp -a "${COOKBOOK_HOST_SYSROOT}/${GNU_TARGET}/include/c++/${VERSION}" "${COOKBOOK_STAGE}/usr/include/c++/"
+ fi
+ """

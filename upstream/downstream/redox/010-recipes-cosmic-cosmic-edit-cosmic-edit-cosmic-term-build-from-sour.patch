@@ -1,0 +1,59 @@
+diff --git a/recipes/cosmic/cosmic-edit/recipe.toml b/recipes/cosmic/cosmic-edit/recipe.toml
+index 0648f6f6f16f93787d234c055376deae52aea4d1..632b2bb38b5fec2f1d7b4c72ba10c69f88ab8784 100644
+--- a/recipes/cosmic/cosmic-edit/recipe.toml
++++ b/recipes/cosmic/cosmic-edit/recipe.toml
+@@ -2,6 +2,8 @@
+ git = "https://github.com/pop-os/cosmic-edit.git"
+ #TODO: issues compiling fork 0.11
+ rev = "ec8375c65090ee9547885a2d9bf94a6630f5fbd9"
++# Icon lookups from cached directory listings (see cosmic-files).
++patches = ["redox-icons.patch"]
+ 
+ [build]
+ template = "custom"
+@@ -11,6 +13,9 @@ dependencies = [
+ script = """
+ DYNAMIC_INIT
+ export RUSTONIG_DYNAMIC_LIBONIG=1
++# Build scripts and proc macros run on the host: don't use the cross compiler
++# for them (psm assembles x86_64 code).
++export CC_x86_64_unknown_linux_gnu=cc
+ cookbook_cargo --no-default-features
+ 
+ mkdir -pv "${COOKBOOK_STAGE}/usr/share/ui/apps"
+diff --git a/recipes/cosmic/cosmic-edit/redox-icons.patch b/recipes/cosmic/cosmic-edit/redox-icons.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..f97d967d81cfd635e2dd2939314a4d6d96e3d0e5
+--- /dev/null
++++ b/recipes/cosmic/cosmic-edit/redox-icons.patch
+@@ -0,0 +1,30 @@
++diff --git a/Cargo.lock b/Cargo.lock
++index e478a98..d2f5abc 100644
++--- a/Cargo.lock
+++++ b/Cargo.lock
++@@ -1484,12 +1484,10 @@ dependencies = [
++ [[package]]
++ name = "cosmic-freedesktop-icons"
++ version = "0.4.0"
++-source = "git+https://github.com/pop-os/freedesktop-icons#ab4c57b8e416c6af9297cb04d101889896fd9a92"
++ dependencies = [
++  "bstr",
++  "btoi",
++  "memchr",
++- "memmap2 0.9.11",
++  "thiserror 2.0.21",
++  "tracing",
++  "xdg",
++diff --git a/Cargo.toml b/Cargo.toml
++index 955992c..eab7917 100644
++--- a/Cargo.toml
+++++ b/Cargo.toml
++@@ -73,3 +73,8 @@ debug = true
++ 
++ # [patch."https://github.com/pop-os/cosmic-files.git"]
++ # cosmic-files = { git = "https://github.com/pop-os/cosmic-files//", branch = "theme-v2" }
+++
+++# Redox: icon lookups from cached directory listings (vendored in the
+++# cosmic-files recipe).
+++[patch."https://github.com/pop-os/freedesktop-icons"]
+++cosmic-freedesktop-icons = { path = "../../cosmic-files/freedesktop-icons" }

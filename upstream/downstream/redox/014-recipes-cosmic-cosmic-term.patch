@@ -1,0 +1,79 @@
+diff --git a/recipes/cosmic/cosmic-term/recipe.toml b/recipes/cosmic/cosmic-term/recipe.toml
+index 7a1574e449a05a873aaed2351e3cd66db153f12a..b8c06a4b39d8125fc1bd8e6c3ef713a9393965ca 100644
+--- a/recipes/cosmic/cosmic-term/recipe.toml
++++ b/recipes/cosmic/cosmic-term/recipe.toml
+@@ -1,5 +1,10 @@
+ [source]
+ git = "https://github.com/pop-os/cosmic-term.git"
++# The revision of the official Redox package (newer ones need
++# compio-driver 0.12, which does not build for Redox).
++rev = "fec18d4ab10f53a27c8b997cae354c6ae9d630a6"
++# Icon lookups from cached directory listings (see cosmic-files).
++patches = ["redox-icons.patch", "redox-ime-input.patch"]
+ 
+ [build]
+ template = "custom"
+diff --git a/recipes/cosmic/cosmic-term/redox-icons.patch b/recipes/cosmic/cosmic-term/redox-icons.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..4aa90165239ff0105e4b704c614445bcc77732c2
+--- /dev/null
++++ b/recipes/cosmic/cosmic-term/redox-icons.patch
+@@ -0,0 +1,30 @@
++diff --git a/Cargo.lock b/Cargo.lock
++index 63d291a..5baa460 100644
++--- a/Cargo.lock
+++++ b/Cargo.lock
++@@ -1417,12 +1417,10 @@ dependencies = [
++ [[package]]
++ name = "cosmic-freedesktop-icons"
++ version = "0.4.0"
++-source = "git+https://github.com/pop-os/freedesktop-icons#ab4c57b8e416c6af9297cb04d101889896fd9a92"
++ dependencies = [
++  "bstr",
++  "btoi",
++  "memchr",
++- "memmap2 0.9.12",
++  "thiserror 2.0.21",
++  "tracing",
++  "xdg",
++diff --git a/Cargo.toml b/Cargo.toml
++index 36f64ae..9b62b0d 100644
++--- a/Cargo.toml
+++++ b/Cargo.toml
++@@ -84,3 +84,8 @@ debug = true
++ # cosmic-theme = { git = "https://github.com/pop-os/libcosmic//", branch = "theme-v2" }
++ # iced_futures = { git = "https://github.com/pop-os/libcosmic//", branch = "theme-v2" }
++ # iced_winit = { git = "https://github.com/pop-os/libcosmic//", branch = "theme-v2" }
+++
+++# Redox: icon lookups from cached directory listings (vendored in the
+++# cosmic-files recipe).
+++[patch."https://github.com/pop-os/freedesktop-icons"]
+++cosmic-freedesktop-icons = { path = "../../cosmic-files/freedesktop-icons" }
+diff --git a/recipes/cosmic/cosmic-term/redox-ime-input.patch b/recipes/cosmic/cosmic-term/redox-ime-input.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..1f26132f70d8465d7aab0714dcf72970653f7034
+--- /dev/null
++++ b/recipes/cosmic/cosmic-term/redox-ime-input.patch
+@@ -0,0 +1,22 @@
++diff --git a/src/terminal_box.rs b/src/terminal_box.rs
++index d3b743a..0a4d90d 100644
++--- a/src/terminal_box.rs
+++++ b/src/terminal_box.rs
++@@ -1231,7 +1231,16 @@ where
++                 }
++                 input_method::Event::Commit(text) => {
++                     if state.is_focused {
++-                        terminal.paste(text.to_string());
+++                        // Committed text is typed input, not a paste: on Redox
+++                        // every printable key arrives this way, and wrapping
+++                        // each one in bracketed-paste markers made editors such
+++                        // as nvim insert commands ("i", ":wq") as text. Control
+++                        // characters (Tab etc.) were already sent by the key
+++                        // handler.
+++                        let typed: String = text.chars().filter(|c| !c.is_control()).collect();
+++                        if !typed.is_empty() {
+++                            terminal.input_scroll(typed.into_bytes());
+++                        }
++                         shell.capture_event();
++                     }
++                 }

@@ -1,0 +1,17 @@
+diff --git a/recipes/core/coreutils/recipe.toml b/recipes/core/coreutils/recipe.toml
+index 7bca20f7fd604e9f571369a8edd5d48bb3a75ee0..26ce8110d5b5f4e15b879abe75b45829c76afe34 100644
+--- a/recipes/core/coreutils/recipe.toml
++++ b/recipes/core/coreutils/recipe.toml
+@@ -5,4 +5,11 @@ description = "Core UNIX shell utilities"
+ git = "https://gitlab.redox-os.org/redox-os/coreutils.git"
+ 
+ [build]
+-template = "cargo"
++template = "custom"
++script = """
++cookbook_cargo
++# free comes from uutils-procps, uptime and chown from uutils (procps' and
++# GNU's options and output, load averages). Same-path files of two
++# packages overwrite each other in no fixed order.
++rm -f "${COOKBOOK_STAGE}/usr/bin/free" "${COOKBOOK_STAGE}/usr/bin/uptime" "${COOKBOOK_STAGE}/usr/bin/chown"
++"""

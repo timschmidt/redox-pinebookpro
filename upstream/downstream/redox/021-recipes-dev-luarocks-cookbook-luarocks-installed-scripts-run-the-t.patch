@@ -1,0 +1,24 @@
+diff --git a/recipes/dev/luarocks/recipe.toml b/recipes/dev/luarocks/recipe.toml
+index aa2a2eadf9c679db0c3f6b629c748b3dc9b5410d..395f05e8e85c52cafaad4421e2810bf9558e59b5 100644
+--- a/recipes/dev/luarocks/recipe.toml
++++ b/recipes/dev/luarocks/recipe.toml
+@@ -19,5 +19,18 @@ COOKBOOK_CONFIGURE_FLAGS=(
+     --with-lua-lib=$COOKBOOK_SYSROOT/lib
+ )
+ cd "${COOKBOOK_SOURCE}"
+-cookbook_configure
++"${COOKBOOK_CONFIGURE}" "${COOKBOOK_CONFIGURE_FLAGS[@]}"
++# configure finds the version by running the target's lua, which it cannot
++# do here (and --lua-version makes it fail instead).
++sed -i 's/^LUA_VERSION=$/LUA_VERSION=5.4/' config.unix
++grep -qx "LUA_VERSION=5.4" config.unix
++"${COOKBOOK_MAKE}" -j "${COOKBOOK_MAKE_JOBS}" "${COOKBOOK_MAKE_FLAGS[@]}"
++"${COOKBOOK_MAKE}" install DESTDIR="${COOKBOOK_STAGE}" "${COOKBOOK_MAKE_FLAGS[@]}"
++# configure wants the Lua directories on the build machine: point the
++# installed scripts (#!) and configuration at the target's /usr.
++grep -rlF "${COOKBOOK_SYSROOT}" "${COOKBOOK_STAGE}" | xargs -r sed -i "s|${COOKBOOK_SYSROOT}|/usr|g"
++if grep -rqF "${COOKBOOK_SYSROOT}" "${COOKBOOK_STAGE}"; then
++    echo "luarocks: build paths left in the package" >&2
++    exit 1
++fi
+ """

@@ -1,0 +1,22 @@
+diff --git a/recipes/tools/uutils-grep/recipe.toml b/recipes/tools/uutils-grep/recipe.toml
+index e848afee4200b3afa4398857f0f200fde6de327c..a749eb4462438d3ef84fe6529313741957f40f56 100644
+--- a/recipes/tools/uutils-grep/recipe.toml
++++ b/recipes/tools/uutils-grep/recipe.toml
+@@ -4,5 +4,16 @@ description = "Print lines that match patterns (uutils implementation)"
+ [source]
+ git = "https://github.com/uutils/grep"
+ shallow_clone = true
++
+ [build]
+-template = "cargo"
++template = "custom"
++script = """
++cookbook_cargo
++# egrep and fgrep, as the scripts GNU grep installs.
++for pair in egrep:-E fgrep:-F
++do
++  name="${pair%%:*}"
++  printf '#!/bin/sh\\nexec grep %s "$@"\\n' "${pair#*:}" > "${COOKBOOK_STAGE}/usr/bin/${name}"
++  chmod 755 "${COOKBOOK_STAGE}/usr/bin/${name}"
++done
++"""

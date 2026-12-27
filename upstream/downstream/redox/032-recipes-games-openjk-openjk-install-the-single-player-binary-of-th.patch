@@ -1,0 +1,11 @@
+diff --git a/recipes/games/openjk/recipe.toml b/recipes/games/openjk/recipe.toml
+index d37cf5901cf5d1f43d40570e805f291affa8d36d..bcacd9c65b2581dc66b9a32bf0daf337e982e360 100644
+--- a/recipes/games/openjk/recipe.toml
++++ b/recipes/games/openjk/recipe.toml
+@@ -30,5 +30,5 @@ COOKBOOK_CMAKE_FLAGS+=(
+ )
+ cookbook_cmake
+ mkdir -pv "${COOKBOOK_STAGE}/usr/games/JediAcademy"
+-cp -v openjk_sp.x86_64 "${COOKBOOK_STAGE}/usr/games/JediAcademy"
++cp -v "openjk_sp.${TARGET%%-*}" "${COOKBOOK_STAGE}/usr/games/JediAcademy"
+ """

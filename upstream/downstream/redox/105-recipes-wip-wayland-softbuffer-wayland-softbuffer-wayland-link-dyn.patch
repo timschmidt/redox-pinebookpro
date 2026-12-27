@@ -1,0 +1,18 @@
+diff --git a/recipes/wip/wayland/softbuffer-wayland/recipe.toml b/recipes/wip/wayland/softbuffer-wayland/recipe.toml
+index 2bc068e6d1b8aa0b1728d430ef468532db10bbbc..e8057f30781f1056a21a04331cf2d0f710dbbd70 100644
+--- a/recipes/wip/wayland/softbuffer-wayland/recipe.toml
++++ b/recipes/wip/wayland/softbuffer-wayland/recipe.toml
+@@ -10,6 +10,12 @@ dependencies = [
+ template = "custom"
+ script = """
+ DYNAMIC_INIT
+-export RUSTFLAGS="${RUSTFLAGS} -lffi"
++# The target-specific variable: a plain RUSTFLAGS would override the
++# DYNAMIC_INIT flags (and link statically).
++export "${REDOXER_RUSTFLAGS_KEY}=${!REDOXER_RUSTFLAGS_KEY} -lffi"
+ cookbook_cargo_examples animation rectangle winit
+ """
++
++[package]
++# winit loads libxkbcommon.so.0 at run time (xkbcommon-dl).
++dependencies = ["libxkbcommon"]

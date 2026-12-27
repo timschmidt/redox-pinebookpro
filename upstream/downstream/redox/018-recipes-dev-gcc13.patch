@@ -1,0 +1,45 @@
+diff --git a/recipes/dev/gcc13/aarch64-host-redox.patch b/recipes/dev/gcc13/aarch64-host-redox.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..44d927b71e89c10d9374660281473b014a9586ce
+--- /dev/null
++++ b/recipes/dev/gcc13/aarch64-host-redox.patch
+@@ -0,0 +1,13 @@
++diff --git a/gcc/config.host b/gcc/config.host
++index 8bc09587b8..b6148c3a7a 100644
++--- a/gcc/config.host
+++++ b/gcc/config.host
++@@ -100,7 +100,7 @@ esac
++ 
++ case ${host} in
++   aarch64*-*-freebsd* | aarch64*-*-linux* | aarch64*-*-fuchsia* |\
++-  aarch64*-*-darwin*)
+++  aarch64*-*-darwin* | aarch64*-*-redox*)
++     case ${target} in
++       aarch64*-*-*)
++ 	host_extra_gcc_objs="driver-aarch64.o"
+diff --git a/recipes/dev/gcc13/recipe.toml b/recipes/dev/gcc13/recipe.toml
+index 1a5728c65f76f07fb600e5965157f02c13a2c4b1..c82f1380be70016c21654b12e5f0d602a11fc9ec 100644
+--- a/recipes/dev/gcc13/recipe.toml
++++ b/recipes/dev/gcc13/recipe.toml
+@@ -2,6 +2,11 @@
+ git = "https://gitlab.redox-os.org/redox-os/gcc"
+ branch = "redox-13.2.0"
+ shallow_clone = true
++# A native aarch64 gcc needs driver-aarch64.o (host_detect_local_cpu for
++# -mcpu=native; without /proc/cpuinfo the option is ignored).
++patches = [
++    "aarch64-host-redox.patch",
++]
+ script = """
+ DYNAMIC_INIT
+ LIBTOOL_BUILD_AUX="${COOKBOOK_LIBTOOL_DIR:-$COOKBOOK_HOST_SYSROOT}"/share/libtool/build-aux
+@@ -81,6 +86,9 @@ COOKBOOK_CONFIGURE_FLAGS+=(
+     --with-bugurl="https://gitlab.redox-os.org/redox-os/gcc/-/issues"
+ )
+ 
++# The check for <sys/sdt.h> (systemtap probes in libgcc's unwinder) looked
++# in the build machine's /usr/include; Redox has no sys/sdt.h.
++export gcc_cv_sys_sdt_h=no
+ "${COOKBOOK_CONFIGURE}" "${COOKBOOK_CONFIGURE_FLAGS[@]}"
+ "${COOKBOOK_MAKE}" -j "${COOKBOOK_MAKE_JOBS}" all-gcc
+ "${COOKBOOK_MAKE}" install-gcc DESTDIR="${COOKBOOK_STAGE}"

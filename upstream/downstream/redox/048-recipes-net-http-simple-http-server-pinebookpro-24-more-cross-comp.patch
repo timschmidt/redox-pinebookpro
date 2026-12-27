@@ -1,0 +1,33 @@
+diff --git a/recipes/net/http/simple-http-server/recipe.toml b/recipes/net/http/simple-http-server/recipe.toml
+index 6fb8a111b626da7205d1c72bfcbb1c0657aca244..e6fc4d4f6d0d80439b462c398789b60d2882e853 100644
+--- a/recipes/net/http/simple-http-server/recipe.toml
++++ b/recipes/net/http/simple-http-server/recipe.toml
+@@ -1,14 +1,14 @@
+-[package]
+-description = "Minimal web server written in Rust"
+-
+-[source]
+-git = "https://github.com/TheWaWaR/simple-http-server"
+-[build]
+-template = "custom"
+-dependencies = [
+-    "openssl3",
+-]
+-script = """
+-DYNAMIC_INIT
+-cookbook_cargo
+-"""
++[package]
++description = "Minimal web server written in Rust"
++
++[source]
++git = "https://github.com/TheWaWaR/simple-http-server"
++[build]
++template = "custom"
++dependencies = [
++    "openssl3",
++]
++script = """
++DYNAMIC_INIT
++cookbook_cargo
++"""

@@ -1,0 +1,14 @@
+diff --git a/recipes/net/nginx/recipe.toml b/recipes/net/nginx/recipe.toml
+index b11fbc19d57ef205258f07020f2d01c0514b578b..75980408e49a401166bf1169cf3f3fb18e045a5e 100644
+--- a/recipes/net/nginx/recipe.toml
++++ b/recipes/net/nginx/recipe.toml
+@@ -18,6 +18,9 @@ dependencies = [
+ script = """
+ DYNAMIC_INIT
+ rsync -av --delete "${COOKBOOK_SOURCE}"/* ./
++# The type size probes run with the host gcc (redox.patch), which does not
++# know the aarch64-only -mno-outline-atomics from the target CFLAGS.
++sed -i 's|ngx_test="gcc $CC_TEST_FLAGS|ngx_test="gcc ${CC_TEST_FLAGS/-mno-outline-atomics/}|' auto/types/sizeof auto/types/typedef
+ ARCH="${TARGET%%-*}"
+ COOKBOOK_CONFIGURE_FLAGS=(
+     --crossbuild=Redox:$ARCH
