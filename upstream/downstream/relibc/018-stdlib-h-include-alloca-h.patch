@@ -1,0 +1,48 @@
+diff --git a/src/header/stdlib/cbindgen.toml b/src/header/stdlib/cbindgen.toml
+index 7e8b9ec42d9e5a1792c2f3e0dbbf963c7931bbd5..7ea2551e63a900f0486fc397e741f62698ff0bf7 100644
+--- a/src/header/stdlib/cbindgen.toml
++++ b/src/header/stdlib/cbindgen.toml
+@@ -16,6 +16,7 @@ sys_includes = ["stddef.h", "sys/wait.h", "stdint.h"]
+ include_guard = "_RELIBC_STDLIB_H"
+ after_includes = """
+ #include <bits/open-flags.h> // for O_* constants, shared with fcntl.h
++#include <alloca.h> // glibc's stdlib.h declares alloca too, and programs rely on it
+ """
+ trailer = """
+ #ifndef _RELIBC_STDLIB_EXTRA_H
+diff --git a/tests/Makefile.tests.mk b/tests/Makefile.tests.mk
+index fac369a88909884cf9d74f9f552e1cb843a6d533..0a3e9431dbf0ec1064e9f7be902fa02e8792bb95 100644
+--- a/tests/Makefile.tests.mk
++++ b/tests/Makefile.tests.mk
+@@ -104,6 +104,7 @@ EXPECT_NAMES=\
+ 	stdio/fscanf \
+ 	stdio/printf_neg_pad \
+ 	stdlib/a64l \
++	stdlib/alloca \
+ 	stdlib/alloc \
+ 	stdlib/atof \
+ 	stdlib/atoi \
+diff --git a/tests/expected/stdlib/alloca.stdout b/tests/expected/stdlib/alloca.stdout
+new file mode 100644
+index 0000000000000000000000000000000000000000..ce013625030ba8dba906f756967f9e9ca394464a
+--- /dev/null
++++ b/tests/expected/stdlib/alloca.stdout
+@@ -0,0 +1 @@
++hello
+diff --git a/tests/stdlib/alloca.c b/tests/stdlib/alloca.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..d06b069be1b2251feb5e4cb9a596637abc08ceb5
+--- /dev/null
++++ b/tests/stdlib/alloca.c
+@@ -0,0 +1,11 @@
++// alloca() is usable with only <stdlib.h>, as with glibc.
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++int main(void) {
++    char *str = alloca(6);
++    strcpy(str, "hello");
++    puts(str);
++    return EXIT_SUCCESS;
++}

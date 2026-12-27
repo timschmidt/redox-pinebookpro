@@ -1,0 +1,55 @@
+diff --git a/drivers/usb/ohcid/src/main.rs b/drivers/usb/ohcid/src/main.rs
+index a53bc7d59c68e88b56adfa8ba7bdd75448e4f536..86d6ed3e9830ea60364a7a9de68d1d187154582f 100644
+--- a/drivers/usb/ohcid/src/main.rs
++++ b/drivers/usb/ohcid/src/main.rs
+@@ -64,12 +64,46 @@ fn rk3399_phy_sus_for(phys: usize) -> Option<usize> {
+     }
+ }
+ 
+-/// Take the RK3399 USB2 PHY host port out of suspend.
++/// RK3399 CRU: CLKGATE_CON6 bits 5/6 gate the 24 MHz reference clocks of
++/// USB2 PHY0/PHY1 (Linux clk-rk3399.c SCLK_USB2PHY{0,1}_REF).
++const RK3399_CRU: usize = 0xff76_0000;
++const RK3399_CRU_CLKGATE_CON6: usize = 0x318;
++
++fn rk3399_phy_ref_clock_on(grf_offset: usize) {
++    let bit = if grf_offset == 0xe458 { 5 } else { 6 };
++    let base = match unsafe {
++        common::physmap(RK3399_CRU, 0x1000, common::Prot::RW, common::MemoryType::DeviceMemory)
++    } {
++        Ok(base) => base as *mut u8,
++        Err(err) => {
++            error!("failed to map RK3399 CRU: {}", err);
++            return;
++        }
++    };
++    let reg = unsafe { base.add(RK3399_CRU_CLKGATE_CON6) } as *mut u32;
++    unsafe {
++        let before = reg.read_volatile();
++        if before & (1 << bit) != 0 {
++            // Clear the gate bit; the upper half-word is the write enable mask.
++            reg.write_volatile(1 << (16 + bit));
++            info!(
++                "RK3399 USB2 PHY{} reference clock ungated (CLKGATE_CON6 {:#06x} -> {:#06x})",
++                bit - 5,
++                before & 0xffff,
++                reg.read_volatile() & 0xffff
++            );
++        }
++    }
++}
++
++/// Bring the RK3399 USB2 PHY host port back up.
+ ///
+-/// U-Boot suspends the PHY when it stops USB at ExitBootServices. The host
+-/// controller is clocked from the PHY's UTMI clock, and touching its
+-/// registers with the PHY suspended stalls the CPU on the bus.
++/// When U-Boot stops USB at ExitBootServices it gates the PHY's 24 MHz
++/// reference clock and suspends the host port. The OHCI controller runs from
++/// the PHY's UTMI clock: with either left off, reading its registers stalls
++/// the CPU on the bus forever (and every broadcast TLB invalidate with it).
+ fn rk3399_phy_power_on(grf_offset: usize) {
++    rk3399_phy_ref_clock_on(grf_offset);
+     let page = grf_offset & !0xfff;
+     let base = match unsafe {
+         common::physmap(

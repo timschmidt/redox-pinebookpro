@@ -1,0 +1,20 @@
+diff --git a/src/platform/redox/socket.rs b/src/platform/redox/socket.rs
+index bd118bf96b4c3dfbcf2c5174834be2a7ed547001..31e263970568a232f4dd3679e8974036647152f8 100644
+--- a/src/platform/redox/socket.rs
++++ b/src/platform/redox/socket.rs
+@@ -672,11 +672,10 @@ impl PalSocket for Sys {
+                 bind_or_connect_into(SocketCall::Connect, socket, address_raw)?;
+                 // netstack starts the TCP handshake and returns at once. A
+                 // blocking connect waits for the handshake, so a refused
+-                // connection fails here rather than at the first write.
+-                // Non-blocking sockets keep returning at once.
+-                let nonblocking = Sys::fcntl(socket, fcntl::F_GETFL, 0)
+-                    .is_ok_and(|flags| flags & fcntl::O_NONBLOCK == fcntl::O_NONBLOCK);
+-                if !nonblocking && matches!(socket_domain_type(socket), Ok((_, SOCK_STREAM))) {
++                // connection fails here rather than at the first write. On a
++                // non-blocking socket netstack answers at once: EINPROGRESS
++                // while the handshake is still going, as POSIX requires.
++                if matches!(socket_domain_type(socket), Ok((_, SOCK_STREAM))) {
+                     drop(FdGuard::new(redox_rt::sys::dup(socket as usize, b"connected")?));
+                 }
+                 Ok(0)

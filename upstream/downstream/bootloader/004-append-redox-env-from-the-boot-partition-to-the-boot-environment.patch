@@ -1,0 +1,30 @@
+diff --git a/src/main.rs b/src/main.rs
+index eedeef5782c6733d8656b7635efad27af1254596..16664ec692eb9e7717a1e94253afe4aba9196a48 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -576,6 +576,10 @@ fn main(os: &impl Os) -> (usize, u64, KernelArgs) {
+         None
+     };
+ 
++    // Extra KEY=VALUE lines for the kernel/userspace environment, read from
++    // the boot partition (development convenience, e.g. SMP_MAX_CPUS=1).
++    let env_override = os.boot_file_override("redox\\env");
++
+     let (kernel, kernel_entry) = {
+         let kernel = os
+             .boot_file_override("redox\\kernel")
+@@ -674,6 +678,14 @@ fn main(os: &impl Os) -> (usize, u64, KernelArgs) {
+                 .expect("Could not retrieve boot hart id from EFI implementation!");
+             writeln!(w, "BOOT_HART_ID={:016x}", boot_hartid).unwrap();
+         }
++        if let Some(extra) = env_override.as_ref() {
++            for line in extra.split(|&b| b == b'\n') {
++                let line = core::str::from_utf8(line).unwrap_or("").trim();
++                if line.contains('=') && !line.starts_with('#') {
++                    writeln!(w, "{}", line).unwrap();
++                }
++            }
++        }
+         if edit_env {
+             editor::edit_env(os, env_base, &mut w.i, max_env_size);
+         }

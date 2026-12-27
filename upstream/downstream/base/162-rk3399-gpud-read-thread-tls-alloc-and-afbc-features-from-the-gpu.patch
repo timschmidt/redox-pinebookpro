@@ -1,0 +1,17 @@
+diff --git a/drivers/graphics/rk3399-gpud/src/drm.rs b/drivers/graphics/rk3399-gpud/src/drm.rs
+index f15bd3116783e9ff20dc0b41262cf5f3d7f46a95..d3afc7283e790a6c28b1646a04eeab3cf64615d5 100644
+--- a/drivers/graphics/rk3399-gpud/src/drm.rs
++++ b/drivers/graphics/rk3399-gpud/src/drm.rs
+@@ -167,8 +167,10 @@ impl RenderScheme {
+             18..=21 => reg(0xb0 + 4 * (param as usize - 18)), // TEXTURE_FEATURES0-3
+             22..=37 => reg(0xc0 + 4 * (param as usize - 22)), // JS_FEATURES0-15
+             38 => u64::from(f.l2_present.count_ones()),        // NR_CORE_GROUPS
+-            39 => 0,                                           // THREAD_TLS_ALLOC (Bifrost)
+-            40 => 0,                                           // AFBC_FEATURES (Bifrost)
++            // Read like Linux does, although they are documented for Bifrost
++            // (both read 0 on the T860 r2p0).
++            39 => reg(0x310),                                  // THREAD_TLS_ALLOC
++            40 => reg(0x4c),                                   // AFBC_FEATURES
+             _ => return Err(Error::new(EINVAL)),
+         })
+     }

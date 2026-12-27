@@ -1,0 +1,22 @@
+diff --git a/src/header/time/getdate.rs b/src/header/time/getdate.rs
+index 305023b1de360a0cea2e5baa74b6ed7009aad346..edc92a7adae74cafe120bc42044f2f2fdbfdceae 100644
+--- a/src/header/time/getdate.rs
++++ b/src/header/time/getdate.rs
+@@ -33,11 +33,15 @@ fn templates() -> Result<Vec<String>, c_int> {
+     if path.to_bytes().is_empty() {
+         return Err(1);
+     }
+-    let mut file = File::open(path, O_RDONLY).map_err(|_| 2)?;
+-    let st = file.fstat().map_err(|_| 3)?;
++    // Its status first, as glibc: a file that is not there is 3.
++    let mut st = crate::header::sys_stat::stat::default();
++    if unsafe { crate::header::sys_stat::stat(path.as_ptr(), &mut st) } < 0 {
++        return Err(3);
++    }
+     if st.st_mode & crate::header::sys_stat::S_IFMT != crate::header::sys_stat::S_IFREG {
+         return Err(4);
+     }
++    let mut file = File::open(path, O_RDONLY).map_err(|_| 2)?;
+     let mut data = Vec::new();
+     file.read_to_end(&mut data).map_err(|_| 5)?;
+     let text = String::from_utf8(data).map_err(|_| 5)?;

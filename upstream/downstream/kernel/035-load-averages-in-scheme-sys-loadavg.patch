@@ -1,0 +1,130 @@
+diff --git a/src/arch/aarch64/device/generic_timer.rs b/src/arch/aarch64/device/generic_timer.rs
+index 07925974c265a9180055a08adea63b09176ee68a..475530e925bea22b3476052405c6b21b3a2ed7b2 100644
+--- a/src/arch/aarch64/device/generic_timer.rs
++++ b/src/arch/aarch64/device/generic_timer.rs
+@@ -220,6 +220,7 @@ pub(crate) fn handle(hwirq: u32, raw_iar: u32, token: &mut CleanLockToken) -> bo
+     if cpu_id == crate::cpu_set::LogicalCpuId::BSP {
+         super::watchdog::pet();
+         timeout::trigger(token);
++        context::loadavg::sample(token);
+ 
+         if let Ok(irq) = u8::try_from(config.virq) {
+             irq_trigger(irq, token);
+diff --git a/src/context/loadavg.rs b/src/context/loadavg.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..ed3577499f118ad1a046a33cd41dab8751d2972f
+--- /dev/null
++++ b/src/context/loadavg.rs
+@@ -0,0 +1,86 @@
++//! Load averages: the number of runnable contexts (queued, or on a CPU), as
++//! exponentially decaying averages over 1, 5 and 15 minutes, sampled every
++//! 5 seconds, in the fixed-point arithmetic Linux uses.
++
++use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
++
++use alloc::{format, vec::Vec};
++
++use crate::{
++    cpu_stats::CpuState, percpu::all_percpu_blocks, sync::CleanLockToken, syscall::error::Result,
++};
++
++const FSHIFT: u32 = 11;
++const FIXED_1: u64 = 1 << FSHIFT;
++/// e^(-5/60), e^(-5/300) and e^(-5/900) in fixed point.
++const EXP: [u64; 3] = [1884, 2014, 2037];
++const INTERVAL_NS: u128 = 5_000_000_000;
++
++static AVERAGES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
++/// When the next sample is due (monotonic nanoseconds); 0 before the first.
++static NEXT_SAMPLE: AtomicU64 = AtomicU64::new(0);
++static RUNNABLE: AtomicUsize = AtomicUsize::new(0);
++
++/// Called from the bootstrap CPU's timer interrupt; samples every 5 seconds.
++pub fn sample(token: &mut CleanLockToken) {
++    let now = crate::time::monotonic(token);
++    let next = u128::from(NEXT_SAMPLE.load(Ordering::Relaxed));
++    if now < next {
++        return;
++    }
++    NEXT_SAMPLE.store((now + INTERVAL_NS) as u64, Ordering::Relaxed);
++    if next == 0 {
++        return;
++    }
++
++    let mut runnable = 0;
++    for percpu in all_percpu_blocks() {
++        // An interrupt handler must not wait for a lock: a run queue that
++        // is busy at this instant is left out of this one sample.
++        if let Some(run_queue) = percpu.switch_internals.run_queue.try_lock() {
++            runnable += run_queue.queue.len();
++        }
++        if percpu.stats.get_state() as u8 != CpuState::Idle as u8 {
++            runnable += 1;
++        }
++    }
++    RUNNABLE.store(runnable, Ordering::Relaxed);
++
++    let active = runnable as u64 * FIXED_1;
++    for (average, exp) in AVERAGES.iter().zip(EXP) {
++        let load = average.load(Ordering::Relaxed);
++        let mut new = load * exp + active * (FIXED_1 - exp);
++        // Linux's calc_load rounds up while the load rises.
++        if active >= load {
++            new += FIXED_1 - 1;
++        }
++        average.store(new / FIXED_1, Ordering::Relaxed);
++    }
++}
++
++/// The 1, 5 and 15 minute averages in hundredths.
++pub fn averages_centi() -> [u64; 3] {
++    core::array::from_fn(|i| {
++        let load = AVERAGES[i].load(Ordering::Relaxed) + FIXED_1 / 200;
++        (load >> FSHIFT) * 100 + (((load & (FIXED_1 - 1)) * 100) >> FSHIFT)
++    })
++}
++
++/// /scheme/sys/loadavg, in /proc/loadavg's format: the three averages, then
++/// runnable/all contexts (the last field, the last process ID, is left out).
++pub fn resource(token: &mut CleanLockToken) -> Result<Vec<u8>> {
++    let [one, five, fifteen] = averages_centi();
++    let alive = super::contexts(token.downgrade()).len();
++    Ok(format!(
++        "{}.{:02} {}.{:02} {}.{:02} {}/{}\n",
++        one / 100,
++        one % 100,
++        five / 100,
++        five % 100,
++        fifteen / 100,
++        fifteen % 100,
++        RUNNABLE.load(Ordering::Relaxed),
++        alive,
++    )
++    .into_bytes())
++}
+diff --git a/src/context/mod.rs b/src/context/mod.rs
+index 53a62d46ca1b614760895eeee89568413aaceaab..860fc655b4ebdbe288d60f7a1a552b88c6289e6f 100644
+--- a/src/context/mod.rs
++++ b/src/context/mod.rs
+@@ -53,6 +53,9 @@ pub mod context;
+ /// Context switch function
+ pub mod switch;
+ 
++/// Load averages (/scheme/sys/loadavg).
++pub mod loadavg;
++
+ /// File struct - defines a scheme and a file number
+ pub mod file;
+ 
+diff --git a/src/scheme/sys/mod.rs b/src/scheme/sys/mod.rs
+index abb0fb508e03a132d0ea4b27c7f6b57466692cbb..287f89b152b611e7ec1785633f8c473086cda13b 100644
+--- a/src/scheme/sys/mod.rs
++++ b/src/scheme/sys/mod.rs
+@@ -82,6 +82,7 @@ const FILES: &[(&str, Kind)] = &[
+     ("exe", Rd(exe::resource)),
+     ("iostat", Rd(iostat::resource)),
+     ("irq", Rd(irq::resource)),
++    ("loadavg", Rd(crate::context::loadavg::resource)),
+     ("log", Rd(log::resource)),
+     #[cfg(all(feature = "numa", target_arch = "x86_64"))]
+     ("numa", Rd(numa::resource)),

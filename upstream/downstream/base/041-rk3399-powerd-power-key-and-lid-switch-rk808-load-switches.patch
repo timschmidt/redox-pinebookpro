@@ -1,0 +1,493 @@
+diff --git a/drivers/power/rk3399-powerd/src/dt.rs b/drivers/power/rk3399-powerd/src/dt.rs
+index e7500ac13cc43ab5f5d7395c9525a64a98f8c95b..bb6b6b250573915e65330d1697e9be9c020f4746 100644
+--- a/drivers/power/rk3399-powerd/src/dt.rs
++++ b/drivers/power/rk3399-powerd/src/dt.rs
+@@ -224,12 +224,17 @@ pub fn find_dc_charger(fdt: &Fdt<'_>) -> Option<GpioLine> {
+         );
+         return None;
+     }
++    gpio_line(fdt, &spec)
++}
++
++/// Resolve a `<&gpioN pin flags>` specifier to an RK3399 GPIO line.
++fn gpio_line(fdt: &Fdt<'_>, spec: &[u32]) -> Option<GpioLine> {
++    if spec.len() < 3 || spec[1] >= 32 {
++        return None;
++    }
+     let ctrl = find_by_phandle(fdt, spec[0])?;
+     let base = top_level_reg_addr(&ctrl)?;
+     let bank = RK3399_GPIO_BASES.iter().position(|&b| b == base)?;
+-    if spec[1] >= 32 {
+-        return None;
+-    }
+     Some(GpioLine {
+         bank,
+         base,
+@@ -239,6 +244,48 @@ pub fn find_dc_charger(fdt: &Fdt<'_>) -> Option<GpioLine> {
+     })
+ }
+ 
++/// Linux input event types used by `gpio-keys`.
++pub const EV_KEY: u32 = 1;
++pub const EV_SW: u32 = 5;
++
++/// One key or switch of a `gpio-keys` node.
++#[derive(Clone, Debug)]
++pub struct GpioKey {
++    pub label: String,
++    pub line: GpioLine,
++    /// `linux,input-type` (EV_KEY unless given) and `linux,code`.
++    pub input_type: u32,
++    pub code: u32,
++    /// Pin muxing of the parent `gpio-keys` node.
++    pub pins: Option<Vec<PinMux>>,
++}
++
++/// All keys and switches of the enabled `gpio-keys` nodes.
++pub fn find_gpio_keys(fdt: &Fdt<'_>) -> Vec<GpioKey> {
++    let mut keys = Vec::new();
++    for node in fdt.all_compatible(&["gpio-keys"]).filter(is_okay) {
++        let pins = resolve_pinctrl(fdt, &node);
++        for child in node.children().iter() {
++            let Some(code) = prop_u32(&child, "linux,code") else { continue };
++            let label = prop_bytes(&child, "label")
++                .map(|b| String::from_utf8_lossy(b).trim_end_matches('\0').to_string())
++                .unwrap_or_else(|| node_name(&child));
++            let Some(line) = gpio_line(fdt, &prop_u32s(&child, "gpios")) else {
++                warn!("gpio-keys {label}: unsupported gpios property");
++                continue;
++            };
++            keys.push(GpioKey {
++                label,
++                line,
++                input_type: prop_u32(&child, "linux,input-type").unwrap_or(EV_KEY),
++                code,
++                pins: pins.clone(),
++            });
++        }
++    }
++    keys
++}
++
+ /// Register base of the first enabled top-level node with the compatible.
+ pub fn find_reg_by_compatible(fdt: &Fdt<'_>, compatible: &str) -> Option<usize> {
+     fdt.all_compatible(&[compatible])
+@@ -255,7 +302,7 @@ pub fn machine_is(fdt: &Fdt<'_>, compatible: &[&str]) -> bool {
+ /// An RK808 LDO the device tree marks `regulator-always-on`.
+ #[derive(Clone, Debug)]
+ pub struct AlwaysOnLdo {
+-    /// LDO number, 1-8.
++    /// LDO number 1-8 (or switch number 1-2).
+     pub num: u8,
+     pub name: String,
+     /// The voltage, if the node fixes it (min == max).
+@@ -264,6 +311,15 @@ pub struct AlwaysOnLdo {
+ 
+ /// The always-on LDOs of the first RK808 (`regulators/LDO_REGn` nodes).
+ pub fn rk808_always_on_ldos(fdt: &Fdt<'_>, compatible: &[&str]) -> Vec<AlwaysOnLdo> {
++    rk808_always_on(fdt, compatible, "LDO_REG", 8)
++}
++
++/// The always-on load switches of the first RK808 (`SWITCH_REGn`, 1-2).
++pub fn rk808_always_on_switches(fdt: &Fdt<'_>, compatible: &[&str]) -> Vec<AlwaysOnLdo> {
++    rk808_always_on(fdt, compatible, "SWITCH_REG", 2)
++}
++
++fn rk808_always_on(fdt: &Fdt<'_>, compatible: &[&str], prefix: &str, max: u8) -> Vec<AlwaysOnLdo> {
+     let mut out = Vec::new();
+     let Some(pmic) = fdt.all_compatible(compatible).next() else {
+         return out;
+@@ -275,9 +331,9 @@ pub fn rk808_always_on_ldos(fdt: &Fdt<'_>, compatible: &[&str]) -> Vec<AlwaysOnL
+         for reg in regulators.children().iter() {
+             let node = node_name(&reg);
+             let Some(num) = node
+-                .strip_prefix("LDO_REG")
++                .strip_prefix(prefix)
+                 .and_then(|n| n.parse::<u8>().ok())
+-                .filter(|n| (1..=8).contains(n))
++                .filter(|n| (1..=max).contains(n))
+             else {
+                 continue;
+             };
+diff --git a/drivers/power/rk3399-powerd/src/keys.rs b/drivers/power/rk3399-powerd/src/keys.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..43c5fbba6151ebcd54252b7a616c4c31a496f9aa
+--- /dev/null
++++ b/drivers/power/rk3399-powerd/src/keys.rs
+@@ -0,0 +1,119 @@
++//! Lid switch and power key from the device tree's `gpio-keys` nodes,
++//! polled through the GPIO input registers (strictly read-only).
++
++use log::{info, warn};
++
++use crate::dt::{GpioKey, EV_KEY, EV_SW};
++use crate::mmio::Mmio;
++use crate::soc::Soc;
++
++const GPIO_EXT_PORTA: usize = 0x50;
++/// linux,code values (input-event-codes.h).
++const KEY_POWER: u32 = 116;
++const SW_LID: u32 = 0;
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Event {
++    LidClosed,
++    LidOpened,
++    PowerPressed,
++}
++
++struct Input {
++    key: GpioKey,
++    regs: Mmio,
++    /// Debounced state (true = pressed / lid closed).
++    active: bool,
++    /// Consecutive polls that disagreed with `active`.
++    changed_polls: u32,
++}
++
++impl Input {
++    fn new(key: GpioKey, soc: &Soc) -> Option<Self> {
++        soc.prepare_gpio_clock(key.line.bank);
++        if let Some(pins) = key.pins.as_ref() {
++            soc.apply_pinmux(&key.label, pins);
++        }
++        let regs = Mmio::map(key.line.base, 0x100, false)
++            .inspect_err(|err| warn!("{}: {err}", key.label))
++            .ok()?;
++        let mut this = Self {
++            key,
++            regs,
++            active: false,
++            changed_polls: 0,
++        };
++        this.active = this.read();
++        info!(
++            "{}: GPIO{} pin {} (active {}), {}",
++            this.key.label,
++            this.key.line.bank,
++            this.key.line.pin,
++            if this.key.line.active_low { "low" } else { "high" },
++            if this.active { "active" } else { "inactive" }
++        );
++        Some(this)
++    }
++
++    fn read(&self) -> bool {
++        let level = self.regs.r32(GPIO_EXT_PORTA) & (1 << self.key.line.pin) != 0;
++        level != self.key.line.active_low
++    }
++
++    /// The new state once it has held for two polls.
++    fn poll(&mut self) -> Option<bool> {
++        if self.read() == self.active {
++            self.changed_polls = 0;
++            return None;
++        }
++        self.changed_polls += 1;
++        if self.changed_polls < 2 {
++            return None;
++        }
++        self.changed_polls = 0;
++        self.active = !self.active;
++        Some(self.active)
++    }
++}
++
++pub struct Keys {
++    lid: Option<Input>,
++    power: Option<Input>,
++}
++
++impl Keys {
++    pub fn new(keys: Vec<GpioKey>, soc: &Soc) -> Self {
++        let mut this = Self {
++            lid: None,
++            power: None,
++        };
++        for key in keys {
++            match (key.input_type, key.code) {
++                (EV_SW, SW_LID) if this.lid.is_none() => this.lid = Input::new(key, soc),
++                (EV_KEY, KEY_POWER) if this.power.is_none() => this.power = Input::new(key, soc),
++                _ => info!("gpio-keys: ignoring {} (type {} code {})", key.label, key.input_type, key.code),
++            }
++        }
++        this
++    }
++
++    pub fn is_empty(&self) -> bool {
++        self.lid.is_none() && self.power.is_none()
++    }
++
++    /// Lid state, if there is a lid switch.
++    pub fn lid_closed(&self) -> Option<bool> {
++        self.lid.as_ref().map(|lid| lid.active)
++    }
++
++    pub fn poll(&mut self) -> Vec<Event> {
++        let mut events = Vec::new();
++        if let Some(closed) = self.lid.as_mut().and_then(Input::poll) {
++            events.push(if closed { Event::LidClosed } else { Event::LidOpened });
++        }
++        if let Some(true) = self.power.as_mut().and_then(Input::poll) {
++            events.push(Event::PowerPressed);
++        }
++        events
++    }
++}
+diff --git a/drivers/power/rk3399-powerd/src/main.rs b/drivers/power/rk3399-powerd/src/main.rs
+index df748f2f9896d72f64a5a3b8092ae6a0bd213fde..23c78a201b7d13a0d996364bb11b4b8796a7f28b 100644
+--- a/drivers/power/rk3399-powerd/src/main.rs
++++ b/drivers/power/rk3399-powerd/src/main.rs
+@@ -31,6 +31,7 @@ use redox_scheme::Socket;
+ use scheme_utils::Blocking;
+ 
+ mod backlight;
++mod keys;
+ mod charger;
+ mod cpufreq;
+ mod cw2015;
+@@ -156,6 +157,10 @@ fn daemon_main(daemon: daemon::Daemon) -> ! {
+             let chip = rk808::Rk808::new(addr);
+             chip.log_state(&i2c);
+             chip.enable_always_on_ldos(&i2c, &dt::rk808_always_on_ldos(&fdt, RK808_COMPATIBLE));
++            chip.enable_always_on_switches(
++                &i2c,
++                &dt::rk808_always_on_switches(&fdt, RK808_COMPATIBLE),
++            );
+             Some(scheme::Pmic { i2c, chip })
+         },
+     );
+@@ -250,7 +255,11 @@ fn daemon_main(daemon: daemon::Daemon) -> ! {
+         }
+     });
+ 
++    // Lid switch and power key.
++    let mut keys = keys::Keys::new(dt::find_gpio_keys(&fdt), &soc);
++
+     let mut power = scheme::PowerScheme::new(scheme::Hw::new(pmic, gauge, dc, tsadc, cpufreq, backlight));
++    power.init_lid(keys.lid_closed());
+     power.log_summary();
+ 
+     let socket = match Socket::nonblock() {
+@@ -291,14 +300,27 @@ fn daemon_main(daemon: daemon::Daemon) -> ! {
+         None
+     };
+ 
+-    // Periodic over-temperature check.
+-    let timer = power.has_thermal().then(|| {
++    // The power key shuts the system down like `shutdown` does.
++    let kstop_writer = if keys.is_empty() {
++        None
++    } else {
++        std::fs::OpenOptions::new()
++            .write(true)
++            .open("/scheme/sys/kstop")
++            .inspect_err(|err| warn!("power key: cannot open /scheme/sys/kstop: {err}"))
++            .ok()
++    };
++    let mut shutting_down = false;
++
++    // Periodic tick: keys every tick, over-temperature check every
++    // THERMAL_POLL_SECS.
++    let timer = (power.has_thermal() || !keys.is_empty()).then(|| {
+         libredox::Fd::open(
+             &format!("/scheme/time/{}", syscall::CLOCK_MONOTONIC),
+             libredox::flag::O_CLOEXEC | libredox::flag::O_RDWR | libredox::flag::O_NONBLOCK,
+             0,
+         )
+-        .inspect_err(|err| warn!("no timer for the thermal guard: {err}"))
++        .inspect_err(|err| warn!("no timer for the thermal guard and keys: {err}"))
+         .ok()
+     }).flatten();
+ 
+@@ -331,10 +353,14 @@ fn daemon_main(daemon: daemon::Daemon) -> ! {
+     let arm_timer = |fd: &libredox::Fd| {
+         let mut now = syscall::data::TimeSpec::default();
+         if fd.read(&mut now).is_ok() {
+-            now.tv_sec += THERMAL_POLL_SECS;
++            let nsec = i64::from(now.tv_nsec) + TICK_MS * 1_000_000;
++            now.tv_sec += nsec / 1_000_000_000;
++            now.tv_nsec = (nsec % 1_000_000_000) as i32;
+             let _ = fd.write(&now);
+         }
+     };
++    let thermal_ticks = (THERMAL_POLL_SECS * 1000 / TICK_MS) as u32;
++    let mut ticks = 0u32;
+     if let Some(fd) = timer.as_ref() {
+         arm_timer(fd);
+     }
+@@ -350,10 +376,42 @@ fn daemon_main(daemon: daemon::Daemon) -> ! {
+             None => process::exit(0),
+         };
+         if event.user_data == 2 {
+-            power.thermal_check();
+             if let Some(fd) = timer.as_ref() {
+                 arm_timer(fd);
+             }
++            ticks = ticks.wrapping_add(1);
++            if power.has_thermal() && ticks % thermal_ticks == 0 {
++                power.thermal_check();
++            }
++            for ev in keys.poll() {
++                match ev {
++                    keys::Event::LidClosed => power.set_lid(true),
++                    keys::Event::LidOpened => power.set_lid(false),
++                    keys::Event::PowerPressed if !shutting_down => {
++                        let Some(file) = kstop_writer.as_ref() else {
++                            warn!("power key pressed, but shutdown is unavailable");
++                            continue;
++                        };
++                        info!("power key pressed: shutting down");
++                        shutting_down = true;
++                        // The kernel waits for this daemon's kstop handle
++                        // while the write is in progress, so write from
++                        // another thread and keep serving events here.
++                        match file.try_clone() {
++                            Ok(mut file) => {
++                                std::thread::spawn(move || {
++                                    use std::io::Write;
++                                    if let Err(err) = file.write_all(b"shutdown") {
++                                        error!("power key: shutdown failed: {err}");
++                                    }
++                                });
++                            }
++                            Err(err) => error!("power key: {err}"),
++                        }
++                    }
++                    keys::Event::PowerPressed => {}
++                }
++            }
+             continue;
+         }
+         if event.user_data == 1 {
+@@ -484,6 +542,8 @@ fn clock_ns(clock: libc::clockid_t) -> Option<u128> {
+ /// `START + monotonic`, and `/scheme/sys/update_time_offset` sets START
+ /// (nanoseconds since the epoch at monotonic time zero).
+ const THERMAL_POLL_SECS: i64 = 2;
++/// Timer period (key polling).
++const TICK_MS: i64 = 100;
+ 
+ static TIME_OFFSET: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
+ 
+diff --git a/drivers/power/rk3399-powerd/src/rk808.rs b/drivers/power/rk3399-powerd/src/rk808.rs
+index bbdad34a38e57f6f7fa0a88777adbd8e3641217e..bc39e5c6265c9c1bdbfaee737ffca10457397e80 100644
+--- a/drivers/power/rk3399-powerd/src/rk808.rs
++++ b/drivers/power/rk3399-powerd/src/rk808.rs
+@@ -215,6 +215,37 @@ impl Rk808 {
+     /// regulator core does at boot. U-Boot leaves some off (the ES8316
+     /// codec's analog supplies on the Pinebook Pro). A fixed voltage is
+     /// programmed first if the LDO is off and set to something else.
++    /// Switch on the always-on load switches (SWITCH_REG1/2: DCDC_EN bits
++    /// 5 and 6).
++    pub fn enable_always_on_switches(&self, i2c: &I2c, switches: &[crate::dt::AlwaysOnLdo]) {
++        const REG_DCDC_EN: u8 = 0x23;
++        let en = match i2c.read_reg(self.addr, REG_DCDC_EN) {
++            Ok(v) => v,
++            Err(e) => {
++                warn!("RK808: cannot read DCDC_EN: {e}");
++                return;
++            }
++        };
++        let mut new_en = en;
++        for sw in switches {
++            let bit = 1u8 << (4 + sw.num);
++            if en & bit == 0 {
++                info!("RK808: enabling always-on SWITCH{} ({})", sw.num, sw.name);
++                new_en |= bit;
++            }
++        }
++        if new_en != en {
++            if let Err(e) = i2c.write_reg(self.addr, REG_DCDC_EN, new_en) {
++                warn!("RK808: cannot write DCDC_EN: {e}");
++                return;
++            }
++        }
++        info!(
++            "RK808: DCDC_EN {en:#04x} -> {:#04x}",
++            i2c.read_reg(self.addr, REG_DCDC_EN).unwrap_or(0xff)
++        );
++    }
++
+     pub fn enable_always_on_ldos(&self, i2c: &I2c, ldos: &[crate::dt::AlwaysOnLdo]) {
+         const REG_LDO_EN: u8 = 0x24;
+         let en = match i2c.read_reg(self.addr, REG_LDO_EN) {
+diff --git a/drivers/power/rk3399-powerd/src/scheme.rs b/drivers/power/rk3399-powerd/src/scheme.rs
+index fe85c4472fd58d90ccea2eaf25d92008578596e4..52fc74a45ba0883affe70c167263d56d3d715490 100644
+--- a/drivers/power/rk3399-powerd/src/scheme.rs
++++ b/drivers/power/rk3399-powerd/src/scheme.rs
+@@ -73,6 +73,10 @@ pub struct Hw {
+     pub tsadc: Option<Tsadc>,
+     pub cpufreq: Option<CpuFreq>,
+     pub backlight: Option<Backlight>,
++    /// Lid switch state (`None` without a lid switch) and the brightness
++    /// to restore when the lid opens.
++    lid_closed: Option<bool>,
++    saved_brightness: Option<u32>,
+     overheat_count: u32,
+     /// Number of periodic over-temperature checks (visible in `thermal`).
+     guard_checks: u64,
+@@ -98,6 +102,8 @@ impl Hw {
+             tsadc,
+             cpufreq,
+             backlight,
++            lid_closed: None,
++            saved_brightness: None,
+             overheat_count: 0,
+             guard_checks: 0,
+             gauge,
+@@ -299,6 +305,7 @@ enum Kind {
+     Rtc,
+     Thermal,
+     Backlight,
++    Lid,
+     Poweroff,
+ }
+ 
+@@ -306,6 +313,7 @@ const FILES: &[(&str, Kind)] = &[
+     ("ac", Kind::Ac),
+     ("backlight", Kind::Backlight),
+     ("battery", Kind::Battery),
++    ("lid", Kind::Lid),
+     ("poweroff", Kind::Poweroff),
+     ("rtc", Kind::Rtc),
+     ("thermal", Kind::Thermal),
+@@ -342,6 +350,10 @@ impl PowerScheme {
+                 Some(b) => format!("brightness={}\n", b.get()),
+                 None => return Err(Error::new(ENODEV)),
+             },
++            Kind::Lid => match self.hw.lid_closed {
++                Some(closed) => format!("state={}\n", if closed { "closed" } else { "open" }),
++                None => return Err(Error::new(ENODEV)),
++            },
+             Kind::Root | Kind::Poweroff => String::new(),
+         };
+         Ok(text.into_bytes())
+@@ -355,6 +367,28 @@ impl PowerScheme {
+         self.hw.thermal_check();
+     }
+ 
++    /// Record the lid state; closing it turns the backlight off, opening
++    /// it restores the previous brightness.
++    pub fn set_lid(&mut self, closed: bool) {
++        let previous = self.hw.lid_closed.replace(closed);
++        if previous.is_none() || previous == Some(closed) {
++            return;
++        }
++        info!("lid {}", if closed { "closed" } else { "opened" });
++        let Some(backlight) = self.hw.backlight.as_ref() else { return };
++        if closed {
++            self.hw.saved_brightness = Some(backlight.get());
++            backlight.set(0);
++        } else if let Some(percent) = self.hw.saved_brightness.take() {
++            backlight.set(percent);
++        }
++    }
++
++    /// Initial lid state (no backlight change).
++    pub fn init_lid(&mut self, closed: Option<bool>) {
++        self.hw.lid_closed = closed;
++    }
++
+     pub fn can_power_off(&self) -> bool {
+         self.hw.pmic.is_some()
+     }

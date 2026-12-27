@@ -1,0 +1,324 @@
+diff --git a/src/header/stdio/mod.rs b/src/header/stdio/mod.rs
+index d2811de529b89a308006d57a17575399e6be1bc1..929e97891ede8a10a9760c31decab0f56fcc2e56 100644
+--- a/src/header/stdio/mod.rs
++++ b/src/header/stdio/mod.rs
+@@ -1046,15 +1046,34 @@ pub unsafe extern "C" fn getc_unlocked(stream: *mut FILE) -> c_int {
+     if unsafe { (*stream).try_set_byte_orientation_unlocked() }.is_err() {
+         return -1;
+     }
++    unsafe { getc_any(&mut *stream) }
++}
+ 
++/// A byte from the (locked) stream, whatever its orientation: for the wide
++/// functions as for the byte ones.
++pub(crate) fn getc_any(stream: &mut FILE) -> c_int {
+     let mut buf = [0];
+-
+-    match unsafe { (*stream).read(&mut buf) } {
++    match stream.read(&mut buf) {
+         Ok(0) | Err(_) => EOF,
+         Ok(_) => c_int::from(buf[0]),
+     }
+ }
+ 
++/// Write a byte to the (locked) stream, whatever its orientation.
++pub(crate) fn putc_any(stream: &mut FILE, c: u8) -> c_int {
++    match stream.write(&[c]) {
++        Ok(0) | Err(_) => EOF,
++        Ok(_) => c_int::from(c),
++    }
++}
++
++/// Push a byte back onto the (locked) stream, whatever its orientation.
++pub(crate) fn ungetc_any(stream: &mut FILE, c: u8) {
++    stream.unget.push(c);
++    // "A successful call to ungetc() shall clear the end-of-file indicator"
++    stream.flags &= !F_EOF;
++}
++
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/getc_unlocked.html>.
+ ///
+ /// Get a char from `stdin` without locking `stdin`
+@@ -1576,12 +1595,11 @@ unsafe extern "C" fn tmpnam_inner(buf: *mut c_char, offset: usize) -> *mut c_cha
+ #[unsafe(no_mangle)]
+ pub unsafe extern "C" fn ungetc(c: c_int, stream: *mut FILE) -> c_int {
+     let mut stream = unsafe { (*stream).lock() };
+-    if (*stream).try_set_byte_orientation_unlocked().is_err() {
+-        return -1;
++    if c == EOF || (*stream).try_set_byte_orientation_unlocked().is_err() {
++        return EOF;
+     }
+-
+-    stream.unget.push(c as u8);
+-    c
++    ungetc_any(&mut *stream, c as u8);
++    c as u8 as c_int
+ }
+ 
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/vfprintf.html>.
+diff --git a/src/header/stdio/reader.rs b/src/header/stdio/reader.rs
+index e069de13aa4f0f46055909fb1914cdba031926da..d3c6d9c422734810c164b72f82131761019b8fda 100644
+--- a/src/header/stdio/reader.rs
++++ b/src/header/stdio/reader.rs
+@@ -1,4 +1,4 @@
+-use super::{FILE, SEEK_SET, fseek_locked, ftell_locked};
++use super::{F_EOF, FILE};
+ use crate::{
+     c_str::{CStr, Kind, NulStr, Thin, WStr, Wide},
+     header::{
+@@ -10,7 +10,7 @@ use crate::{
+     io::Read,
+     platform::{
+         ERRNO,
+-        types::{c_char, off_t, wchar_t, wint_t},
++        types::{c_char, wchar_t, wint_t},
+     },
+ };
+ use core::{
+@@ -46,12 +46,27 @@ impl<'a, T: Kind> Iterator for BufferReader<'a, T> {
+     }
+ }
+ 
++/// The scanners read a character ahead: the one `next` returned last is
++/// left unread, pushed back (as by ungetc) when the reader is dropped. (It
++/// was left by seeking back, which a pipe or terminal can't.)
+ pub struct FileReader<'a, T: Kind> {
+     f: &'a mut FILE,
+-    position: off_t,
++    last: [u8; MB_CUR_MAX as usize],
++    last_len: usize,
+     phantom: PhantomData<T>,
+ }
+ 
++impl<'a, T: Kind> Drop for FileReader<'a, T> {
++    fn drop(&mut self) {
++        for &b in self.last[..self.last_len].iter().rev() {
++            self.f.unget.push(b);
++        }
++        if self.last_len > 0 {
++            self.f.flags &= !F_EOF;
++        }
++    }
++}
++
+ impl<'a, T: Kind> FileReader<'a, T> {
+     // Gets the wchar at the current position
+     #[inline]
+@@ -60,7 +75,10 @@ impl<'a, T: Kind> FileReader<'a, T> {
+             let mut buf: [u8; 1] = [0];
+             match self.f.read(&mut buf) {
+                 Ok(0) => Ok(None),
+-                Ok(n) => Ok(Some((T::Char::from(buf[0]), n))),
++                Ok(n) => {
++                    self.last[0] = buf[0];
++                    Ok(Some((T::Char::from(buf[0]), n)))
++                }
+                 Err(_) => Err(-1),
+             }
+         } else {
+@@ -91,6 +109,7 @@ impl<'a, T: Kind> FileReader<'a, T> {
+                 }
+             }
+ 
++            self.last[..encoded_length].copy_from_slice(&buf[..encoded_length]);
+             let mut wc: wchar_t = 0;
+             unsafe {
+                 mbrtowc(
+@@ -120,12 +139,11 @@ impl<'a, T: Kind> Iterator for FileReader<'a, T> {
+     type Item = Result<T::Char, i32>;
+ 
+     fn next(&mut self) -> Option<Self::Item> {
+-        unsafe { fseek_locked(self.f, self.position, SEEK_SET) };
+-
++        // The previous character is consumed now.
++        self.last_len = 0;
+         match self.get_curret_char() {
+             Ok(Some((wc, encoded_length))) => {
+-                unsafe { fseek_locked(self.f, self.position, SEEK_SET) };
+-                self.position += encoded_length as off_t;
++                self.last_len = encoded_length;
+                 Some(Ok(wc))
+             }
+             Ok(None) => None,
+@@ -136,10 +154,10 @@ impl<'a, T: Kind> Iterator for FileReader<'a, T> {
+ 
+ impl<'a, T: Kind> From<&'a mut FILE> for FileReader<'a, T> {
+     fn from(f: &'a mut FILE) -> Self {
+-        let position = unsafe { ftell_locked(f) } as off_t;
+         FileReader {
+             f,
+-            position,
++            last: [0; MB_CUR_MAX as usize],
++            last_len: 0,
+             phantom: PhantomData::<T>,
+         }
+     }
+diff --git a/src/header/wchar/mod.rs b/src/header/wchar/mod.rs
+index 745d5d61b83e7136cfba34240627f816ab74b910..68f651e496fbad45bb141b1a267960f017e42048 100644
+--- a/src/header/wchar/mod.rs
++++ b/src/header/wchar/mod.rs
+@@ -66,49 +66,42 @@ pub unsafe extern "C" fn btowc(c: c_int) -> wint_t {
+ 
+ // not in POSIX.
+ pub unsafe fn fgetwc_unlocked(stream: *mut FILE) -> wint_t {
++    let stream = unsafe { &mut *stream };
++    if stream.try_set_wide_orientation_unlocked().is_err() {
++        return WEOF;
++    }
+     // TODO: Process locale
+-    let mut buf: [c_uchar; MB_CUR_MAX as usize] = [0; MB_CUR_MAX as usize];
+-    let mut encoded_length = 0;
+-    let mut bytes_read = 0;
+-    let mut wc: wchar_t = 0;
+-
+-    loop {
+-        unsafe {
+-            let ret = getc_unlocked(stream);
+-            if ret == EOF {
+-                return WEOF;
++    let mut buf = [0_u8; MB_CUR_MAX as usize];
++    let mut len = 0;
++    let mut encoded_length = 1;
++    while len < encoded_length {
++        let c = crate::header::stdio::getc_any(stream);
++        if c == EOF {
++            if len > 0 {
++                // A character cut short by the end of the file.
++                stream.flags |= F_ERR;
++                ERRNO.set(EILSEQ);
+             }
+-            *buf.as_mut_ptr().add(bytes_read) = ret as c_uchar;
++            return WEOF;
+         }
+-
+-        bytes_read += 1;
+-
+-        if bytes_read == 1 {
+-            encoded_length = if let Some(el) = get_char_encoded_length(buf[0]) {
+-                el
+-            } else {
+-                unsafe {
+-                    (*stream).flags |= F_ERR;
+-                }
++        buf[len] = c as u8;
++        len += 1;
++        if len == 1 {
++            let Some(el) = get_char_encoded_length(buf[0]) else {
++                stream.flags |= F_ERR;
+                 ERRNO.set(EILSEQ);
+                 return WEOF;
+             };
+-        }
+-
+-        if bytes_read >= encoded_length {
+-            break;
++            encoded_length = el;
+         }
+     }
+-
+-    unsafe {
+-        mbrtowc(
+-            &raw mut wc,
+-            buf.as_ptr().cast::<c_char>(),
+-            encoded_length,
+-            ptr::null_mut(),
+-        )
+-    };
+-
++    let mut wc: wchar_t = 0;
++    let n = unsafe { mbrtowc(&raw mut wc, buf.as_ptr().cast::<c_char>(), len, ptr::null_mut()) };
++    if n == usize::MAX || n == usize::MAX - 1 {
++        stream.flags |= F_ERR;
++        ERRNO.set(EILSEQ);
++        return WEOF;
++    }
+     wc as wint_t
+ }
+ 
+@@ -147,29 +140,41 @@ pub unsafe extern "C" fn fgetws(ws: *mut wchar_t, n: c_int, stream: *mut FILE) -
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/fputwc.html>.
+ #[unsafe(no_mangle)]
+ pub unsafe extern "C" fn fputwc(wc: wchar_t, stream: *mut FILE) -> wint_t {
+-    //Convert wchar_t to multibytes first
+-    static mut INTERNAL: mbstate_t = mbstate_t;
+-    let mut bytes: [c_char; MB_CUR_MAX as usize] = [0; MB_CUR_MAX as usize];
+-
+-    let amount = unsafe { wcrtomb(bytes.as_mut_ptr(), wc, &raw mut INTERNAL) };
++    let mut stream = unsafe { (*stream).lock() };
++    unsafe { fputwc_unlocked(wc, &mut stream) }
++}
+ 
+-    for b in bytes.iter().take(amount) {
+-        unsafe { fputc(c_int::from(*b), &raw mut *stream) };
++/// fputwc on a locked stream.
++unsafe fn fputwc_unlocked(wc: wchar_t, stream: &mut FILE) -> wint_t {
++    if stream.try_set_wide_orientation_unlocked().is_err() {
++        return WEOF;
++    }
++    let mut bytes: [c_char; MB_CUR_MAX as usize] = [0; MB_CUR_MAX as usize];
++    let amount = unsafe { wcrtomb(bytes.as_mut_ptr(), wc, ptr::null_mut()) };
++    if amount == usize::MAX {
++        stream.flags |= F_ERR;
++        return WEOF;
++    }
++    for &b in &bytes[..amount] {
++        if crate::header::stdio::putc_any(stream, b as u8) == EOF {
++            stream.flags |= F_ERR;
++            return WEOF;
++        }
+     }
+-
+     wc as wint_t
+ }
+ 
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/fputws.html>.
+ #[unsafe(no_mangle)]
+ pub unsafe extern "C" fn fputws(ws: *const wchar_t, stream: *mut FILE) -> c_int {
++    let mut stream = unsafe { (*stream).lock() };
+     let mut i = 0;
+     loop {
+         let wc = unsafe { *ws.add(i) };
+         if wc == 0 {
+             return 0;
+         }
+-        if unsafe { fputwc(wc, stream) } == WEOF {
++        if unsafe { fputwc_unlocked(wc, &mut stream) } == WEOF {
+             return -1;
+         }
+         i += 1;
+@@ -356,13 +361,13 @@ pub unsafe extern "C" fn swscanf(
+ /// Push wide character `wc` back onto `stream` so it'll be read next
+ #[unsafe(no_mangle)]
+ pub unsafe extern "C" fn ungetwc(wc: wint_t, stream: &mut FILE) -> wint_t {
+-    if wc == WEOF {
+-        return wc;
++    let mut stream = stream.lock();
++    if wc == WEOF || stream.try_set_wide_orientation_unlocked().is_err() {
++        return WEOF;
+     }
+-    static mut INTERNAL: mbstate_t = mbstate_t;
+     let mut bytes: [c_char; MB_CUR_MAX as usize] = [0; MB_CUR_MAX as usize];
+ 
+-    let amount = unsafe { wcrtomb(bytes.as_mut_ptr(), wc as wchar_t, &raw mut INTERNAL) };
++    let amount = unsafe { wcrtomb(bytes.as_mut_ptr(), wc as wchar_t, ptr::null_mut()) };
+     if amount == usize::MAX {
+         return WEOF;
+     }
+@@ -374,7 +379,7 @@ pub unsafe extern "C" fn ungetwc(wc: wint_t, stream: &mut FILE) -> wint_t {
+     If we called ungetc in the non-reversed order, we would get [167, 195]
+     */
+     for i in 0..amount {
+-        unsafe { ungetc(c_int::from(bytes[amount - 1 - i]), &raw mut *stream) };
++        crate::header::stdio::ungetc_any(&mut stream, bytes[amount - 1 - i] as u8);
+     }
+ 
+     wc
+@@ -1134,7 +1139,7 @@ pub unsafe extern "C" fn vfwscanf(
+     __valist: va_list,
+ ) -> c_int {
+     let mut file = unsafe { (*stream).lock() };
+-    if file.try_set_byte_orientation_unlocked().is_err() {
++    if file.try_set_wide_orientation_unlocked().is_err() {
+         return -1;
+     }
+ 

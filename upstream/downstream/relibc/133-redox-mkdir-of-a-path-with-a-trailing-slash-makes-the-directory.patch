@@ -1,0 +1,28 @@
+diff --git a/src/platform/redox/mod.rs b/src/platform/redox/mod.rs
+index 4a6d51fa179485adc8632a25e1fde50d6e7b6511..071ef3896d30169177ee908fe5978155eba9281e 100644
+--- a/src/platform/redox/mod.rs
++++ b/src/platform/redox/mod.rs
+@@ -1016,6 +1016,23 @@ impl Pal for Sys {
+     }
+ 
+     fn mkdirat(dir_fd: c_int, path_name: CStr, mode: mode_t) -> Result<()> {
++        // mkdir("dir/") makes "dir", as on Linux: creating a path with a
++        // trailing slash is EISDIR for open(), so mkdir failed (CPython
++        // test_tarfile test_longname_directory).
++        let bytes = path_name.to_bytes();
++        let keep = bytes
++            .iter()
++            .rposition(|&b| b != b'/')
++            .map_or(bytes.len().min(1), |i| i + 1);
++        let trimmed;
++        let path_name = if keep < bytes.len() {
++            let mut owned = bytes[..keep].to_vec();
++            owned.push(0);
++            trimmed = owned;
++            CStr::from_bytes_with_nul(&trimmed).map_err(|_| Errno(EINVAL))?
++        } else {
++            path_name
++        };
+         File::createat(
+             dir_fd,
+             path_name,

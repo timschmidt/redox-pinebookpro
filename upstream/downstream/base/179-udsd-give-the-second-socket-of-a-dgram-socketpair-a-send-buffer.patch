@@ -1,0 +1,14 @@
+diff --git a/udsd/src/dgram.rs b/udsd/src/dgram.rs
+index 6b23159050577de0ff00de0c6c78fe51a6bbaad1..3831c9eae607c16def60da8ae35b893e9672b1cf 100644
+--- a/udsd/src/dgram.rs
++++ b/udsd/src/dgram.rs
+@@ -445,6 +445,9 @@ impl super::scheme::Socket for Socket {
+         let new_id = scheme.next_id;
+         let mut new = Socket {
+             primary_id: new_id,
++            // Same as handle_unnamed_socket: a zero send buffer made every
++            // sendmsg to this end of a socketpair block forever.
++            snd_buf_size: usize::MAX,
+             ..Default::default()
+         };
+ 

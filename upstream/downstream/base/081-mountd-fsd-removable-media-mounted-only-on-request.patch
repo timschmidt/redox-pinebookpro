@@ -1,0 +1,1163 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index bd95e072074d3a18d92a33d9c88863fac850b3fe..0a17cdf4ec665b04bd23739fd85bbb54d3bab8fa 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -824,6 +824,16 @@ dependencies = [
+  "slab",
+ ]
+ 
++[[package]]
++name = "ext4-view"
++version = "1.0.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "0ecf6379b7cfeace5e109ccc51955afc05f5f7f2466ae0cf2697bda46afd01e6"
++dependencies = [
++ "bitflags 2.13.2",
++ "crc",
++]
++
+ [[package]]
+ name = "fake-simd"
+ version = "0.1.2"
+@@ -836,6 +846,15 @@ version = "2.5.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
+ 
++[[package]]
++name = "fatfs"
++version = "0.3.6"
++dependencies = [
++ "bitflags 1.3.2",
++ "byteorder",
++ "log",
++]
++
+ [[package]]
+ name = "fbbootlogd"
+ version = "0.1.0"
+@@ -884,6 +903,21 @@ version = "0.1.15"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "1c66915cc5391097de7a2b0b972e8505aa33c0df401fd3a6811dbdb32881ba48"
+ 
++[[package]]
++name = "fsd"
++version = "0.1.0"
++dependencies = [
++ "env_logger",
++ "ext4-view",
++ "fatfs",
++ "libc",
++ "libredox 0.2.0",
++ "log",
++ "redox-scheme",
++ "redox_syscall 0.9.5",
++ "scheme-utils",
++]
++
+ [[package]]
+ name = "fuse-abi"
+ version = "0.2.0"
+@@ -1471,6 +1505,21 @@ dependencies = [
+  "windows-sys 0.61.2",
+ ]
+ 
++[[package]]
++name = "mountd"
++version = "0.1.0"
++dependencies = [
++ "daemon",
++ "env_logger",
++ "libc",
++ "libredox 0.2.0",
++ "log",
++ "redox-scheme",
++ "redox_event",
++ "redox_syscall 0.9.5",
++ "scheme-utils",
++]
++
+ [[package]]
+ name = "nb"
+ version = "0.1.3"
+diff --git a/Cargo.toml b/Cargo.toml
+index 77a90e3f1cb76f5b389710a6b6782e856fccde03..0508218f9a40dafbf793a9cdbc9f9fc7502577df 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -3,6 +3,8 @@ resolver = "2"
+ members = [
+     "devmem",
+     "audiod",
++    "fsd",
++    "mountd",
+     "config",
+     "daemon",
+     "dhcpd",
+diff --git a/Makefile b/Makefile
+index 063a9776c8595b080c2bb1f3e105c845c0959fa7..4b45433d03f12f5905546fe0005b29fa81cb2f35 100644
+--- a/Makefile
++++ b/Makefile
+@@ -17,7 +17,7 @@ INITFS_BINS = ipcd init logd ramfs randd udsd zerod \
+ 	pcid pcid-spawner rtcd vesad
+ INITFS_DRIVERS_BINS = nvmed virtio-blkd virtio-gpud
+ BASE_BINS = fbcond getty inputd pcid pcid-spawner redoxerd \
+-	audiod dhcpd ptyd netstack nbdd usbctl
++	audiod dhcpd ptyd netstack nbdd usbctl fsd mountd
+ DRIVERS_BINS = e1000d ihdad ihdgd ixgbed rtl8139d rtl8168d \
+ 	usbhidd usbhubd usbscsid virtio-netd xhcid
+ SELFTEST_DIRS := $(patsubst selftests/%/Cargo.toml,%,$(wildcard selftests/*/Cargo.toml))
+diff --git a/fsd/Cargo.toml b/fsd/Cargo.toml
+new file mode 100644
+index 0000000000000000000000000000000000000000..1bca1e7d9adb73e07fbd7a71a14526da9f90a226
+--- /dev/null
++++ b/fsd/Cargo.toml
+@@ -0,0 +1,20 @@
++[package]
++name = "fsd"
++version = "0.1.0"
++edition = "2021"
++license = "MIT"
++description = "FAT, exFAT and ext2/3/4 file systems for removable media, started by mountd"
++
++[dependencies]
++ext4-view = "1.0"
++fatfs = { path = "fatfs", default-features = false, features = ["std", "alloc"] }
++libc.workspace = true
++libredox = { workspace = true, features = ["call"] }
++log.workspace = true
++env_logger.workspace = true
++redox_syscall.workspace = true
++redox-scheme.workspace = true
++scheme-utils = { path = "../scheme-utils" }
++
++[lints]
++workspace = true
+diff --git a/fsd/src/backend.rs b/fsd/src/backend.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..be6cb25794e1b45522852701c93107e5a845c16d
+--- /dev/null
++++ b/fsd/src/backend.rs
+@@ -0,0 +1,170 @@
++//! What the scheme needs from a file system. Paths are relative to the root,
++//! without leading or trailing slashes and with "." and ".." resolved; the
++//! root itself is "".
++
++use syscall::error::{Error, Result, EINVAL, EROFS};
++
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub enum Kind {
++    File,
++    Dir,
++    Symlink,
++}
++
++#[derive(Clone, Debug)]
++pub struct Meta {
++    pub kind: Kind,
++    pub size: u64,
++    /// Permission bits (MODE_PERM).
++    pub perm: u16,
++    /// Owner as stored on disk; None for file systems without owners.
++    pub uid: Option<u32>,
++    pub gid: Option<u32>,
++    pub ino: u64,
++    pub nlink: u32,
++    pub mtime: (i64, u32),
++    pub atime: (i64, u32),
++    pub ctime: (i64, u32),
++}
++
++pub struct Entry {
++    pub name: String,
++    pub kind: Kind,
++}
++
++pub struct VfsStats {
++    pub block_size: u32,
++    pub blocks: u64,
++    pub free: u64,
++}
++
++pub trait Backend {
++    fn read_only(&self) -> bool;
++    fn stat(&mut self, path: &str) -> Result<Meta>;
++    fn list(&mut self, path: &str) -> Result<Vec<Entry>>;
++    /// Called once per open handle before it is read or written.
++    fn open(&mut self, path: &str) -> Result<()>;
++    fn close(&mut self, path: &str);
++    fn read(&mut self, path: &str, offset: u64, buf: &mut [u8]) -> Result<usize>;
++    fn statvfs(&mut self) -> Result<VfsStats>;
++    /// The link target, or None if `path` is not a symbolic link.
++    fn readlink(&mut self, _path: &str) -> Result<Option<Vec<u8>>> {
++        Ok(None)
++    }
++
++    fn write(&mut self, _path: &str, _offset: u64, _buf: &[u8]) -> Result<usize> {
++        Err(Error::new(EROFS))
++    }
++    fn truncate(&mut self, _path: &str, _len: u64) -> Result<()> {
++        Err(Error::new(EROFS))
++    }
++    fn create(&mut self, _path: &str, _dir: bool) -> Result<()> {
++        Err(Error::new(EROFS))
++    }
++    fn remove(&mut self, _path: &str, _dir: bool) -> Result<()> {
++        Err(Error::new(EROFS))
++    }
++    fn rename(&mut self, _from: &str, _to: &str, _noreplace: bool) -> Result<()> {
++        Err(Error::new(EROFS))
++    }
++    /// Make everything written so far durable.
++    fn flush(&mut self) -> Result<()> {
++        Ok(())
++    }
++    /// Flush and leave the file system clean; nothing is called afterwards.
++    fn shutdown(&mut self) {}
++    /// Inode number reported for `path`, stable while the file exists.
++    fn inode(&self, path: &str) -> u64 {
++        path_inode(path)
++    }
++}
++
++/// Joins `rel` onto the directory `base`, resolving "." and "..".
++pub fn join(base: &str, rel: &str) -> Result<String> {
++    let mut parts: Vec<&str> = Vec::new();
++    if !rel.starts_with('/') {
++        parts.extend(base.split('/').filter(|s| !s.is_empty()));
++    }
++    for c in rel.split('/') {
++        match c {
++            "" | "." => {}
++            ".." => {
++                parts.pop();
++            }
++            c => {
++                if c.contains('\0') {
++                    return Err(Error::new(EINVAL));
++                }
++                parts.push(c)
++            }
++        }
++    }
++    Ok(parts.join("/"))
++}
++
++/// Splits a path into its parent directory and last component.
++pub fn split(path: &str) -> (&str, &str) {
++    match path.rfind('/') {
++        Some(i) => (&path[..i], &path[i + 1..]),
++        None => ("", path),
++    }
++}
++
++pub fn path_inode(key: &str) -> u64 {
++    use std::hash::{Hash, Hasher};
++    if key.is_empty() {
++        return 1;
++    }
++    let mut h = std::collections::hash_map::DefaultHasher::new();
++    key.hash(&mut h);
++    h.finish() | 2
++}
++
++/// Days since 1970-01-01 for a proleptic Gregorian date.
++pub fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
++    let y = if m <= 2 { y - 1 } else { y };
++    let era = y.div_euclid(400);
++    let yoe = y - era * 400;
++    let mp = (m + 9) % 12;
++    let doy = (153 * mp + 2) / 5 + d - 1;
++    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
++    era * 146097 + doe - 719468
++}
++
++pub fn civil_from_days(z: i64) -> (i64, u32, u32) {
++    let z = z + 719468;
++    let era = z.div_euclid(146097);
++    let doe = z - era * 146097;
++    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
++    let y = yoe + era * 400;
++    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
++    let mp = (5 * doy + 2) / 153;
++    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
++    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
++    (if m <= 2 { y + 1 } else { y }, m, d)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn paths() {
++        assert_eq!(join("", "a/b").unwrap(), "a/b");
++        assert_eq!(join("a/b", "../c/./d/").unwrap(), "a/c/d");
++        assert_eq!(join("a", "/x").unwrap(), "x");
++        assert_eq!(join("a", "../../..").unwrap(), "");
++        assert_eq!(split("a/b/c"), ("a/b", "c"));
++        assert_eq!(split("c"), ("", "c"));
++    }
++
++    #[test]
++    fn dates() {
++        assert_eq!(days_from_civil(1970, 1, 1), 0);
++        assert_eq!(days_from_civil(2000, 3, 1), 11017);
++        for z in [-1000, 0, 11017, 20000, 40000] {
++            let (y, m, d) = civil_from_days(z);
++            assert_eq!(days_from_civil(y, m as i64, d as i64), z);
++        }
++    }
++}
+diff --git a/fsd/src/dev.rs b/fsd/src/dev.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..b797f01649b1852c55bd0f734258f6f828f979e5
+--- /dev/null
++++ b/fsd/src/dev.rs
+@@ -0,0 +1,274 @@
++//! A block device with a write-back cache.
++//!
++//! The disk schemes only take whole, aligned blocks, while the file system
++//! crates read and write single sectors or even single bytes. Everything goes
++//! through 32 KiB chunks kept in memory. Large aligned transfers that miss the
++//! cache go straight to the disk so that copying big files is not slowed down
++//! by the cache. Dirty chunks are only written back by `flush_all`, which the
++//! file system calls at points where the on-disk state should be consistent.
++
++use std::cell::RefCell;
++use std::collections::HashMap;
++use std::fs::File;
++use std::io::{self, Read, Seek, SeekFrom, Write};
++use std::rc::Rc;
++
++const CHUNK: u64 = 32 * 1024;
++const MAX_CHUNKS: usize = 512; // 16 MiB
++/// Largest transfer sent to the disk in one request when bypassing the cache.
++const MAX_DIRECT: u64 = 1024 * 1024;
++
++struct Chunk {
++    data: Box<[u8]>,
++    dirty: bool,
++    stamp: u64,
++}
++
++pub struct BlockDev {
++    file: File,
++    size: u64,
++    chunks: HashMap<u64, Chunk>,
++    clock: u64,
++    read_only: bool,
++}
++
++impl BlockDev {
++    pub fn open(path: &str, read_only: bool) -> io::Result<Self> {
++        let mut file = std::fs::OpenOptions::new()
++            .read(true)
++            .write(!read_only)
++            .open(path)?;
++        let size = file.seek(SeekFrom::End(0))?;
++        Ok(Self {
++            file,
++            size,
++            chunks: HashMap::new(),
++            clock: 0,
++            read_only,
++        })
++    }
++
++    pub fn size(&self) -> u64 {
++        self.size
++    }
++
++    fn chunk_len(&self, idx: u64) -> usize {
++        (self.size - idx * CHUNK).min(CHUNK) as usize
++    }
++
++    fn disk_read(&mut self, pos: u64, buf: &mut [u8]) -> io::Result<()> {
++        self.file.seek(SeekFrom::Start(pos))?;
++        self.file.read_exact(buf)
++    }
++
++    fn disk_write(&mut self, pos: u64, buf: &[u8]) -> io::Result<()> {
++        if self.read_only {
++            return Err(io::Error::from_raw_os_error(syscall::EROFS));
++        }
++        self.file.seek(SeekFrom::Start(pos))?;
++        self.file.write_all(buf)
++    }
++
++    fn evict_one(&mut self) -> io::Result<()> {
++        let Some((&idx, _)) = self.chunks.iter().min_by_key(|(_, c)| c.stamp) else {
++            return Ok(());
++        };
++        let chunk = self.chunks.remove(&idx).unwrap();
++        if chunk.dirty {
++            if let Err(err) = self.disk_write(idx * CHUNK, &chunk.data) {
++                // Keep it so that a later flush can retry and report the error.
++                self.chunks.insert(idx, chunk);
++                return Err(err);
++            }
++        }
++        Ok(())
++    }
++
++    fn chunk(&mut self, idx: u64) -> io::Result<&mut Chunk> {
++        self.clock += 1;
++        let stamp = self.clock;
++        if !self.chunks.contains_key(&idx) {
++            if self.chunks.len() >= MAX_CHUNKS {
++                self.evict_one()?;
++            }
++            let mut data = vec![0u8; self.chunk_len(idx)].into_boxed_slice();
++            self.disk_read(idx * CHUNK, &mut data)?;
++            self.chunks.insert(
++                idx,
++                Chunk {
++                    data,
++                    dirty: false,
++                    stamp,
++                },
++            );
++        }
++        let chunk = self.chunks.get_mut(&idx).unwrap();
++        chunk.stamp = stamp;
++        Ok(chunk)
++    }
++
++    /// Number of whole chunks from `idx` on that are not cached, limited by
++    /// `max` and the transfer size limit.
++    fn uncached_run(&self, idx: u64, max: u64) -> u64 {
++        let max = max.min(MAX_DIRECT / CHUNK);
++        let mut n = 0;
++        while n < max && !self.chunks.contains_key(&(idx + n)) {
++            n += 1;
++        }
++        n
++    }
++
++    pub fn read_at(&mut self, mut pos: u64, mut buf: &mut [u8]) -> io::Result<()> {
++        if pos.checked_add(buf.len() as u64).map_or(true, |end| end > self.size) {
++            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "read past end of disk"));
++        }
++        while !buf.is_empty() {
++            let idx = pos / CHUNK;
++            let off = (pos % CHUNK) as usize;
++            if off == 0 && buf.len() as u64 >= CHUNK && self.chunk_len(idx) == CHUNK as usize {
++                let run = self.uncached_run(idx, buf.len() as u64 / CHUNK);
++                if run > 0 {
++                    let len = (run * CHUNK) as usize;
++                    let (now, rest) = buf.split_at_mut(len);
++                    self.disk_read(pos, now)?;
++                    buf = rest;
++                    pos += len as u64;
++                    continue;
++                }
++            }
++            let chunk = self.chunk(idx)?;
++            let n = (chunk.data.len() - off).min(buf.len());
++            buf[..n].copy_from_slice(&chunk.data[off..off + n]);
++            buf = &mut buf[n..];
++            pos += n as u64;
++        }
++        Ok(())
++    }
++
++    pub fn write_at(&mut self, mut pos: u64, mut buf: &[u8]) -> io::Result<()> {
++        if self.read_only {
++            return Err(io::Error::from_raw_os_error(syscall::EROFS));
++        }
++        if pos.checked_add(buf.len() as u64).map_or(true, |end| end > self.size) {
++            return Err(io::Error::new(io::ErrorKind::WriteZero, "write past end of disk"));
++        }
++        while !buf.is_empty() {
++            let idx = pos / CHUNK;
++            let off = (pos % CHUNK) as usize;
++            if off == 0 && buf.len() as u64 >= CHUNK && self.chunk_len(idx) == CHUNK as usize {
++                let run = self.uncached_run(idx, buf.len() as u64 / CHUNK);
++                if run > 0 {
++                    let len = (run * CHUNK) as usize;
++                    self.disk_write(pos, &buf[..len])?;
++                    buf = &buf[len..];
++                    pos += len as u64;
++                    continue;
++                }
++            }
++            let n = {
++                let chunk = self.chunk(idx)?;
++                let n = (chunk.data.len() - off).min(buf.len());
++                chunk.data[off..off + n].copy_from_slice(&buf[..n]);
++                chunk.dirty = true;
++                n
++            };
++            buf = &buf[n..];
++            pos += n as u64;
++        }
++        Ok(())
++    }
++
++    /// Writes all dirty chunks back, in disk order.
++    pub fn flush_all(&mut self) -> io::Result<()> {
++        let mut dirty: Vec<u64> = self
++            .chunks
++            .iter()
++            .filter(|(_, c)| c.dirty)
++            .map(|(&i, _)| i)
++            .collect();
++        dirty.sort_unstable();
++        for idx in dirty {
++            let data = std::mem::take(&mut self.chunks.get_mut(&idx).unwrap().data);
++            let res = self.disk_write(idx * CHUNK, &data);
++            let chunk = self.chunks.get_mut(&idx).unwrap();
++            chunk.data = data;
++            res?;
++            chunk.dirty = false;
++        }
++        Ok(())
++    }
++}
++
++/// A shared handle with its own position, so the file system crate can own
++/// one while the daemon keeps another for flushing.
++#[derive(Clone)]
++pub struct Dev {
++    inner: Rc<RefCell<BlockDev>>,
++    pos: u64,
++}
++
++impl Dev {
++    pub fn new(dev: BlockDev) -> Self {
++        Self {
++            inner: Rc::new(RefCell::new(dev)),
++            pos: 0,
++        }
++    }
++
++    pub fn flush_all(&self) -> io::Result<()> {
++        self.inner.borrow_mut().flush_all()
++    }
++
++    pub fn size(&self) -> u64 {
++        self.inner.borrow().size()
++    }
++
++    pub fn read_at(&self, pos: u64, buf: &mut [u8]) -> io::Result<()> {
++        self.inner.borrow_mut().read_at(pos, buf)
++    }
++}
++
++impl Read for Dev {
++    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
++        let size = self.size();
++        let n = (size.saturating_sub(self.pos)).min(buf.len() as u64) as usize;
++        self.inner.borrow_mut().read_at(self.pos, &mut buf[..n])?;
++        self.pos += n as u64;
++        Ok(n)
++    }
++}
++
++impl Write for Dev {
++    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
++        self.inner.borrow_mut().write_at(self.pos, buf)?;
++        self.pos += buf.len() as u64;
++        Ok(buf.len())
++    }
++
++    /// Deliberately a no-op: the daemon decides when to write back.
++    fn flush(&mut self) -> io::Result<()> {
++        Ok(())
++    }
++}
++
++impl Seek for Dev {
++    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
++        let new = match pos {
++            SeekFrom::Start(p) => Some(p),
++            SeekFrom::Current(d) => self.pos.checked_add_signed(d),
++            SeekFrom::End(d) => self.size().checked_add_signed(d),
++        };
++        self.pos = new.ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
++        Ok(self.pos)
++    }
++}
++
++impl ext4_view::Ext4Read for Dev {
++    fn read(
++        &mut self,
++        start_byte: u64,
++        dst: &mut [u8],
++    ) -> Result<(), Box<dyn std::error::Error + Send + Sync + 'static>> {
++        Ok(self.read_at(start_byte, dst)?)
++    }
++}
+diff --git a/fsd/src/exfat/dir.rs b/fsd/src/exfat/dir.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..6b49e857ad1121c85da09193d7e5f30138fd1816
+--- /dev/null
++++ b/fsd/src/exfat/dir.rs
+@@ -0,0 +1,207 @@
++//! A directory as parsed into memory: which entry slots are in use, and the
++//! file entry sets by slot and by up-cased name.
++
++use std::collections::{BTreeMap, HashMap};
++
++use super::disk::*;
++use super::volume::Chain;
++
++pub struct Dir {
++    pub chain: Chain,
++    /// Whether each 32-byte entry slot is in use.
++    pub used: Vec<bool>,
++    /// Slots from here on have never been used (the end-of-directory region).
++    pub end: usize,
++    /// Every slot below this one is in use.
++    low: usize,
++    pub nodes: BTreeMap<usize, Node>,
++    pub index: HashMap<Vec<u16>, usize>,
++    /// False if something in the directory was not understood; it is then
++    /// not changed.
++    pub writable: bool,
++    /// The end-of-directory region holds stray non-zero bytes, which must
++    /// be cleared before the region is used.
++    pub tail_dirty: bool,
++    /// Root directory only.
++    pub label: Option<String>,
++    pub bitmaps: Vec<(u8, u32, u64)>,
++    pub upcase: Option<(u32, u32, u64)>,
++}
++
++impl Dir {
++    pub fn empty(chain: Chain, size: u64) -> Self {
++        Self {
++            chain,
++            used: vec![false; (size / ENTRY as u64) as usize],
++            end: 0,
++            low: 0,
++            nodes: BTreeMap::new(),
++            index: HashMap::new(),
++            writable: true,
++            tail_dirty: false,
++            label: None,
++            bitmaps: Vec::new(),
++            upcase: None,
++        }
++    }
++
++    /// Parses the contents of a directory. `what` names it in messages.
++    pub fn parse(chain: Chain, raw: &[u8], up: &Upcase, root: bool, what: &str) -> Self {
++        let mut dir = Self::empty(chain, raw.len() as u64);
++        let n = dir.used.len();
++        let entry = |i: usize| &raw[i * ENTRY..(i + 1) * ENTRY];
++        let corrupt = |dir: &mut Dir, msg: String| {
++            log::warn!("exfat: {what}: {msg}; the directory will not be changed");
++            dir.writable = false;
++        };
++        let mut i = 0;
++        dir.end = n;
++        while i < n {
++            let e = entry(i);
++            let t = e[0];
++            if t == 0 {
++                dir.end = i;
++                dir.tail_dirty = raw[i * ENTRY..].iter().any(|&b| b != 0);
++                break;
++            }
++            if t & IN_USE == 0 {
++                i += 1;
++                continue;
++            }
++            dir.used[i] = true;
++            match t {
++                TYPE_BITMAP if root => {
++                    dir.bitmaps.push((e[1], le32(e, 20), le64(e, 24)));
++                    i += 1;
++                }
++                TYPE_UPCASE if root => {
++                    dir.upcase = Some((le32(e, 4), le32(e, 20), le64(e, 24)));
++                    i += 1;
++                }
++                TYPE_LABEL if root => {
++                    let len = usize::from(e[1]).min(11);
++                    let units: Vec<u16> = (0..len).map(|k| le16(e, 2 + 2 * k)).collect();
++                    let label = String::from_utf16_lossy(&units);
++                    let label = label.trim();
++                    dir.label = (!label.is_empty()).then(|| label.to_string());
++                    i += 1;
++                }
++                TYPE_FILE => {
++                    let sc = usize::from(e[1]);
++                    let whole = i + 1 + sc <= n
++                        && sc >= 2
++                        && (1..=sc)
++                            .all(|k| entry(i + k)[0] & (IN_USE | SECONDARY) == IN_USE | SECONDARY);
++                    if !whole {
++                        corrupt(&mut dir, format!("malformed entry set at entry {i}"));
++                        i += 1;
++                        continue;
++                    }
++                    let set = raw[i * ENTRY..(i + 1 + sc) * ENTRY].to_vec();
++                    match Node::parse(i, set, up) {
++                        Ok(node) => {
++                            if node.visible && dir.index.contains_key(&node.key) {
++                                corrupt(&mut dir, format!("duplicate name {:?}", node.name));
++                            }
++                            dir.insert(node);
++                        }
++                        Err(msg) => {
++                            corrupt(&mut dir, format!("entry set at entry {i}: {msg}"));
++                            dir.used[i..i + 1 + sc].fill(true);
++                        }
++                    }
++                    i += 1 + sc;
++                }
++                t if t & SECONDARY != 0 => {
++                    corrupt(
++                        &mut dir,
++                        format!("stray secondary entry {t:#x} at entry {i}"),
++                    );
++                    i += 1;
++                }
++                t if t & BENIGN != 0 => {
++                    // Volume GUID, TexFAT padding or anything else that may
++                    // be skipped together with its secondary entries.
++                    let sc = usize::from(e[1]);
++                    let whole = i + 1 + sc <= n
++                        && (1..=sc)
++                            .all(|k| entry(i + k)[0] & (IN_USE | SECONDARY) == IN_USE | SECONDARY);
++                    if !whole {
++                        corrupt(&mut dir, format!("malformed entry {t:#x} at entry {i}"));
++                        i += 1;
++                        continue;
++                    }
++                    dir.used[i..i + 1 + sc].fill(true);
++                    i += 1 + sc;
++                }
++                t => {
++                    corrupt(
++                        &mut dir,
++                        format!("unknown critical entry {t:#x} at entry {i}"),
++                    );
++                    i += 1;
++                }
++            }
++        }
++        dir.low = dir.used.iter().position(|&u| !u).unwrap_or(n);
++        dir
++    }
++
++    /// Adds a parsed set, marking its slots used.
++    pub fn insert(&mut self, node: Node) {
++        let (slot, count) = (node.slot, node.count());
++        self.used[slot..slot + count].fill(true);
++        self.end = self.end.max(slot + count);
++        if self.low >= slot && self.low < slot + count {
++            self.low = slot + count;
++            while self.low < self.used.len() && self.used[self.low] {
++                self.low += 1;
++            }
++        }
++        if node.visible {
++            self.index.entry(node.key.clone()).or_insert(slot);
++        }
++        self.nodes.insert(slot, node);
++    }
++
++    pub fn remove(&mut self, slot: usize) -> Option<Node> {
++        let node = self.nodes.remove(&slot)?;
++        self.used[slot..slot + node.count()].fill(false);
++        self.low = self.low.min(slot);
++        if self.index.get(&node.key) == Some(&slot) {
++            self.index.remove(&node.key);
++        }
++        Some(node)
++    }
++
++    /// First run of `count` free slots. Taking the first one never leaves
++    /// end-of-directory entries in front of the new set.
++    pub fn find_free(&self, count: usize) -> Option<usize> {
++        let mut run = 0;
++        for i in self.low..self.used.len() {
++            if self.used[i] {
++                run = 0;
++            } else {
++                run += 1;
++                if run == count {
++                    return Some(i + 1 - count);
++                }
++            }
++        }
++        None
++    }
++
++    /// Number of free slots at the very end.
++    pub fn free_tail(&self) -> usize {
++        self.used.iter().rev().take_while(|&&u| !u).count()
++    }
++
++    pub fn grow(&mut self, chain: Chain, size: u64) {
++        self.chain = chain;
++        self.used.resize((size / ENTRY as u64) as usize, false);
++    }
++
++    pub fn is_empty(&self) -> bool {
++        !self.used.iter().any(|&u| u)
++    }
++}
+diff --git a/fsd/src/ext4.rs b/fsd/src/ext4.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..bf27a1bfae032f4270cc86550aeaf29d4aca3d66
+--- /dev/null
++++ b/fsd/src/ext4.rs
+@@ -0,0 +1,162 @@
++//! ext2/3/4, read-only, on top of the `ext4-view` crate.
++
++use std::collections::HashMap;
++
++use ext4_view::{Ext4, Ext4Error, File, FileType};
++use syscall::error::*;
++
++use crate::backend::*;
++use crate::dev::Dev;
++
++fn err(e: Ext4Error) -> Error {
++    Error::new(match e {
++        Ext4Error::NotFound => ENOENT,
++        Ext4Error::NotADirectory => ENOTDIR,
++        Ext4Error::IsADirectory => EISDIR,
++        Ext4Error::IsASpecialFile => EPERM,
++        Ext4Error::NotASymlink => EINVAL,
++        Ext4Error::TooManySymlinks => ELOOP,
++        Ext4Error::PathTooLong => ENAMETOOLONG,
++        Ext4Error::MalformedPath | Ext4Error::NotAbsolute | Ext4Error::NotUtf8 => EINVAL,
++        Ext4Error::Encrypted => EACCES,
++        Ext4Error::FileTooLarge => EFBIG,
++        _ => EIO,
++    })
++}
++
++fn kind(t: FileType) -> Kind {
++    match t {
++        FileType::Directory => Kind::Dir,
++        FileType::Symlink => Kind::Symlink,
++        _ => Kind::File,
++    }
++}
++
++pub struct Ext4Fs {
++    fs: Ext4,
++    dev: Dev,
++    open: HashMap<String, (File, usize)>,
++}
++
++fn abs(path: &str) -> String {
++    format!("/{path}")
++}
++
++impl Ext4Fs {
++    pub fn new(dev: Dev) -> std::result::Result<Self, Ext4Error> {
++        let fs = Ext4::load(Box::new(dev.clone()))?;
++        Ok(Self {
++            fs,
++            dev,
++            open: HashMap::new(),
++        })
++    }
++
++    pub fn label(&self) -> Option<String> {
++        let label = self.fs.label().to_str().ok()?.trim().to_string();
++        (!label.is_empty()).then_some(label)
++    }
++}
++
++impl Backend for Ext4Fs {
++    fn read_only(&self) -> bool {
++        true
++    }
++
++    fn stat(&mut self, path: &str) -> Result<Meta> {
++        let md = self.fs.metadata(abs(path).as_str()).map_err(err)?;
++        let ts = |t: ext4_view::Timestamp| (t.seconds(), t.nanoseconds());
++        let is_dir = md.is_dir();
++        Ok(Meta {
++            kind: kind(md.file_type()),
++            size: md.len(),
++            perm: md.mode() & 0o7777,
++            uid: Some(md.uid()),
++            gid: Some(md.gid()),
++            ino: self.inode(path),
++            nlink: if is_dir { 2 } else { 1 },
++            mtime: ts(md.modified()),
++            atime: ts(md.accessed()),
++            ctime: md.created().map(ts).unwrap_or(ts(md.modified())),
++        })
++    }
++
++    fn list(&mut self, path: &str) -> Result<Vec<Entry>> {
++        let mut out = Vec::new();
++        for entry in self.fs.read_dir(abs(path).as_str()).map_err(err)? {
++            let entry = entry.map_err(err)?;
++            let name = String::from_utf8_lossy(entry.file_name().as_ref()).into_owned();
++            if name == "." || name == ".." {
++                continue;
++            }
++            out.push(Entry {
++                name,
++                kind: entry.file_type().map(kind).unwrap_or(Kind::File),
++            });
++        }
++        Ok(out)
++    }
++
++    fn readlink(&mut self, path: &str) -> Result<Option<Vec<u8>>> {
++        let md = self.fs.symlink_metadata(abs(path).as_str()).map_err(err)?;
++        if !md.is_symlink() {
++            return Ok(None);
++        }
++        let target = self.fs.read_link(abs(path).as_str()).map_err(err)?;
++        Ok(Some(target.as_ref().to_vec()))
++    }
++
++    fn open(&mut self, path: &str) -> Result<()> {
++        if let Some((_, refs)) = self.open.get_mut(path) {
++            *refs += 1;
++            return Ok(());
++        }
++        let file = self.fs.open(abs(path).as_str()).map_err(err)?;
++        self.open.insert(path.to_string(), (file, 1));
++        Ok(())
++    }
++
++    fn close(&mut self, path: &str) {
++        if let Some((_, refs)) = self.open.get_mut(path) {
++            *refs -= 1;
++            if *refs == 0 {
++                self.open.remove(path);
++            }
++        }
++    }
++
++    fn read(&mut self, path: &str, offset: u64, buf: &mut [u8]) -> Result<usize> {
++        let (file, _) = self.open.get_mut(path).ok_or(Error::new(EBADF))?;
++        if offset >= file.metadata().len() {
++            return Ok(0);
++        }
++        // Seeking restarts from the beginning of the file, so avoid it for
++        // sequential reads.
++        if file.position() != offset {
++            file.seek_to(offset).map_err(err)?;
++        }
++        let mut n = 0;
++        while n < buf.len() {
++            let r = file.read_bytes(&mut buf[n..]).map_err(err)?;
++            if r == 0 {
++                break;
++            }
++            n += r;
++        }
++        Ok(n)
++    }
++
++    fn statvfs(&mut self) -> Result<VfsStats> {
++        let mut sb = [0u8; 1024];
++        self.dev.read_at(1024, &mut sb).map_err(crate::fat::ioerr)?;
++        let u32le = |o: usize| u32::from_le_bytes(sb[o..o + 4].try_into().unwrap()) as u64;
++        let incompat = u32le(0x60);
++        let wide = incompat & 0x80 != 0; // INCOMPAT_64BIT
++        let hi = |o: usize| if wide { u32le(o) << 32 } else { 0 };
++        Ok(VfsStats {
++            block_size: 1024 << u32le(0x18).min(6),
++            blocks: u32le(0x4) | hi(0x150),
++            free: u32le(0xc) | hi(0x158),
++        })
++    }
++}
+diff --git a/fsd/src/main.rs b/fsd/src/main.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..21e3fc8b82a539d2316c5d85d872d20222b94b18
+--- /dev/null
++++ b/fsd/src/main.rs
+@@ -0,0 +1,144 @@
++//! fsd: serves a FAT, exFAT or ext2/3/4 volume as a scheme.
++//!
++//!     fsd [--ro] [--uid UID] [--gid GID] DISK SCHEME
++//!
++//! Started by mountd when a user mounts removable media. It stays in the
++//! foreground and on SIGTERM writes everything back, marks the volume clean
++//! and exits.
++
++mod backend;
++mod dev;
++mod exfat;
++mod ext4;
++mod fat;
++mod scheme;
++
++use std::process;
++use std::sync::atomic::{AtomicBool, Ordering};
++
++use redox_scheme::scheme::{register_sync_scheme, SchemeState, SchemeSync};
++use redox_scheme::{RequestKind, SignalBehavior, Socket};
++
++use crate::backend::Backend;
++use crate::dev::{BlockDev, Dev};
++
++static STOP: AtomicBool = AtomicBool::new(false);
++
++extern "C" fn on_sigterm(_sig: libc::c_int) {
++    STOP.store(true, Ordering::SeqCst);
++}
++
++fn set_sigterm_handler() {
++    unsafe {
++        let mut action: libc::sigaction = std::mem::zeroed();
++        libc::sigemptyset(&mut action.sa_mask);
++        action.sa_flags = 0;
++        action.sa_sigaction = on_sigterm as *const () as usize;
++        libc::sigaction(libc::SIGTERM, &action, std::ptr::null_mut());
++        libc::sigaction(libc::SIGINT, &action, std::ptr::null_mut());
++    }
++}
++
++fn usage() -> ! {
++    eprintln!("usage: fsd [--ro] [--uid UID] [--gid GID] DISK SCHEME");
++    process::exit(2);
++}
++
++fn die(msg: String) -> ! {
++    eprintln!("fsd: {msg}");
++    process::exit(1);
++}
++
++fn main() {
++    env_logger::init();
++
++    let mut read_only = false;
++    let mut uid = 0;
++    let mut gid = 0;
++    let mut positional = Vec::new();
++    let mut args = std::env::args().skip(1);
++    while let Some(arg) = args.next() {
++        match arg.as_str() {
++            "--ro" => read_only = true,
++            "--uid" => uid = args.next().and_then(|v| v.parse().ok()).unwrap_or_else(|| usage()),
++            "--gid" => gid = args.next().and_then(|v| v.parse().ok()).unwrap_or_else(|| usage()),
++            _ if arg.starts_with('-') => usage(),
++            _ => positional.push(arg),
++        }
++    }
++    let [disk, name] = <[String; 2]>::try_from(positional).unwrap_or_else(|_| usage());
++
++    let mut head = [0u8; 2048];
++    let block = BlockDev::open(&disk, read_only)
++        .or_else(|err| {
++            // A write-protected card cannot be opened for writing.
++            if read_only {
++                Err(err)
++            } else {
++                read_only = true;
++                BlockDev::open(&disk, true)
++            }
++        })
++        .unwrap_or_else(|err| die(format!("cannot open {disk}: {err}")));
++    let dev = Dev::new(block);
++    if dev.size() < head.len() as u64 {
++        die(format!("{disk} is too small"));
++    }
++    dev.read_at(0, &mut head)
++        .unwrap_or_else(|err| die(format!("cannot read {disk}: {err}")));
++
++    let backend: Box<dyn Backend> = if u16::from_le_bytes([head[1080], head[1081]]) == 0xEF53 {
++        let fs = ext4::Ext4Fs::new(dev).unwrap_or_else(|err| die(format!("ext4: {err}")));
++        log::info!("fsd: {disk}: ext4 {:?} (read-only)", fs.label());
++        Box::new(fs)
++    } else if &head[3..11] == b"EXFAT   " {
++        let fs = exfat::ExFat::new(dev, read_only).unwrap_or_else(|err| die(format!("exFAT: {err}")));
++        log::info!(
++            "fsd: {disk}: exFAT {:?}{}",
++            fs.label(),
++            if fs.read_only() { " (read-only)" } else { "" }
++        );
++        Box::new(fs)
++    } else if head[510] == 0x55 && head[511] == 0xAA && &head[3..11] != b"EXFAT   " && &head[3..11] != b"NTFS    " {
++        let fs = fat::Fat::new(dev, read_only).unwrap_or_else(|err| die(format!("FAT: {err}")));
++        log::info!("fsd: {disk}: FAT {:?}{}", fs.label(), if read_only { " (read-only)" } else { "" });
++        Box::new(fs)
++    } else {
++        die(format!("{disk}: no supported file system"));
++    };
++
++    set_sigterm_handler();
++
++    let socket = Socket::create().unwrap_or_else(|err| die(format!("cannot create scheme: {err}")));
++    let mut scheme = scheme::FsScheme::new(name.clone(), backend, uid, gid);
++    register_sync_scheme(&socket, &name, &mut scheme)
++        .unwrap_or_else(|err| die(format!("cannot register {name}: {err}")));
++    log::info!("fsd: {disk} mounted at /scheme/{name}");
++
++    let mut state = SchemeState::new();
++    while !STOP.load(Ordering::SeqCst) {
++        let req = match socket.next_request(SignalBehavior::Interrupt) {
++            Ok(Some(req)) => req,
++            Ok(None) => break,
++            Err(err) if err.errno == syscall::EINTR => continue,
++            Err(err) => {
++                log::error!("fsd: {name}: {err}");
++                break;
++            }
++        };
++        match req.kind() {
++            RequestKind::Call(call) => {
++                let response = call.handle_sync(&mut scheme, &mut state);
++                match socket.write_response(response, SignalBehavior::Restart) {
++                    Ok(true) => {}
++                    _ => break,
++                }
++            }
++            RequestKind::OnClose { id } => scheme.on_close(id),
++            _ => {}
++        }
++    }
++
++    scheme.shutdown();
++    log::info!("fsd: {name} unmounted");
++}
+diff --git a/init.d/25_mountd.service b/init.d/25_mountd.service
+new file mode 100644
+index 0000000000000000000000000000000000000000..d68499c64d2fa0ff703fad646363539d9b19f172
+--- /dev/null
++++ b/init.d/25_mountd.service
+@@ -0,0 +1,11 @@
++# Removable media (SD cards, USB storage). Nothing is mounted until a user
++# asks: `mountd list`, `mountd mount ID`, or the file manager.
++[unit]
++description = "Removable media"
++requires_weak = [
++    "00_base.target",
++]
++
++[service]
++cmd = "mountd"
++type = { scheme = "mount" }
+diff --git a/mountd/Cargo.toml b/mountd/Cargo.toml
+new file mode 100644
+index 0000000000000000000000000000000000000000..522ad5815b2e05e5fc79fd4c9ff14b0908e1086f
+--- /dev/null
++++ b/mountd/Cargo.toml
+@@ -0,0 +1,20 @@
++[package]
++name = "mountd"
++version = "0.1.0"
++edition = "2021"
++license = "MIT"
++description = "Lists removable volumes and mounts them when a user asks"
++
++[dependencies]
++daemon = { path = "../daemon" }
++libc.workspace = true
++libredox = { workspace = true, features = ["call"] }
++log.workspace = true
++env_logger.workspace = true
++redox_event.workspace = true
++redox_syscall.workspace = true
++redox-scheme.workspace = true
++scheme-utils = { path = "../scheme-utils" }
++
++[lints]
++workspace = true

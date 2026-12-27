@@ -1,0 +1,433 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index cd163a46d1aa3574cc9c748f7258003f634c2ebb..28576bd6e2f2b692583779128bf58950c2f5879c 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -2793,6 +2793,19 @@ dependencies = [
+  "wasm-bindgen",
+ ]
+ 
++[[package]]
++name = "uvcd"
++version = "0.1.0"
++dependencies = [
++ "common",
++ "libredox 0.2.0",
++ "log",
++ "redox-scheme",
++ "redox_syscall 0.9.5",
++ "scheme-utils",
++ "xhcid",
++]
++
+ [[package]]
+ name = "vboxd"
+ version = "0.1.0"
+diff --git a/Cargo.toml b/Cargo.toml
+index 51fce1a0bc90330b4cef00d40b28daf1dd8e04dc..e8d2095e5e45b75210d0d163e7f060f9d4e38780 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -78,6 +78,7 @@ members = [
+     "drivers/storage/virtio-fsd",
+ 
+     "drivers/usb/ohcid",
++    "drivers/usb/uvcd",
+     "drivers/usb/xhcid",
+     "drivers/usb/usbctl",
+     "drivers/usb/usbhubd",
+diff --git a/Makefile b/Makefile
+index a3b3d920b5ee774863ab4cf67269a3a9992773d1..82b5de5555f56f45b9c5843c652735a6820a9822 100644
+--- a/Makefile
++++ b/Makefile
+@@ -46,6 +46,8 @@ ifeq ($(TARGET),aarch64-unknown-redox)
+ # init.d/10_ohcid.service. DWC3 USB3 controllers are driven by xhcid --dt
+ # (init.d/10_xhcid-dwc3.service).
+ 	DRIVERS_BINS += ohcid
++# USB video class (webcams); needs isochronous transfers, which only ohcid's EHCI backend has.
++	DRIVERS_BINS += uvcd
+ # Pinebook Pro power daemon (RTC, fuel gauge, DC-in); init.d/05_rk3399-powerd.service.
+ 	DRIVERS_BINS += rk3399-powerd
+ # Pinebook Pro audio (ES8316, I2S1, PL330); init.d/15_rk3399-audiod.service.
+diff --git a/drivers/usb/ohcid/src/hc.rs b/drivers/usb/ohcid/src/hc.rs
+index cac95bc060da26756b3f60193b8318469e3e9bb8..cc1b0c634c5a03914c79b9287d90e45f80c1756b 100644
+--- a/drivers/usb/ohcid/src/hc.rs
++++ b/drivers/usb/ohcid/src/hc.rs
+@@ -1053,6 +1053,23 @@ pub fn port_status_str(status: u32) -> String {
+ impl crate::hcd::HostController for Hc {
+     type Endpoint = HwEndpoint;
+     type Pending = Pending;
++    /// Isochronous transfers are not implemented for OHCI.
++    type IsoStream = ();
++
++    fn iso_start(
++        &mut self,
++        _address: u8,
++        _endpoint_number: u8,
++        _speed: Speed,
++        _max_packet_size: u16,
++        _interval: u8,
++    ) -> Result<()> {
++        Err(Error::new(syscall::error::EOPNOTSUPP))
++    }
++
++    fn iso_poll(&mut self, _stream: &mut (), _out: &mut dyn FnMut(&[u8], u16)) {}
++
++    fn iso_stop(&mut self, _stream: ()) {}
+ 
+     const MAX_TRANSFER_BYTES: usize = MAX_TRANSFER_BYTES;
+     const MAX_CONTROL_BYTES: usize = MAX_CONTROL_BYTES;
+diff --git a/drivers/usb/ohcid/src/hcd.rs b/drivers/usb/ohcid/src/hcd.rs
+index 496990be198ee4cd4c987bb41f8665f532637c6e..2e170378c6ff338de2b834f78806e7b05574f1f3 100644
+--- a/drivers/usb/ohcid/src/hcd.rs
++++ b/drivers/usb/ohcid/src/hcd.rs
+@@ -120,6 +120,14 @@ impl PortStatus {
+     }
+ }
+ 
++/// Flags of an isochronous packet record (see `HostController::iso_poll`).
++pub mod iso_flags {
++    /// The controller reported a transaction error (CRC, babble, buffer error).
++    pub const ERROR: u16 = 1 << 0;
++    /// Packets were lost before this one (the stream was not serviced in time).
++    pub const GAP: u16 = 1 << 1;
++}
++
+ /// A host controller backend.
+ ///
+ /// Endpoints are created per device endpoint and linked into the controller's schedule; at
+@@ -129,6 +137,8 @@ pub trait HostController {
+     type Endpoint: Debug;
+     /// A queued transfer.
+     type Pending: Debug;
++    /// A running isochronous IN stream.
++    type IsoStream: Debug;
+ 
+     /// Upper bound for one bulk/interrupt transfer request.
+     const MAX_TRANSFER_BYTES: usize;
+@@ -198,6 +208,23 @@ pub trait HostController {
+     fn cancel(&mut self, ep: &mut Self::Endpoint, pending: Self::Pending);
+     /// Clears the halt and resets the data toggle to DATA0. The endpoint must be idle.
+     fn reset_endpoint(&mut self, ep: &Self::Endpoint);
++    /// Starts receiving from an isochronous IN endpoint. `max_packet_size` is the raw
++    /// `wMaxPacketSize` (including the high bandwidth multiplier bits), `interval` the raw
++    /// `bInterval`. The stream runs until `iso_stop`.
++    fn iso_start(
++        &mut self,
++        address: u8,
++        endpoint_number: u8,
++        speed: Speed,
++        max_packet_size: u16,
++        interval: u8,
++    ) -> Result<Self::IsoStream>;
++    /// Collects the packets received since the last call, in order, and passes each to
++    /// `out` with its `iso_flags`. Has to be called often enough that the stream's buffer
++    /// (tens of milliseconds) does not run over; lost packets are reported with `GAP`.
++    fn iso_poll(&mut self, stream: &mut Self::IsoStream, out: &mut dyn FnMut(&[u8], u16));
++    /// Stops a stream and frees it.
++    fn iso_stop(&mut self, stream: Self::IsoStream);
+     /// Performs a complete control transfer, polling for completion.
+     fn control(
+         &mut self,
+diff --git a/drivers/usb/ohcid/src/main.rs b/drivers/usb/ohcid/src/main.rs
+index bfe8f9f7181545dbb04ffa72bf599974067346a2..200a1e88851fe25fce60e3d6b0a746bd2e0904a5 100644
+--- a/drivers/usb/ohcid/src/main.rs
++++ b/drivers/usb/ohcid/src/main.rs
+@@ -48,6 +48,8 @@ const ROOT_POLL_INTERVAL: Duration = Duration::from_millis(250);
+ const TRANSFER_POLL_INTERVAL: Duration = Duration::from_millis(1);
+ /// Transfer polling when completions raise an interrupt (a safety net).
+ const TRANSFER_POLL_FALLBACK: Duration = Duration::from_millis(50);
++/// Running isochronous streams are collected at least this often (their rings hold 64 ms).
++const ISO_POLL_INTERVAL: Duration = Duration::from_millis(16);
+ 
+ #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+ enum Kind {
+@@ -509,11 +511,26 @@ fn serve<H: hcd::HostController>(
+             .write_responses()
+             .expect("ohcid: failed to write scheme responses");
+ 
+-        let delay = if scheme.ohci.would_block {
++        // Isochronous streams are collected on every wake-up (their completion interrupt
++        // comes every few frames) and at least every ISO_POLL_INTERVAL.
++        let iso = scheme.ohci.poll_iso();
++        if iso {
++            readiness
++                .poll_all_requests(&mut scheme)
++                .expect("ohcid: failed to poll requests");
++            readiness
++                .write_responses()
++                .expect("ohcid: failed to write scheme responses");
++        }
++
++        let mut delay = if scheme.ohci.would_block {
+             transfer_poll
+         } else {
+             next_root_poll.saturating_duration_since(Instant::now())
+         };
++        if iso {
++            delay = delay.min(ISO_POLL_INTERVAL);
++        }
+         timer.arm(delay);
+     }
+ }
+diff --git a/drivers/usb/ohcid/src/ohci.rs b/drivers/usb/ohcid/src/ohci.rs
+index 02653da7841a6a6ed5eb4c9f3781a2e59840e46e..99dd873a474538b413f07be61c0b0bfede69382c 100644
+--- a/drivers/usb/ohcid/src/ohci.rs
++++ b/drivers/usb/ohcid/src/ohci.rs
+@@ -1,7 +1,7 @@
+ //! USB device management on top of the OHCI controller: enumeration, descriptors,
+ //! configuration, endpoint transfers and class driver spawning.
+ 
+-use std::collections::BTreeMap;
++use std::collections::{BTreeMap, VecDeque};
+ use std::process;
+ use std::thread;
+ use std::time::{Duration, Instant};
+@@ -43,6 +43,10 @@ pub struct EndpointState<H: HostController> {
+     hw: Option<H::Endpoint>,
+     pending: Option<H::Pending>,
+     buf: Option<Dma<[u8]>>,
++    /// Running isochronous IN stream and its received packets, as records of
++    /// `[length: u16 LE][flags: u16 LE][data]` (see `Ohci::iso_read`).
++    iso: Option<H::IsoStream>,
++    iso_queue: VecDeque<u8>,
+ }
+ 
+ impl<H: HostController> EndpointState<H> {
+@@ -53,6 +57,8 @@ impl<H: HostController> EndpointState<H> {
+             hw: None,
+             pending: None,
+             buf: None,
++            iso: None,
++            iso_queue: VecDeque::new(),
+         }
+     }
+ }
+@@ -802,6 +808,9 @@ impl<H: HostController> Ohci<H> {
+             if let Some(hw) = ep.hw.take() {
+                 self.hc.destroy_endpoint(hw, ep.pending.take());
+             }
++            if let Some(stream) = ep.iso.take() {
++                self.hc.iso_stop(stream);
++            }
+         }
+         self.hc.destroy_endpoint(dev.ep0, None);
+         self.addresses[usize::from(dev.address)] = false;
+@@ -858,6 +867,9 @@ impl<H: HostController> Ohci<H> {
+                 if let Some(hw) = ep.hw.take() {
+                     self.hc.destroy_endpoint(hw, ep.pending.take());
+                 }
++                if let Some(stream) = ep.iso.take() {
++                    self.hc.iso_stop(stream);
++                }
+             }
+ 
+             control_on(
+@@ -887,6 +899,22 @@ impl<H: HostController> Ohci<H> {
+         }
+ 
+         if let (Some(interface), Some(alternate)) = (req.interface_desc, req.alternate_setting) {
++            // Isochronous streams of the interface's previous alternate setting end here.
++            let mut num = 0u8;
++            for ifdesc in conf.interface_descs.iter() {
++                for _ in ifdesc.endpoints.iter() {
++                    num += 1;
++                    if ifdesc.number != interface {
++                        continue;
++                    }
++                    if let Some(ep) = dev.endpoints.get_mut(&num) {
++                        if let Some(stream) = ep.iso.take() {
++                            self.hc.iso_stop(stream);
++                            ep.iso_queue.clear();
++                        }
++                    }
++                }
++            }
+             // Only use SET_INTERFACE if there are several alternate settings; some devices stall
+             // it otherwise.
+             let must_set = conf
+@@ -963,6 +991,18 @@ impl<H: HostController> Ohci<H> {
+             (None, Some(buf)) => (Dir::Out, buf.len()),
+             _ => return Err(Error::new(EINVAL)),
+         };
++        let is_isoch = self
++            .devices
++            .get(&port)
++            .and_then(|dev| dev.endpoints.get(&num))
++            .and_then(|ep| ep.desc)
++            .is_some_and(|desc| desc.is_isoch());
++        if is_isoch {
++            return match read_buf {
++                Some(buf) => self.iso_read(port, num, buf),
++                None => Err(Error::new(EOPNOTSUPP)),
++            };
++        }
+         let dev = self.devices.get_mut(&port).ok_or(Error::new(EBADFD))?;
+         let (address, speed, tt) = (dev.address, dev.speed, dev.tt);
+         let ep = dev.endpoints.get_mut(&num).ok_or(Error::new(EBADFD))?;
+@@ -1116,6 +1156,114 @@ impl<H: HostController> Ohci<H> {
+         Ok(res.bytes)
+     }
+ 
++    /// Reads from an isochronous IN endpoint. The first read starts the stream; it runs until
++    /// the data file is closed, the interface's alternate setting changes or the device goes
++    /// away. A read returns as many whole packet records as fit into `buf`, each
++    /// `[length: u16 LE][flags: u16 LE][length bytes of data]` with `hcd::iso_flags`, and
++    /// blocks while none have arrived. Up to `ISO_QUEUE_BYTES` are buffered; older records
++    /// are dropped (and the next one flagged `GAP`) if the client falls behind.
++    fn iso_read(&mut self, port: PortId, num: u8, buf: &mut [u8]) -> Result<usize> {
++        let dev = self.devices.get_mut(&port).ok_or(Error::new(EBADFD))?;
++        let (address, speed) = (dev.address, dev.speed);
++        let ep = dev.endpoints.get_mut(&num).ok_or(Error::new(EBADFD))?;
++        let desc = ep.desc.ok_or(Error::new(EINVAL))?;
++        if desc.address & 0x80 == 0 {
++            warn!("port {}: isochronous OUT endpoints are not supported", port);
++            return Err(Error::new(EOPNOTSUPP));
++        }
++        if ep.iso.is_none() {
++            info!(
++                "port {}: starting isochronous endpoint {} ({:#04x}), wMaxPacketSize {:#x}",
++                port, num, desc.address, desc.max_packet_size
++            );
++            ep.iso = Some(self.hc.iso_start(
++                address,
++                desc.address & 0xF,
++                speed,
++                desc.max_packet_size,
++                desc.interval,
++            )?);
++            ep.iso_queue.clear();
++        }
++        Self::iso_collect(&mut self.hc, ep);
++
++        let mut n = 0;
++        while ep.iso_queue.len() >= 4 {
++            let len = usize::from(u16::from_le_bytes([ep.iso_queue[0], ep.iso_queue[1]]));
++            if n + 4 + len > buf.len() {
++                break;
++            }
++            for (dst, src) in buf[n..n + 4 + len].iter_mut().zip(ep.iso_queue.drain(..4 + len)) {
++                *dst = src;
++            }
++            n += 4 + len;
++        }
++        if n == 0 {
++            if ep.iso_queue.len() >= 4 {
++                // The next record does not fit.
++                return Err(Error::new(EINVAL));
++            }
++            self.would_block = true;
++            return Err(Error::new(EWOULDBLOCK));
++        }
++        Ok(n)
++    }
++
++    fn iso_collect(hc: &mut H, ep: &mut EndpointState<H>) {
++        const ISO_QUEUE_BYTES: usize = 4 << 20;
++        let Some(stream) = ep.iso.as_mut() else {
++            return;
++        };
++        let queue = &mut ep.iso_queue;
++        let mut dropped = false;
++        hc.iso_poll(stream, &mut |data, mut flags| {
++            while queue.len() + 4 + data.len() > ISO_QUEUE_BYTES && queue.len() >= 4 {
++                let len = usize::from(u16::from_le_bytes([queue[0], queue[1]]));
++                queue.drain(..4 + len);
++                dropped = true;
++            }
++            if dropped {
++                flags |= crate::hcd::iso_flags::GAP;
++                dropped = false;
++            }
++            queue.extend((data.len() as u16).to_le_bytes());
++            queue.extend(flags.to_le_bytes());
++            queue.extend(data.iter().copied());
++        });
++    }
++
++    /// Collects the packets of all running isochronous streams (from the event loop, so the
++    /// controller's ring does not run over while no read is pending). Returns whether any
++    /// stream is running.
++    pub fn poll_iso(&mut self) -> bool {
++        let mut any = false;
++        for dev in self.devices.values_mut() {
++            for ep in dev.endpoints.values_mut() {
++                if ep.iso.is_some() {
++                    any = true;
++                    Self::iso_collect(&mut self.hc, ep);
++                }
++            }
++        }
++        any
++    }
++
++    /// The client closed an endpoint's data file: stop its isochronous stream, if any.
++    pub fn endpoint_closed(&mut self, port: PortId, num: u8) {
++        let Some(ep) = self
++            .devices
++            .get_mut(&port)
++            .and_then(|dev| dev.endpoints.get_mut(&num))
++        else {
++            return;
++        };
++        if let Some(stream) = ep.iso.take() {
++            info!("port {}: endpoint {} closed, stopping its isochronous stream", port, num);
++            self.hc.iso_stop(stream);
++            ep.iso_queue.clear();
++        }
++    }
++
+     /// A transfer without data stage (zero length packet) on a bulk/interrupt endpoint.
+     pub fn endpoint_zero_length(&mut self, port: PortId, num: u8) -> Result<PortTransferStatus> {
+         let dev = self.devices.get(&port).ok_or(Error::new(EBADFD))?;
+diff --git a/drivers/usb/ohcid/src/scheme.rs b/drivers/usb/ohcid/src/scheme.rs
+index b49bc3a0c5a958ea9840a3f24c90c700394ea701..8030eb60bd5238a21631341fe01fb6c5d71b5708 100644
+--- a/drivers/usb/ohcid/src/scheme.rs
++++ b/drivers/usb/ohcid/src/scheme.rs
+@@ -565,6 +565,8 @@ impl<H: HostController> SchemeSync for OhciScheme<H> {
+     }
+ 
+     fn on_close(&mut self, id: usize) {
+-        self.handles.remove(&id);
++        if let Some(Handle::EndpointData(port, num)) = self.handles.remove(&id) {
++            self.ohci.endpoint_closed(port, num);
++        }
+     }
+ }
+diff --git a/drivers/usb/uvcd/Cargo.toml b/drivers/usb/uvcd/Cargo.toml
+new file mode 100644
+index 0000000000000000000000000000000000000000..03b5cce0abd4410ae60d6aadc36df1e5d9a47221
+--- /dev/null
++++ b/drivers/usb/uvcd/Cargo.toml
+@@ -0,0 +1,19 @@
++[package]
++name = "uvcd"
++description = "USB video class (webcam) driver"
++version = "0.1.0"
++edition = "2024"
++license = "MIT"
++
++[dependencies]
++libredox.workspace = true
++log.workspace = true
++redox-scheme.workspace = true
++redox_syscall.workspace = true
++
++common = { path = "../../common" }
++scheme-utils = { path = "../../../scheme-utils" }
++xhcid = { path = "../xhcid" }
++
++[lints]
++workspace = true
+diff --git a/drivers/usb/xhcid/drivers.toml b/drivers/usb/xhcid/drivers.toml
+index 226824ad3c73390cb4a5631e5b4746287bab8361..b392d538d57c9d076b0284ceb3a4287039a6d14f 100644
+--- a/drivers/usb/xhcid/drivers.toml
++++ b/drivers/usb/xhcid/drivers.toml
+@@ -25,3 +25,9 @@ ids = { 0x045e = [
+     0x028e # Xbox 360 controller
+ ] }
+ command = ["usbhidd", "$SCHEME", "$PORT", "$IF_NUM", "xbox-360"]
++
++[[drivers]]
++name = "USB Video"
++class = 14 # Video class
++subclass = 1 # VideoControl (the driver also claims the streaming interfaces)
++command = ["uvcd", "$SCHEME", "$PORT", "$IF_NUM"]

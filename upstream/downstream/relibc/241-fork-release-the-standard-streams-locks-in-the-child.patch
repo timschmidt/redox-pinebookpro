@@ -1,0 +1,56 @@
+diff --git a/src/header/stdio/default.rs b/src/header/stdio/default.rs
+index ea3b18c5eab821eaa65fd04f0d2971d09f8439d5..e826488d7e63d2efd42d56e3aa73fb383206ccad 100644
+--- a/src/header/stdio/default.rs
++++ b/src/header/stdio/default.rs
+@@ -44,6 +44,17 @@ static DEFAULT_STDIN: GlobalFile = GlobalFile::new(0, constants::F_NOWR);
+ static DEFAULT_STDOUT: GlobalFile = GlobalFile::new(1, constants::F_NORD);
+ static DEFAULT_STDERR: GlobalFile = GlobalFile::new(2, constants::F_NORD);
+ 
++/// In a forked child: the standard streams' locks, if another thread held
++/// them (a thread writing to stdout or blocked reading stdin), are released,
++/// as glibc and musl do: the child's printf() waited for good. Not taken by
++/// fork() instead, which would wait for a read from a terminal. A stream
++/// that another thread was in the middle of changing stays as it was.
++pub(crate) fn reset_std_locks_in_fork_child() {
++    for file in [&DEFAULT_STDIN, &DEFAULT_STDOUT, &DEFAULT_STDERR] {
++        unsafe { (*file.get()).lock.reset_in_fork_child() };
++    }
++}
++
+ pub const fn default_stdin() -> &'static GlobalFile {
+     &DEFAULT_STDIN
+ }
+diff --git a/src/header/unistd/mod.rs b/src/header/unistd/mod.rs
+index 665f9b4f278cc3802f770c2503652beb903ea671..17ca9bb319cd8f0fdc28bb3a79afca7c46ead1ca 100644
+--- a/src/header/unistd/mod.rs
++++ b/src/header/unistd/mod.rs
+@@ -526,6 +526,7 @@ pub unsafe extern "C" fn fork() -> pid_t {
+     locks.unlock(pid == 0);
+     unsafe { FORK_HOOKS.manual_unlock() };
+     if pid == 0 {
++        crate::header::stdio::reset_std_locks_in_fork_child();
+         for child in &child_hooks {
+             child();
+         }
+diff --git a/src/sync/pthread_mutex.rs b/src/sync/pthread_mutex.rs
+index 0013a61a9512054f529c37e49f54764d4addb032..9c790e2b026c987229fb642fc2d9eb7b1a727eaa 100644
+--- a/src/sync/pthread_mutex.rs
++++ b/src/sync/pthread_mutex.rs
+@@ -245,6 +245,17 @@ impl RlctMutex {
+         }
+     }
+     // Safe because we are not protecting any data.
++    /// In a forked child: unlocked if another thread held it at the copy
++    /// (the child does not have that thread). Kept as it is if the forking
++    /// thread holds it, which then still unlocks it.
++    pub(crate) fn reset_in_fork_child(&self) {
++        let owner = self.inner.load(Ordering::Relaxed) & INDEX_MASK;
++        if owner != 0 && owner != os_tid_invalid_after_fork() {
++            self.recursive_count.store(0, Ordering::Relaxed);
++            self.inner.store(STATE_UNLOCKED, Ordering::Release);
++        }
++    }
++
+     pub fn unlock(&self) -> Result<(), Errno> {
+         if self.robust || matches!(self.ty, Ty::Recursive | Ty::Errck) {
+             if self.inner.load(Ordering::Relaxed) & INDEX_MASK != os_tid_invalid_after_fork() {

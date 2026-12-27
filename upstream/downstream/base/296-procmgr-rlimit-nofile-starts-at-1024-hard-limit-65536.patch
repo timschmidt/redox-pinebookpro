@@ -1,0 +1,38 @@
+diff --git a/bootstrap/src/procmgr.rs b/bootstrap/src/procmgr.rs
+index f2e6dd064ae5369746ac0f96d0205c3f34a8cd64..ba3b8d220aceddc51d352ac5eced138faa891357 100644
+--- a/bootstrap/src/procmgr.rs
++++ b/bootstrap/src/procmgr.rs
+@@ -196,6 +196,24 @@ pub fn run(write_fd: FdGuard, socket: Socket, auth: FdGuard, event: FdGuard) ->
+ 
+     unreachable!()
+ }
++/// `RLIMIT_NOFILE` (as in relibc and Linux).
++const RLIMIT_NOFILE: usize = 7;
++/// File descriptors one context can have open (the kernel's `CONTEXT_MAX_FILES`).
++const MAX_FILES: u64 = 65_536;
++
++/// The rlimits of init, which every process inherits. All are unlimited except
++/// RLIMIT_NOFILE, which is 1024 (soft) and the kernel's limit (hard), as on Linux:
++/// programs that close every possible file descriptor before exec (Firefox, Python's
++/// subprocess) loop up to it, and with RLIM_INFINITY they never finished.
++fn initial_rlimits() -> [Rlimit; 16] {
++    let mut rlim = [Rlimit::const_default(); 16];
++    rlim[RLIMIT_NOFILE] = Rlimit {
++        rlim_cur: 1024,
++        rlim_max: MAX_FILES,
++    };
++    rlim
++}
++
+ /// The signal reported for a thread killed by an unhandled CPU exception.
+ fn excp_signal(excp: &syscall::Exception) -> usize {
+     #[cfg(target_arch = "aarch64")]
+@@ -758,7 +776,7 @@ impl<'a> ProcScheme<'a> {
+                     rtqs: Vec::new(),
+                     std_queued: [None; 32],
+ 
+-                    rlim: [Rlimit::const_default(); 16],
++                    rlim: initial_rlimits(),
+                 }));
+                 self.groups.insert(
+                     INIT_PID,

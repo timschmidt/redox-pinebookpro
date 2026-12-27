@@ -1,0 +1,73 @@
+diff --git a/redox-slot/src/copy.rs b/redox-slot/src/copy.rs
+index 8bdb0923f1295412595ecbbb47c0ae9c26d597dd..9aef5932fbdeb9de8628af26b3e559a0d1236ea5 100644
+--- a/redox-slot/src/copy.rs
++++ b/redox-slot/src/copy.rs
+@@ -52,6 +52,7 @@ fn copy_tree<'a, 'b, D: Disk>(
+     parent: TreePtr<Node>,
+     name: &'a str,
+     src: &'a Path,
++    skip: &'a [(u64, u64)],
+     copied: &'a mut u64,
+ ) -> std::pin::Pin<Box<dyn Future<Output = syscall::Result<()>> + 'a>>
+ where
+@@ -59,6 +60,10 @@ where
+ {
+     Box::pin(async move {
+         let meta = fs::symlink_metadata(src).map_err(|e| io_err(src, e))?;
++        if skip.contains(&(meta.dev(), meta.ino())) {
++            println!("redox-slot: not keeping {}", src.display());
++            return Ok(());
++        }
+         let kind = if meta.is_dir() {
+             Node::MODE_DIR
+         } else if meta.file_type().is_symlink() {
+@@ -130,7 +135,7 @@ where
+                     continue;
+                 };
+                 let path = entry.path();
+-                copy_tree(tx, node_ptr, child_name, &path, copied).await?;
++                copy_tree(tx, node_ptr, child_name, &path, skip, copied).await?;
+             }
+         }
+         Ok(())
+@@ -138,9 +143,15 @@ where
+ }
+ 
+ /// Copy each of `paths` (absolute) that exists below `root` (`/`: the
+-/// running system) to the same path in `fs`. Returns the bytes of file
+-/// data copied.
+-pub fn carry_over<D: Disk>(fs: &mut FileSystem<D>, root: &Path, paths: &[&str]) -> syscall::Result<u64> {
++/// running system) to the same path in `fs`, except the files in `skip`
++/// (such as the image being installed). Returns the bytes of file data
++/// copied.
++pub fn carry_over<D: Disk>(fs: &mut FileSystem<D>, root: &Path, paths: &[&str], skip: &[&Path]) -> syscall::Result<u64> {
++    let skip: Vec<(u64, u64)> = skip
++        .iter()
++        .filter_map(|p| fs::metadata(p).ok())
++        .map(|m| (m.dev(), m.ino()))
++        .collect();
+     let mut copied = 0;
+     pollster::block_on(fs.tx(async |tx| {
+         for path in paths {
+@@ -153,7 +164,7 @@ pub fn carry_over<D: Disk>(fs: &mut FileSystem<D>, root: &Path, paths: &[&str])
+                 continue;
+             };
+             let parent = dir_at(tx, dirs).await?;
+-            match copy_tree(tx, parent, name, src, &mut copied).await {
++            match copy_tree(tx, parent, name, src, &skip, &mut copied).await {
+                 Ok(()) => println!("redox-slot: kept {path}"),
+                 Err(err) if err.errno == EEXIST => {}
+                 Err(err) => return Err(err),
+diff --git a/redox-slot/src/main.rs b/redox-slot/src/main.rs
+index d98137568100372e16f02e10a289609adb4fa6d1..9688a32af2623c04c81778076e4b5b1bf05cfbd1 100644
+--- a/redox-slot/src/main.rs
++++ b/redox-slot/src/main.rs
+@@ -486,7 +486,7 @@ fn install(disk: Option<PathBuf>, args: &[String]) -> Result<()> {
+     let mut fs = clone_into(&mut src_fs, dst, &format!("slot {target}"))?;
+     drop(src_fs);
+     if keep {
+-        let copied = copy::carry_over(&mut fs, Path::new(keep_from.unwrap_or("/")), KEEP).map_err(|e| format!("keeping user data: {e}"))?;
++        let copied = copy::carry_over(&mut fs, Path::new(keep_from.unwrap_or("/")), KEEP, &[Path::new(image)]).map_err(|e| format!("keeping user data: {e}"))?;
+         println!("redox-slot: kept {:.1} MiB of user data and settings", copied as f64 / 1048576.0);
+     }
+     drop(fs);

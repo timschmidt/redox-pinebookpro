@@ -1,0 +1,23 @@
+diff --git a/redox-rt/src/signal.rs b/redox-rt/src/signal.rs
+index d5a1bddbb3e172e3dd06eb410fe750848513aee6..d4ea54916affa3832dcfdddc17fc94b8b31d6dce 100644
+--- a/redox-rt/src/signal.rs
++++ b/redox-rt/src/signal.rs
+@@ -485,9 +485,17 @@ fn get_allowset_raw(words: &[AtomicU64; 2]) -> u64 {
+     (words[0].load(Ordering::Relaxed) >> 32) | ((words[1].load(Ordering::Relaxed) >> 32) << 32)
+ }
+ /// Sets mask from old to new, returning what was pending at the time.
+-fn set_allowset_raw(words: &[AtomicU64; 2], old: u64, new_raw: u64) -> u64 {
++fn set_allowset_raw(words: &[AtomicU64; 2], _old: u64, new_raw: u64) -> u64 {
+     // TODO: should these bits always be set, or never be set?
+     let new = new_raw | ALLOWSET_ALWAYS;
++    // The update below adds the difference from the current allowed set,
++    // so it must be the stored one. Callers restoring after a temporary
++    // mask passed that mask as `old` without the ALLOWSET_ALWAYS bits
++    // stored with it: SIGKILL's and SIGSTOP's bits were added twice and
++    // the carries rewrote the mask (after a sigwait, signals 9-16 were
++    // blocked and SIGCHLD allowed). Only this thread changes the allowed
++    // half, and a signal handler run in between restores what it found.
++    let old = get_allowset_raw(words);
+ 
+     // This assumes *only this thread* can change the allowset. If this rule is broken, the use of
+     // fetch_add will corrupt the words entirely. fetch_add is very efficient on x86, being

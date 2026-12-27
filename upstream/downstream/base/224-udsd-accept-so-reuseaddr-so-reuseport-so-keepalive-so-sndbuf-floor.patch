@@ -1,0 +1,66 @@
+diff --git a/udsd/src/dgram.rs b/udsd/src/dgram.rs
+index 640dde4b8e750b78caf313124cb92d773d214aef..3fb5f6d10cc3b534857ac626c5e200906c85af36 100644
+--- a/udsd/src/dgram.rs
++++ b/udsd/src/dgram.rs
+@@ -278,10 +278,21 @@ impl super::scheme::Socket for Socket {
+                 let value = read_num::<i32>(value_slice)?;
+                 let value = value.try_into().unwrap_or(usize::MAX);
+                 // TODO: Select min between the value and wmem_max when it's there.
+-                let value = cmp::min(value, SOCK_MIN_SNDBUF);
++                // SOCK_MIN_SNDBUF is a floor (min() capped every SO_SNDBUF
++                // at 4 KiB).
++                let value = cmp::max(value, SOCK_MIN_SNDBUF);
+                 self.snd_buf_size = value;
+                 Ok(0)
+             }
++            // Accepted and ignored for AF_UNIX, as on Linux.
++            libc::SO_REUSEADDR | libc::SO_REUSEPORT | libc::SO_KEEPALIVE => {
++                if read_num::<i32>(value_slice)? != 0 {
++                    self.options.insert(option);
++                } else {
++                    self.options.remove(&option);
++                }
++                Ok(value_slice.len())
++            }
+             _ => {
+                 eprintln!(
+                     "handle_setsockopt(id: {}): Unsupported option: {}",
+diff --git a/udsd/src/stream.rs b/udsd/src/stream.rs
+index ef90fc6640f077bb131f6885a4e78f5ecd9a7ced..259865c1e246b1a7c8d7eae8f16603aa9c4cb051 100644
+--- a/udsd/src/stream.rs
++++ b/udsd/src/stream.rs
+@@ -599,12 +599,22 @@ impl super::scheme::Socket for Socket {
+                 }
+                 Ok(value_slice.len())
+             }
+-            // Buffer sizes are hints; stream buffers here grow as needed.
++            // Buffer sizes are hints (unread data is bounded by SEND_LIMIT).
+             // Node sets SO_RCVBUF on every child-process pipe.
+             libc::SO_SNDBUF | libc::SO_RCVBUF => {
+                 // FIXME: implement
+                 Ok(0)
+             }
++            // Accepted and ignored for AF_UNIX, as on Linux: CPython's
++            // multiprocessing sets SO_REUSEADDR on every listener.
++            libc::SO_REUSEADDR | libc::SO_REUSEPORT | libc::SO_KEEPALIVE => {
++                if read_num::<i32>(value_slice)? != 0 {
++                    self.options.insert(option);
++                } else {
++                    self.options.remove(&option);
++                }
++                Ok(value_slice.len())
++            }
+             _ => {
+                 eprintln!(
+                     "socket_setsockopt(id: {}): Unsupported option: {}",
+@@ -653,6 +663,10 @@ impl super::scheme::Socket for Socket {
+                 let value: libc::c_int = 212992;
+                 write_value(&value.to_le_bytes())
+             }
++            libc::SO_REUSEADDR | libc::SO_REUSEPORT | libc::SO_KEEPALIVE => {
++                let value = libc::c_int::from(socket.borrow().options.contains(&option));
++                write_value(&value.to_le_bytes())
++            }
+             _ => {
+                 eprintln!(
+                     "socket_getsockopt(id: {}): Unsupported option: {}",

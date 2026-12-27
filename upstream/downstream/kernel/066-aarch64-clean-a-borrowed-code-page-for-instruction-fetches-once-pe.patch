@@ -1,0 +1,74 @@
+diff --git a/src/context/memory.rs b/src/context/memory.rs
+index bcbae812e332fd7f9ce84ad7a260e890bf0c4321..007e5eb443dd80aa9d9eae7584fe083cbfe71148 100644
+--- a/src/context/memory.rs
++++ b/src/context/memory.rs
+@@ -1717,7 +1717,19 @@ impl Grant {
+                     flusher.queue(frame, None, TlbShootdownActions::NEW_MAPPING);
+                 }
+                 if sync_code {
+-                    clean_dcache_to_pou(frame.base(), PAGE_SIZE);
++                    // A page another executable mapping already cleaned while it has been
++                    // shared needs no second clean: the new mapping is as coherent as that one
++                    // (and as fork copies). Every fork and exec of a dynamically linked program
++                    // maps its libraries' text this way, ~640 pages for libc alone, and
++                    // cleaning a page line by line costs ~2 us.
++                    match get_page_info(frame) {
++                        Some(info) if info.is_code_clean() => {}
++                        Some(info) => {
++                            clean_dcache_to_pou(frame.base(), PAGE_SIZE);
++                            info.set_code_clean();
++                        }
++                        None => clean_dcache_to_pou(frame.base(), PAGE_SIZE),
++                    }
+                 }
+             }
+             if sync_code {
+diff --git a/src/memory/mod.rs b/src/memory/mod.rs
+index 072341fd0a0585930c5cf457cd54f218572ee8f0..9e90dd30191ec4952c2e0d6945610f2ca3e262f6 100644
+--- a/src/memory/mod.rs
++++ b/src/memory/mod.rs
+@@ -688,12 +688,17 @@ const RC_USED_NOT_FREE: usize = 1 << (usize::BITS - 1);
+ // remap writable) or shared (mapped writable in the first place).
+ const RC_SHARED_NOT_COW: usize = 1 << (usize::BITS - 2);
+ 
++// Only valid if RC_USED and the page is shared (count >= 2): its contents were cleaned to the
++// point of unification for an executable mapping since it became shared. Taking the first extra
++// reference stores a fresh refcount without this bit, so it never outlives a sharing period.
++const RC_CODE_CLEAN: usize = 1 << (usize::BITS - 3);
++
+ // The page refcount limit. This acts as a buffer zone allowing subsequent fetch_sub to correct
+ // overflow, which works as long as there's fewer CPUs than RC_MAX itself (and interrupts are
+ // disabled).
+-const RC_MAX: usize = 1 << (usize::BITS - 3);
++const RC_MAX: usize = 1 << (usize::BITS - 4);
+ 
+-const RC_COUNT_MASK: usize = !(RC_USED_NOT_FREE | RC_SHARED_NOT_COW);
++const RC_COUNT_MASK: usize = !(RC_USED_NOT_FREE | RC_SHARED_NOT_COW | RC_CODE_CLEAN);
+ 
+ // TODO: Use some of the flag bits as a tag, indicating the type of page (e.g. paging structure,
+ // userspace data page, or kernel heap page). This could be done only when debug assertions are
+@@ -1226,6 +1231,15 @@ impl PageInfo {
+             }),
+         }
+     }
++    /// Whether the page was already cleaned for instruction fetches since it became shared:
++    /// another executable mapping of it exists, made as coherent as a new one would be.
++    pub fn is_code_clean(&self) -> bool {
++        self.refcount.load(Ordering::Relaxed) & RC_CODE_CLEAN != 0
++    }
++    /// Record a clean for instruction fetches; only meaningful while the page is shared.
++    pub fn set_code_clean(&self) {
++        self.refcount.fetch_or(RC_CODE_CLEAN, Ordering::Relaxed);
++    }
+     #[track_caller]
+     pub fn allows_writable(&self) -> bool {
+         match self
+@@ -1299,7 +1313,7 @@ impl RefCount {
+             // Refcount not meaningful for free pages.
+             return None;
+         }
+-        let refcount = raw & !(RC_SHARED_NOT_COW | RC_USED_NOT_FREE);
++        let refcount = raw & RC_COUNT_MASK;
+ 
+         // Refcount being zero means some other hw thread decreased it from one; hence it would be
+         // very invalid if this caller too, logically owned a reference to it. Reaching zero can for

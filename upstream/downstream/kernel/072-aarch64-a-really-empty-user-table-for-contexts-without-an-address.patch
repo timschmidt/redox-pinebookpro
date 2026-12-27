@@ -1,0 +1,26 @@
+diff --git a/src/context/mod.rs b/src/context/mod.rs
+index 860fc655b4ebdbe288d60f7a1a552b88c6289e6f..aaf14237836070f35b2d73e3dc623585cb8df905 100644
+--- a/src/context/mod.rs
++++ b/src/context/mod.rs
+@@ -213,7 +213,20 @@ pub fn init(token: &mut CleanLockToken, kstack: Kstack) {
+             .insert(context.debug_id, context.name);
+     }
+ 
+-    self::arch::EMPTY_CR3.call_once(|| RmmA::table(TableKind::User));
++    // On AArch64 TTBR0 still holds the bootloader's table here, which
++    // identity-maps physical memory with global entries. Contexts without an
++    // address space must map nothing at user addresses, and those entries
++    // must not outlive the switch to a user table (with ASIDs, switches no
++    // longer empty the TLB). Secondary CPUs install this table too.
++    #[cfg(target_arch = "aarch64")]
++    let empty = {
++        let frame = crate::memory::allocate_frame(true).expect("no frame for the empty user table");
++        unsafe { RmmA::set_table(TableKind::User, frame.base()) };
++        frame.base()
++    };
++    #[cfg(not(target_arch = "aarch64"))]
++    let empty = RmmA::table(TableKind::User);
++    self::arch::EMPTY_CR3.call_once(|| empty);
+ 
+     context.status = Status::Runnable;
+     context.running = true;

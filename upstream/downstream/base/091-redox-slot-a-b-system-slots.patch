@@ -1,0 +1,886 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 0508218f9a40dafbf793a9cdbc9f9fc7502577df..51fce1a0bc90330b4cef00d40b28daf1dd8e04dc 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -86,7 +86,9 @@ members = [
+ ]
+ 
+ # Bootstrap needs it's own profile configuration
+-exclude = ["bootstrap"]
++# redox-slot uses redoxfs, which needs the redox-rings revision of its own
++# lock file: built on its own (see the Makefile).
++exclude = ["bootstrap", "redox-slot"]
+ 
+ # Low-level Redox OS crates should be kept in sync using workspace dependencies
+ # Remember to also update bootstrap dependencies, those are not in the workspace
+diff --git a/Makefile b/Makefile
+index 4b45433d03f12f5905546fe0005b29fa81cb2f35..d7eb6b9e1208b47fc17b87853dc3f5760d4d7858 100644
+--- a/Makefile
++++ b/Makefile
+@@ -14,10 +14,10 @@ BUILD_FLAGS +=  --target-dir $(BUILD_DIR)
+ 
+ INITFS_BINS = ipcd init logd ramfs randd udsd zerod \
+ 	acpid fbbootlogd hwd inputd lived \
+-	pcid pcid-spawner rtcd vesad
++	pcid pcid-spawner rtcd vesad redox-slot
+ INITFS_DRIVERS_BINS = nvmed virtio-blkd virtio-gpud
+ BASE_BINS = fbcond getty inputd pcid pcid-spawner redoxerd \
+-	audiod dhcpd ptyd netstack nbdd usbctl fsd mountd
++	audiod dhcpd ptyd netstack nbdd usbctl fsd mountd redox-slot
+ DRIVERS_BINS = e1000d ihdad ihdgd ixgbed rtl8139d rtl8168d \
+ 	usbhidd usbhubd usbscsid virtio-netd xhcid
+ SELFTEST_DIRS := $(patsubst selftests/%/Cargo.toml,%,$(wildcard selftests/*/Cargo.toml))
+@@ -59,9 +59,12 @@ endif
+ # For testing/benchmarking only
+ # BASE_BINS += drawbench
+ 
+-INITFS_CARGO_ARGS = $(foreach bin,$(INITFS_BINS),-p $(bin))
++# Crates outside the workspace, each built on its own (but installed like
++# the others).
++STANDALONE_BINS = redox-slot
++INITFS_CARGO_ARGS = $(foreach bin,$(filter-out $(STANDALONE_BINS),$(INITFS_BINS)),-p $(bin))
+ INITFS_DRIVERS_CARGO_ARGS = $(foreach bin,$(INITFS_DRIVERS_BINS),-p $(bin))
+-BASE_CARGO_ARGS = $(foreach bin,$(BASE_BINS),-p $(bin))
++BASE_CARGO_ARGS = $(foreach bin,$(filter-out $(STANDALONE_BINS),$(BASE_BINS)),-p $(bin))
+ DRIVERS_CARGO_ARGS = $(foreach bin,$(DRIVERS_BINS),-p $(bin))
+ TEST_CARGO_ARGS = $(foreach bin,$(TEST_BINS),-p $(bin))
+ 
+@@ -135,6 +138,12 @@ base:
+ 		$(CARGO) build $(BUILD_FLAGS) \
+ 		--manifest-path "$(SRC_DIR)/Cargo.toml" \
+ 		$(INITFS_CARGO_ARGS) $(INITFS_DRIVERS_CARGO_ARGS)
++# Build crates outside the workspace
++	@for bin in $(STANDALONE_BINS); do \
++		CARGO_PROFILE_RELEASE_OPT_LEVEL=s CARGO_PROFILE_RELEASE_PANIC=abort \
++		$(CARGO) build $(BUILD_FLAGS) \
++		--manifest-path "$(SRC_DIR)/$$bin/Cargo.toml" || exit 1; \
++	done
+ # Build bootstrap
+ 	cd "$(SRC_DIR)/bootstrap" && RUSTFLAGS= $(CARGO) rustc $(BUILD_FLAGS) \
+ 		-- -Ctarget-feature=+crt-static -Clinker="$(LINKER)"
+diff --git a/init.d/35_redox-slot-good.service b/init.d/35_redox-slot-good.service
+new file mode 100644
+index 0000000000000000000000000000000000000000..bb6d763dbc0e42196b95b20e81c9045ab3694e15
+--- /dev/null
++++ b/init.d/35_redox-slot-good.service
+@@ -0,0 +1,13 @@
++# A trial boot of an A/B system slot (see redox-slot) counts as good once
++# the system got this far: it becomes the default slot. Without A/B slots,
++# or on a normal boot, this does nothing.
++[unit]
++description = "Confirm A/B system slot"
++requires_weak = [
++    "30_console.target",
++]
++
++[service]
++cmd = "redox-slot"
++args = ["mark-good"]
++type = "oneshot"
+diff --git a/init.initfs.d/45_redox-slot.service b/init.initfs.d/45_redox-slot.service
+new file mode 100644
+index 0000000000000000000000000000000000000000..f178261c1007bba417b59604944db8ba8c86c794
+--- /dev/null
++++ b/init.initfs.d/45_redox-slot.service
+@@ -0,0 +1,13 @@
++# Converts a single-system disk into A/B system slots before the root file
++# system is mounted, when asked to with REDOX_AB_MIGRATE=1 (or =dry-run, to
++# only print the plan) in the boot partition's redox/env. Clears the request
++# once done; does nothing without it.
++[unit]
++description = "A/B system slot migration"
++requires_weak = ["40_drivers.target"]
++
++[service]
++cmd = "redox-slot"
++args = ["migrate", "--if-requested"]
++inherit_envs = ["REDOX_AB_MIGRATE", "REDOXFS_UUID"]
++type = "oneshot"
+diff --git a/init.initfs.d/50_rootfs.service b/init.initfs.d/50_rootfs.service
+index c2d8e4771333bba6d6c3bfa058fb92d104b7832f..3e7be69dc20103a7e0f5305621f29a2e781cd484 100644
+--- a/init.initfs.d/50_rootfs.service
++++ b/init.initfs.d/50_rootfs.service
+@@ -1,6 +1,6 @@
+ [unit]
+ description = "Rootfs"
+-requires_weak = ["40_drivers.target"]
++requires_weak = ["40_drivers.target", "45_redox-slot.service"]
+ 
+ [service]
+ cmd = "redoxfs"
+diff --git a/redox-slot/Cargo.toml b/redox-slot/Cargo.toml
+new file mode 100644
+index 0000000000000000000000000000000000000000..cf0630dfb3328a82ee1aa43d7843d11de1b2bd20
+--- /dev/null
++++ b/redox-slot/Cargo.toml
+@@ -0,0 +1,18 @@
++[package]
++name = "redox-slot"
++description = "A/B system slots: status, trial boots, installing updates, and converting a single-system disk"
++version = "0.1.0"
++edition = "2024"
++license = "MIT"
++
++[dependencies]
++fatfs = { path = "../fsd/fatfs", default-features = false, features = ["std", "alloc"] }
++pollster = "1"
++# Same revision as the system's redoxfs (recipes/core/redoxfs), so the
++# on-disk format matches.
++redoxfs = { git = "https://gitlab.redox-os.org/redox-os/redoxfs.git", rev = "581378a4d6f4e2750478c1d010a65cdaca24cf03", default-features = false, features = ["std", "log"] }
++redox_syscall = { version = "0.9.5", features = ["std"] }
++
++# Not part of the base workspace: redoxfs needs the redox-rings revision of
++# its own lock file (Cargo.lock here starts from redoxfs's).
++[workspace]
+diff --git a/redox-slot/src/copy.rs b/redox-slot/src/copy.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..8bdb0923f1295412595ecbbb47c0ae9c26d597dd
+--- /dev/null
++++ b/redox-slot/src/copy.rs
+@@ -0,0 +1,165 @@
++//! Copying files of the running system into another slot's file system
++//! (user data and machine settings that an update should keep).
++
++use std::fs;
++use std::io::Read;
++use std::os::unix::fs::{MetadataExt, PermissionsExt};
++use std::path::Path;
++use std::time::{SystemTime, UNIX_EPOCH};
++
++use redoxfs::{Disk, FileSystem, Node, Transaction, TreePtr};
++use syscall::{EEXIST, ENOENT, Error};
++
++fn now() -> (u64, u32) {
++    let d = SystemTime::now()
++        .duration_since(UNIX_EPOCH)
++        .unwrap_or_default();
++    (d.as_secs(), d.subsec_nanos())
++}
++
++fn io_err(path: &Path, err: std::io::Error) -> Error {
++    eprintln!("redox-slot: {}: {err}", path.display());
++    Error::new(syscall::EIO)
++}
++
++/// The directory at `components` below the root, created (mode 0755,
++/// root-owned) where missing.
++async fn dir_at<D: Disk>(tx: &mut Transaction<'_, D>, components: &[&str]) -> syscall::Result<TreePtr<Node>> {
++    let mut ptr = TreePtr::root();
++    for name in components {
++        match tx.find_node(ptr, name).await {
++            Ok(node) if node.data().is_dir() => ptr = node.ptr(),
++            Ok(_) => return Err(Error::new(syscall::ENOTDIR)),
++            Err(err) if err.errno == ENOENT => {
++                let (s, ns) = now();
++                let node = tx
++                    .create_node(ptr, name, Node::MODE_DIR | 0o755, s, ns)
++                    .await?;
++                ptr = node.ptr();
++                tx.sync_tree(node).await?;
++            }
++            Err(err) => return Err(err),
++        }
++    }
++    Ok(ptr)
++}
++
++/// Copy `src` (file, symlink or directory tree) of the running system to
++/// the same path in `tx`'s file system, replacing files that exist there
++/// and merging into directories.
++fn copy_tree<'a, 'b, D: Disk>(
++    tx: &'a mut Transaction<'b, D>,
++    parent: TreePtr<Node>,
++    name: &'a str,
++    src: &'a Path,
++    copied: &'a mut u64,
++) -> std::pin::Pin<Box<dyn Future<Output = syscall::Result<()>> + 'a>>
++where
++    'b: 'a,
++{
++    Box::pin(async move {
++        let meta = fs::symlink_metadata(src).map_err(|e| io_err(src, e))?;
++        let kind = if meta.is_dir() {
++            Node::MODE_DIR
++        } else if meta.file_type().is_symlink() {
++            Node::MODE_SYMLINK
++        } else if meta.is_file() {
++            Node::MODE_FILE
++        } else {
++            // Sockets and the like: not worth keeping.
++            return Ok(());
++        };
++        let mode = kind | (meta.permissions().mode() & 0o7777) as u16;
++
++        let existing = match tx.find_node(parent, name).await {
++            Ok(node) => Some(node),
++            Err(err) if err.errno == ENOENT => None,
++            Err(err) => return Err(err),
++        };
++        let node_ptr = match existing {
++            Some(node) if kind == Node::MODE_DIR && node.data().is_dir() => node.ptr(),
++            other => {
++                if let Some(node) = other {
++                    let old_type = node.data().mode() & Node::MODE_TYPE;
++                    if let Err(err) = tx.remove_node(parent, name, old_type).await {
++                        eprintln!("redox-slot: cannot replace {}: {err}", src.display());
++                        return Ok(());
++                    }
++                }
++                let mut node = tx
++                    .create_node(parent, name, mode, meta.ctime() as u64, meta.ctime_nsec() as u32)
++                    .await?;
++                node.data_mut().set_uid(meta.uid());
++                node.data_mut().set_gid(meta.gid());
++                node.data_mut()
++                    .set_mtime(meta.mtime() as u64, meta.mtime_nsec() as u32);
++                let mut offset = 0;
++                if kind == Node::MODE_SYMLINK {
++                    let target = fs::read_link(src).map_err(|e| io_err(src, e))?;
++                    let bytes = target.as_os_str().as_encoded_bytes();
++                    tx.write_node_inner(&mut node, &mut offset, bytes).await?;
++                } else if kind == Node::MODE_FILE {
++                    let mut file = fs::File::open(src).map_err(|e| io_err(src, e))?;
++                    let mut buf = vec![0; 1024 * 1024];
++                    loop {
++                        let n = file.read(&mut buf).map_err(|e| io_err(src, e))?;
++                        if n == 0 {
++                            break;
++                        }
++                        tx.write_node_inner(&mut node, &mut offset, &buf[..n]).await?;
++                        // Keep the write cache small.
++                        tx.sync(false).await?;
++                    }
++                    *copied += offset;
++                }
++                let ptr = node.ptr();
++                tx.sync_tree(node).await?;
++                ptr
++            }
++        };
++
++        if kind == Node::MODE_DIR {
++            let mut entries: Vec<_> = fs::read_dir(src)
++                .map_err(|e| io_err(src, e))?
++                .filter_map(|e| e.ok())
++                .collect();
++            entries.sort_by_key(|e| e.file_name());
++            for entry in entries {
++                let child = entry.file_name();
++                let Some(child_name) = child.to_str() else {
++                    continue;
++                };
++                let path = entry.path();
++                copy_tree(tx, node_ptr, child_name, &path, copied).await?;
++            }
++        }
++        Ok(())
++    })
++}
++
++/// Copy each of `paths` (absolute) that exists below `root` (`/`: the
++/// running system) to the same path in `fs`. Returns the bytes of file
++/// data copied.
++pub fn carry_over<D: Disk>(fs: &mut FileSystem<D>, root: &Path, paths: &[&str]) -> syscall::Result<u64> {
++    let mut copied = 0;
++    pollster::block_on(fs.tx(async |tx| {
++        for path in paths {
++            let src = &root.join(path.trim_start_matches('/'));
++            if fs::symlink_metadata(src).is_err() {
++                continue;
++            }
++            let components: Vec<&str> = path.split('/').filter(|c| !c.is_empty()).collect();
++            let Some((name, dirs)) = components.split_last() else {
++                continue;
++            };
++            let parent = dir_at(tx, dirs).await?;
++            match copy_tree(tx, parent, name, src, &mut copied).await {
++                Ok(()) => println!("redox-slot: kept {path}"),
++                Err(err) if err.errno == EEXIST => {}
++                Err(err) => return Err(err),
++            }
++        }
++        Ok(())
++    }))?;
++    Ok(copied)
++}
+diff --git a/redox-slot/src/esp.rs b/redox-slot/src/esp.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..2f679f2e651ff993a33b619d5b08199094f92895
+--- /dev/null
++++ b/redox-slot/src/esp.rs
+@@ -0,0 +1,91 @@
++//! Files on the boot partition (FAT): the slot state and the bootloader's
++//! extra environment.
++
++use std::io::{self, Read, Seek, SeekFrom, Write};
++
++use fatfs::{FileSystem, FsOptions};
++
++use crate::part::Part;
++use crate::state::{SlotState, SLOT_FILE_SIZE};
++
++pub const SLOT_PATH: &str = "redox/slot";
++pub const ENV_PATH: &str = "redox/env";
++
++fn fat_err(err: io::Error) -> io::Error {
++    io::Error::new(err.kind(), format!("boot partition: {err}"))
++}
++
++pub struct Esp {
++    fs: FileSystem<Part>,
++}
++
++impl Esp {
++    pub fn open(part: Part) -> io::Result<Self> {
++        let fs = FileSystem::new(part, FsOptions::new()).map_err(fat_err)?;
++        Ok(Esp { fs })
++    }
++
++    pub fn read(&self, path: &str) -> io::Result<Option<Vec<u8>>> {
++        match self.fs.root_dir().open_file(path) {
++            Ok(mut f) => {
++                let mut data = Vec::new();
++                f.read_to_end(&mut data).map_err(fat_err)?;
++                Ok(Some(data))
++            }
++            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
++            Err(err) => Err(fat_err(err)),
++        }
++    }
++
++    pub fn slot_state(&self) -> io::Result<Option<SlotState>> {
++        Ok(self.read(SLOT_PATH)?.and_then(|d| SlotState::parse(&d)))
++    }
++
++    /// Write the slot state: in place when the file exists with the fixed
++    /// size (as the bootloader does), otherwise create it.
++    pub fn store_slot_state(&self, state: &SlotState) -> io::Result<()> {
++        let data = state.to_bytes();
++        let root = self.fs.root_dir();
++        // Both create calls open what already exists.
++        root.create_dir("redox").map_err(fat_err)?;
++        let mut f = root.create_file(SLOT_PATH).map_err(fat_err)?;
++        f.seek(SeekFrom::Start(0)).map_err(fat_err)?;
++        f.write_all(&data).map_err(fat_err)?;
++        if f.seek(SeekFrom::End(0)).map_err(fat_err)? != SLOT_FILE_SIZE as u64 {
++            f.seek(SeekFrom::Start(SLOT_FILE_SIZE as u64))
++                .map_err(fat_err)?;
++            f.truncate().map_err(fat_err)?;
++        }
++        f.flush().map_err(fat_err)
++    }
++
++    /// Remove `KEY=...` lines from the bootloader's extra environment.
++    pub fn remove_env(&self, key: &str) -> io::Result<bool> {
++        let Some(old) = self.read(ENV_PATH)? else {
++            return Ok(false);
++        };
++        let text = String::from_utf8_lossy(&old);
++        let prefix = format!("{key}=");
++        let kept: String = text
++            .lines()
++            .filter(|l| !l.trim_start().starts_with(&prefix))
++            .map(|l| format!("{l}\n"))
++            .collect();
++        if kept.len() == old.len() {
++            return Ok(false);
++        }
++        let mut f = self
++            .fs
++            .root_dir()
++            .open_file(ENV_PATH)
++            .map_err(fat_err)?;
++        f.write_all(kept.as_bytes()).map_err(fat_err)?;
++        f.truncate().map_err(fat_err)?;
++        f.flush().map_err(fat_err)?;
++        Ok(true)
++    }
++
++    pub fn unmount(self) -> io::Result<()> {
++        self.fs.unmount().map_err(fat_err)
++    }
++}
+diff --git a/redox-slot/src/gpt.rs b/redox-slot/src/gpt.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..224812a79d240295b570bcbf7d7df2b603ed6e0f
+--- /dev/null
++++ b/redox-slot/src/gpt.rs
+@@ -0,0 +1,192 @@
++//! GUID partition table: reading, and rewriting both copies.
++
++use std::io::{self, Read, Seek, SeekFrom, Write};
++
++pub const SECTOR: u64 = 512;
++
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct Entry {
++    pub type_guid: [u8; 16],
++    pub unique_guid: [u8; 16],
++    pub first_lba: u64,
++    pub last_lba: u64,
++    pub attributes: u64,
++    pub name: String,
++}
++
++impl Entry {
++    pub fn is_used(&self) -> bool {
++        self.type_guid != [0; 16]
++    }
++
++    pub fn sectors(&self) -> u64 {
++        self.last_lba - self.first_lba + 1
++    }
++
++    pub fn start_bytes(&self) -> u64 {
++        self.first_lba * SECTOR
++    }
++
++    pub fn len_bytes(&self) -> u64 {
++        self.sectors() * SECTOR
++    }
++
++    fn parse(b: &[u8]) -> Self {
++        let name: Vec<u16> = b[56..128]
++            .chunks(2)
++            .map(|c| u16::from_le_bytes([c[0], c[1]]))
++            .take_while(|&c| c != 0)
++            .collect();
++        Entry {
++            type_guid: b[0..16].try_into().unwrap(),
++            unique_guid: b[16..32].try_into().unwrap(),
++            first_lba: le64(&b[32..]),
++            last_lba: le64(&b[40..]),
++            attributes: le64(&b[48..]),
++            name: String::from_utf16_lossy(&name),
++        }
++    }
++
++    fn write(&self, b: &mut [u8]) {
++        b.fill(0);
++        if !self.is_used() {
++            return;
++        }
++        b[0..16].copy_from_slice(&self.type_guid);
++        b[16..32].copy_from_slice(&self.unique_guid);
++        b[32..40].copy_from_slice(&self.first_lba.to_le_bytes());
++        b[40..48].copy_from_slice(&self.last_lba.to_le_bytes());
++        b[48..56].copy_from_slice(&self.attributes.to_le_bytes());
++        for (i, c) in self.name.encode_utf16().take(36).enumerate() {
++            b[56 + 2 * i..58 + 2 * i].copy_from_slice(&c.to_le_bytes());
++        }
++    }
++}
++
++#[derive(Clone, Debug)]
++pub struct Gpt {
++    /// Primary header (one sector) as read; fields are patched on write.
++    header: Vec<u8>,
++    pub last_usable: u64,
++    pub backup_lba: u64,
++    entries_lba: u64,
++    entry_size: usize,
++    pub entries: Vec<Entry>,
++}
++
++fn le32(b: &[u8]) -> u32 {
++    u32::from_le_bytes(b[..4].try_into().unwrap())
++}
++
++fn le64(b: &[u8]) -> u64 {
++    u64::from_le_bytes(b[..8].try_into().unwrap())
++}
++
++pub fn crc32(data: &[u8]) -> u32 {
++    let mut crc = !0u32;
++    for &byte in data {
++        crc ^= u32::from(byte);
++        for _ in 0..8 {
++            crc = if crc & 1 != 0 {
++                (crc >> 1) ^ 0xEDB8_8320
++            } else {
++                crc >> 1
++            };
++        }
++    }
++    !crc
++}
++
++fn invalid(msg: &str) -> io::Error {
++    io::Error::new(io::ErrorKind::InvalidData, msg.to_string())
++}
++
++impl Gpt {
++    pub fn read<D: Read + Seek>(disk: &mut D) -> io::Result<Self> {
++        let mut header = vec![0u8; SECTOR as usize];
++        disk.seek(SeekFrom::Start(SECTOR))?;
++        disk.read_exact(&mut header)?;
++        if &header[0..8] != b"EFI PART" {
++            return Err(invalid("no GPT on the disk"));
++        }
++        let header_size = le32(&header[12..]) as usize;
++        if !(92..=SECTOR as usize).contains(&header_size) {
++            return Err(invalid("bad GPT header size"));
++        }
++        let mut check = header[..header_size].to_vec();
++        check[16..20].fill(0);
++        if crc32(&check) != le32(&header[16..]) {
++            return Err(invalid("GPT header checksum mismatch"));
++        }
++        let entries_lba = le64(&header[72..]);
++        let count = le32(&header[80..]) as usize;
++        let entry_size = le32(&header[84..]) as usize;
++        if entry_size < 128 || count == 0 || count > 1024 {
++            return Err(invalid("unsupported GPT entry layout"));
++        }
++        let mut raw = vec![0u8; count * entry_size];
++        disk.seek(SeekFrom::Start(entries_lba * SECTOR))?;
++        disk.read_exact(&mut raw)?;
++        if crc32(&raw) != le32(&header[88..]) {
++            return Err(invalid("GPT entry checksum mismatch"));
++        }
++        Ok(Gpt {
++            last_usable: le64(&header[48..]),
++            backup_lba: le64(&header[32..]),
++            entries_lba,
++            entry_size,
++            entries: raw.chunks(entry_size).map(Entry::parse).collect(),
++            header,
++        })
++    }
++
++    /// Write the entries and both headers (backup first, then primary).
++    pub fn write<D: Write + Seek>(&self, disk: &mut D) -> io::Result<()> {
++        let mut raw = vec![0u8; self.entries.len() * self.entry_size];
++        for (e, b) in self.entries.iter().zip(raw.chunks_mut(self.entry_size)) {
++            e.write(&mut b[..128]);
++        }
++        let entries_crc = crc32(&raw);
++        let entry_sectors = (raw.len() as u64).div_ceil(SECTOR);
++        let header_size = le32(&self.header[12..]) as usize;
++
++        let make_header = |my_lba: u64, other_lba: u64, entries_lba: u64| {
++            let mut h = self.header.clone();
++            h[24..32].copy_from_slice(&my_lba.to_le_bytes());
++            h[32..40].copy_from_slice(&other_lba.to_le_bytes());
++            h[72..80].copy_from_slice(&entries_lba.to_le_bytes());
++            h[88..92].copy_from_slice(&entries_crc.to_le_bytes());
++            h[16..20].fill(0);
++            let crc = crc32(&h[..header_size]);
++            h[16..20].copy_from_slice(&crc.to_le_bytes());
++            h
++        };
++
++        let backup_entries_lba = self.backup_lba - entry_sectors;
++        disk.seek(SeekFrom::Start(backup_entries_lba * SECTOR))?;
++        disk.write_all(&raw)?;
++        disk.seek(SeekFrom::Start(self.backup_lba * SECTOR))?;
++        disk.write_all(&make_header(self.backup_lba, 1, backup_entries_lba))?;
++
++        disk.seek(SeekFrom::Start(self.entries_lba * SECTOR))?;
++        disk.write_all(&raw)?;
++        disk.seek(SeekFrom::Start(SECTOR))?;
++        disk.write_all(&make_header(1, self.backup_lba, self.entries_lba))?;
++        disk.flush()
++    }
++}
++
++/// GPT type of the EFI system partition, as stored on disk.
++pub const ESP_TYPE: [u8; 16] = [
++    0x28, 0x73, 0x2a, 0xc1, 0x1f, 0xf8, 0xd2, 0x11, 0xba, 0x4b, 0x00, 0xa0, 0xc9, 0x3e, 0xc9, 0x3b,
++];
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn crc32_check_value() {
++        assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
++    }
++}
+diff --git a/redox-slot/src/part.rs b/redox-slot/src/part.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..1bbbd892a4db2dfab54cfd1126929aa768ca08b0
+--- /dev/null
++++ b/redox-slot/src/part.rs
+@@ -0,0 +1,150 @@
++//! A byte range of a disk (a partition), usable as a RedoxFS disk and as a
++//! file for the FAT driver.
++
++use std::fs::{File, OpenOptions};
++use std::io::{self, Read, Seek, SeekFrom, Write};
++use std::os::unix::fs::FileExt;
++use std::path::Path;
++use std::sync::Arc;
++
++/// Partitions of one disk share its file: a disk driver lets the whole
++/// disk be opened only once.
++pub struct Part {
++    file: Arc<File>,
++    start: u64,
++    len: u64,
++    pos: u64,
++}
++
++impl Part {
++    /// `start..start + len` of the file at `path`; `len` None: to its end.
++    pub fn open(path: &Path, start: u64, len: Option<u64>, write: bool) -> io::Result<Self> {
++        let mut file = OpenOptions::new().read(true).write(write).open(path)?;
++        let size = file.seek(SeekFrom::End(0))?;
++        let len = match len {
++            Some(len) if start + len <= size => len,
++            Some(_) => {
++                return Err(io::Error::new(
++                    io::ErrorKind::InvalidInput,
++                    format!("{}: range beyond the end ({size} bytes)", path.display()),
++                ))
++            }
++            None => size.saturating_sub(start),
++        };
++        Ok(Part {
++            file: Arc::new(file),
++            start,
++            len,
++            pos: 0,
++        })
++    }
++
++    /// `start..start + len` of this range, sharing its file.
++    pub fn slice(&self, start: u64, len: u64) -> io::Result<Self> {
++        if start + len > self.len {
++            return Err(io::Error::new(
++                io::ErrorKind::InvalidInput,
++                "partition beyond the end of the disk",
++            ));
++        }
++        Ok(Part {
++            file: self.file.clone(),
++            start: self.start + start,
++            len,
++            pos: 0,
++        })
++    }
++
++    pub fn len(&self) -> u64 {
++        self.len
++    }
++
++    fn check(&self, offset: u64, n: usize) -> io::Result<()> {
++        if offset + n as u64 > self.len {
++            return Err(io::Error::new(
++                io::ErrorKind::UnexpectedEof,
++                "access beyond the partition",
++            ));
++        }
++        Ok(())
++    }
++
++    pub fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()> {
++        self.check(offset, buf.len())?;
++        self.file.read_exact_at(buf, self.start + offset)
++    }
++
++    pub fn write_all_at(&self, buf: &[u8], offset: u64) -> io::Result<()> {
++        self.check(offset, buf.len())?;
++        self.file.write_all_at(buf, self.start + offset)
++    }
++
++    pub fn sync(&self) -> io::Result<()> {
++        self.file.sync_all()
++    }
++}
++
++impl Read for Part {
++    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
++        let n = buf.len().min(self.len.saturating_sub(self.pos) as usize);
++        let n = self.file.read_at(&mut buf[..n], self.start + self.pos)?;
++        self.pos += n as u64;
++        Ok(n)
++    }
++}
++
++impl Write for Part {
++    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
++        let n = buf.len().min(self.len.saturating_sub(self.pos) as usize);
++        if n == 0 && !buf.is_empty() {
++            return Err(io::Error::new(io::ErrorKind::WriteZero, "partition full"));
++        }
++        let n = self.file.write_at(&buf[..n], self.start + self.pos)?;
++        self.pos += n as u64;
++        Ok(n)
++    }
++
++    fn flush(&mut self) -> io::Result<()> {
++        Ok(())
++    }
++}
++
++impl Seek for Part {
++    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
++        let new = match pos {
++            SeekFrom::Start(p) => Some(p),
++            SeekFrom::End(d) => self.len.checked_add_signed(d),
++            SeekFrom::Current(d) => self.pos.checked_add_signed(d),
++        };
++        match new {
++            Some(p) => {
++                self.pos = p;
++                Ok(p)
++            }
++            None => Err(io::Error::new(io::ErrorKind::InvalidInput, "bad seek")),
++        }
++    }
++}
++
++fn eio(err: io::Error) -> syscall::Error {
++    eprintln!("redox-slot: I/O error: {err}");
++    syscall::Error::new(syscall::EIO)
++}
++
++impl redoxfs::Disk for Part {
++    async unsafe fn read_at(&mut self, block: u64, buffer: &mut [u8]) -> syscall::Result<usize> {
++        let offset = block * redoxfs::BLOCK_SIZE;
++        self.read_exact_at(buffer, offset).map_err(eio)?;
++        Ok(buffer.len())
++    }
++
++    async unsafe fn write_at(&mut self, block: u64, buffer: &[u8]) -> syscall::Result<usize> {
++        let offset = block * redoxfs::BLOCK_SIZE;
++        self.write_all_at(buffer, offset).map_err(eio)?;
++        Ok(buffer.len())
++    }
++
++    fn size(&mut self) -> syscall::Result<u64> {
++        Ok(self.len)
++    }
++}
+diff --git a/redox-slot/src/state.rs b/redox-slot/src/state.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..36bed39641e41b790c163f4f6b900ab70e93538d
+--- /dev/null
++++ b/redox-slot/src/state.rs
+@@ -0,0 +1,124 @@
++//! `redox\slot` on the boot partition; the bootloader reads and updates the
++//! same format (bootloader src/slot.rs).
++
++use std::fmt;
++
++/// Fixed file size: updates overwrite it in place.
++pub const SLOT_FILE_SIZE: usize = 256;
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Slot {
++    A,
++    B,
++}
++
++impl Slot {
++    pub fn parse(s: &str) -> Option<Self> {
++        match s.trim() {
++            "a" | "A" => Some(Slot::A),
++            "b" | "B" => Some(Slot::B),
++            _ => None,
++        }
++    }
++
++    pub fn other(self) -> Self {
++        match self {
++            Slot::A => Slot::B,
++            Slot::B => Slot::A,
++        }
++    }
++
++    pub fn letter(self) -> char {
++        match self {
++            Slot::A => 'a',
++            Slot::B => 'b',
++        }
++    }
++
++    /// GPT partition number (1-based); the boot partition is 1.
++    pub fn partition(self) -> usize {
++        match self {
++            Slot::A => 2,
++            Slot::B => 3,
++        }
++    }
++}
++
++impl fmt::Display for Slot {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        write!(f, "{}", self.letter().to_ascii_uppercase())
++    }
++}
++
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct SlotState {
++    pub default: Slot,
++    pub try_slot: Option<Slot>,
++    pub tries: u32,
++    pub failed: Option<Slot>,
++}
++
++impl SlotState {
++    pub fn new(default: Slot) -> Self {
++        SlotState {
++            default,
++            try_slot: None,
++            tries: 0,
++            failed: None,
++        }
++    }
++
++    pub fn parse(data: &[u8]) -> Option<Self> {
++        let data = &data[..data.len().min(SLOT_FILE_SIZE)];
++        let text = std::str::from_utf8(data).ok()?;
++        let mut default = None;
++        let mut state = SlotState::new(Slot::A);
++        for line in text.lines() {
++            let line = line.trim();
++            if line.starts_with('#') {
++                continue;
++            }
++            match line.split_once('=') {
++                Some(("default", v)) => default = Slot::parse(v),
++                Some(("try", v)) => state.try_slot = Slot::parse(v),
++                Some(("tries", v)) => state.tries = v.trim().parse().unwrap_or(0),
++                Some(("failed", v)) => state.failed = Slot::parse(v),
++                _ => {}
++            }
++        }
++        state.default = default?;
++        Some(state)
++    }
++
++    pub fn to_bytes(&self) -> Vec<u8> {
++        let mut s = String::from("# Redox A/B system slots; see redox-slot\n");
++        s += &format!("default={}\n", self.default.letter());
++        if let Some(t) = self.try_slot {
++            s += &format!("try={}\ntries={}\n", t.letter(), self.tries);
++        }
++        if let Some(f) = self.failed {
++            s += &format!("failed={}\n", f.letter());
++        }
++        let mut bytes = s.into_bytes();
++        bytes.resize(SLOT_FILE_SIZE, b'\n');
++        bytes
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn round_trip() {
++        let s = SlotState {
++            default: Slot::A,
++            try_slot: Some(Slot::B),
++            tries: 2,
++            failed: None,
++        };
++        let b = s.to_bytes();
++        assert_eq!(b.len(), SLOT_FILE_SIZE);
++        assert_eq!(SlotState::parse(&b), Some(s));
++    }
++}

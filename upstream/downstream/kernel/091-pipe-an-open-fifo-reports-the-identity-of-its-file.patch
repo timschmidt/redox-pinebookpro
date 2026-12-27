@@ -1,0 +1,118 @@
+diff --git a/src/scheme/pipe.rs b/src/scheme/pipe.rs
+index 6106e44132e52c1d8a402c85f981f56c7adf88e8..755bd7948ff2a5980baf6a40174e3d7d42bd5965 100644
+--- a/src/scheme/pipe.rs
++++ b/src/scheme/pipe.rs
+@@ -1,5 +1,5 @@
+ use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
+-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
++use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+ 
+ use syscall::{data::GlobalSchemes, CallFlags};
+ 
+@@ -77,6 +77,7 @@ impl Pipe {
+             has_run_dup: AtomicBool::new(fifo.is_some()),
+             fd_queue: Mutex::new(VecDeque::new()),
+             fifo,
++            identity: FifoIdentity::default(),
+         }
+     }
+     /// Every reader has gone: writes fail with EPIPE.
+@@ -119,6 +120,16 @@ fn open_fifo(
+     flags: usize,
+     token: &mut CleanLockToken,
+ ) -> Result<OpenResult> {
++    let (name, identity) = match name.iter().position(|&b| b == b'?') {
++        Some(at) => (
++            &name[..at],
++            Some(FifoIdentity::parse(&name[at + 1..]).ok_or(Error::new(EINVAL))?),
++        ),
++        None => (name, None),
++    };
++    if name.is_empty() {
++        return Err(Error::new(ENOENT));
++    }
+     let (read, write, kind) = match flags & O_ACCMODE {
+         O_RDONLY => (true, false, 0),
+         O_WRONLY => (false, true, WRITE_NOT_READ_BIT),
+@@ -159,6 +170,9 @@ fn open_fifo(
+         if need_reader && pipe.readers.load(Ordering::SeqCst) == 0 {
+             return Err(Error::new(ENXIO));
+         }
++        if let Some(identity) = identity {
++            pipe.identity.store(identity);
++        }
+         // Counted under the table lock: close removes a FIFO only when it
+         // sees no ends under the same lock.
+         if read {
+@@ -618,11 +632,26 @@ impl KernelScheme for PipeScheme {
+             None => Err(Error::new(EBADF)),
+         }
+     }
+-    fn kfstat(&self, id: usize, buf: UserSliceWo, _token: &mut CleanLockToken) -> Result<()> {
++    fn kfstat(&self, id: usize, buf: UserSliceWo, token: &mut CleanLockToken) -> Result<()> {
+         // Each pipe its own inode number, the same for both ends (as Linux):
+         // with one for all, any two pipes looked like the same file, and
+         // `diff <(a) <(b)` reported them identical without reading them.
+         let (_, _, key) = from_raw_id(id);
++        if let Ok(pipe) = Self::get_pipe(key, token)
++            && pipe.fifo.is_some()
++            && pipe.identity.ino.load(Ordering::Relaxed) != 0
++        {
++            let ident = &pipe.identity;
++            return buf.copy_exactly(&Stat {
++                st_dev: ident.dev.load(Ordering::Relaxed),
++                st_ino: ident.ino.load(Ordering::Relaxed),
++                st_mode: MODE_FIFO | (ident.mode.load(Ordering::Relaxed) as u16 & 0o7777),
++                st_nlink: 1,
++                st_uid: ident.uid.load(Ordering::Relaxed),
++                st_gid: ident.gid.load(Ordering::Relaxed),
++                ..Default::default()
++            });
++        }
+         buf.copy_exactly(&Stat {
+             st_mode: MODE_FIFO | 0o666,
+             // Keys step by ID_STEP from 0; inode 0 is often taken as "none".
+@@ -765,6 +794,43 @@ pub struct Pipe {
+     has_run_dup: AtomicBool,
+     fd_queue: Mutex<L1, VecDeque<Arc<LockedFileDescription>>>,
+     fifo: Option<FifoName>,
++    identity: FifoIdentity,
++}
++
++/// The file a FIFO belongs to, as its file system describes it when it
++/// opens the FIFO (`fifo/NAME?DEV:INO:MODE:UID:GID`): fstat of an open
++/// FIFO reports that file, as on Linux, rather than a pipe. Without it
++/// fstat and lstat disagreed, and code that checks an opened path is the
++/// one it looked at (CPython shutil.rmtree, os.fwalk) refused FIFOs.
++#[derive(Default)]
++struct FifoIdentity {
++    dev: AtomicU64,
++    ino: AtomicU64,
++    mode: AtomicU32,
++    uid: AtomicU32,
++    gid: AtomicU32,
++}
++
++impl FifoIdentity {
++    fn parse(text: &[u8]) -> Option<[u64; 5]> {
++        let text = core::str::from_utf8(text).ok()?;
++        let mut fields = text.split(':').map(|f| f.parse::<u64>().ok());
++        let ids = [
++            fields.next()??,
++            fields.next()??,
++            fields.next()??,
++            fields.next()??,
++            fields.next()??,
++        ];
++        fields.next().is_none().then_some(ids)
++    }
++    fn store(&self, [dev, ino, mode, uid, gid]: [u64; 5]) {
++        self.dev.store(dev, Ordering::Relaxed);
++        self.ino.store(ino, Ordering::Relaxed);
++        self.mode.store(mode as u32, Ordering::Relaxed);
++        self.uid.store(uid as u32, Ordering::Relaxed);
++        self.gid.store(gid as u32, Ordering::Relaxed);
++    }
+ }
+ 
+ /// A named pipe: a name under the scheme root it was opened from.

@@ -1,0 +1,22 @@
+diff --git a/src/scheme/proc.rs b/src/scheme/proc.rs
+index cefd2e110e95de75ebc46dfaba81e8334c5239fc..eeadbe9ec5d29e21ff070fb7387a053e2abdf0f5 100644
+--- a/src/scheme/proc.rs
++++ b/src/scheme/proc.rs
+@@ -326,7 +326,16 @@ impl ProcScheme {
+                 }
+             },
+             OpenTy::Auth => {
+-                extern "C" fn ret() {}
++                // The first code a new context runs, before it enters userspace. A context killed
++                // before it was started (its parent died while forking it, so it never got an
++                // address space) exits here instead of faulting at address 0.
++                extern "C" fn ret() {
++                    let mut token = unsafe { CleanLockToken::new() };
++                    let killed = context::current().read(token.token()).being_sigkilled;
++                    if killed {
++                        crate::syscall::process::exit_this_context(None, &mut token);
++                    }
++                }
+                 let context = match operation_str.ok_or(Error::new(ENOENT))? {
+                     "new-context" => {
+                         let id = NonZeroUsize::new(NEXT_ID.fetch_add(1, Ordering::Relaxed))

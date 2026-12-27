@@ -1,0 +1,616 @@
+diff --git a/src/header/mod.rs b/src/header/mod.rs
+index 605beaf9b92ef989d2a911b9bb2adb7b16dfa811..a6fe7a7bbd1bbeccaa15e6515fcf58d5d9efdf45 100644
+--- a/src/header/mod.rs
++++ b/src/header/mod.rs
+@@ -162,11 +162,11 @@ pub mod sys_file;
+ pub mod sys_ioctl;
+ pub mod sys_ipc;
+ pub mod sys_mman;
+-// TODO: sys/msg.h
++pub mod sys_msg;
+ pub mod sys_ptrace;
+ pub mod sys_resource;
+ pub mod sys_select;
+-// TODO: sys/sem.h
++pub mod sys_sem;
+ pub mod sys_shm;
+ pub mod sys_socket;
+ pub mod sys_stat;
+diff --git a/src/header/sys_msg/cbindgen.toml b/src/header/sys_msg/cbindgen.toml
+new file mode 100644
+index 0000000000000000000000000000000000000000..07d1af338d74f90467fc079495410fb3b7509024
+--- /dev/null
++++ b/src/header/sys_msg/cbindgen.toml
+@@ -0,0 +1,22 @@
++# POSIX header spec: https://pubs.opengroup.org/onlinepubs/9799919799/basedefs/sys_msg.h.html
++#
++# - "The <sys/msg.h> header shall define the pid_t, size_t, ssize_t, and time_t types as described in <sys/types.h>."
++# - "In addition, the <sys/msg.h> header shall include the <sys/ipc.h> header."
++sys_includes = ["sys/ipc.h"]
++include_guard = "_RELIBC_SYS_MSG_H"
++after_includes = """
++#include <bits/pid-t.h>   // for pid_t from sys/types.h
++#include <bits/size-t.h>  // for size_t from sys/types.h
++#include <bits/ssize-t.h> // for ssize_t from sys/types.h
++#include <bits/time-t.h>  // for time_t from sys/types.h
++"""
++language = "C"
++style = "Tag"
++no_includes = true
++cpp_compat = true
++
++[enum]
++prefix_with_name = true
++
++[export.rename]
++"ipc_perm" = "struct ipc_perm"
+diff --git a/src/header/sys_msg/mod.rs b/src/header/sys_msg/mod.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..9463008da7274cec0d6bb022865bc926f7c236b3
+--- /dev/null
++++ b/src/header/sys_msg/mod.rs
+@@ -0,0 +1,245 @@
++//! `sys/msg.h` implementation: System V message queues, kept by ipcd's
++//! sysvmsg scheme (queues, keys and identifiers are system-wide).
++//!
++//! See <https://pubs.opengroup.org/onlinepubs/9799919799/basedefs/sys_msg.h.html>.
++
++use alloc::{format, string::String, vec};
++
++use crate::{
++    header::{
++        errno::{ECANCELED, EINTR, EINVAL, ENOMEM},
++        fcntl::{O_CLOEXEC, O_RDONLY, O_WRONLY, open},
++        sys_ipc::{IPC_RMID, IPC_SET, IPC_STAT, ipc_perm},
++        unistd::{close, read, unlink, write},
++    },
++    platform::{
++        ERRNO,
++        types::{c_char, c_int, c_long, c_ulong, c_void, key_t, pid_t, size_t, ssize_t, time_t},
++    },
++};
++
++/// See <https://pubs.opengroup.org/onlinepubs/9799919799/basedefs/sys_msg.h.html>.
++pub type msgqnum_t = c_ulong;
++/// See <https://pubs.opengroup.org/onlinepubs/9799919799/basedefs/sys_msg.h.html>.
++pub type msglen_t = c_ulong;
++
++/// msgrcv: a longer message is truncated rather than an error.
++pub const MSG_NOERROR: c_int = 0o10000;
++/// msgrcv (as Linux): the first message whose type is not msgtyp.
++pub const MSG_EXCEPT: c_int = 0o20000;
++
++/// See <https://pubs.opengroup.org/onlinepubs/9799919799/basedefs/sys_msg.h.html>.
++#[repr(C)]
++pub struct msqid_ds {
++    pub msg_perm: ipc_perm,
++    pub msg_stime: time_t,
++    pub msg_rtime: time_t,
++    pub msg_ctime: time_t,
++    pub __msg_cbytes: c_ulong,
++    pub msg_qnum: msgqnum_t,
++    pub msg_qbytes: msglen_t,
++    pub msg_lspid: pid_t,
++    pub msg_lrpid: pid_t,
++}
++
++fn scheme_path(rest: String) -> String {
++    format!("/scheme/sysvmsg/{rest}\0")
++}
++
++unsafe fn open_path(path: &str, flags: c_int) -> c_int {
++    unsafe { open(path.as_ptr().cast::<c_char>(), flags | O_CLOEXEC, 0) }
++}
++
++/// A wait cut short by a signal is EINTR.
++fn interrupted() {
++    if ERRNO.get() == ECANCELED {
++        ERRNO.set(EINTR);
++    }
++}
++
++/// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/msgget.html>.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn msgget(key: key_t, msgflg: c_int) -> c_int {
++    let fd = unsafe { open_path(&scheme_path(format!("get/{key}/{}", msgflg as u32)), O_RDONLY) };
++    if fd < 0 {
++        return -1;
++    }
++    let mut id = [0_u8; 4];
++    let n = unsafe { read(fd, id.as_mut_ptr().cast(), id.len()) };
++    close(fd);
++    if n != 4 {
++        if n >= 0 {
++            ERRNO.set(EINVAL);
++        }
++        return -1;
++    }
++    c_int::from_ne_bytes(id)
++}
++
++/// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/msgsnd.html>.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn msgsnd(
++    msqid: c_int,
++    msgp: *const c_void,
++    msgsz: size_t,
++    msgflg: c_int,
++) -> c_int {
++    if msqid < 0 || msgsz > isize::MAX as usize {
++        ERRNO.set(EINVAL);
++        return -1;
++    }
++    // The type (a long) and the text, as the scheme takes them.
++    let mut message = vec![0_u8; 8 + msgsz];
++    let mtype = unsafe { msgp.cast::<c_long>().read_unaligned() } as i64;
++    message[..8].copy_from_slice(&mtype.to_ne_bytes());
++    unsafe {
++        core::ptr::copy_nonoverlapping(
++            msgp.cast::<u8>().add(size_of::<c_long>()),
++            message[8..].as_mut_ptr(),
++            msgsz,
++        );
++    }
++    let path = scheme_path(format!("{msqid}/snd/{}", msgflg as u32));
++    let fd = unsafe { open_path(&path, O_WRONLY) };
++    if fd < 0 {
++        return -1;
++    }
++    let n = unsafe { write(fd, message.as_ptr().cast(), message.len()) };
++    close(fd);
++    if n < 0 {
++        interrupted();
++        return -1;
++    }
++    0
++}
++
++/// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/msgrcv.html>.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn msgrcv(
++    msqid: c_int,
++    msgp: *mut c_void,
++    msgsz: size_t,
++    msgtyp: c_long,
++    msgflg: c_int,
++) -> ssize_t {
++    if msqid < 0 || msgsz > isize::MAX as usize - 8 {
++        ERRNO.set(EINVAL);
++        return -1;
++    }
++    let path = scheme_path(format!("{msqid}/rcv/{msgtyp}/{}", msgflg as u32));
++    let fd = unsafe { open_path(&path, O_RDONLY) };
++    if fd < 0 {
++        return -1;
++    }
++    let mut message = vec![0_u8; 8 + msgsz];
++    let n = unsafe { read(fd, message.as_mut_ptr().cast(), message.len()) };
++    close(fd);
++    if n < 8 {
++        if n >= 0 {
++            ERRNO.set(EINVAL);
++        } else {
++            interrupted();
++        }
++        return -1;
++    }
++    let text = n as usize - 8;
++    let mtype = i64::from_ne_bytes(message[..8].try_into().unwrap());
++    unsafe {
++        msgp.cast::<c_long>().write_unaligned(mtype as c_long);
++        core::ptr::copy_nonoverlapping(
++            message[8..].as_ptr(),
++            msgp.cast::<u8>().add(size_of::<c_long>()),
++            text,
++        );
++    }
++    text as ssize_t
++}
++
++/// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/msgctl.html>.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn msgctl(msqid: c_int, cmd: c_int, buf: *mut msqid_ds) -> c_int {
++    if msqid < 0 {
++        ERRNO.set(EINVAL);
++        return -1;
++    }
++    match cmd {
++        IPC_RMID => unsafe { unlink(scheme_path(format!("{msqid}")).as_ptr().cast()) },
++        IPC_STAT | IPC_SET if buf.is_null() => {
++            ERRNO.set(EINVAL);
++            -1
++        }
++        IPC_STAT => {
++            let fd = unsafe { open_path(&scheme_path(format!("ctl/{msqid}")), O_RDONLY) };
++            if fd < 0 {
++                return -1;
++            }
++            let mut words = [0_u64; 14];
++            let n = unsafe { read(fd, words.as_mut_ptr().cast(), size_of_val(&words)) };
++            close(fd);
++            if n != size_of_val(&words) as isize {
++                if n >= 0 {
++                    ERRNO.set(ENOMEM);
++                }
++                return -1;
++            }
++            let [
++                key,
++                uid,
++                gid,
++                cuid,
++                cgid,
++                mode,
++                qbytes,
++                qnum,
++                lspid,
++                lrpid,
++                stime,
++                rtime,
++                ctime,
++                cbytes,
++            ] = words;
++            unsafe {
++                buf.write(msqid_ds {
++                    msg_perm: ipc_perm {
++                        __key: key as u32 as key_t,
++                        uid: uid as _,
++                        gid: gid as _,
++                        cuid: cuid as _,
++                        cgid: cgid as _,
++                        mode: mode as _,
++                        __seq: 0,
++                    },
++                    msg_stime: stime as time_t,
++                    msg_rtime: rtime as time_t,
++                    msg_ctime: ctime as time_t,
++                    __msg_cbytes: cbytes as c_ulong,
++                    msg_qnum: qnum as msgqnum_t,
++                    msg_qbytes: qbytes as msglen_t,
++                    msg_lspid: lspid as pid_t,
++                    msg_lrpid: lrpid as pid_t,
++                });
++            }
++            0
++        }
++        IPC_SET => {
++            let ds = unsafe { &*buf };
++            let words = [
++                u64::from(ds.msg_perm.uid),
++                u64::from(ds.msg_perm.gid),
++                (ds.msg_perm.mode & 0o777) as u64,
++                ds.msg_qbytes as u64,
++            ];
++            let fd = unsafe { open_path(&scheme_path(format!("ctl/{msqid}")), O_WRONLY) };
++            if fd < 0 {
++                return -1;
++            }
++            let n = unsafe { write(fd, words.as_ptr().cast(), size_of_val(&words)) };
++            close(fd);
++            if n < 0 { -1 } else { 0 }
++        }
++        _ => {
++            ERRNO.set(EINVAL);
++            -1
++        }
++    }
++}
+diff --git a/src/header/sys_sem/cbindgen.toml b/src/header/sys_sem/cbindgen.toml
+new file mode 100644
+index 0000000000000000000000000000000000000000..d7d2b924c286c2822846b2d8e19289346ea249ed
+--- /dev/null
++++ b/src/header/sys_sem/cbindgen.toml
+@@ -0,0 +1,21 @@
++# POSIX header spec: https://pubs.opengroup.org/onlinepubs/9799919799/basedefs/sys_sem.h.html
++#
++# - "The <sys/sem.h> header shall define the pid_t, size_t, and time_t types as described in <sys/types.h>."
++# - "In addition, the <sys/sem.h> header shall include the <sys/ipc.h> header."
++sys_includes = ["sys/ipc.h"]
++include_guard = "_RELIBC_SYS_SEM_H"
++after_includes = """
++#include <bits/pid-t.h>   // for pid_t from sys/types.h
++#include <bits/size-t.h>  // for size_t from sys/types.h
++#include <bits/time-t.h>  // for time_t from sys/types.h
++"""
++language = "C"
++style = "Tag"
++no_includes = true
++cpp_compat = true
++
++[enum]
++prefix_with_name = true
++
++[export.rename]
++"ipc_perm" = "struct ipc_perm"
+diff --git a/src/header/sys_sem/mod.rs b/src/header/sys_sem/mod.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..33c7699100f2e41781cfade06dcd2eef44acb854
+--- /dev/null
++++ b/src/header/sys_sem/mod.rs
+@@ -0,0 +1,286 @@
++//! `sys/sem.h` implementation: System V semaphores, kept by ipcd's sysvsem
++//! scheme (sets, keys and identifiers are system-wide).
++//!
++//! See <https://pubs.opengroup.org/onlinepubs/9799919799/basedefs/sys_sem.h.html>.
++
++use alloc::{format, string::String, vec::Vec};
++use spin::Mutex;
++
++use crate::{
++    header::{
++        errno::{ECANCELED, EINTR, EINVAL, ENOMEM},
++        fcntl::{O_CLOEXEC, O_CLOFORK, O_RDONLY, O_WRONLY, open},
++        sys_ipc::{IPC_RMID, IPC_SET, IPC_STAT, ipc_perm},
++        unistd::{close, getpid, read, unlink, write},
++    },
++    platform::{
++        ERRNO,
++        types::{c_char, c_int, c_short, c_ulonglong, c_ushort, key_t, pid_t, size_t, time_t},
++    },
++};
++
++/// semop: undo the operation when the process exits.
++pub const SEM_UNDO: c_short = 0x1000;
++
++/// semctl: the number of processes waiting for an increase.
++pub const GETNCNT: c_int = 14;
++/// semctl: the process of the last operation.
++pub const GETPID: c_int = 11;
++/// semctl: the value.
++pub const GETVAL: c_int = 12;
++/// semctl: all the values.
++pub const GETALL: c_int = 13;
++/// semctl: the number of processes waiting for zero.
++pub const GETZCNT: c_int = 15;
++/// semctl: set the value.
++pub const SETVAL: c_int = 16;
++/// semctl: set all the values.
++pub const SETALL: c_int = 17;
++
++/// See <https://pubs.opengroup.org/onlinepubs/9799919799/basedefs/sys_sem.h.html>.
++#[repr(C)]
++pub struct semid_ds {
++    pub sem_perm: ipc_perm,
++    pub sem_nsems: c_ushort,
++    pub sem_otime: time_t,
++    pub sem_ctime: time_t,
++}
++
++/// See <https://pubs.opengroup.org/onlinepubs/9799919799/basedefs/sys_sem.h.html>.
++#[repr(C)]
++pub struct sembuf {
++    pub sem_num: c_ushort,
++    pub sem_op: c_short,
++    pub sem_flg: c_short,
++}
++
++/// This process's handle on the scheme's `undo`, while it has SEM_UNDO
++/// adjustments: (process, descriptor). A forked child opens its own.
++static UNDO_TOKEN: Mutex<Option<(pid_t, c_int)>> = Mutex::new(None);
++
++fn scheme_path(rest: String) -> String {
++    format!("/scheme/sysvsem/{rest}\0")
++}
++
++unsafe fn open_path(path: &str, flags: c_int) -> c_int {
++    unsafe { open(path.as_ptr().cast::<c_char>(), flags | O_CLOEXEC, 0) }
++}
++
++/// Reads all of `path` into `out`; Err(()) with errno set.
++fn read_path(path: &str, out: &mut [u8]) -> Result<usize, ()> {
++    let fd = unsafe { open_path(path, O_RDONLY) };
++    if fd < 0 {
++        return Err(());
++    }
++    let n = unsafe { read(fd, out.as_mut_ptr().cast(), out.len()) };
++    close(fd);
++    if n < 0 { Err(()) } else { Ok(n as usize) }
++}
++
++fn write_path(path: &str, data: &[u8]) -> c_int {
++    let fd = unsafe { open_path(path, O_WRONLY) };
++    if fd < 0 {
++        return -1;
++    }
++    let n = unsafe { write(fd, data.as_ptr().cast(), data.len()) };
++    close(fd);
++    if n < 0 {
++        if ERRNO.get() == ECANCELED {
++            ERRNO.set(EINTR);
++        }
++        return -1;
++    }
++    0
++}
++
++/// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/semget.html>.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn semget(key: key_t, nsems: c_int, semflg: c_int) -> c_int {
++    if nsems < 0 {
++        ERRNO.set(EINVAL);
++        return -1;
++    }
++    let mut id = [0_u8; 4];
++    match read_path(
++        &scheme_path(format!("get/{key}/{nsems}/{}", semflg as u32)),
++        &mut id,
++    ) {
++        Ok(4) => c_int::from_ne_bytes(id),
++        Ok(_) => {
++            ERRNO.set(EINVAL);
++            -1
++        }
++        Err(()) => -1,
++    }
++}
++
++/// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/semop.html>.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn semop(semid: c_int, sops: *mut sembuf, nsops: size_t) -> c_int {
++    if semid < 0 || nsops == 0 || sops.is_null() {
++        ERRNO.set(EINVAL);
++        return -1;
++    }
++    let sops = unsafe { core::slice::from_raw_parts(sops, nsops) };
++    if sops.iter().any(|op| op.sem_flg & SEM_UNDO != 0) {
++        let mut token = UNDO_TOKEN.lock();
++        let pid = getpid();
++        if !matches!(*token, Some((p, _)) if p == pid) {
++            let fd = unsafe { open_path(&scheme_path("undo".into()), O_RDONLY | O_CLOFORK) };
++            if fd < 0 {
++                return -1;
++            }
++            *token = Some((pid, fd));
++        }
++    }
++    let mut data = Vec::with_capacity(nsops * 6);
++    for op in sops {
++        data.extend(op.sem_num.to_ne_bytes());
++        data.extend(op.sem_op.to_ne_bytes());
++        data.extend(op.sem_flg.to_ne_bytes());
++    }
++    write_path(&scheme_path(format!("{semid}/op")), &data)
++}
++
++/// The state of each semaphore: value, pid, ncnt, zcnt.
++fn semaphores(semid: c_int) -> Result<Vec<[i32; 4]>, ()> {
++    let mut words = [0_u64; 9];
++    let n = read_path(&scheme_path(format!("ctl/{semid}")), unsafe {
++        core::slice::from_raw_parts_mut(words.as_mut_ptr().cast(), size_of_val(&words))
++    })?;
++    if n != size_of_val(&words) {
++        ERRNO.set(ENOMEM);
++        return Err(());
++    }
++    let nsems = words[6] as usize;
++    let mut bytes = alloc::vec![0_u8; nsems * 16];
++    let n = read_path(&scheme_path(format!("{semid}")), &mut bytes)?;
++    Ok(bytes[..n]
++        .chunks_exact(16)
++        .map(|c| {
++            let v = |i: usize| i32::from_ne_bytes(c[i * 4..i * 4 + 4].try_into().unwrap());
++            [v(0), v(1), v(2), v(3)]
++        })
++        .collect())
++}
++
++/// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/semctl.html>.
++///
++/// The fourth argument, when `cmd` uses one, is a `union semun` of an int
++/// (SETVAL), a `struct semid_ds *` (IPC_STAT, IPC_SET) or an `unsigned
++/// short *` (GETALL, SETALL).
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn semctl(semid: c_int, semnum: c_int, cmd: c_int, mut __valist: ...) -> c_int {
++    if semid < 0 {
++        ERRNO.set(EINVAL);
++        return -1;
++    }
++    let arg = match cmd {
++        IPC_STAT | IPC_SET | SETVAL | GETALL | SETALL => unsafe {
++            __valist.next_arg::<c_ulonglong>()
++        },
++        _ => 0,
++    };
++    match cmd {
++        IPC_RMID => unsafe { unlink(scheme_path(format!("{semid}")).as_ptr().cast()) },
++        IPC_STAT => {
++            let buf = arg as usize as *mut semid_ds;
++            let mut words = [0_u64; 9];
++            let n = read_path(&scheme_path(format!("ctl/{semid}")), unsafe {
++                core::slice::from_raw_parts_mut(words.as_mut_ptr().cast(), size_of_val(&words))
++            });
++            match n {
++                Err(()) => return -1,
++                Ok(n) if n != size_of_val(&words) => {
++                    ERRNO.set(ENOMEM);
++                    return -1;
++                }
++                Ok(_) => {}
++            }
++            if buf.is_null() {
++                ERRNO.set(EINVAL);
++                return -1;
++            }
++            let [key, uid, gid, cuid, cgid, mode, nsems, otime, ctime] = words;
++            unsafe {
++                buf.write(semid_ds {
++                    sem_perm: ipc_perm {
++                        __key: key as u32 as key_t,
++                        uid: uid as _,
++                        gid: gid as _,
++                        cuid: cuid as _,
++                        cgid: cgid as _,
++                        mode: mode as _,
++                        __seq: 0,
++                    },
++                    sem_nsems: nsems as c_ushort,
++                    sem_otime: otime as time_t,
++                    sem_ctime: ctime as time_t,
++                });
++            }
++            0
++        }
++        IPC_SET => {
++            let buf = arg as usize as *const semid_ds;
++            if buf.is_null() {
++                ERRNO.set(EINVAL);
++                return -1;
++            }
++            let perm = unsafe { &(*buf).sem_perm };
++            let words = [u64::from(perm.uid), u64::from(perm.gid), (perm.mode & 0o777) as u64];
++            let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_ne_bytes()).collect();
++            write_path(&scheme_path(format!("ctl/{semid}")), &bytes)
++        }
++        GETVAL | GETPID | GETNCNT | GETZCNT => {
++            let Ok(sems) = semaphores(semid) else {
++                return -1;
++            };
++            let Some(sem) = usize::try_from(semnum).ok().and_then(|n| sems.get(n)) else {
++                ERRNO.set(EINVAL);
++                return -1;
++            };
++            match cmd {
++                GETVAL => sem[0],
++                GETPID => sem[1],
++                GETNCNT => sem[2],
++                _ => sem[3],
++            }
++        }
++        GETALL => {
++            let Ok(sems) = semaphores(semid) else {
++                return -1;
++            };
++            let array = arg as usize as *mut c_ushort;
++            for (i, sem) in sems.iter().enumerate() {
++                unsafe { array.add(i).write(sem[0] as c_ushort) };
++            }
++            0
++        }
++        SETVAL => {
++            let Ok(num) = u32::try_from(semnum) else {
++                ERRNO.set(EINVAL);
++                return -1;
++            };
++            let mut data = Vec::with_capacity(8);
++            data.extend(num.to_ne_bytes());
++            data.extend((arg as u32 as i32).to_ne_bytes());
++            write_path(&scheme_path(format!("{semid}")), &data)
++        }
++        SETALL => {
++            let Ok(sems) = semaphores(semid) else {
++                return -1;
++            };
++            let array = arg as usize as *const c_ushort;
++            let mut data = Vec::with_capacity(sems.len() * 8);
++            for i in 0..sems.len() {
++                data.extend((i as u32).to_ne_bytes());
++                data.extend(i32::from(unsafe { array.add(i).read() }).to_ne_bytes());
++            }
++            write_path(&scheme_path(format!("{semid}")), &data)
++        }
++        _ => {
++            ERRNO.set(EINVAL);
++            -1
++        }
++    }
++}

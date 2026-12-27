@@ -1,0 +1,104 @@
+diff --git a/tests/src/main.rs b/tests/src/main.rs
+index c9ba4685a320102c283c270c225bc2912be9a1aa..fe99b66c42f743ef96c390e1f4e2c413cfec9020 100644
+--- a/tests/src/main.rs
++++ b/tests/src/main.rs
+@@ -50,8 +50,10 @@ fn expected(
+         .rev()
+         .collect();
+ 
++    // Longest match first: stdlib/alloca must find expected/stdlib/alloca.*,
++    // not the top-level alloca test's expected/alloca.*.
+     let mut expected_file = None;
+-    for i in 0..components.len() {
++    for i in (0..components.len()).rev() {
+         let sub_path: Vec<_> = components[0..=i]
+             .iter()
+             .rev()
+diff --git a/tests/stdio/fscanf_offby1.c b/tests/stdio/fscanf_offby1.c
+index c8339357933e27b929ef88778f6d2643a0daee4f..e0a96d87523d7b38364e0e6b1d626f81a8b87fd7 100644
+--- a/tests/stdio/fscanf_offby1.c
++++ b/tests/stdio/fscanf_offby1.c
+@@ -4,5 +4,9 @@ int main() {
+         FILE *f = fopen("stdio/fscanf_offby1.c", "r");
+         int x;
+         fscanf(f, "//%d", &x);
+-        printf("%d, %ld, %d\n", x, ftell(f), fgetc(f));
++        // Argument evaluation order is unspecified: read the character first,
++        // as the expected output does (GCC on x86_64 evaluates right to left).
++        int c = fgetc(f);
++        long pos = ftell(f);
++        printf("%d, %ld, %d\n", x, pos, c);
+ }
+diff --git a/tests/stdio/ungetc_ftell.c b/tests/stdio/ungetc_ftell.c
+index 10be6a3057ab92420b79fbbecf0b27b3eed26105..d32fdf516fcfb712cc1e99e0e007636cdedbbad3 100644
+--- a/tests/stdio/ungetc_ftell.c
++++ b/tests/stdio/ungetc_ftell.c
+@@ -1,37 +1,41 @@
+ #include <stdio.h>
++// The order in which function arguments are evaluated is unspecified
++// (right to left with GCC on x86_64, left to right on aarch64): read the
++// position before the character, as the expected output does.
++#define P() do { long pos = ftell(f); int c = getc(f); printf("%c, %ld\n", c, pos); } while (0)
+ int main() {
+ 	FILE *f = fopen("stdio/ungetc_ftell.c", "r");
+-	printf("%c, %ld\n", getc(f), ftell(f));
+-	printf("%c, %ld\n", getc(f), ftell(f));
+-	printf("%c, %ld\n", getc(f), ftell(f));
++	P();
++	P();
++	P();
+ 	ungetc('\n', f);ungetc('d', f);
+ 	ungetc('l', f);	ungetc('r', f);
+ 	ungetc('o', f);	ungetc('w', f);
+ 	ungetc(' ', f);	ungetc('o', f);
+ 	ungetc('l', f);	ungetc('l', f);
+ 	ungetc('e', f);	ungetc('h', f);
+-	printf("%c, %ld\n", getc(f), ftell(f));
+-	printf("%c, %ld\n", getc(f), ftell(f));
+-	printf("%c, %ld\n", getc(f), ftell(f));
+-	printf("%c, %ld\n", getc(f), ftell(f));
+-	printf("%c, %ld\n", getc(f), ftell(f));
+-	printf("%c, %ld\n", getc(f), ftell(f));
+-	printf("%c, %ld\n", getc(f), ftell(f));
+-	printf("%c, %ld\n", getc(f), ftell(f));
+-	printf("%c, %ld\n", getc(f), ftell(f));
+-	printf("%c, %ld\n", getc(f), ftell(f));
+-	printf("%c, %ld\n", getc(f), ftell(f));
+-	printf("%c, %ld\n", getc(f), ftell(f));
+-	printf("%c, %ld\n", getc(f), ftell(f));
+-	printf("%c, %ld\n", getc(f), ftell(f));
+-	printf("%c, %ld\n", getc(f), ftell(f));
+-	printf("%c, %ld\n", getc(f), ftell(f));
+-	printf("%c, %ld\n", getc(f), ftell(f));
+-	printf("%c, %ld\n", getc(f), ftell(f));
+-	printf("%c, %ld\n", getc(f), ftell(f));
+-	printf("%c, %ld\n", getc(f), ftell(f));
+-	printf("%c, %ld\n", getc(f), ftell(f));
+-	printf("%c, %ld\n", getc(f), ftell(f));
+-	printf("%c, %ld\n", getc(f), ftell(f));
+-	printf("%c, %ld\n", getc(f), ftell(f));
++	P();
++	P();
++	P();
++	P();
++	P();
++	P();
++	P();
++	P();
++	P();
++	P();
++	P();
++	P();
++	P();
++	P();
++	P();
++	P();
++	P();
++	P();
++	P();
++	P();
++	P();
++	P();
++	P();
++	P();
+ }

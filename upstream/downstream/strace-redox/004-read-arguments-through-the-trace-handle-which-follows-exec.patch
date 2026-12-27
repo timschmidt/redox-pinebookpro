@@ -1,0 +1,53 @@
+diff --git a/src/main.rs b/src/main.rs
+index 62f42d1c336eb12592d3c3d997df4ac6a99d6c84..5ad98c353de1abd839ab43793647d6eec9b65f83 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -177,24 +177,17 @@ fn fd_path(pid: usize, fd: usize) -> Option<String> {
+     Some(String::from_utf8_lossy(&buf[..len]).into_owned())
+ }
+ 
+-/// The tracee's memory, through procmgr's mem/PID (its address space):
+-/// pages holding an argument are mapped shared and read-only while the
+-/// thread is stopped.
++/// The tracee's memory: pages holding an argument are mapped (shared,
++/// read-only) through the trace handle, which maps from the thread's
++/// current address space, while the thread is stopped.
+ struct Memory {
+-    file: Option<File>,
++    fd: libc::c_int,
+ }
+ 
+ const SHOWN_BYTES: usize = 32;
+ 
+ impl Memory {
+-    fn open(pid: usize) -> Self {
+-        Memory {
+-            file: File::open(format!("/scheme/proc/mem/{pid}")).ok(),
+-        }
+-    }
+-
+     fn read(&self, addr: usize, len: usize) -> Option<Vec<u8>> {
+-        let file = self.file.as_ref()?;
+         if len == 0 {
+             return Some(Vec::new());
+         }
+@@ -207,7 +200,7 @@ impl Memory {
+                 size,
+                 libc::PROT_READ,
+                 libc::MAP_SHARED,
+-                file.as_raw_fd(),
++                self.fd,
+                 page as libc::off_t,
+             );
+             (ptr != libc::MAP_FAILED).then_some(ptr)
+@@ -309,7 +302,9 @@ fn trace_loop(trace: &mut File, pid: usize, opts: &mut Options) -> io::Result<()
+     let mut events = [PtraceEvent::default(); 16];
+     // The syscall entered last, printed when it returns.
+     let mut pending: Option<Pending> = None;
+-    let memory = Memory::open(pid);
++    let memory = Memory {
++        fd: trace.as_raw_fd(),
++    };
+     loop {
+         let bytes = unsafe {
+             std::slice::from_raw_parts_mut(

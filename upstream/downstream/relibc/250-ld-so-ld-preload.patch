@@ -1,0 +1,147 @@
+diff --git a/src/ld_so/linker.rs b/src/ld_so/linker.rs
+index 5f492683129ebd58ba625170ab034131968e66ec..c4e235a7cd72be25e15a0875d5a3fb473536b124 100644
+--- a/src/ld_so/linker.rs
++++ b/src/ld_so/linker.rs
+@@ -12,7 +12,7 @@ use object::{
+     read::elf::{Rela as _, Sym},
+ };
+ 
+-use core::ptr;
++use core::{mem, ptr};
+ 
+ use crate::{
+     c_str::{CStr, CString},
+@@ -278,6 +278,8 @@ pub struct Config {
+     library_path: Option<String>,
+     /// Resolve symbols at program startup.
+     bind_now: bool,
++    /// `LD_PRELOAD`: objects loaded right after the program, before its dependencies.
++    preload: Vec<String>,
+ }
+ 
+ impl Config {
+@@ -310,6 +312,17 @@ impl Config {
+                 .get("LD_BIND_NOW")
+                 .map(|value| !value.is_empty())
+                 .unwrap_or_default(),
++            // Separated by spaces and/or colons, as in glibc.
++            preload: env
++                .get("LD_PRELOAD")
++                .map(|value| {
++                    value
++                        .split([' ', ':'])
++                        .filter(|name| !name.is_empty())
++                        .map(String::from)
++                        .collect()
++                })
++                .unwrap_or_default(),
+         }
+     }
+ }
+@@ -941,6 +954,26 @@ impl Linker {
+ 
+         Self::add_to_scope(&obj, dependent_scope, scope_kind);
+ 
++        // The program (the first object loaded): LD_PRELOAD objects come next, so that their
++        // definitions take precedence over those of the program's dependencies.
++        if !dlopened && self.objects.is_empty() && new_objects.is_empty() {
++            for preload in mem::take(&mut self.config.preload) {
++                if let Err(err) = self.load_objects_recursive(
++                    &preload,
++                    None,
++                    None,
++                    false,
++                    new_objects,
++                    objects_data,
++                    tcb_masters,
++                    Some(&mut scope),
++                    scope_kind,
++                ) {
++                    eprintln!("[ld.so]: cannot preload '{preload}' ({err:?}): ignored");
++                }
++            }
++        }
++
+         for dep_name in obj.dependencies() {
+             self.load_objects_recursive(
+                 dep_name,
+diff --git a/tests/Makefile b/tests/Makefile
+index 7eb48f3f3c096eb0682ba7ee0d523eb9d7f9e848..acbe504fe3039c33948638b726931b803156d061 100644
+--- a/tests/Makefile
++++ b/tests/Makefile
+@@ -185,6 +185,10 @@ $(BUILD)/bins_dynamic/dlopen_tls_thread: dlopen_tls_thread.c $(BUILD)/bins_dynam
+ 	mkdir -p "$$(dirname "$@")"
+ 	@$(CC) "$<" -o "$@" $(FLAGS) $(DYNAMIC_FLAGS)
+ 
++$(BUILD)/bins_dynamic/ld_preload: ld_preload.c $(BUILD)/bins_dynamic/libpreload_getuid.so $(DEPS)
++	mkdir -p "$$(dirname "$@")"
++	@$(CC) "$<" -o "$@" $(FLAGS) $(DYNAMIC_FLAGS)
++
+ $(BUILD)/bins_dynamic/%_cpp: %.cpp $(DEPS)
+ 	mkdir -p "$$(dirname "$@")"
+ 	$(CC) -x c++ "$<" -x none -o "$@" $(FLAGS) $(DYNAMIC_FLAGS)
+diff --git a/tests/Makefile.tests.mk b/tests/Makefile.tests.mk
+index 829547bb4124265474a491513ab9c982139afee1..18193e39c4f9879f879e06f3b149b6b99bd7db1e 100644
+--- a/tests/Makefile.tests.mk
++++ b/tests/Makefile.tests.mk
+@@ -366,7 +366,8 @@ DYNAMIC_ONLY_EXPECT_NAMES=\
+ 	dlfcn \
+ 	dlopen_scopes \
+ 	dlopen_tls_thread \
+-	dlsym_next
++	dlsym_next \
++	ld_preload
+ 
+ # Tests that may produce different result when ld.so absent
+ STATIC_CHECK_EXPECT_NAMES=\
+diff --git a/tests/expected/ld_preload.stdout b/tests/expected/ld_preload.stdout
+new file mode 100644
+index 0000000000000000000000000000000000000000..2166a762360bf63f6b7eeddd55f1fa417dd3e5a6
+--- /dev/null
++++ b/tests/expected/ld_preload.stdout
+@@ -0,0 +1 @@
++getuid: 4242
+diff --git a/tests/ld_preload.c b/tests/ld_preload.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..c975bb804ecb8c8333055ae7756677a626575b9a
+--- /dev/null
++++ b/tests/ld_preload.c
+@@ -0,0 +1,28 @@
++// LD_PRELOAD: the program runs itself again with libpreload_getuid.so
++// preloaded, whose getuid() takes precedence over libc's.
++#define _GNU_SOURCE
++#include <libgen.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++
++int main(int argc, char **argv) {
++    (void)argc;
++    if (getenv("LD_PRELOAD") == NULL) {
++        char dir[4096];
++        char lib[4096 + 32];
++        strncpy(dir, argv[0], sizeof dir - 1);
++        dir[sizeof dir - 1] = 0;
++        snprintf(lib, sizeof lib, "%s/libpreload_getuid.so", dirname(dir));
++        if (setenv("LD_PRELOAD", lib, 1) != 0) {
++            perror("setenv");
++            return EXIT_FAILURE;
++        }
++        execv(argv[0], argv);
++        perror("execv");
++        return EXIT_FAILURE;
++    }
++    printf("getuid: %d\n", (int)getuid());
++    return EXIT_SUCCESS;
++}
+diff --git a/tests/libpreload_getuid.c b/tests/libpreload_getuid.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..57dcabf5fc3c166f4a2037c65891511e5749f434
+--- /dev/null
++++ b/tests/libpreload_getuid.c
+@@ -0,0 +1,4 @@
++// Preloaded by ld_preload: overrides libc's getuid().
++#include <unistd.h>
++
++uid_t getuid(void) { return 4242; }

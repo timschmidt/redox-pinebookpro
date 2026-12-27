@@ -1,0 +1,20 @@
+diff --git a/src/platform/redox/socket.rs b/src/platform/redox/socket.rs
+index 3db4eda531eea35e2af38a0ce4cbcbaf106a40b2..60e2eac9dc939f37c80c5713d54d15150c657995 100644
+--- a/src/platform/redox/socket.rs
++++ b/src/platform/redox/socket.rs
+@@ -760,6 +760,15 @@ impl PalSocket for Sys {
+         match extract_sa_family(address_raw)? {
+             AF_INET => {
+                 bind_or_connect_into(SocketCall::Connect, socket, address_raw)?;
++                // A connected UDP socket takes the source address of the
++                // route to its peer, for getsockname(). sendto() connects
++                // copies of the socket too, so netstack only does this when
++                // asked. An older netstack ignores it.
++                if matches!(socket_domain_type(socket), Ok((_, SOCK_DGRAM))) {
++                    if let Ok(fd) = redox_rt::sys::dup(socket as usize, b"bind-source") {
++                        drop(FdGuard::new(fd));
++                    }
++                }
+                 // netstack starts the TCP handshake and returns at once. A
+                 // blocking connect waits for the handshake, so a refused
+                 // connection fails here rather than at the first write.

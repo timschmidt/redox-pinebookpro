@@ -1,0 +1,253 @@
+diff --git a/src/context/file.rs b/src/context/file.rs
+index 6365417b90b8f0662d302ea39a54c117837b6991..c47e11f86ef9e311eb876e0154ea02cec175d2db 100644
+--- a/src/context/file.rs
++++ b/src/context/file.rs
+@@ -6,11 +6,66 @@ use crate::{
+         user::{UserInner, UserScheme},
+         KernelSchemes,
+     },
+-    sync::{CleanLockToken, RwLock, L6},
++    sync::{CleanLockToken, Mutex, RwLock, WaitCondition, L1, L6},
+     syscall::error::Result,
+ };
+ use alloc::sync::{Arc, Weak};
+-use syscall::{schemev2::NewFdFlags, Error, GlobalSchemes, RwFlags, ENODEV, O_APPEND, O_NONBLOCK};
++use syscall::{
++    schemev2::NewFdFlags, Error, GlobalSchemes, RwFlags, EINTR, ENODEV, O_APPEND, O_NONBLOCK,
++};
++
++/// Makes the read, write and lseek calls that use and advance a description's
++/// file offset atomic with respect to each other, as POSIX requires for
++/// regular files (Linux: f_pos_lock). Without it, two processes sharing a
++/// description (`cmd > log` with background or parallel jobs) both wrote at
++/// the old offset and then both advanced it: lost output, and holes.
++///
++/// It is held across the scheme call, which can block, so it is a sleeping
++/// lock rather than the description's spinlock.
++#[derive(Debug)]
++pub struct PosLock {
++    busy: Mutex<L1, bool>,
++    released: WaitCondition,
++}
++
++impl Default for PosLock {
++    fn default() -> Self {
++        Self {
++            busy: Mutex::new(false),
++            released: WaitCondition::new(),
++        }
++    }
++}
++
++impl PosLock {
++    /// Wait until no other call uses the offset. Fails with EINTR if a signal
++    /// arrives meanwhile.
++    pub fn lock(self: &Arc<Self>, token: &mut CleanLockToken) -> Result<PosGuard> {
++        loop {
++            let busy = self.busy.lock(token.token());
++            let (mut busy, mut token) = busy.into_split();
++            if !*busy {
++                *busy = true;
++                return Ok(PosGuard(Arc::clone(self)));
++            }
++            if !self.released.wait(busy, "file offset", &mut token) {
++                return Err(Error::new(EINTR));
++            }
++        }
++    }
++}
++
++/// Holds a [`PosLock`]; released when dropped (also on early returns).
++pub struct PosGuard(Arc<PosLock>);
++
++impl Drop for PosGuard {
++    fn drop(&mut self) {
++        // SAFETY: guards are dropped where no other lock is held.
++        let mut token = unsafe { CleanLockToken::new() };
++        *self.0.busy.lock(token.token()) = false;
++        self.0.released.notify(&mut token);
++    }
++}
+ 
+ pub type LockedFileDescription = RwLock<L6, FileDescription>;
+ 
+@@ -68,6 +123,8 @@ pub struct FileDescription {
+     /// The flags passed to open or fcntl(SETFL)
+     pub flags: u32,
+     pub internal_flags: InternalFlags,
++    /// Serializes the use of `offset` (see [`PosLock`]); shared by clones.
++    pub pos_lock: Arc<PosLock>,
+ }
+ bitflags! {
+     #[derive(Clone, Copy, Debug)]
+diff --git a/src/scheme/mod.rs b/src/scheme/mod.rs
+index 4c9cd84a88a9b9665c991abdd42f3f3414e520f0..95f59c7760d7729b51b9e6d989e50c446ee34c99 100644
+--- a/src/scheme/mod.rs
++++ b/src/scheme/mod.rs
+@@ -308,6 +308,7 @@ impl KernelScheme for SchemeList {
+ 
+             return Ok(OpenResult::External(Arc::new(RwLock::new(
+                 FileDescription {
++                    pos_lock: Default::default(),
+                     scheme_ref: KernelSchemeRef::User(inner),
+                     number: params.number,
+                     offset: params.offset,
+diff --git a/src/scheme/pipe.rs b/src/scheme/pipe.rs
+index 37ba0ccebf9cebfdd4795843ad85d2a6922819c8..0085f00b1434d4c287cbef0970408ed3df8fbde9 100644
+--- a/src/scheme/pipe.rs
++++ b/src/scheme/pipe.rs
+@@ -359,6 +359,7 @@ impl KernelScheme for PipeScheme {
+         // (relibc's pipe2) sets O_NONBLOCK etc. with F_SETFL afterwards.
+         Ok(OpenResult::External(Arc::new(RwLock::new(
+             FileDescription {
++                pos_lock: Default::default(),
+                 offset: 0,
+                 scheme_ref: KernelSchemeRef::Global(GlobalSchemes::Pipe),
+                 number: key | WRITE_NOT_READ_BIT,
+diff --git a/src/syscall/fs.rs b/src/syscall/fs.rs
+index 600d59a958d418b2d2fe4b73cdacae49b03a16c1..0848660853c556f7ba426777f02fb04be6a2af75 100644
+--- a/src/syscall/fs.rs
++++ b/src/syscall/fs.rs
+@@ -102,6 +102,7 @@ pub fn openat_into(
+         match res? {
+             OpenResult::SchemeLocal(number, internal_flags) => {
+                 Arc::new(RwLock::new(FileDescription {
++                    pos_lock: Default::default(),
+                     offset: 0,
+                     internal_flags,
+                     scheme_ref: scheme.downgrade(),
+@@ -153,6 +154,7 @@ fn duplicate_file(
+ 
+     let new_description = match scheme.kdup(description.number, user_buf, caller_ctx, token)? {
+         OpenResult::SchemeLocal(number, internal_flags) => Arc::new(RwLock::new(FileDescription {
++            pos_lock: Default::default(),
+             offset: 0,
+             internal_flags,
+             scheme_ref: scheme.downgrade(),
+@@ -532,67 +534,56 @@ pub fn mremap(
+ }
+ 
+ pub fn lseek(fd: FileHandle, pos: i64, whence: usize, token: &mut CleanLockToken) -> Result<usize> {
+-    let (fsize, desc) = file_op_generic_ext(fd, token, |scheme, desc_arc, desc, token| {
+-        Ok(if whence == SEEK_END {
+-            (Some(scheme.fsize(desc.number, token)?), desc_arc)
++    file_op_generic_ext(fd, token, |scheme, desc_arc, desc, token| {
++        // Not while a read or write uses the offset (see PosLock).
++        let _pos = desc.pos_lock.lock(token)?;
++        let fsize = if whence == SEEK_END {
++            Some(scheme.fsize(desc.number, token)?)
+         } else {
+-            (None, desc_arc)
+-        })
+-    })?;
+-
+-    let mut guard = desc.write(token.token());
+-
+-    let new_pos = match whence {
+-        SEEK_SET => pos,
+-        SEEK_CUR => pos
+-            .checked_add_unsigned(guard.offset)
+-            .ok_or(Error::new(EOVERFLOW))?,
+-        SEEK_END => pos
+-            .checked_add_unsigned(fsize.expect("fsize not None as whence is SEEK_END"))
+-            .ok_or(Error::new(EOVERFLOW))?,
+-        _ => return Err(Error::new(EINVAL)),
+-    };
+-    guard.offset = new_pos.try_into().map_err(|_| Error::new(EINVAL))?;
+-
+-    Ok(guard.offset as usize)
++            None
++        };
++
++        let mut guard = desc_arc.write(token.token());
++
++        let new_pos = match whence {
++            SEEK_SET => pos,
++            SEEK_CUR => pos
++                .checked_add_unsigned(guard.offset)
++                .ok_or(Error::new(EOVERFLOW))?,
++            SEEK_END => pos
++                .checked_add_unsigned(fsize.expect("fsize not None as whence is SEEK_END"))
++                .ok_or(Error::new(EOVERFLOW))?,
++            _ => return Err(Error::new(EINVAL)),
++        };
++        guard.offset = new_pos.try_into().map_err(|_| Error::new(EINVAL))?;
++
++        Ok(guard.offset as usize)
++    })
+ }
+ pub fn sys_read(fd: FileHandle, buf: UserSliceWo, token: &mut CleanLockToken) -> Result<usize> {
+-    let (bytes_read, desc_arc, desc) =
+-        file_op_generic_ext(fd, token, |scheme, desc_arc, desc, token| {
+-            let offset = if desc.internal_flags.contains(InternalFlags::POSITIONED) {
+-                desc.offset
+-            } else {
+-                u64::MAX
+-            };
+-            Ok((
+-                scheme.kreadoff(desc.number, buf, offset, desc.flags, desc.flags, token)?,
+-                desc_arc,
+-                desc,
+-            ))
+-        })?;
+-    if desc.internal_flags.contains(InternalFlags::POSITIONED) {
+-        let offset = &mut desc_arc.write(token.token()).offset;
+-        *offset = offset.saturating_add(bytes_read as u64)
+-    }
+-    Ok(bytes_read)
++    file_op_generic_ext(fd, token, |scheme, desc_arc, desc, token| {
++        if !desc.internal_flags.contains(InternalFlags::POSITIONED) {
++            return scheme.kreadoff(desc.number, buf, u64::MAX, desc.flags, desc.flags, token);
++        }
++        // Read at the offset and advance it as one step (see PosLock).
++        let _pos = desc.pos_lock.lock(token)?;
++        let offset = desc_arc.read(token.token()).offset;
++        let bytes_read = scheme.kreadoff(desc.number, buf, offset, desc.flags, desc.flags, token)?;
++        desc_arc.write(token.token()).offset = offset.saturating_add(bytes_read as u64);
++        Ok(bytes_read)
++    })
+ }
+ pub fn sys_write(fd: FileHandle, buf: UserSliceRo, token: &mut CleanLockToken) -> Result<usize> {
+-    let (bytes_written, desc_arc, desc) =
+-        file_op_generic_ext(fd, token, |scheme, desc_arc, desc, token| {
+-            let offset = if desc.internal_flags.contains(InternalFlags::POSITIONED) {
+-                desc.offset
+-            } else {
+-                u64::MAX
+-            };
+-            Ok((
+-                scheme.kwriteoff(desc.number, buf, offset, desc.flags, desc.flags, token)?,
+-                desc_arc,
+-                desc,
+-            ))
+-        })?;
+-    if desc.internal_flags.contains(InternalFlags::POSITIONED) {
+-        let offset = &mut desc_arc.write(token.token()).offset;
+-        *offset = offset.saturating_add(bytes_written as u64)
+-    }
+-    Ok(bytes_written)
++    file_op_generic_ext(fd, token, |scheme, desc_arc, desc, token| {
++        if !desc.internal_flags.contains(InternalFlags::POSITIONED) {
++            return scheme.kwriteoff(desc.number, buf, u64::MAX, desc.flags, desc.flags, token);
++        }
++        // Write at the offset and advance it as one step (see PosLock).
++        let _pos = desc.pos_lock.lock(token)?;
++        let offset = desc_arc.read(token.token()).offset;
++        let bytes_written =
++            scheme.kwriteoff(desc.number, buf, offset, desc.flags, desc.flags, token)?;
++        desc_arc.write(token.token()).offset = offset.saturating_add(bytes_written as u64);
++        Ok(bytes_written)
++    })
+ }
+diff --git a/src/syscall/process.rs b/src/syscall/process.rs
+index 380448b125429a2570454bcc850042f5e4fdd6b9..07ca646d124934accb28fb0b6c894a8f4a8b6366 100644
+--- a/src/syscall/process.rs
++++ b/src/syscall/process.rs
+@@ -292,6 +292,7 @@ fn insert_fd(scheme_ref: KernelSchemeRef, number: usize, token: &mut CleanLockTo
+             FileHandle::from(syscall::flag::UPPER_FDTBL_TAG | id.get()),
+             FileDescriptor {
+                 description: Arc::new(RwLock::new(FileDescription {
++                    pos_lock: Default::default(),
+                     scheme_ref,
+                     number,
+                     offset: 0,

@@ -1,0 +1,20 @@
+diff --git a/redox-slot/src/main.rs b/redox-slot/src/main.rs
+index 2faba5f010e7cafe104ca0b82422e4ba61ce968e..76c923e3d308f646322773ffcbf2c6935aa40927 100644
+--- a/redox-slot/src/main.rs
++++ b/redox-slot/src/main.rs
+@@ -76,6 +76,15 @@ const KEEP: &[&str] = &[
+     // PCIe/NVMe probe state (pcid, nvmed): it describes the hardware, and a
+     // new slot must not probe a device that hung the last boot again.
+     "/var/lib/pcid",
++    // OpenSSH: the host keys (clients would see a new host key after every
++    // update otherwise) and whether sshd starts at boot.
++    "/etc/ssh/ssh_host_ed25519_key",
++    "/etc/ssh/ssh_host_ed25519_key.pub",
++    "/etc/ssh/ssh_host_ecdsa_key",
++    "/etc/ssh/ssh_host_ecdsa_key.pub",
++    "/etc/ssh/ssh_host_rsa_key",
++    "/etc/ssh/ssh_host_rsa_key.pub",
++    "/etc/ssh/sshd_enabled",
+ ];
+ 
+ type Result<T> = std::result::Result<T, String>;

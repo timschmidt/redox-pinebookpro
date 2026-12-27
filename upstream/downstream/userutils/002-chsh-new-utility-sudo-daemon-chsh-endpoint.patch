@@ -1,0 +1,260 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 8c2d80763078f7f7ba67625647de29f58dc19cb9..0ef82ec6b58cfe7f793954c5ff88b1e9866f7187 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -7,6 +7,10 @@ edition = "2024"
+ name = "id"
+ path = "src/bin/id.rs"
+ 
++[[bin]]
++name = "chsh"
++path = "src/bin/chsh.rs"
++
+ [[bin]]
+ name = "groupadd"
+ path = "src/bin/groupadd.rs"
+diff --git a/src/bin/chsh.rs b/src/bin/chsh.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..a1b56b0fb3fa7a1ae721a909b4c8eae085b31ddb
+--- /dev/null
++++ b/src/bin/chsh.rs
+@@ -0,0 +1,155 @@
++//! chsh: change a user's login shell.
++//!
++//! Root changes any user's shell to any absolute path (with a warning when
++//! /etc/shells does not list it). Another user changes only their own, to a
++//! shell /etc/shells lists, after giving their password: the sudo daemon
++//! (/scheme/sudo/chsh) checks both and writes /etc/passwd.
++
++use std::env;
++use std::io::{self, BufRead, Write};
++use std::os::unix::fs::PermissionsExt;
++use std::process::exit;
++
++use libredox::errno::{EINVAL, EPERM};
++use libredox::flag::O_CLOEXEC;
++use redox_users::{All, AllUsers, Config, get_uid};
++use termion::input::TermRead;
++
++const USAGE: &str = "Usage:
++ chsh [options] [<username>]
++
++Change your login shell.
++
++Options:
++ -s, --shell <shell>  specify login shell
++ -l, --list-shells    print list of shells and exit
++
++ -h, --help           display this help";
++
++fn fail(msg: &str) -> ! {
++    eprintln!("chsh: {msg}");
++    exit(1);
++}
++
++fn main() {
++    let mut shell = None;
++    let mut login = None;
++    let mut args = env::args().skip(1);
++    while let Some(arg) = args.next() {
++        match arg.as_str() {
++            "-s" | "--shell" => {
++                shell = Some(args.next().unwrap_or_else(|| {
++                    eprintln!("chsh: option requires an argument -- 's'\n{USAGE}");
++                    exit(1)
++                }))
++            }
++            _ if arg.starts_with("--shell=") => shell = Some(arg["--shell=".len()..].to_string()),
++            _ if arg.starts_with("-s") && arg.len() > 2 => shell = Some(arg[2..].to_string()),
++            "-l" | "--list-shells" => {
++                for s in userutils::shells() {
++                    println!("{s}");
++                }
++                return;
++            }
++            "-h" | "--help" => {
++                println!("{USAGE}");
++                return;
++            }
++            _ if arg.starts_with('-') && arg != "-" => {
++                eprintln!("chsh: unrecognized option '{arg}'\n{USAGE}");
++                exit(1);
++            }
++            _ if login.is_none() => login = Some(arg),
++            _ => {
++                eprintln!("chsh: too many arguments\n{USAGE}");
++                exit(1);
++            }
++        }
++    }
++
++    let uid = get_uid().unwrap_or_else(|e| fail(&e.to_string()));
++    let users = AllUsers::basic(Config::default()).unwrap_or_else(|e| fail(&e.to_string()));
++    let user = match &login {
++        Some(name) => users
++            .get_by_name(name)
++            .unwrap_or_else(|| fail(&format!("user \"{name}\" does not exist."))),
++        None => users
++            .get_by_id(uid)
++            .unwrap_or_else(|| fail(&format!("you (user {uid}) don't exist."))),
++    };
++    let (name, user_id, old_shell) = (user.user.clone(), user.uid, user.shell.clone());
++    drop(users); // Unlock /etc/passwd
++    if uid != 0 && user_id != uid {
++        fail("running UID doesn't match UID of user we're altering, shell change denied");
++    }
++
++    println!("Changing shell for {name}.");
++    let stdin = io::stdin();
++    let mut stdout = io::stdout();
++
++    // Another user's password first, as util-linux chsh asks.
++    let auth = if uid != 0 {
++        let file = libredox::call::open("/scheme/sudo/chsh", O_CLOEXEC, 0)
++            .unwrap_or_else(|e| fail(&format!("cannot reach the sudo daemon: {e}")));
++        print!("Password: ");
++        stdout.flush().ok();
++        let password = stdin.lock().read_passwd(&mut stdout).ok().flatten().unwrap_or_default();
++        println!();
++        match libredox::call::write(file, password.as_bytes()) {
++            Ok(_) => {}
++            Err(e) if e.errno() == EPERM => fail("Authentication failure"),
++            Err(e) => fail(&e.to_string()),
++        }
++        Some(file)
++    } else {
++        None
++    };
++
++    let shell = shell.unwrap_or_else(|| {
++        print!("New shell [{old_shell}]: ");
++        stdout.flush().ok();
++        let mut line = String::new();
++        BufRead::read_line(&mut stdin.lock(), &mut line).ok();
++        let line = line.trim();
++        if line.is_empty() { old_shell.clone() } else { line.to_string() }
++    });
++
++    if shell == old_shell {
++        println!("Shell not changed.");
++        return;
++    }
++    if !shell.starts_with('/') {
++        fail("shell must be a full path name");
++    }
++    match std::fs::metadata(&shell) {
++        Ok(meta) if meta.is_file() && meta.permissions().mode() & 0o111 != 0 => {}
++        Ok(meta) if meta.is_file() => fail(&format!("\"{shell}\" is not executable")),
++        _ => fail(&format!("\"{shell}\" does not exist")),
++    }
++    if !userutils::listed_shell(&shell) {
++        if uid != 0 {
++            fail(&format!("\"{shell}\" is not listed in /etc/shells."));
++        }
++        eprintln!("chsh: Warning: \"{shell}\" is not listed in /etc/shells.");
++    }
++
++    match auth {
++        Some(file) => match libredox::call::write(file, shell.as_bytes()) {
++            Ok(_) => {}
++            Err(e) if e.errno() == EINVAL => {
++                fail(&format!("\"{shell}\" is not listed in /etc/shells."))
++            }
++            Err(e) => fail(&e.to_string()),
++        },
++        None => {
++            let mut users = AllUsers::authenticator(Config::default().writeable(true))
++                .unwrap_or_else(|e| fail(&e.to_string()));
++            let user = users
++                .get_mut_by_name(&name)
++                .unwrap_or_else(|| fail(&format!("user \"{name}\" does not exist.")));
++            user.shell = shell.clone();
++            users.save().unwrap_or_else(|e| fail(&e.to_string()));
++        }
++    }
++    println!("Shell changed.");
++}
+diff --git a/src/bin/sudo.rs b/src/bin/sudo.rs
+index daa7740046e9c2d0c55d9d68ff1ca84481eeef5f..a0e9f7a6c8f727952b2f4380507739a5cfd72c72 100644
+--- a/src/bin/sudo.rs
++++ b/src/bin/sudo.rs
+@@ -177,6 +177,9 @@ enum Handle {
+     AwaitingPasswordForPasswd { uid: u32 },
+     AwaitingNewPassword { uid: u32 },
+ 
++    AwaitingPasswordForChsh { uid: u32 },
++    AwaitingNewShell { uid: u32 },
++
+     Placeholder,
+ 
+     SchemeRoot,
+@@ -202,6 +205,7 @@ impl SchemeSync for Scheme {
+                 "" => Handle::AwaitingPassword { uid: ctx.uid },
+                 "su" => Handle::AwaitingRootPassword,
+                 "passwd" => Handle::AwaitingPasswordForPasswd { uid: ctx.uid },
++                "chsh" => Handle::AwaitingPasswordForChsh { uid: ctx.uid },
+                 _ => return Err(Error::new(ENOENT)),
+             },
+             Handle::AwaitingNamespaceFetch { .. } => {
+@@ -307,6 +311,36 @@ impl SchemeSync for Scheme {
+                 }
+             }
+ 
++            // chsh: the user's password, then a shell listed in /etc/shells.
++            Handle::AwaitingPasswordForChsh { uid } => {
++                let users =
++                    AllUsers::authenticator(Config::default()).map_err(|_| Error::new(ENOLCK))?;
++                let user = users.get_by_id(uid as usize).ok_or(Error::new(EEXIST))?;
++
++                let password = validate_utf8(buf)?;
++                if user.verify_passwd(&password) {
++                    *handle = Handle::AwaitingNewShell { uid }
++                } else {
++                    *handle = Handle::AwaitingPasswordForChsh { uid };
++                    return Err(Error::new(EPERM));
++                }
++            }
++            Handle::AwaitingNewShell { uid } => {
++                let shell = validate_utf8(buf)?;
++                if !userutils::listed_shell(shell) {
++                    *handle = Handle::AwaitingNewShell { uid };
++                    return Err(Error::new(EINVAL));
++                }
++                let mut users = AllUsers::authenticator(Config::default().writeable(true))
++                    .map_err(|_| Error::new(ENOLCK))?;
++                let user = users
++                    .get_mut_by_id(uid as usize)
++                    .ok_or(Error::new(EEXIST))?;
++                user.shell = shell.to_string();
++                users.save().map_err(|_| Error::new(ENOLCK))?;
++                *handle = Handle::Placeholder
++            }
++
+             Handle::AwaitingNamespaceFetch { .. } => {
+                 eprintln!("sudo: found namespace fetch handle with ID {id}");
+                 return Err(Error::new(EBADFD));
+diff --git a/src/lib.rs b/src/lib.rs
+index 4fe6938b202a75cfc58974e3d92fd60fec420450..1d232ae36645f5b62e0116ff0cb41cd79cc3dbf4 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -104,3 +104,20 @@ where
+     fchown(fd, user.uid as u32, user.gid as u32)?;
+     Ok(())
+ }
++
++/// The login shells, one absolute path per line of /etc/shells ('#'
++/// starts a comment).
++pub fn shells() -> Vec<String> {
++    std::fs::read_to_string("/etc/shells")
++        .unwrap_or_default()
++        .lines()
++        .map(|line| line.split('#').next().unwrap_or("").trim())
++        .filter(|line| line.starts_with('/'))
++        .map(String::from)
++        .collect()
++}
++
++/// Whether `shell` is a login shell of /etc/shells that a user may choose.
++pub fn listed_shell(shell: &str) -> bool {
++    shells().iter().any(|s| s == shell)
++}

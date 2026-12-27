@@ -1,0 +1,98 @@
+diff --git a/src/header/limits/mod.rs b/src/header/limits/mod.rs
+index 926ff3efb9a92ec8ca417e6a2988d6f0a8788b31..3a750ca5a7bf9256f045a2a38fe2439bf64ffffd 100644
+--- a/src/header/limits/mod.rs
++++ b/src/header/limits/mod.rs
+@@ -162,7 +162,10 @@ pub const POSIX_ALLOC_SIZE_MIN: c_long = 4096;
+ // PTHREAD_DESTRUCTOR_ITERATIONS defined in bits file
+ // TODO: What should this limit be? Both glibc and musl have it as 1024
+ pub const PTHREAD_KEYS_MAX: c_long = 4096 * 32;
+-pub const PTHREAD_STACK_MIN: c_long = 65536;
++/// 16 KiB, as glibc on x86_64. It was 64 KiB, which refused the stack sizes that Rust programs
++/// ask for: the libc crate gives Redox a PTHREAD_STACK_MIN of 4096, and std passes the requested
++/// size (Firefox's WebRender asks for 40 KiB) and only rounds it up to a page multiple.
++pub const PTHREAD_STACK_MIN: c_long = 16384;
+ /// Maximum number of symbolic links that can be reliably traversed in the
+ /// resolution of a pathname in the absence of a loop.
+ pub const SYMLOOP_MAX: c_long = 64;
+diff --git a/tests/Makefile.tests.mk b/tests/Makefile.tests.mk
+index 18193e39c4f9879f879e06f3b149b6b99bd7db1e..e55c8bfb6cc9c7a991f310a7a3fea2a285d266a6 100644
+--- a/tests/Makefile.tests.mk
++++ b/tests/Makefile.tests.mk
+@@ -343,6 +343,7 @@ VARIED_NAMES=\
+ 	pthread/mutex_recursive \
+ 	pthread/timeout \
+ 	pthread/tls \
++	pthread/stacksize \
+ 	grp/getgrouplist \
+ 	grp/getgroups \
+ 	grp/getgrgid_r \
+diff --git a/tests/pthread/stacksize.c b/tests/pthread/stacksize.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..af9f9917904b41a7301070d7077e7a329f6d5810
+--- /dev/null
++++ b/tests/pthread/stacksize.c
+@@ -0,0 +1,64 @@
++// pthread_attr_setstacksize accepts PTHREAD_STACK_MIN and the sizes that
++// programs commonly ask for (Firefox's WebRender asks Rust std for 40 KiB),
++// refuses less than PTHREAD_STACK_MIN, and a thread runs on such a stack.
++#include <errno.h>
++#include <limits.h>
++#include <pthread.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++static void *routine(void *arg) {
++    // Use a few KiB of the stack.
++    volatile char buf[8192];
++    memset((char *)buf, 1, sizeof buf);
++    *(int *)arg = buf[100] + buf[8000];
++    return NULL;
++}
++
++int main(void) {
++    static const size_t sizes[] = { PTHREAD_STACK_MIN, 40 * 1024, 64 * 1024, 1024 * 1024 };
++    int fails = 0;
++
++    pthread_attr_t attr;
++    pthread_attr_init(&attr);
++    if (pthread_attr_setstacksize(&attr, PTHREAD_STACK_MIN - 1) != EINVAL) {
++        printf("PTHREAD_STACK_MIN - 1 was accepted\n");
++        fails++;
++    }
++
++    for (size_t i = 0; i < sizeof sizes / sizeof sizes[0]; i++) {
++        int status = pthread_attr_setstacksize(&attr, sizes[i]);
++        if (status != 0) {
++            printf("pthread_attr_setstacksize(%zu): %s\n", sizes[i], strerror(status));
++            fails++;
++            continue;
++        }
++        size_t got = 0;
++        pthread_attr_getstacksize(&attr, &got);
++        if (got != sizes[i]) {
++            printf("pthread_attr_getstacksize: %zu, want %zu\n", got, sizes[i]);
++            fails++;
++        }
++        pthread_t t;
++        int result = 0;
++        status = pthread_create(&t, &attr, routine, &result);
++        if (status != 0) {
++            printf("pthread_create with %zu: %s\n", sizes[i], strerror(status));
++            fails++;
++            continue;
++        }
++        pthread_join(t, NULL);
++        if (result != 2) {
++            printf("thread with %zu: result %d\n", sizes[i], result);
++            fails++;
++        }
++    }
++    pthread_attr_destroy(&attr);
++
++    if (fails) {
++        return EXIT_FAILURE;
++    }
++    puts("ok");
++    return EXIT_SUCCESS;
++}

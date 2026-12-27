@@ -1,0 +1,15 @@
+diff --git a/src/header/time/strftime.rs b/src/header/time/strftime.rs
+index 41bbbcb17e7f734172fd34e6833b0a4fb8694e1e..fc0f6437cb31208f4b1ae160d93561b6c10ccf62 100644
+--- a/src/header/time/strftime.rs
++++ b/src/header/time/strftime.rs
+@@ -283,7 +283,9 @@ pub unsafe fn strftime<W: WriteByte>(w: &mut W, format: *const c_char, t: *const
+                 b'X' => w!(recurse "%T"),
+ 
+                 // Last two digits of year: %y
+-                b'y' => w!("{:02}", unsafe { (*t).tm_year } % 100),
++                // The year's last two digits, 00 to 99 also before 1900
++                // (tm_year % 100 gave "-1" for 1899).
++                b'y' => w!("{:02}", (unsafe { (*t).tm_year } + 1900).rem_euclid(100)),
+ 
+                 // Full year: %Y
+                 b'Y' => w!("{}", unsafe { (*t).tm_year } + 1900),

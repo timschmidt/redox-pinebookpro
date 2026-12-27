@@ -1,0 +1,70 @@
+diff --git a/netstack/src/scheme/mod.rs b/netstack/src/scheme/mod.rs
+index 5f23984a2c6748b40e4c3237876e5d7cca4e18e6..719d075d3a6bbc4686a6e49f5edcf8a3b129d06e 100644
+--- a/netstack/src/scheme/mod.rs
++++ b/netstack/src/scheme/mod.rs
+@@ -10,7 +10,9 @@ use redox_scheme::scheme::{IntoTag, Op, SchemeResponse, SchemeState, SchemeSync}
+ use redox_scheme::{CallerCtx, RequestKind, Response, SignalBehavior, Socket};
+ #[expect(clippy::single_component_path_imports)]
+ use smoltcp;
+-use smoltcp::iface::{Config, Interface as SmoltcpInterface};
++use smoltcp::iface::{
++    Config, Interface as SmoltcpInterface, PollIngressSingleResult, PollResult,
++};
+ use smoltcp::phy::Tracer;
+ use smoltcp::socket::AnySocket;
+ use smoltcp::time::{Duration, Instant};
+@@ -441,8 +443,20 @@ impl Smolnetd {
+ 
+                 self.router_device.get_mut().poll(timestamp);
+ 
+-                // TODO: Check what if the bool returned by poll can be useful
+-                iface.poll(timestamp, &mut self.router_device, &mut socket_set);
++                // One packet at a time, with the TCP listeners refilled in
++                // between: a listening socket that took a SYN listens no
++                // more, and a second SYN in the same poll (loopback clients
++                // connecting at once) was refused before the refill after
++                // the poll.
++                iface.poll_maintenance(timestamp);
++                while iface.poll_ingress_single(timestamp, &mut self.router_device, &mut socket_set)
++                    != PollIngressSingleResult::None
++                {
++                    self.tcp_scheme.refill_listeners_in(&mut socket_set);
++                }
++                while iface.poll_egress(timestamp, &mut self.router_device, &mut socket_set)
++                    != PollResult::None
++                {}
+ 
+                 self.router_device.get_mut().dispatch(timestamp);
+ 
+@@ -659,6 +673,10 @@ where
+         Ok(result)
+     }
+ 
++    pub fn refill_listeners_in(&mut self, socket_set: &mut SocketSet) {
++        self.scheme.refill_listeners_in(socket_set);
++    }
++
+     #[expect(clippy::useless_conversion, reason = "cur_time.tv_nsec is i32 on i586")]
+     pub fn notify_sockets(&mut self) -> Result<()> {
+         let cur_time = libredox::call::clock_gettime(flag::CLOCK_MONOTONIC)
+diff --git a/netstack/src/scheme/socket.rs b/netstack/src/scheme/socket.rs
+index 45f43c210f0f087a3291b560fbed7ec2694eb4d8..87f7fc148674f3c6ec3c5a9014bb3144f85a8cad 100644
+--- a/netstack/src/scheme/socket.rs
++++ b/netstack/src/scheme/socket.rs
+@@ -418,9 +418,15 @@ where
+     /// listened, and other clients were refused (multiprocessing managers,
+     /// whose clients connect at once).
+     pub fn refill_listeners(&mut self) {
++        let socket_set = self.socket_set.clone();
++        self.refill_listeners_in(&mut socket_set.borrow_mut());
++    }
++
++    /// `refill_listeners` with the socket set already borrowed (between
++    /// two packets of one poll).
++    pub fn refill_listeners_in(&mut self, socket_set: &mut SocketSet) {
+         let mut swaps = Vec::new();
+         {
+-            let mut socket_set = self.socket_set.borrow_mut();
+             for queue in self.backlog.values_mut() {
+                 queue.retain(|&h| {
+                     let dead = socket_set.get::<SocketT>(h).accept_dead();

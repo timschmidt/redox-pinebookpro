@@ -1,0 +1,104 @@
+diff --git a/drivers/storage/rk3399-mmcd/src/dwmmc.rs b/drivers/storage/rk3399-mmcd/src/dwmmc.rs
+index 5e28490621120271aa8976b1dc9bdff847b2307e..a5049cb6a3468d1a6a24129511e22bc6f2294ac0 100644
+--- a/drivers/storage/rk3399-mmcd/src/dwmmc.rs
++++ b/drivers/storage/rk3399-mmcd/src/dwmmc.rs
+@@ -240,6 +240,9 @@ pub struct Options {
+     pub max_hz: Option<u32>,
+     pub bus_width: u32,
+     pub fifo_depth: Option<u32>,
++    /// The CRU, to move the sample clock phase when high speed gives data
++    /// CRC errors (the RK3399 SD slot).
++    pub sample_phase: Option<std::rc::Rc<crate::cru::Cru>>,
+ }
+ 
+ pub struct DwMmc {
+@@ -1097,14 +1100,22 @@ impl DwMmc {
+             target = target.min(max);
+         }
+         // Sanity check: read block 0. Some cards (seen with a 1 TB SanDisk
+-        // SDXC) give data CRC errors at 50 MHz with the fixed clock phases;
+-        // they work at the default-speed clock, which is valid in either
+-        // timing mode, so step down before giving up.
++        // SDXC) give data CRC errors at 50 MHz with the 0° sample phase:
++        // try the other phases first, then the default-speed clock, which
++        // is valid in either timing mode, before giving up.
+         let mut blk = [0u8; BLOCK_SIZE];
+         loop {
+             self.set_clock(target)
+                 .map_err(|e| format!("setting transfer clock failed: {e:?}"))?;
+-            match self.read_blocks(0, &mut blk) {
++            let result = self.read_blocks(0, &mut blk);
++            let result = match (result, &opts.sample_phase) {
++                (Err(e), Some(cru)) if target > DS_CLOCK_HZ => {
++                    self.recover();
++                    self.pick_sample_phase(cru).ok_or(e)
++                }
++                (result, _) => result,
++            };
++            match result {
+                 Ok(()) => break,
+                 Err(e) if target > DS_CLOCK_HZ => {
+                     warn!(
+@@ -1127,6 +1138,39 @@ impl DwMmc {
+         Ok(())
+     }
+ 
++    /// Tries each sample phase with reads of block 0 and keeps the passing
++    /// one whose neighbours pass too (the middle of the window), as tuning
++    /// does. None (and back at 0°) when none passes. Reads are CRC checked,
++    /// so a wrong phase fails rather than returning wrong data.
++    fn pick_sample_phase(&mut self, cru: &crate::cru::Cru) -> Option<()> {
++        const DRIVE_DEG: u32 = 90;
++        const TRIES: usize = 4;
++        let mut blk = [0u8; BLOCK_SIZE];
++        let mut passes = [false; 4];
++        for (i, pass) in passes.iter_mut().enumerate() {
++            cru.set_sdmmc_phases(DRIVE_DEG, 90 * i as u32);
++            *pass = (0..TRIES).all(|_| match self.read_blocks(0, &mut blk) {
++                Ok(()) => true,
++                Err(_) => {
++                    self.recover();
++                    false
++                }
++            });
++        }
++        let score = |i: usize| -> usize {
++            usize::from(passes[(i + 3) % 4]) + usize::from(passes[(i + 1) % 4])
++        };
++        let best = (0..4).filter(|&i| passes[i]).max_by_key(|&i| (score(i), 3 - i));
++        info!(
++            "{}: sample phases 0/90/180/270: {:?} -> {}",
++            self.name,
++            passes,
++            best.map_or("none".to_string(), |i| format!("{}°", 90 * i))
++        );
++        cru.set_sdmmc_phases(DRIVE_DEG, 90 * best.unwrap_or(0) as u32);
++        best.map(|_| ())
++    }
++
+     /// CMD6 switch to high-speed (50 MHz) timing. Returns true on success.
+     fn switch_high_speed(&mut self) -> bool {
+         let mut status = [0u8; 64];
+diff --git a/drivers/storage/rk3399-mmcd/src/main.rs b/drivers/storage/rk3399-mmcd/src/main.rs
+index cb72f2f7e4c9be749f48f90423163480f6c8367b..30d5bef35a0a0d94bb4ee9582ace5764c9485141 100644
+--- a/drivers/storage/rk3399-mmcd/src/main.rs
++++ b/drivers/storage/rk3399-mmcd/src/main.rs
+@@ -155,7 +155,7 @@ fn daemon_main(daemon: daemon::Daemon) -> ! {
+         // clk_sdmmc and clk_emmc are reprogrammed (like Linux does) unless
+         // the eMMC is accessed read-only.
+         match cru::Cru::new(cru_base, Some(pmucru_base), args.mode == Mode::Sd || args.writable) {
+-            Ok(c) => Some(c),
++            Ok(c) => Some(std::rc::Rc::new(c)),
+             Err(err) => {
+                 warn!("{logname}: cannot map CRU: {err}");
+                 None
+@@ -225,6 +225,9 @@ fn daemon_main(daemon: daemon::Daemon) -> ! {
+                     max_hz: args.max_hz.or(node.max_frequency),
+                     bus_width: args.bus_width.unwrap_or(node.bus_width.unwrap_or(4)).min(4),
+                     fifo_depth: node.fifo_depth,
++                    sample_phase: cru
++                        .clone()
++                        .filter(|_| node.reg_addr == RK3399_SDMMC_BASE),
+                 };
+                 let name = format!("sdmmc{}", slots.len());
+                 match dwmmc::DwMmc::new(node.reg_addr, node.reg_size, ciu_hz, &opts, name.clone()) {

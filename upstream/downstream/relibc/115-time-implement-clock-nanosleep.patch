@@ -1,0 +1,77 @@
+diff --git a/src/header/threads/mod.rs b/src/header/threads/mod.rs
+index eb67ba5596ce9f2c739684a297ae2f00db72fe9d..927a4d8153b9dac88ad3ba657646f08b462dae6d 100644
+--- a/src/header/threads/mod.rs
++++ b/src/header/threads/mod.rs
+@@ -271,12 +271,10 @@ pub unsafe extern "C" fn thrd_join(thrd: thrd_t, retval: *mut c_int) -> c_int {
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/thrd_sleep.html>.
+ #[unsafe(no_mangle)]
+ pub unsafe extern "C" fn thrd_sleep(time1: &timespec, time2: *mut timespec) -> c_int {
+-    ERRNO.set(0);
+-    let ret = clock_nanosleep(CLOCK_REALTIME, 0, time1, time2);
+-    let new_errno = ERRNO.get();
+-    match ret {
++    // clock_nanosleep returns the error number itself.
++    match unsafe { clock_nanosleep(CLOCK_REALTIME, 0, time1, time2) } {
+         0 => 0,
+-        -1 if new_errno == EINTR => -1,
++        EINTR => -1,
+         _ => -2,
+     }
+ }
+diff --git a/src/header/time/mod.rs b/src/header/time/mod.rs
+index af58534731f201814d33473e9e10d0dc4c0908e9..09cad58723e63985dd55b31735a3f2bf774ce7c1 100755
+--- a/src/header/time/mod.rs
++++ b/src/header/time/mod.rs
+@@ -257,15 +257,48 @@ pub unsafe extern "C" fn clock_gettime(clock_id: clockid_t, tp: *mut timespec) -
+ }
+ 
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/clock_nanosleep.html>.
+-// #[unsafe(no_mangle)]
+-#[expect(unused_variables, reason = "function not yet implemented")]
+-pub extern "C" fn clock_nanosleep(
++///
++/// Returns 0 or the error number (not -1 and errno). CLOCK_REALTIME and
++/// CLOCK_MONOTONIC only; an absolute deadline is waited for by sleeping
++/// relative intervals until the clock has reached it.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn clock_nanosleep(
+     clock_id: clockid_t,
+     flags: c_int,
+     rqtp: *const timespec,
+     rmtp: *mut timespec,
+ ) -> c_int {
+-    unimplemented!();
++    let Some(req) = (unsafe { rqtp.as_ref().cloned() }) else {
++        return EINVAL;
++    };
++    if req.tv_nsec < 0 || req.tv_nsec >= 1_000_000_000 || req.tv_sec < 0 {
++        return EINVAL;
++    }
++    if clock_id != CLOCK_REALTIME && clock_id != CLOCK_MONOTONIC {
++        return EINVAL;
++    }
++    if flags & TIMER_ABSTIME == 0 {
++        return match Sys::nanosleep(&req, unsafe { Out::nullable(rmtp) }) {
++            Ok(()) => 0,
++            Err(Errno(errno)) => errno,
++        };
++    }
++    loop {
++        let mut now = timespec::default();
++        if let Err(Errno(errno)) = Sys::clock_gettime(clock_id, Out::from_mut(&mut now)) {
++            return errno;
++        }
++        let Some(left) = timespec::subtract(&req, &now) else {
++            return 0;
++        };
++        if left.tv_sec == 0 && left.tv_nsec == 0 {
++            return 0;
++        }
++        // Not rmtp: it is left unchanged for an absolute deadline.
++        if let Err(Errno(errno)) = Sys::nanosleep(&left, None) {
++            return errno;
++        }
++    }
+ }
+ 
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/clock_getres.html>.

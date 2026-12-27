@@ -1,0 +1,210 @@
+diff --git a/rmm/src/page/mapper.rs b/rmm/src/page/mapper.rs
+index 5ea462d259efb03319dc6eb803257a093433bf29..4360215b2ef9b2b709e3c19b247f9c0add7c2a19 100644
+--- a/rmm/src/page/mapper.rs
++++ b/rmm/src/page/mapper.rs
+@@ -266,6 +266,19 @@ impl<A: Arch, F: FrameAllocator> PageMapper<A, F> {
+     pub unsafe fn unmap_phys(
+         &mut self,
+         virt: VirtualAddress,
++    ) -> Option<(PhysicalAddress, u8, PageFlags<A>, PageFlush<A>)> {
++        let mut free_table = |allocator: &mut F, phys| unsafe { allocator.free_one(phys) };
++        unsafe { self.unmap_phys_with(virt, &mut free_table) }
++    }
++
++    /// Like [`Self::unmap_phys`], but page tables left empty are passed to
++    /// `free_table` instead of being freed at once. Other CPUs may still
++    /// cache walks through such a table until the TLB is invalidated for
++    /// `virt`, so the caller must not reuse it before then.
++    pub unsafe fn unmap_phys_with(
++        &mut self,
++        virt: VirtualAddress,
++        free_table: &mut impl FnMut(&mut F, PhysicalAddress),
+     ) -> Option<(PhysicalAddress, u8, PageFlags<A>, PageFlush<A>)> {
+         //TODO: verify virt is aligned
+         let mut table = self.table();
+@@ -273,18 +286,19 @@ impl<A: Arch, F: FrameAllocator> PageMapper<A, F> {
+         let unmap_parents = A::KERNEL_SEPARATE_TABLE || table.index_of(virt)? < A::PAGE_ENTRIES / 2; // Is a userspace mapping
+ 
+         unsafe {
+-            unmap_phys_inner(virt, &mut table, unmap_parents, &mut self.allocator)
++            unmap_phys_inner(virt, &mut table, unmap_parents, &mut self.allocator, free_table)
+                 // FIXME: may need to construct multiple page flushes if the level is higher
+                 .map(|(pa, lvl, pf)| (pa, lvl, pf, PageFlush::new(virt)))
+         }
+     }
+ }
+ 
+-unsafe fn unmap_phys_inner<A: Arch>(
++unsafe fn unmap_phys_inner<A: Arch, F: FrameAllocator>(
+     virt: VirtualAddress,
+     table: &mut PageTable<A>,
+     unmap_parents: bool,
+-    allocator: &mut impl FrameAllocator,
++    allocator: &mut F,
++    free_table: &mut impl FnMut(&mut F, PhysicalAddress),
+ ) -> Option<(PhysicalAddress, u8, PageFlags<A>)> {
+     unsafe {
+         let i = table.index_of(virt)?;
+@@ -308,7 +322,7 @@ unsafe fn unmap_phys_inner<A: Arch>(
+             (Some(_), _) => table.next(i)?,
+         };
+ 
+-        let res = unmap_phys_inner(virt, &mut subtable, unmap_parents, allocator)?;
++        let res = unmap_phys_inner(virt, &mut subtable, unmap_parents, allocator, free_table)?;
+ 
+         if unmap_parents {
+             // TODO: Use a counter? This would reduce the remaining number of available bits, but could be
+@@ -318,8 +332,8 @@ unsafe fn unmap_phys_inner<A: Arch>(
+                 .any(|e| e.present());
+ 
+             if !is_still_populated {
+-                allocator.free_one(subtable.phys());
+                 table.set_entry(i, PageEntry::new(0, 0));
++                free_table(allocator, subtable.phys());
+             }
+         }
+ 
+diff --git a/src/context/memory.rs b/src/context/memory.rs
+index dc550ec22491f984b92baea312e0e255fb15e9f8..bcbae812e332fd7f9ce84ad7a260e890bf0c4321 100644
+--- a/src/context/memory.rs
++++ b/src/context/memory.rs
+@@ -2041,9 +2041,12 @@ impl Grant {
+             let dst_page = dst_base.next_by(src_page.offset_from(self.base));
+ 
+             // TODO: Validate flags?
+-            let Some((phys, lvl, _flags, flush)) =
+-                (unsafe { src_mapper.unmap_phys(src_page.start_address()) })
+-            else {
++            let mut tables = EmptiedTables::new();
++            let unmapped = unsafe {
++                src_mapper.unmap_phys_with(src_page.start_address(), &mut tables.collector())
++            };
++            let Some((phys, lvl, _flags, flush)) = unmapped else {
++                tables.queue(src_flusher);
+                 continue;
+             };
+             unsafe {
+@@ -2053,6 +2056,7 @@ impl Grant {
+             debug_assert_eq!(lvl, 0, "no userspace pages have huge mappings");
+ 
+             src_flusher.queue(Frame::containing(phys), None, TlbShootdownActions::MOVE);
++            tables.queue(src_flusher);
+ 
+             let dst_mapper = dst_mapper.as_deref_mut().unwrap_or(&mut *src_mapper);
+ 
+@@ -2170,11 +2174,12 @@ impl Grant {
+         if is_phys_contiguous {
+             let (phys_base, _) = mapper.translate(self.base.start_address()).unwrap();
+             let base_frame = Frame::containing(phys_base);
++            let mut tables = EmptiedTables::new();
+ 
+             for i in 0..self.info.page_count {
+                 unsafe {
+                     let (phys, lvl, _, flush) = mapper
+-                        .unmap_phys(self.base.next_by(i).start_address())
++                        .unmap_phys_with(self.base.next_by(i).start_address(), &mut tables.collector())
+                         .expect("all physborrowed grants must be fully Present in the page tables");
+                     flush.ignore();
+                     // TODO: huge pages
+@@ -2189,6 +2194,7 @@ impl Grant {
+                 Some(NonZeroUsize::new(self.info.page_count).unwrap()),
+                 TlbShootdownActions::FREE,
+             );
++            tables.queue(flusher);
+         } else {
+             // Memory written through a borrowed alias of another address
+             // space may be code (exec loads programs this way); make it
+@@ -2196,10 +2202,12 @@ impl Grant {
+             let sync_code = matches!(self.info.provider, Provider::External { .. })
+                 && self.info.flags.has_write();
+             for page in self.span().pages() {
++                let mut tables = EmptiedTables::new();
++                let unmapped =
++                    unsafe { mapper.unmap_phys_with(page.start_address(), &mut tables.collector()) };
+                 // Lazy mappings do not need to be unmapped.
+-                let Some((phys, lvl, _, flush)) =
+-                    (unsafe { mapper.unmap_phys(page.start_address()) })
+-                else {
++                let Some((phys, lvl, _, flush)) = unmapped else {
++                    tables.queue(flusher);
+                     continue;
+                 };
+ 
+@@ -2214,6 +2222,7 @@ impl Grant {
+                 }
+ 
+                 flusher.queue_page(page, Frame::containing(phys), None, TlbShootdownActions::FREE);
++                tables.queue(flusher);
+             }
+             if sync_code {
+                 invalidate_icache_all();
+@@ -3154,7 +3163,31 @@ pub trait GenericFlusher {
+         let _ = page;
+         self.queue(frame, phys_contiguous_count, actions);
+     }
++
++    /// Free a page table that an unmap emptied, once the TLB no longer
++    /// caches walks through it.
++    fn queue_table_free(&mut self, frame: Frame) {
++        unsafe { deallocate_contiguous(frame, 1) };
++    }
++}
++/// Page tables an unmap left empty. Another CPU may still cache table walks
++/// through them, so they are freed only after the flush that invalidates the
++/// unmapped page (queue them after that page).
++struct EmptiedTables(Vec<Frame>);
++impl EmptiedTables {
++    fn new() -> Self {
++        Self(Vec::new())
++    }
++    fn collector(&mut self) -> impl FnMut(&mut crate::memory::TheFrameAllocator, rmm::PhysicalAddress) + '_ {
++        |_, phys| self.0.push(Frame::containing(phys))
++    }
++    fn queue(self, flusher: &mut impl GenericFlusher) {
++        for frame in self.0 {
++            flusher.queue_table_free(frame);
++        }
++    }
+ }
++
+ pub struct NopFlusher;
+ impl GenericFlusher for NopFlusher {
+     fn queue(
+@@ -3228,6 +3261,9 @@ enum PageQueueEntry {
+         base: Frame,
+         phys_contiguous_count: Option<NonZeroUsize>,
+     },
++    FreeTable {
++        base: Frame,
++    },
+     Other {
+         actions: TlbShootdownActions,
+         //page: Page,
+@@ -3356,6 +3392,7 @@ impl<'a, 'addrsp> Flusher<'a, 'addrsp> {
+                 } => {
+                     handle_free_action(base, phys_contiguous_count);
+                 }
++                PageQueueEntry::FreeTable { base } => unsafe { deallocate_contiguous(base, 1) },
+                 PageQueueEntry::Other { actions } => {
+                     // We currently invalidate everything on each flush
+                     let _ = actions;
+@@ -3392,6 +3429,19 @@ impl GenericFlusher for Flusher<'_, '_> {
+         self.state.pagequeue.push(entry);
+     }
+ 
++    fn queue_table_free(&mut self, frame: Frame) {
++        // Queued after the unmapped page: a flush forced here invalidates it.
++        if self.state.pagequeue.is_full() {
++            self.flush();
++        }
++        // Nothing queued to invalidate (should not happen): invalidate everything.
++        #[cfg(target_arch = "aarch64")]
++        if !self.state.dirty && self.state.dirty_pages.is_empty() {
++            self.state.dirty = true;
++        }
++        self.state.pagequeue.push(PageQueueEntry::FreeTable { base: frame });
++    }
++
+     fn queue(
+         &mut self,
+         frame: Frame,

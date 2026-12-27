@@ -1,0 +1,154 @@
+diff --git a/src/arch/aarch64/device/cpu/boot.rs b/src/arch/aarch64/device/cpu/boot.rs
+index d20d2343930b257f3591885fa7a5b14a79c9dc40..dadeed2cf2a96ecee86b803b6f7b842f581839b8 100644
+--- a/src/arch/aarch64/device/cpu/boot.rs
++++ b/src/arch/aarch64/device/cpu/boot.rs
+@@ -475,7 +475,7 @@ pub(super) fn prepare(topology: &[CpuDescription]) {
+     }
+ }
+ 
+-pub(super) fn start_secondaries() {
++pub(super) fn start_secondaries(max_cpus: u32) {
+     if !cfg!(feature = "multi_core") {
+         info!("CPU activation disabled by kernel configuration");
+         return;
+@@ -507,6 +507,10 @@ pub(super) fn start_secondaries() {
+     let mut online = 1u32;
+ 
+     for slot in &resources.slots {
++        if online >= max_cpus {
++            info!("CPU activation limited to {} by SMP_MAX_CPUS", max_cpus);
++            break;
++        }
+         let args = slot.args();
+         args.state.store(STATE_STARTING, Ordering::Release);
+         clean_data_to_poc(args as *const BootArgs as usize, size_of::<BootArgs>());
+diff --git a/src/arch/aarch64/device/cpu/mod.rs b/src/arch/aarch64/device/cpu/mod.rs
+index d8a5f0c15b3e92217b8cf304c75ec35b77ed39b1..0f93c7eefa4411b20f0ff10d84f72b33c1643542 100644
+--- a/src/arch/aarch64/device/cpu/mod.rs
++++ b/src/arch/aarch64/device/cpu/mod.rs
+@@ -295,6 +295,6 @@ pub(crate) fn init_topology_acpi(madt: &crate::acpi::madt::Madt) {
+     boot::prepare(topology);
+ }
+ 
+-pub fn start_secondaries() {
+-    boot::start_secondaries();
++pub fn start_secondaries(max_cpus: u32) {
++    boot::start_secondaries(max_cpus);
+ }
+diff --git a/src/arch/aarch64/interrupt/exception.rs b/src/arch/aarch64/interrupt/exception.rs
+index 6d7ff78c85af753d9fdd1b3cb7c50d06471fb7cb..a8379a0846b104b74ab43ff35e56f9c6f24abf00 100644
+--- a/src/arch/aarch64/interrupt/exception.rs
++++ b/src/arch/aarch64/interrupt/exception.rs
+@@ -13,7 +13,7 @@ use super::InterruptStack;
+ exception_stack!(synchronous_exception_at_el1_with_sp0, |stack| {
+     println!("Synchronous exception at EL1 with SP0");
+     stack.trace();
+-    loop {}
++    crate::arch::stop::fatal_reboot();
+ });
+ 
+ fn exception_code(esr: usize) -> u8 {
+@@ -161,7 +161,7 @@ exception_stack!(synchronous_exception_at_el1_with_spx, |stack| {
+                 println!("USER FAR_EL1 = 0x{:08x}", far_el1);
+             }
+             stack.trace();
+-            loop {}
++            crate::arch::stop::fatal_reboot();
+         }
+     }
+ });
+@@ -225,7 +225,7 @@ exception_stack!(synchronous_exception_at_el0, |stack| {
+ exception_stack!(unhandled_exception, |stack| {
+     println!("Unhandled exception");
+     stack.trace();
+-    loop {}
++    crate::arch::stop::fatal_reboot();
+ });
+ 
+ impl ArchIntCtx for InterruptStack {
+diff --git a/src/arch/aarch64/stop.rs b/src/arch/aarch64/stop.rs
+index 2678d755d1ec764a0e083e8c79fd6b47281c40c5..2f036f52a47567df04ac763b2d59486fcd631ed3 100644
+--- a/src/arch/aarch64/stop.rs
++++ b/src/arch/aarch64/stop.rs
+@@ -32,3 +32,25 @@ pub unsafe fn kstop(_token: &mut CleanLockToken) -> ! {
+         Err(error) => halt_after_failed_psci("SYSTEM_OFF", error),
+     }
+ }
++
++/// Called after a fatal kernel error has been reported. Waits a few seconds
++/// so the report can drain from the console, then resets through PSCI so an
++/// unattended board recovers (comparable to Linux `panic=10`).
++pub fn fatal_reboot() -> ! {
++    const DELAY_SECONDS: u64 = 10;
++    println!("Rebooting in {} seconds", DELAY_SECONDS);
++    unsafe {
++        let freq: u64;
++        let start: u64;
++        core::arch::asm!("mrs {}, cntfrq_el0", out(reg) freq);
++        core::arch::asm!("isb; mrs {}, cntpct_el0", out(reg) start);
++        loop {
++            let now: u64;
++            core::arch::asm!("isb; mrs {}, cntpct_el0", out(reg) now);
++            if freq == 0 || now.wrapping_sub(start) >= freq * DELAY_SECONDS {
++                break;
++            }
++        }
++        emergency_reset()
++    }
++}
+diff --git a/src/panic.rs b/src/panic.rs
+index ded62e6298e55d5167f8c4ef1c3e74b5b5e3a088..3bfb512a3bcc5db9cc1e754c7524bc7616429c39 100644
+--- a/src/panic.rs
++++ b/src/panic.rs
+@@ -45,6 +45,9 @@ fn panic_handler_inner(info: &PanicInfo) -> ! {
+         println!("CPU {}, CID <none>", cpu_id());
+ 
+         println!("HALT");
++        #[cfg(target_arch = "aarch64")]
++        crate::arch::stop::fatal_reboot();
++        #[allow(unreachable_code)]
+         loop {
+             unsafe {
+                 interrupt::halt();
+@@ -69,6 +72,9 @@ fn panic_handler_inner(info: &PanicInfo) -> ! {
+     }
+ 
+     println!("HALT");
++    #[cfg(target_arch = "aarch64")]
++    crate::arch::stop::fatal_reboot();
++    #[allow(unreachable_code)]
+     loop {
+         unsafe {
+             interrupt::halt();
+diff --git a/src/startup/mod.rs b/src/startup/mod.rs
+index 2cbdd33258702e16c9cfc9c4c0947d1528bf5dc8..b3617c38ab47d22e733b2812d754b7617b544466 100644
+--- a/src/startup/mod.rs
++++ b/src/startup/mod.rs
+@@ -154,6 +154,15 @@ pub(crate) static AP_READY: AtomicBool = AtomicBool::new(false);
+ static BSP_READY: AtomicBool = AtomicBool::new(false);
+ 
+ /// This is the kernel entry point for the primary CPU. The arch crate is responsible for calling this
++/// Look up `KEY=value` in the boot environment.
++pub(crate) fn env_value<'a>(env: &'a [u8], key: &str) -> Option<&'a str> {
++    core::str::from_utf8(env)
++        .ok()?
++        .lines()
++        .find_map(|line| line.strip_prefix(key)?.strip_prefix('='))
++        .map(str::trim)
++}
++
+ pub(crate) fn kmain(bootstrap: Bootstrap, kmain_kstack: Kstack) -> ! {
+     let mut token = unsafe { CleanLockToken::new() };
+ 
+@@ -166,7 +175,10 @@ pub(crate) fn kmain(bootstrap: Bootstrap, kmain_kstack: Kstack) -> ! {
+     #[cfg(target_arch = "aarch64")]
+     {
+         info!("SECONDARY CPU INIT");
+-        crate::arch::device::cpu::start_secondaries();
++        let max_cpus = env_value(bootstrap.env, "SMP_MAX_CPUS")
++            .and_then(|v| v.parse::<u32>().ok())
++            .unwrap_or(u32::MAX);
++        crate::arch::device::cpu::start_secondaries(max_cpus);
+     }
+ 
+     //Initialize global schemes, such as `acpi:`.

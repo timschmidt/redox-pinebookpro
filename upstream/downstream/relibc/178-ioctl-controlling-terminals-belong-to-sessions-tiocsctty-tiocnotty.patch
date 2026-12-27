@@ -1,0 +1,378 @@
+diff --git a/src/header/sys_ioctl/redox/mod.rs b/src/header/sys_ioctl/redox/mod.rs
+index f1539d43084d7cfa8cb137e89e0cf089bb47f2e7..5aace5fb611d816c7dd5042c6585ef5594fc5bd7 100644
+--- a/src/header/sys_ioctl/redox/mod.rs
++++ b/src/header/sys_ioctl/redox/mod.rs
+@@ -1,22 +1,24 @@
+-use core::{mem, ptr, slice};
++use core::{fmt::Write, mem, ptr, slice};
+ use redox_protocols::protocol::{ProcCall, TtyCall};
+ use syscall::{self, flag::CallFlags};
+ 
+ use crate::{
+     error::{Errno, Result},
+     header::{
++        bits_sigset_t::sigset_t,
+         bits_winsize::winsize,
+-        errno::{EINVAL, ENOTTY, EPERM},
++        errno::{EINTR, EINVAL, EIO, ENOTTY, EPERM, ESRCH},
+         fcntl,
++        signal::{SIG_BLOCK, SIG_IGN, SIGTTOU, sigaction},
+         sys_ioctl::constants::{
+             FIONBIO, SIOCATMARK, TCFLSH, TCGETS, TCSBRK, TCSETS, TCSETSF, TCSETSW, TCXONC,
+-            TIOCGPGRP, TIOCGPTLCK, TIOCGPTN, TIOCGSID, TIOCGWINSZ, TIOCSCTTY, TIOCSPGRP,
+-            TIOCPKT, TIOCSPTLCK, TIOCSWINSZ,
++            TIOCGPGRP, TIOCGPTLCK, TIOCGPTN, TIOCGSID, TIOCGWINSZ, TIOCNOTTY, TIOCPKT, TIOCSCTTY,
++            TIOCSPGRP, TIOCSPTLCK, TIOCSWINSZ,
+         },
+-        sys_wait, termios, unistd,
++        termios,
+     },
+     platform::{
+-        Pal, Sys,
++        Pal, PalSignal, Sys,
+         types::{c_int, c_ulong, c_ulonglong, c_void, pid_t},
+     },
+ };
+@@ -41,6 +43,183 @@ pub(crate) fn set_packet_mode(fd: c_int, on: bool) -> Result<()> {
+     Ok(())
+ }
+ 
++/// ptyd's call verb for the controlling-terminal state: a read gives the
++/// session the terminal controls (0 for none), its foreground process group
++/// and `SESSION_MASTER` for the manager side; a write of a session id and
++/// flags releases the terminal from that session.
++const TTY_CALL_SESSION: u64 = 9;
++const SESSION_MASTER: u32 = 1;
++/// Release flag: send SIGHUP and SIGCONT to the foreground process group.
++const SESSION_HANGUP: u32 = 1;
++
++struct TtyState {
++    /// Session the terminal is the controlling terminal of, 0 for none.
++    sid: pid_t,
++    pgrp: pid_t,
++    master: bool,
++}
++
++fn tty_state(fd: c_int) -> Result<TtyState> {
++    let mut buf = [0u8; 12];
++    redox_rt::sys::sys_call_ro(
++        fd as usize,
++        &mut buf,
++        CallFlags::READ,
++        &[TTY_CALL_SESSION, REQ_READ],
++    )
++    .map_err(not_a_tty)?;
++    let word = |i: usize| u32::from_ne_bytes([buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]);
++    Ok(TtyState {
++        sid: word(0) as pid_t,
++        pgrp: word(4) as pid_t,
++        master: word(8) & SESSION_MASTER != 0,
++    })
++}
++
++fn release_ctty(fd: c_int, sid: pid_t, flags: u32) -> Result<()> {
++    let mut buf = [0u8; 8];
++    buf[..4].copy_from_slice(&(sid as u32).to_ne_bytes());
++    buf[4..].copy_from_slice(&flags.to_ne_bytes());
++    redox_rt::sys::sys_call_wo(
++        fd as usize,
++        &buf,
++        CallFlags::WRITE,
++        &[TTY_CALL_SESSION, REQ_WRITE],
++    )
++    .map_err(not_a_tty)?;
++    Ok(())
++}
++
++/// The terminal state, if `fd` is the caller's controlling terminal.
++fn controlling_tty(fd: c_int) -> Result<TtyState> {
++    let state = tty_state(fd)?;
++    if state.sid == 0 || state.sid != Sys::getsid(0)? {
++        return Err(Errno(ENOTTY));
++    }
++    Ok(state)
++}
++
++/// A small formatting buffer: TIOCSCTTY runs between fork and exec
++/// (login_tty, Command::pre_exec), where allocating is not safe.
++struct StackStr {
++    buf: [u8; 32],
++    len: usize,
++}
++
++impl Write for StackStr {
++    fn write_str(&mut self, s: &str) -> core::fmt::Result {
++        let end = self.len + s.len();
++        self.buf
++            .get_mut(self.len..end)
++            .ok_or(core::fmt::Error)?
++            .copy_from_slice(s.as_bytes());
++        self.len = end;
++        Ok(())
++    }
++}
++
++/// TIOCSCTTY: ptyd records the session (a "session/<sid>" handle), and
++/// procmgr keeps that handle until the session leader exits, which releases
++/// the terminal.
++fn set_ctty(fd: c_int, arg: c_int) -> Result<()> {
++    let steal = match arg {
++        0 => false,
++        1 => true,
++        _ => return Err(Errno(EINVAL)),
++    };
++    let sid = Sys::getsid(0)?;
++    if Sys::getpid() != sid {
++        return Err(Errno(EPERM));
++    }
++    let state = tty_state(fd)?;
++    if state.sid == sid {
++        return Ok(());
++    }
++    // As on Linux, only root may take a terminal from another session.
++    let steal = steal && Sys::geteuid() == 0;
++    if state.sid != 0 && !steal {
++        return Err(Errno(EPERM));
++    }
++
++    let mut path = StackStr {
++        buf: [0; 32],
++        len: 0,
++    };
++    let _ = write!(path, "session/{sid}");
++    if steal {
++        let _ = path.write_str("/steal");
++    }
++    let handle = redox_rt::sys::dup(fd as usize, &path.buf[..path.len])?;
++
++    let sent = redox_rt::sys::dup(redox_rt::current_proc_fd().as_raw_fd(), b"proc-obj").and_then(
++        |proc_obj| {
++            let res = redox_rt::sys::sys_call_wo(
++                proc_obj,
++                &handle.to_ne_bytes(),
++                CallFlags::FD | CallFlags::FD_CLONE, // on_sendfd in procmgr
++                &[ProcCall::ControlTerm as u64, u64::from(steal)],
++            );
++            let _ = redox_rt::sys::close(proc_obj);
++            res
++        },
++    );
++    if sent.is_err() {
++        // Release before closing the handle, which would hang up the session.
++        let _ = release_ctty(fd, sid, 0);
++    }
++    let _ = redox_rt::sys::close(handle);
++    sent?;
++    Ok(())
++}
++
++/// tcsetpgrp's checks: `pgrp` must be a process group of the caller's
++/// session, and a caller outside the foreground group gets SIGTTOU unless it
++/// ignores or blocks it.
++fn check_set_pgrp(state: &TtyState, pgrp: pid_t) -> Result<()> {
++    if pgrp <= 0 {
++        return Err(Errno(EINVAL));
++    }
++    match Sys::getpgid(pgrp) {
++        Ok(group) if group == pgrp => {
++            if Sys::getsid(pgrp).ok() != Some(state.sid) {
++                return Err(Errno(EPERM));
++            }
++        }
++        // A process in another session.
++        Err(Errno(EPERM)) => return Err(Errno(EPERM)),
++        // No process leads such a group, but the group outlives its leader
++        // while other members are left.
++        _ => {
++            if Sys::kill(-pgrp, 0) == Err(Errno(ESRCH)) {
++                return Err(Errno(EPERM));
++            }
++        }
++    }
++
++    let own = Sys::getpgid(0)?;
++    if own == state.pgrp {
++        return Ok(());
++    }
++    let bit: sigset_t = 1 << (SIGTTOU - 1);
++    let mut mask: sigset_t = 0;
++    Sys::sigprocmask(SIG_BLOCK, None, Some(&mut mask))?;
++    let mut action: sigaction = unsafe { mem::zeroed() };
++    Sys::sigaction(SIGTTOU as c_int, None, Some(&mut action))?;
++    if mask & bit != 0 || action.sa_handler.map_or(0, |f| f as usize) == SIG_IGN {
++        return Ok(());
++    }
++    // An orphaned group is not stopped: EIO. Only the parent is looked at: a
++    // parent in another group of this session keeps the group from being
++    // orphaned.
++    let ppid = Sys::getppid();
++    let parent_in_session = Sys::getsid(ppid).ok() == Some(state.sid);
++    if !parent_in_session || Sys::getpgid(ppid).ok() == Some(own) {
++        return Err(Errno(EIO));
++    }
++    let _ = Sys::kill(-own, SIGTTOU as c_int);
++    Err(Errno(EINTR))
++}
++
+ mod drm;
+ 
+ // TODO: some of the structs passed as T have padding bytes, so casting to a byte slice is UB
+@@ -165,106 +344,37 @@ pub unsafe fn ioctl_inner(fd: c_int, request: c_ulong, out: *mut c_void) -> Resu
+             let arg = out as c_int;
+             sys_call_write(fd, TtyCall::Flow, &arg)?;
+         }
+-        TIOCSCTTY => {
+-            // fd, TIOCSCTTY, 0 (set cont term for caller session)
+-            // fd, TIOCSCTTY, 1 (steal cont term from another session for caller session)
+-            // both cases require caller to be session leader and caller session to have no cont term
+-            let arg = out as c_int;
+-            // only 0 and 1 are valid values for arg
+-            let should_steal = match arg {
+-                0 => 0, // don't steal
+-                1 => 1, // steal
+-                _ => return Err(Errno(EINVAL)),
+-            };
+-            let pid = unistd::getpid();
+-            let sid = unistd::getsid(0);
+-            // check if caller is session leader
+-            if pid != sid {
+-                return Err(Errno(EPERM));
++        TIOCSCTTY => set_ctty(fd, out as c_int)?,
++        TIOCNOTTY => {
++            let state = controlling_tty(fd)?;
++            // The session leader gives the terminal up for its session. Other
++            // processes have no terminal of their own to drop.
++            if Sys::getpid() == state.sid {
++                release_ctty(fd, state.sid, SESSION_HANGUP)?;
+             }
+-            // fd should refer to a terminal
+-            // TODO: remove this check? seems to be assumed that caller should ensure this beforehand
+-            if unistd::isatty(fd) == 0 {
++        }
++        // tcgetpgrp(): the manager side may ask for any session.
++        TIOCGPGRP => {
++            let state = tty_state(fd)?;
++            if !state.master && (state.sid == 0 || state.sid != Sys::getsid(0)?) {
+                 return Err(Errno(ENOTTY));
+             }
+-            let procfd_usize = redox_rt::current_proc_fd().as_raw_fd();
+-            let target_group = usize::try_from(pid).expect("positive and within bounds");
+-            match redox_rt::sys::openat(procfd_usize, format!("pgrp/{target_group}"), 0, 0) {
+-                // caller session does not have a controlling terminal
+-                Err(e) if Errno(ENOTTY) == e.into() => {
+-                    // create a new process to assign the controlling terminal from
+-                    let child = unsafe { unistd::fork() };
+-                    // only executes in child process
+-                    if child == 0 {
+-                        let procfd_usize = redox_rt::current_proc_fd().as_raw_fd();
+-                        let _ = unistd::setsid();
+-                        // send pty to procmgr to become controlling terminal for the session
+-                        redox_rt::sys::sys_call_wo(
+-                            redox_rt::sys::dup(procfd_usize, b"proc-obj").expect("process exists"),
+-                            &redox_rt::sys::dup(fd as usize, &[])
+-                                .expect("exists")
+-                                .to_ne_bytes(),
+-                            CallFlags::FD | CallFlags::FD_CLONE, // on_sendfd in procmgr
+-                            &[ProcCall::ControlTerm as u64, should_steal],
+-                        )?;
+-                        // send process group handle to ptyd
+-                        redox_rt::sys::sys_call_wo(
+-                            redox_rt::sys::dup(fd as usize, &[])
+-                                .expect("positive and within bounds"), // the pty fd
+-                            &redox_rt::sys::dup(procfd_usize, b"pgrp-obj")
+-                                .expect("process exists")
+-                                .to_ne_bytes(),
+-                            CallFlags::FD | CallFlags::FD_CLONE, // on_sendfd in ptyd
+-                            &[],
+-                        )?;
+-                        unistd::_exit(0);
+-                    }
+-                    // wait for child process to finish
+-                    let _ = unsafe { sys_wait::waitpid(child, ptr::null_mut(), 0) };
+-                    // As on Linux, the process group that acquires the
+-                    // terminal becomes its foreground group: ptyd sends it
+-                    // SIGINT/SIGQUIT/SIGTSTP/SIGWINCH until a job control
+-                    // shell moves it with tcsetpgrp.
+-                    let pgrp = unistd::getpgrp();
+-                    let _ = sys_call_write(fd, TtyCall::Pgrp, &pgrp);
+-                }
+-                // caller session already has a controlling terminal
+-                Ok(pgrpobj_handle) => {
+-                    let _ = unistd::close(pgrpobj_handle as c_int);
+-                    return Err(Errno(EPERM));
+-                }
+-                Err(e) => return Err(Errno::from(e)),
+-            }
++            unsafe { *out.cast::<pid_t>() = state.pgrp };
+         }
+-        // tcgetpgrp() and tcgetsid()
+-        TIOCGPGRP | TIOCGSID => {
+-            let pgrp = unsafe { &mut *out.cast::<pid_t>() };
+-            sys_call_read(fd, TtyCall::Pgrp, pgrp)?;
+-            if request == TIOCGSID {
+-                *pgrp = unistd::getsid(*pgrp);
++        // tcgetsid()
++        TIOCGSID => {
++            let state = tty_state(fd)?;
++            if state.sid == 0 || (!state.master && state.sid != Sys::getsid(0)?) {
++                return Err(Errno(ENOTTY));
+             }
++            unsafe { *out.cast::<pid_t>() = state.sid };
+         }
+         // tcsetpgrp()
+         TIOCSPGRP => {
+             let pgrp = unsafe { *(out as *const pid_t) };
++            let state = controlling_tty(fd)?;
++            check_set_pgrp(&state, pgrp)?;
+             sys_call_write(fd, TtyCall::Pgrp, &pgrp)?;
+-            // TODO restore below after TIOCSCTTY
+-            /*
+-            if unistd::isatty(fd) == 0 {
+-                return Err(Errno(ENOTTY));
+-            }
+-            let pgrp = unsafe { *(out as *const pid_t) };
+-            let procfd_usize = redox_rt::current_proc_fd().as_raw_fd();
+-            let target_group = pgrp as usize;
+-            let pgrpobj_handle =
+-                redox_rt::sys::openat(procfd_usize, format!("pgrp/{target_group}"), 0, 0)?;
+-            redox_rt::sys::sys_call_wo(
+-                fd as usize,
+-                &pgrpobj_handle.to_ne_bytes(),
+-                CallFlags::FD, // on_sendfd in ptyd
+-                &[],
+-            )?;
+-            */
+         }
+         // tcgetwinsize()
+         TIOCGWINSZ => {
+diff --git a/src/header/unistd/mod.rs b/src/header/unistd/mod.rs
+index 29c58ed863ebfcc49764c1ef6a90c4e803b47f39..58d876777dac85ce850d94789845c57aaf5c0f54 100644
+--- a/src/header/unistd/mod.rs
++++ b/src/header/unistd/mod.rs
+@@ -1393,7 +1393,7 @@ pub extern "C" fn tcsetpgrp(fildes: c_int, pgid_id: pid_t) -> c_int {
+     if unsafe { sys_ioctl::ioctl(fildes, sys_ioctl::TIOCSPGRP, &raw const pgid_id as _) } < 0 {
+         return -1;
+     }
+-    pgid_id
++    0
+ }
+ 
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/truncate.html>.
+diff --git a/src/platform/redox/libcscheme.rs b/src/platform/redox/libcscheme.rs
+index fae5a418395f725a23d9fb8bb84afd14c5f56821..7ae2a3603092f522a18ff405ec92a0bf60296d8d 100644
+--- a/src/platform/redox/libcscheme.rs
++++ b/src/platform/redox/libcscheme.rs
+@@ -56,6 +56,13 @@ pub fn open(path: &str, flags: usize) -> Result<usize> {
+             Err(_) => Err(Error::new(ENOENT)),
+         },
+         "tty" => {
++            // The controlling terminal; without one, the terminal in $TTY
++            // (the only /dev/tty before sessions had terminals).
++            if let Ok(sid) = redox_rt::sys::posix_getsid(0)
++                && let Ok(fd) = redox_rt::sys::open(format!("/scheme/pty/ctty/{sid}"), flags)
++            {
++                return Ok(fd);
++            }
+             if let Some(tty) = env_str!("TTY") {
+                 return redox_rt::sys::open(tty, flags);
+             }

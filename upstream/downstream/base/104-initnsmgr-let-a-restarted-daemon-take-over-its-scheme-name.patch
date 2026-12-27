@@ -1,0 +1,26 @@
+diff --git a/bootstrap/src/initnsmgr.rs b/bootstrap/src/initnsmgr.rs
+index 96b9a85bd07cae41e728b22383b1315401b07f69..7fe3181effc57b8dcd4aedce1dc7335e2a86729d 100644
+--- a/bootstrap/src/initnsmgr.rs
++++ b/bootstrap/src/initnsmgr.rs
+@@ -106,8 +106,19 @@ struct SchemeRegister {
+ impl SchemeRegister {
+     fn register(&self, fd: FdGuard) -> Result<()> {
+         let mut ns = self.target_namespace.borrow_mut();
+-        if ns.schemes.contains_key(&self.scheme_name) {
+-            return Err(Error::new(EEXIST));
++        if let Some(existing) = ns.schemes.get(&self.scheme_name) {
++            // The name of a scheme whose provider exited stays here (opening it fails with
++            // ENODEV); let a restarted daemon take it over. A live provider answers the dup
++            // (the new handle is closed right away) and keeps its name.
++            match existing.dup(&[]) {
++                Err(err) if err.errno == ENODEV => {
++                    warn!(
++                        "scheme {} was left by an exited provider, registering the new one",
++                        self.scheme_name
++                    );
++                }
++                _ => return Err(Error::new(EEXIST)),
++            }
+         }
+         ns.schemes.insert(self.scheme_name.clone(), Arc::new(fd));
+         Ok(())

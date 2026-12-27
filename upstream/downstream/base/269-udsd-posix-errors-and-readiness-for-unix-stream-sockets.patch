@@ -1,0 +1,416 @@
+diff --git a/udsd/src/common.rs b/udsd/src/common.rs
+index b371f059786f6d656c1e35d27468278e7947842b..e7cbc3409252b28e20d4d6a1851706912626f5c9 100644
+--- a/udsd/src/common.rs
++++ b/udsd/src/common.rs
+@@ -5,7 +5,7 @@ use std::fmt::Debug;
+ use libredox::protocol::ProcMeta;
+ use libredox::Fd;
+ use syscall::error::*;
+-use syscall::Error;
++use syscall::{Error, EventFlags};
+ 
+ // TODO: Remove this when Rust libc crate is updated to include SCM_CREDENTIALS
+ const SCM_CREDENTIALS: i32 = 2;
+@@ -24,6 +24,11 @@ const GID_SIZE: usize = size_of::<i32>();
+ // but the Linux kernel defines it this way plus alignments.
+ pub(crate) const SOCK_MIN_SNDBUF: usize = 2048 * 2;
+ 
++/// Hang-up and error readiness (poll's POLLHUP and POLLERR), which this
++/// redox_syscall does not name; the kernel passes them to every waiter.
++pub(crate) const EVENT_HUP: EventFlags = EventFlags::from_bits_retain(4);
++pub(crate) const EVENT_ERR: EventFlags = EventFlags::from_bits_retain(8);
++
+ #[derive(Debug, Clone, Default, PartialEq, Eq)]
+ pub(crate) struct Credential {
+     pid: i32,
+diff --git a/udsd/src/dgram.rs b/udsd/src/dgram.rs
+index c479f2b967084bc0d4caad9b12dc2ed2a23ebcb6..c4895facdb993bcb1467ff255c7bb34b749c9b58 100644
+--- a/udsd/src/dgram.rs
++++ b/udsd/src/dgram.rs
+@@ -229,7 +229,12 @@ impl super::scheme::Socket for Socket {
+         new_id
+     }
+ 
+-    fn handle_bind(scheme: &mut UdsScheme<Self>, id: usize, path_buf: &[u8]) -> Result<usize> {
++    fn handle_bind(
++        scheme: &mut UdsScheme<Self>,
++        id: usize,
++        path_buf: &[u8],
++        _listen_later: bool,
++    ) -> Result<usize> {
+         let path = path_buf_to_str(path_buf)?;
+ 
+         let socket_rc = scheme.get_socket(id)?.clone();
+diff --git a/udsd/src/scheme.rs b/udsd/src/scheme.rs
+index 2c697fb0d1a279de5cceee4b4783fe60cec55e4a..661f089306f3862356d9bb3940e59d62d07c77f8 100644
+--- a/udsd/src/scheme.rs
++++ b/udsd/src/scheme.rs
+@@ -15,6 +15,8 @@ use syscall::flag::*;
+ use syscall::schemev2::NewFdFlags;
+ use syscall::{Error, Stat};
+ 
++use crate::common::{EVENT_ERR, EVENT_HUP};
++
+ #[derive(Clone, Copy, Default)]
+ pub struct MsgFlags(libc::c_int);
+ 
+@@ -30,7 +32,15 @@ impl MsgFlags {
+ 
+ pub trait Socket: Sized {
+     fn handle_unnamed_socket(scheme: &mut UdsScheme<Self>, flags: usize, ctx: &CallerCtx) -> usize;
+-    fn handle_bind(scheme: &mut UdsScheme<Self>, id: usize, path_buf: &[u8]) -> Result<usize>;
++    /// `listen_later`: the caller calls listen() itself (relibc says so
++    /// in the call's metadata); older programs never do, and their sockets
++    /// listen once bound.
++    fn handle_bind(
++        scheme: &mut UdsScheme<Self>,
++        id: usize,
++        path_buf: &[u8],
++        listen_later: bool,
++    ) -> Result<usize>;
+ 
+     /// There are three phases of connecting a socket:
+     ///
+@@ -117,6 +127,10 @@ pub trait Socket: Sized {
+         id: usize,
+         ctx: &CallerCtx,
+     ) -> Result<OpenResult>;
++    /// listen(2): a `dup` call for `b"listen-start"`.
++    fn handle_listen_start(_scheme: &mut UdsScheme<Self>, _id: usize) -> Result<()> {
++        Err(Error::new(EOPNOTSUPP))
++    }
+     fn handle_connect_socketpair(
+         scheme: &mut UdsScheme<Self>,
+         id: usize,
+@@ -308,7 +322,14 @@ impl<'sock, S: Socket> SchemeSync for UdsScheme<'sock, S> {
+         };
+         let socket = self.get_socket(id)?;
+         match verb {
+-            SocketCall::Bind => S::handle_bind(self, id, payload),
++            SocketCall::Bind => S::handle_bind(
++                self,
++                id,
++                payload,
++                metadata
++                    .get(1)
++                    .is_some_and(|&listen_later| listen_later != 0),
++            ),
+             SocketCall::SetSockOpt => socket
+                 .borrow_mut()
+                 .handle_setsockopt(*metadata.get(1).ok_or(Error::new(EINVAL))? as i32, payload),
+@@ -398,6 +419,12 @@ impl<'sock, S: Socket> SchemeSync for UdsScheme<'sock, S> {
+             // Connect for socket pair
+             b"listen" => S::handle_listen(self, id, ctx),
+             b"connect" => S::handle_connect_socketpair(self, id, ctx),
++            b"listen-start" => {
++                S::handle_listen_start(self, id)?;
++                // dup has to return a file: an entrypoint, which the caller
++                // closes at once.
++                self.dup(id, b"entrypoint", ctx)
++            }
+             // listen will generate a id for same socket
+             b"recvfd" => self.get_socket(id)?.borrow_mut().handle_recvfd(),
+             b"entrypoint" => {
+@@ -418,10 +445,14 @@ impl<'sock, S: Socket> SchemeSync for UdsScheme<'sock, S> {
+         &mut self,
+         id: usize,
+         buf: &[u8],
+-        _offset: u64,
++        offset: u64,
+         _flags: u32,
+         ctx: &CallerCtx,
+     ) -> Result<usize> {
++        // pwrite: a socket has no file offset (write passes u64::MAX).
++        if offset != u64::MAX {
++            return Err(Error::new(ESPIPE));
++        }
+         S::write_inner(self, self.get_socket(id)?, buf, ctx)
+     }
+ 
+@@ -444,10 +475,14 @@ impl<'sock, S: Socket> SchemeSync for UdsScheme<'sock, S> {
+         &mut self,
+         id: usize,
+         buf: &mut [u8],
+-        _offset: u64,
++        offset: u64,
+         flags: u32,
+         _ctx: &CallerCtx,
+     ) -> Result<usize> {
++        // pread, as pwrite in write.
++        if offset != u64::MAX {
++            return Err(Error::new(ESPIPE));
++        }
+         let socket = self.get_socket(id)?;
+         let read = socket.borrow_mut().read_inner(buf, flags)?;
+         S::after_read(self, socket);
+@@ -516,7 +551,9 @@ impl<'sock, S: Socket> SchemeSync for UdsScheme<'sock, S> {
+     fn fevent(&mut self, id: usize, flags: EventFlags, _ctx: &CallerCtx) -> Result<EventFlags> {
+         let socket_rc = self.get_socket(id)?;
+         let socket = socket_rc.borrow();
+-        Ok(socket.events() & flags)
++        // Hang-up and error are reported whether asked for or not, as by
++        // poll(2).
++        Ok(socket.events() & (flags | EVENT_HUP | EVENT_ERR))
+     }
+ 
+     fn fstat(&mut self, id: usize, stat: &mut Stat, _ctx: &CallerCtx) -> Result<()> {
+diff --git a/udsd/src/stream.rs b/udsd/src/stream.rs
+index 94052defd60c380bf561e13b42f84e1b690705de..b8173cb54b40c3c684d38d2f71962b9c3b34db06 100644
+--- a/udsd/src/stream.rs
++++ b/udsd/src/stream.rs
+@@ -14,7 +14,7 @@ use syscall::Error;
+ 
+ use crate::common::{
+     get_uid_gid_from_pid, path_buf_to_str, read_msghdr_info, read_num, AncillaryData, Credential,
+-    DataPacket, MsgWriter, MIN_RECV_MSG_LEN,
++    DataPacket, MsgWriter, EVENT_ERR, EVENT_HUP, MIN_RECV_MSG_LEN,
+ };
+ use crate::scheme::{MsgFlags, UdsScheme};
+ 
+@@ -196,8 +196,16 @@ pub struct Socket {
+     awaiting: VecDeque<usize>,
+     connection: Option<Connection>,
+     ucred: ucred,
+-    /// shutdown(SHUT_WR) was called: further writes fail with EPIPE.
++    /// shutdown(SHUT_WR) was called, or the peer has gone: further writes
++    /// fail with EPIPE.
+     write_shutdown: bool,
++    /// The peer called shutdown(SHUT_RD): writes fail with EPIPE too, as on
++    /// Linux (they were queued for a reader that would never read them).
++    peer_read_shutdown: bool,
++    /// Listening because bind() started it, for programs built before
++    /// relibc called listen() (they never do): such a socket may still
++    /// connect, as before.
++    implicit_listen: bool,
+     /// The peer has SEND_LIMIT unread bytes from this socket: not writable
+     /// until it reads (it clears this and sends EVENT_WRITE).
+     peer_full: bool,
+@@ -225,6 +233,8 @@ impl Socket {
+             awaiting: VecDeque::new(),
+             connection,
+             write_shutdown: false,
++            peer_read_shutdown: false,
++            implicit_listen: false,
+             peer_full: false,
+             closed_before_accept: false,
+             //TODO: when should ucred be updated? man 7 unix for SO_PEERCRED says on connect, listen, or socketpair
+@@ -242,11 +252,24 @@ impl Socket {
+             if connection.can_read() {
+                 ready |= EVENT_READ;
+             }
+-            if !self.peer_full {
++            if self.write_shutdown && connection.is_peer_shutdown {
++                // Closed both ways (by this end's shutdown or the peer's
++                // close): hang-up. It reported nothing new, so a writer
++                // waiting for room at a peer that closed waited forever.
++                ready |= EVENT_HUP;
++            }
++            // Writable also when writes fail at once (EPIPE), as on Linux
++            // and the BSDs, so that no writer waits on a dead connection.
++            if !self.peer_full || self.write_shutdown || self.peer_read_shutdown {
+                 ready |= EVENT_WRITE;
+             }
+         }
+         match self.state {
++            State::Unbound | State::Bound if self.connection.is_none() => {
++                // Not connected: reads and writes fail with ENOTCONN. It
++                // reported nothing, and poll() waited.
++                ready |= EVENT_ERR | EVENT_HUP;
++            }
+             State::Listening => {
+                 if !self.awaiting.is_empty() {
+                     ready |= EVENT_READ;
+@@ -313,18 +336,11 @@ impl Socket {
+ 
+     fn connect(&mut self, other: &mut Socket) -> Result<()> {
+         match self.state {
+-            State::Unbound | State::Bound => {
+-                // If the socket is unbound or bound, wait for the listener to start listening.
+-                if other.flags & O_NONBLOCK != O_NONBLOCK {
+-                    // If the connecting target is not a listening,
+-                    // the connecting socket will block until the socket
+-                    // is ready to accept.
+-                    return Err(Error::new(EWOULDBLOCK));
+-                }
+-            }
+             State::Listening => {
+                 // If the socket is already listening, it can accept connections.
+             }
++            // Bound but listen() not called yet: refused, as on Linux.
++            // (Programs built before relibc called listen() listen at bind.)
+             _ => return Err(Error::new(ECONNREFUSED)),
+         }
+         self.connect_unchecked(other);
+@@ -450,6 +466,7 @@ impl Socket {
+                 if let Some(connection) = new.connection.as_mut() {
+                     connection.is_peer_shutdown = true;
+                 }
++                new.write_shutdown = true;
+             }
+             (new_id, new, orphan)
+         };
+@@ -510,9 +527,11 @@ impl Socket {
+         scheme: &UdsScheme<Self>,
+         socket: &RefCell<Self>,
+     ) -> Result<(usize, Rc<RefCell<Socket>>), Error> {
+-        let mut socket = socket.borrow_mut();
++        let socket = socket.borrow();
+ 
+-        let remote_id = socket.require_connection()?.peer;
++        // Not connected: ENOTCONN, as on Linux (EPROTO, from
++        // require_connection, for write and send on an unconnected socket).
++        let remote_id = socket.connection.as_ref().ok_or(Error::new(ENOTCONN))?.peer;
+         let remote_rc = scheme.get_socket(remote_id).map_err(|e| {
+             eprintln!(
+                 "get_connected_peer(id: {}): Peer socket (id: {}) has vanished. Original error: {:?}",
+@@ -550,7 +569,12 @@ impl super::scheme::Socket for Socket {
+         new_id
+     }
+ 
+-    fn handle_bind(scheme: &mut UdsScheme<Self>, id: usize, path_buf: &[u8]) -> Result<usize> {
++    fn handle_bind(
++        scheme: &mut UdsScheme<Self>,
++        id: usize,
++        path_buf: &[u8],
++        listen_later: bool,
++    ) -> Result<usize> {
+         let path = path_buf_to_str(path_buf)?;
+ 
+         let socket_rc = scheme.get_socket(id)?.clone();
+@@ -570,8 +594,11 @@ impl super::scheme::Socket for Socket {
+             socket.path = Some(path_owned.clone());
+             socket.state = State::Bound;
+ 
+-            //TODO: Hack since relibc does not listen()
+-            socket.start_listening()?;
++            if !listen_later {
++                // Built before relibc called listen(): listen now.
++                socket.start_listening()?;
++            }
++            socket.implicit_listen = !listen_later;
+         }
+ 
+         Ok(0)
+@@ -607,6 +634,11 @@ impl super::scheme::Socket for Socket {
+                 State::Established | State::Accepted => {
+                     return Err(Error::new(EISCONN));
+                 }
++                // A listening socket does not connect (EOPNOTSUPP, as on
++                // Linux): it became a client, leaving its queue behind.
++                State::Listening if !client.implicit_listen => {
++                    return Err(Error::new(EOPNOTSUPP));
++                }
+                 _ => {}
+             }
+ 
+@@ -724,7 +756,7 @@ impl super::scheme::Socket for Socket {
+             return Err(Error::new(EINVAL));
+         }
+ 
+-        if socket.borrow().write_shutdown {
++        if socket.borrow().write_shutdown || socket.borrow().peer_read_shutdown {
+             return Err(Error::new(EPIPE));
+         }
+         let nonblocking = socket.borrow().flags & O_NONBLOCK == O_NONBLOCK || msg_flags.nonblock();
+@@ -806,10 +838,7 @@ impl super::scheme::Socket for Socket {
+                 // Remote dropped, send EOF
+                 return Self::write_eof(msg_stream);
+             }
+-            State::Listening => {
+-                eprintln!("socket_recvmsg: Called on a listening socket, returning EOPNOTSUPP.");
+-                return Err(Error::new(EOPNOTSUPP));
+-            }
++            // Not connected: ENOTCONN, as POSIX says (it was EOPNOTSUPP).
+             _ => return Err(Error::new(ENOTCONN)),
+         };
+ 
+@@ -865,15 +894,22 @@ impl super::scheme::Socket for Socket {
+             }
+         }
+         if shut_rd {
++            // The peer's writes now fail with EPIPE, as on Linux: they
++            // went on queueing data this end would never read.
++            if let Ok((remote_id, remote_rc)) = Self::get_connected_peer(scheme, socket_rc) {
++                remote_rc.borrow_mut().peer_read_shutdown = true;
++                scheme.post_fevent(remote_id, EVENT_WRITE)?;
++            }
+             scheme.post_fevent(own_id, EVENT_READ)?;
+         }
+         Ok(0)
+     }
+ 
+     fn handle_unbind(&mut self) -> Result<usize> {
+-        // handle_bind starts listening at once, so relibc's unbind after a
+-        // failed bind (the path exists: EADDRINUSE) finds Listening; no
+-        // client can have found the socket yet, as the path was not made.
++        // handle_bind starts listening at once for older programs, so
++        // relibc's unbind after a failed bind (the path exists: EADDRINUSE)
++        // can find Listening; no client can have found the socket yet, as
++        // the path was not made.
+         if !matches!(self.state, State::Bound | State::Listening) || !self.awaiting.is_empty() {
+             return Err(Error::new(EINVAL));
+         }
+@@ -924,12 +960,32 @@ impl super::scheme::Socket for Socket {
+                     None => continue,
+                 }
+             } else {
++                // accept() on a socket that is not listening fails, as on
++                // Linux (it waited forever). socketpair() queues its client
++                // at an unbound socket, then accepts it here.
++                if socket_rc.borrow().awaiting.is_empty() {
++                    return Err(Error::new(EINVAL));
++                }
+                 Self::handle_start_listening(&socket_rc)?;
+                 continue;
+             }
+         }
+     }
+ 
++    fn handle_listen_start(scheme: &mut UdsScheme<Self>, id: usize) -> Result<()> {
++        let mut socket = scheme.get_socket(id)?.borrow_mut();
++        match socket.state {
++            // An unbound Unix socket cannot listen: no one could find it.
++            State::Unbound => return Err(Error::new(EDESTADDRREQ)),
++            State::Bound => socket.start_listening()?,
++            State::Listening => {}
++            // Connected, or closed.
++            _ => return Err(Error::new(EINVAL)),
++        }
++        socket.implicit_listen = false;
++        Ok(())
++    }
++
+     fn handle_connect_socketpair(
+         scheme: &mut UdsScheme<Self>,
+         id: usize,
+@@ -994,7 +1050,7 @@ impl super::scheme::Socket for Socket {
+         buf: &[u8],
+         ctx: &CallerCtx,
+     ) -> Result<usize> {
+-        if sender.borrow().write_shutdown {
++        if sender.borrow().write_shutdown || sender.borrow().peer_read_shutdown {
+             return Err(Error::new(EPIPE));
+         }
+         let (receiver_id, receiver_rc) = Self::get_connected_peer(scheme, sender)?;
+@@ -1133,7 +1189,7 @@ impl super::scheme::Socket for Socket {
+                 self.require_connected_connection(MsgFlags::default())?
+             }
+             State::Closed => return Ok(0),
+-            State::Listening => return Err(Error::new(EOPNOTSUPP)),
++            // Listening included (see handle_recvmsg).
+             _ => return Err(Error::new(ENOTCONN)),
+         };
+ 
+@@ -1272,9 +1328,11 @@ impl Socket {
+                     return;
+                 };
+                 connection.is_peer_shutdown = true;
++                // Nothing more can be written either: hang-up (poll).
++                remote.write_shutdown = true;
+                 remote.primary_id
+             };
+-            let _ = scheme.post_fevent(remote_id, EVENT_READ);
++            let _ = scheme.post_fevent(remote_id, EVENT_READ | EVENT_HUP);
+         }
+ 
+         socket.path = None;

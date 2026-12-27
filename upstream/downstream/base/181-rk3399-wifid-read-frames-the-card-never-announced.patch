@@ -1,0 +1,129 @@
+diff --git a/drivers/net/rk3399-wifid/src/bus.rs b/drivers/net/rk3399-wifid/src/bus.rs
+index 156e9e2987641ebe4c01531403b8f4d4f49b2054..085060feb85a5699e432bb8ac8a833acd09713b4 100644
+--- a/drivers/net/rk3399-wifid/src/bus.rs
++++ b/drivers/net/rk3399-wifid/src/bus.rs
+@@ -547,6 +547,38 @@ impl Bus {
+         Ok(true)
+     }
+ 
++    /// Log the bus state after a control request got no answer, then read
++    /// once whether or not the device signalled frames: that tells a
++    /// firmware that stopped answering from frames nobody announced.
++    fn report_stall(&mut self, what: &str) {
++        let intstatus = self
++            .bp
++            .read32(self.sdio_base + SD_INTSTATUS)
++            .unwrap_or(u32::MAX);
++        warn!(
++            "{what}: tx_seq {} tx_max {} rx_seq {} flow control {} rx_skip {} rx_more {} \
++             queued ctl {} rx {} intstatus {intstatus:#x} {:?}",
++            self.tx_seq,
++            self.tx_max,
++            self.rx_seq,
++            self.fc_state,
++            self.rx_skip,
++            self.rx_more,
++            self.ctl.len(),
++            self.rx.len(),
++            self.stats,
++        );
++        let (data, ctl) = (self.stats.rx_data, self.stats.rx_ctl);
++        self.rx_more = true;
++        let res = self.poll();
++        warn!(
++            "{what}: forced read {:?}: {} data and {} control frames",
++            res.map(|_| ()),
++            self.stats.rx_data - data,
++            self.stats.rx_ctl - ctl,
++        );
++    }
++
+     fn can_send(&self, reserve: u8) -> bool {
+         let d = self.tx_max.wrapping_sub(self.tx_seq).wrapping_sub(reserve);
+         d != 0 && d & 0x80 == 0
+@@ -585,6 +617,7 @@ impl Bus {
+         let start = Instant::now();
+         while !self.can_send(reserve) {
+             if start.elapsed() > timeout {
++                self.report_stall("no send credit");
+                 return Err(BusError::NoCredit);
+             }
+             if !self.poll()? {
+@@ -634,6 +667,7 @@ impl Bus {
+         self.send(CHAN_CONTROL, &msg)?;
+ 
+         let start = Instant::now();
++        let mut idle_polls = 0u32;
+         loop {
+             while let Some(r) = self.ctl.pop_front() {
+                 if r.len() < BCDC_HDRLEN {
+@@ -651,9 +685,19 @@ impl Bus {
+                 return Ok(body[..body.len().min(resp_len)].to_vec());
+             }
+             if start.elapsed() > DCMD_TIMEOUT {
++                self.report_stall(&format!("command {cmd} timed out"));
+                 return Err(BusError::Timeout);
+             }
+-            if !self.poll()? {
++            // Every 50 idle polls, read even without an announcement (see
++            // the timer read in net.rs): the reply may wait behind frames
++            // the device never signalled.
++            idle_polls += 1;
++            if idle_polls % 50 == 0 {
++                self.rx_more = true;
++            }
++            if self.poll()? {
++                idle_polls = 0;
++            } else {
+                 sleep_ms(1);
+             }
+         }
+diff --git a/drivers/net/rk3399-wifid/src/net.rs b/drivers/net/rk3399-wifid/src/net.rs
+index 377e7a3b6dd37cb8a986a067f4fbbfda6f268345..a4c7400ce5b5266eeea5f52dce665d17a7f6eb3e 100644
+--- a/drivers/net/rk3399-wifid/src/net.rs
++++ b/drivers/net/rk3399-wifid/src/net.rs
+@@ -52,6 +52,7 @@ struct Adapter {
+     wl: Wl,
+     logged: crate::bus::Stats,
+     last_log: Instant,
++    last_missed_log: Instant,
+ }
+ 
+ impl Adapter {
+@@ -194,6 +195,7 @@ pub fn run(
+             wl,
+             logged: Default::default(),
+             last_log: Instant::now(),
++            last_missed_log: Instant::now(),
+         },
+         daemon,
+         "network.wifi".into(),
+@@ -289,10 +291,26 @@ pub fn run(
+             }
+         } else {
+             let a = scheme.adapter_mut();
+-            let before = a.wl.bus.stats.rx_data;
++            let before = a.wl.bus.stats.rx_data + a.wl.bus.stats.rx_ctl;
++            // With interrupts, read on every tick even when the device
++            // announced nothing: frames it never announced would otherwise
++            // sit in the firmware for good, and control replies queue
++            // behind them (every command then times out and the network
++            // stops). An empty read is one short transfer.
++            let timer_read = event.user_data == 1 && irq_file.is_some();
++            if timer_read {
++                a.wl.bus.rx_more = true;
++            }
+             a.service();
+-            if event.user_data == 1 && irq_file.is_some() && a.wl.bus.stats.rx_data != before {
++            if timer_read && a.wl.bus.stats.rx_data + a.wl.bus.stats.rx_ctl != before {
+                 a.wl.bus.stats.missed += 1;
++                if a.last_missed_log.elapsed() > Duration::from_secs(10) {
++                    a.last_missed_log = Instant::now();
++                    log::info!(
++                        "timer read found frames no interrupt announced ({} times so far)",
++                        a.wl.bus.stats.missed
++                    );
++                }
+             }
+         }
+         loop {

@@ -1,0 +1,17 @@
+diff --git a/src/header/sys_ioctl/redox/mod.rs b/src/header/sys_ioctl/redox/mod.rs
+index 7cd6b3d6616b66f2e2dba0ac5b5dbc7582d8b567..1c71db8e50236c0a21bf9207b20b9c8f11cb5265 100644
+--- a/src/header/sys_ioctl/redox/mod.rs
++++ b/src/header/sys_ioctl/redox/mod.rs
+@@ -193,6 +193,12 @@ pub unsafe fn ioctl_inner(fd: c_int, request: c_ulong, out: *mut c_void) -> Resu
+                     }
+                     // wait for child process to finish
+                     let _ = unsafe { sys_wait::waitpid(child, ptr::null_mut(), 0) };
++                    // As on Linux, the process group that acquires the
++                    // terminal becomes its foreground group: ptyd sends it
++                    // SIGINT/SIGQUIT/SIGTSTP/SIGWINCH until a job control
++                    // shell moves it with tcsetpgrp.
++                    let pgrp = unistd::getpgrp();
++                    let _ = sys_call_write(fd, TtyCall::Pgrp, &pgrp);
+                 }
+                 // caller session already has a controlling terminal
+                 Ok(pgrpobj_handle) => {

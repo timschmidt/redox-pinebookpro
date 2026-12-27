@@ -1,0 +1,362 @@
+diff --git a/drivers/hwd/src/backend/devicetree.rs b/drivers/hwd/src/backend/devicetree.rs
+index 719f0d0b51def147730847f8dd8331ce0b6ee0ce..df57c25e810a7d26c8b0c8d53260c05f46dcc83f 100644
+--- a/drivers/hwd/src/backend/devicetree.rs
++++ b/drivers/hwd/src/backend/devicetree.rs
+@@ -48,8 +48,10 @@ impl Backend for DeviceTreeBackend {
+     }
+ 
+     fn has_pci(&self) -> bool {
+-        // pcid implements ECAM ("pci-host-ecam-generic") and the RK3399
+-        // root complex on DT systems.
++        // pcid implements ECAM ("pci-host-ecam-generic") on DT systems. The
++        // RK3399 root complex is left to `pcid-spawner --rk3399` in the
++        // rootfs: no boot disk sits behind it, and a device that stops
++        // answering stalls the CPU that asks, so it must not hold up boot.
+         Fdt::new_unaligned(&self.dtb)
+             .map(|dt| {
+                 dt.all_nodes().any(|(_, node)| {
+@@ -58,8 +60,7 @@ impl Backend for DeviceTreeBackend {
+                         .is_none_or(|s| s.value.starts_with(b"ok"));
+                     enabled
+                         && node.property::<Compatible>().is_some_and(|c| {
+-                            c.all()
+-                                .any(|id| id == "pci-host-ecam-generic" || id == "rockchip,rk3399-pcie")
++                            c.all().any(|id| id == "pci-host-ecam-generic")
+                         })
+                 })
+             })
+diff --git a/drivers/pcid-spawner/src/main.rs b/drivers/pcid-spawner/src/main.rs
+index daf856848c015f91795053f49d13fa7b7b2c17c0..f3e46a704a0471604980f11ccf5faa615a91a977 100644
+--- a/drivers/pcid-spawner/src/main.rs
++++ b/drivers/pcid-spawner/src/main.rs
+@@ -8,6 +8,7 @@ use pcid_interface::PciFunctionHandle;
+ fn main() -> Result<()> {
+     let mut args = pico_args::Arguments::from_env();
+     let initfs = args.contains("--initfs");
++    let rk3399 = args.contains("--rk3399");
+ 
+     common::setup_logging(
+         "bus",
+@@ -30,6 +31,16 @@ fn main() -> Result<()> {
+ 
+     let config: Config = toml::from_str(&config_data)?;
+ 
++    // The RK3399 root complex is brought up late, from the rootfs (see hwd):
++    // start pcid for it here when the device tree has one and no pcid runs.
++    if rk3399 {
++        if fs::metadata("/scheme/pci").is_ok() || !has_rk3399_pcie() {
++            return Ok(());
++        }
++        #[allow(deprecated, reason = "pcid is started by its spawner on the RK3399")]
++        daemon::Daemon::spawn(Command::new("pcid"));
++    }
++
+     for entry in fs::read_dir("/scheme/pci")? {
+         let entry = entry.context("failed to get entry")?;
+         let device_path = entry.path();
+@@ -98,3 +109,13 @@ fn main() -> Result<()> {
+ 
+     Ok(())
+ }
++
++/// An enabled rockchip,rk3399-pcie node in the device tree.
++fn has_rk3399_pcie() -> bool {
++    let Ok(dtb) = fs::read("/scheme/kernel.dtb") else {
++        return false;
++    };
++    // Plain byte search: the compatible string followed by its NUL, and the
++    // node's status checked by pcid itself.
++    dtb.windows(21).any(|w| w == b"rockchip,rk3399-pcie\0")
++}
+diff --git a/drivers/pcid/src/cfg_access/rockchip.rs b/drivers/pcid/src/cfg_access/rockchip.rs
+index 4115060ab4e0370b67fe98c816544b222ea6bf50..c3d5cb1f153d9de3d3ebf270e970763436e0bbbe 100644
+--- a/drivers/pcid/src/cfg_access/rockchip.rs
++++ b/drivers/pcid/src/cfg_access/rockchip.rs
+@@ -69,6 +69,8 @@ const GEN_SEL_2: u32 = 0x0080;
+ const CLIENT_SIDE_BAND_STATUS: usize = 0x20;
+ const CLIENT_PHY_ST: u32 = 1 << 12;
+ const CLIENT_BASIC_STATUS1: usize = 0x48;
++const CLIENT_DEBUG_OUT_0: usize = 0x3c;
++const LTSSM_L0: u32 = 0x10;
+ const CLIENT_INT_MASK: usize = 0x4c;
+ const CLIENT_INTX: u32 = 0xf << 5;
+ 
+@@ -279,6 +281,43 @@ fn parse(dt: &Fdt<'_>) -> io::Result<Option<Config>> {
+     }))
+ }
+ 
++/// Marks the first requests to the device behind the root port. The
++/// controller never times out a request the device does not answer, so a
++/// wedged device stalls the CPU for good; "probing" left in the file tells
++/// the next boot to skip the device once.
++const PROBE_GUARD: &str = "/var/lib/pcid/rk3399-probe";
++
++pub(crate) struct ProbeGuard(Option<&'static str>);
++
++/// Replaces the file's contents and waits until they are on disk (a removal
++/// or an unsynced write can be lost when the system then stalls).
++fn write_synced(path: &str, state: &str) -> io::Result<()> {
++    use std::io::Write;
++    let mut f = fs::File::create(path)?;
++    f.write_all(state.as_bytes())?;
++    f.sync_all()
++}
++
++impl ProbeGuard {
++    /// `None` when the previous probe did not finish. Where the marker cannot
++    /// be written (the initfs), probing goes ahead unguarded.
++    pub(crate) fn enter(path: &'static str) -> Option<Self> {
++        if fs::read(path).is_ok_and(|s| s == b"probing") {
++            let _ = write_synced(path, "skipped");
++            return None;
++        }
++        let dir = std::path::Path::new(path).parent()?;
++        let written = fs::create_dir_all(dir).and_then(|()| write_synced(path, "probing"));
++        Some(Self(written.is_ok().then_some(path)))
++    }
++
++    pub(crate) fn leave(self) {
++        if let Some(path) = self.0 {
++            let _ = write_synced(path, "ok");
++        }
++    }
++}
++
+ impl Rk3399Pcie {
+     /// Finds and brings up the controller. `Ok(None)` without one.
+     pub fn probe() -> io::Result<Option<(Self, Vec<InterruptMap>, [u32; 4])>> {
+@@ -298,8 +337,21 @@ impl Rk3399Pcie {
+             Ok(()) => {
+                 pcie.link_up = true;
+                 sleep(Duration::from_millis(cfg.scan_delay_ms));
+-                log::info!("rk3399 pcie: reading the endpoint's configuration");
+-                pcie.setup_bridge_and_endpoint();
++                match ProbeGuard::enter(PROBE_GUARD) {
++                    Some(guard) => {
++                        log::info!("rk3399 pcie: reading the endpoint's configuration");
++                        pcie.setup_bridge_and_endpoint();
++                        guard.leave();
++                    }
++                    None => {
++                        log::warn!(
++                            "rk3399 pcie: the last boot's probe of the PCIe device never \
++                             finished (the device stopped answering and stalled the CPU); \
++                             leaving it alone this boot, the next boot tries again"
++                        );
++                        pcie.link_up = false;
++                    }
++                }
+             }
+             Err(err) => log::warn!("rk3399 pcie: no link ({err}); no PCIe devices"),
+         }
+@@ -481,12 +533,38 @@ impl Rk3399Pcie {
+         Ok(())
+     }
+ 
++    /// Link up and the LTSSM in L0: only then may a request go to the device
++    /// (one sent while the link is down ends in an abort or a stalled CPU).
++    fn link_l0(&self) -> bool {
++        self.apb.read(CLIENT_BASIC_STATUS1) & 0x0030_0000 == 0x0030_0000
++            && self.apb.read(CLIENT_DEBUG_OUT_0) & 0x3f == LTSSM_L0
++    }
++
++    fn wait_link_l0(&self, timeout: Duration) -> bool {
++        let start = Instant::now();
++        while !self.link_l0() {
++            if start.elapsed() > timeout {
++                log::warn!(
++                    "rk3399 pcie: link not in L0 (status {:#x}, LTSSM {:#x})",
++                    self.apb.read(CLIENT_BASIC_STATUS1),
++                    self.apb.read(CLIENT_DEBUG_OUT_0) & 0x3f
++                );
++                return false;
++            }
++            sleep(Duration::from_millis(1));
++        }
++        true
++    }
++
+     /// Waits until the endpoint stops answering with Configuration Request
+     /// Retry Status (vendor ID 0x0001). Only the vendor ID read is safe
+     /// before that.
+     fn wait_endpoint_ready(&self) -> bool {
+         let start = Instant::now();
+         loop {
++            if !self.wait_link_l0(Duration::from_millis(100)) {
++                return false;
++            }
+             let vendor = self.axi.read(Self::ep_offset(0, 0)) & 0xffff;
+             if vendor != 0x0001 {
+                 if start.elapsed() > Duration::from_millis(100) {
+@@ -524,6 +602,7 @@ impl Rk3399Pcie {
+         self.own_write(0x2c, 0);
+         let cmd = self.own_read(0x04);
+         self.own_write(0x04, (cmd & 0xffff) | 0x6); // memory, bus master
++        log::info!("rk3399 pcie: root port set up as a bridge");
+ 
+         if !self.wait_endpoint_ready() {
+             log::warn!("rk3399 pcie: no device answers behind the root port");
+@@ -596,8 +675,11 @@ impl Rk3399Pcie {
+ 
+     pub fn read(&self, address: PciAddress, offset: u16) -> u32 {
+         match (address.bus(), address.device(), address.function()) {
+-            (0, 0, 0) => self.own_read(offset),
+-            _ if self.ep_ok(address, offset) => {
++            // Without a usable device the root port is hidden as well: its
++            // bus numbers are only set up together with the device, and a
++            // bridge whose secondary bus is 0 would make the scan loop.
++            (0, 0, 0) if self.link_up => self.own_read(offset),
++            _ if self.ep_ok(address, offset) && self.link_l0() => {
+                 self.axi.read(Self::ep_offset(address.function(), offset))
+             }
+             _ => 0xffff_ffff,
+@@ -606,8 +688,8 @@ impl Rk3399Pcie {
+ 
+     pub fn write(&self, address: PciAddress, offset: u16, value: u32) {
+         match (address.bus(), address.device(), address.function()) {
+-            (0, 0, 0) => self.own_write(offset, value),
+-            _ if self.ep_ok(address, offset) => {
++            (0, 0, 0) if self.link_up => self.own_write(offset, value),
++            _ if self.ep_ok(address, offset) && self.link_l0() => {
+                 self.axi.write(Self::ep_offset(address.function(), offset), value)
+             }
+             _ => {}
+diff --git a/drivers/storage/nvmed/config.toml b/drivers/storage/nvmed/config.toml
+new file mode 100644
+index 0000000000000000000000000000000000000000..54cdec66e7583a2a49b87b0ccfcf313e9183c6da
+--- /dev/null
++++ b/drivers/storage/nvmed/config.toml
+@@ -0,0 +1,8 @@
++# NVMe behind a host bridge that pcid starts from the rootfs (the RK3399).
++# Elsewhere the initfs spawner already runs nvmed for these and this entry
++# finds the device in use.
++[[drivers]]
++name = "NVME storage"
++class = 1
++subclass = 8
++command = ["/scheme/initfs/lib/drivers/nvmed"]
+diff --git a/drivers/storage/nvmed/src/main.rs b/drivers/storage/nvmed/src/main.rs
+index dc397ec0f2175ec73f29379a8a5f7d52335f03bd..ce0f9ddb666afca47b0fde737249c8fb5e8093fc 100644
+--- a/drivers/storage/nvmed/src/main.rs
++++ b/drivers/storage/nvmed/src/main.rs
+@@ -1,5 +1,5 @@
+ use std::cell::RefCell;
+-use std::fs::File;
++use std::fs::{self, File};
+ use std::io::{self, Read, Write};
+ use std::os::fd::AsRawFd;
+ use std::rc::Rc;
+@@ -110,6 +110,25 @@ fn daemon(daemon: daemon::Daemon, mut pcid_handle: PciFunctionHandle) -> ! {
+ 
+     log::debug!("NVME PCI CONFIG: {:?}", pci_config);
+ 
++    // On a host bridge that never times out a request (RK3399), a
++    // controller that stops answering stalls this process's CPU for good.
++    // A marker left by a probe that never finished makes this boot skip the
++    // device once. Where it cannot be written (the initfs), no guard.
++    let guard = format!("/var/lib/pcid/{scheme_name}-probe");
++    let write_synced = |state: &str| {
++        File::create(&guard)
++            .and_then(|mut f| f.write_all(state.as_bytes()).and_then(|()| f.sync_all()))
++    };
++    if fs::read(&guard).is_ok_and(|s| s == b"probing") {
++        let _ = write_synced("skipped");
++        log::warn!(
++            "nvmed: the last boot's probe of this controller never finished; \
++             leaving it alone this boot, the next boot tries again"
++        );
++        std::process::exit(0);
++    }
++    let guarded = fs::create_dir_all("/var/lib/pcid").and_then(|()| write_synced("probing")).is_ok();
++
+     let address = unsafe { pcid_handle.map_bar(0, MemoryType::Uncacheable).ptr };
+ 
+     let interrupt_vector = irq_helpers::pci_allocate_interrupt_vector(&mut pcid_handle, "nvmed");
+@@ -169,6 +188,9 @@ fn daemon(daemon: daemon::Daemon, mut pcid_handle: PciFunctionHandle) -> ! {
+             nvme.log_stuck_state();
+         }
+     }
++    if guarded {
++        let _ = write_synced("ok");
++    }
+ 
+     let scheme = Rc::new(RefCell::new(RingDiskScheme::new(
+         Some(daemon),
+diff --git a/init.d/40_pcie-rk3399.service b/init.d/40_pcie-rk3399.service
+new file mode 100644
+index 0000000000000000000000000000000000000000..bcd85e553d9bd584269612d2e4e7602c2570bb0d
+--- /dev/null
++++ b/init.d/40_pcie-rk3399.service
+@@ -0,0 +1,17 @@
++# The RK3399 PCIe root complex (Pinebook Pro NVMe adapter). Started last and
++# without waiting: a device that stops answering stalls the CPU that asks,
++# nothing at boot depends on it, and an A/B trial boot is confirmed first.
++# pcid and nvmed skip the device for one boot after a probe that never
++# finished (/var/lib/pcid). Does nothing on other systems.
++[unit]
++description = "RK3399 PCIe devices"
++requires_weak = [
++    "00_pcid-spawner.service",
++    "30_console.target",
++    "35_redox-slot-good.service",
++]
++
++[service]
++cmd = "pcid-spawner"
++args = ["--rk3399"]
++type = "oneshot_async"
+diff --git a/mountd/src/main.rs b/mountd/src/main.rs
+index a30e6e4eee3b71c5e2d56677eca22daaeb87d775..a53f9d7cc791846ed557f89228acdfcdd39fa243 100644
+--- a/mountd/src/main.rs
++++ b/mountd/src/main.rs
+@@ -1,6 +1,7 @@
+-//! mountd: removable media, mounted only when a user asks.
++//! mountd: removable media and data disks, mounted only when a user asks.
+ //!
+-//! The daemon watches the removable disk schemes (SD cards, USB storage),
++//! The daemon watches the removable disk schemes (SD cards, USB storage) and
++//! NVMe disks (never the system disk, which is eMMC or SATA/virtio),
+ //! works out which volumes they hold and what is on them, and serves
+ //! /scheme/mount:
+ //!
+@@ -69,13 +70,24 @@ impl Volume {
+ }
+ 
+ fn is_removable(scheme: &str) -> bool {
+-    scheme == "disk.sdmmc" || scheme.starts_with("disk.usb-")
++    scheme == "disk.sdmmc" || scheme.starts_with("disk.usb-") || is_nvme(scheme)
++}
++
++/// NVMe disks: disk.pci-0000-01-00.0-nvme.
++fn is_nvme(scheme: &str) -> bool {
++    scheme.starts_with("disk.pci-") && scheme.ends_with("-nvme")
+ }
+ 
+ /// A short name for a disk scheme, usable in ids and scheme names:
+-/// disk.sdmmc -> "sdmmc", disk.usb-usb.fe900000_xhci+2-scsi -> "usb2".
++/// disk.sdmmc -> "sdmmc", disk.usb-usb.fe900000_xhci+2-scsi -> "usb2",
++/// disk.pci-0000-01-00.0-nvme -> "nvme1" (the PCI bus number).
+ fn short_name(scheme: &str) -> String {
+     let name = scheme.trim_start_matches("disk.");
++    if is_nvme(scheme) {
++        if let Some(bus) = name.split('-').nth(2).and_then(|b| u8::from_str_radix(b, 16).ok()) {
++            return format!("nvme{bus}");
++        }
++    }
+     if let Some(rest) = name.strip_prefix("usb-") {
+         if let Some(port) = rest.rsplit('+').next().and_then(|p| p.split('-').next()) {
+             if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) {
+@@ -243,6 +255,13 @@ fn open_volume(id: String, device: String) -> Option<Volume> {
+     });
+     let (fstype, label) = match probed {
+         Ok(found) if size >= head.len() as u64 => found,
++        // The disk driver gives a partition to one user at a time: this one
++        // is already served by a file system mountd did not start (the
++        // system's own, on an NVMe system disk).
++        Err(e) if e.raw_os_error() == Some(syscall::ENOLCK) => {
++            log::info!("mountd: {id} ({device}) is in use by another file system, not offered");
++            return None;
++        }
+         _ => ("unknown", String::new()),
+     };
+     log::info!("mountd: found {id} ({device}): {fstype} {label:?}");

@@ -1,0 +1,16 @@
+diff --git a/udsd/src/stream.rs b/udsd/src/stream.rs
+index f5d37212c3fd171cc3a75fe6b653dcb075e08956..2d5a8f3b922d64dbe81644ea10976a3228179f8a 100644
+--- a/udsd/src/stream.rs
++++ b/udsd/src/stream.rs
+@@ -871,7 +871,10 @@ impl super::scheme::Socket for Socket {
+     }
+ 
+     fn handle_unbind(&mut self) -> Result<usize> {
+-        if self.state != State::Bound {
++        // handle_bind starts listening at once, so relibc's unbind after a
++        // failed bind (the path exists: EADDRINUSE) finds Listening; no
++        // client can have found the socket yet, as the path was not made.
++        if !matches!(self.state, State::Bound | State::Listening) || !self.awaiting.is_empty() {
+             return Err(Error::new(EINVAL));
+         }
+ 

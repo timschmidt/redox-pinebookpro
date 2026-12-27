@@ -1,0 +1,198 @@
+diff --git a/Makefile b/Makefile
+index ef89a26561c160ba78795bead097cf8408a274c3..28e3a79a93bbf207a0a4212c81aff0f514b09df7 100644
+--- a/Makefile
++++ b/Makefile
+@@ -58,6 +58,8 @@ ifeq ($(TARGET),aarch64-unknown-redox)
+ 	DRIVERS_BINS += rk3399-btd
+ # RK3399 SPI NOR flash; init.d/12_rk3399-spinord.service.
+ 	DRIVERS_BINS += rk3399-spinord
++# RK3399 Mali-T860 GPU bring-up; init.d/12_rk3399-gpud.service parks it.
++	DRIVERS_BINS += rk3399-gpud
+ endif
+ 
+ # For testing/benchmarking only
+diff --git a/drivers/graphics/rk3399-gpud/src/main.rs b/drivers/graphics/rk3399-gpud/src/main.rs
+index 1a4ea9eb04ba9b36f3d0d7113304f89263800d5a..aa3eecc355c456c911a5664dd88ab039725d8bdc 100644
+--- a/drivers/graphics/rk3399-gpud/src/main.rs
++++ b/drivers/graphics/rk3399-gpud/src/main.rs
+@@ -9,6 +9,11 @@
+ //! DMA buffer, which checks clocks, power, the MMU and the job manager end
+ //! to end. Afterwards the cores are powered down again.
+ //!
++//! `rk3399-gpud --park` (run at boot) powers the GPU down completely: cores
++//! off, bus idled, power domain off, clocks gated, as Linux does while the
++//! GPU is unused. `--selftest` powers it up again first; `--status` shows
++//! the domain state.
++//!
+ //! References: Linux drivers/gpu/drm/panfrost, drivers/clk/rockchip/
+ //! clk-rk3399.c (aclk_gpu_pre: CLKSEL_CON13 [7:5] parent ppll/cpll/gpll/
+ //! npll/upll, [4:0] divider; gates CLKGATE_CON13 bit 0, CLKGATE_CON30 bit 8),
+@@ -36,8 +41,16 @@ const CRU_CLKGATE_CON30: usize = 0x300 + 4 * 30;
+ const PMU_BASE: usize = 0xff31_0000;
+ const PMU_PWRDN_ST: usize = 0x18;
+ const PMU_BUS_IDLE_ST: usize = 0x64;
++const PMU_PWRDN_CON: usize = 0x14;
++const PMU_BUS_IDLE_REQ: usize = 0x60;
++const PMU_BUS_IDLE_ACK: usize = 0x68;
++const PD_GPU_PWR_BIT: u32 = 15;
+ const PD_GPU_STATUS_BIT: u32 = 15;
+ const PD_GPU_IDLE_BIT: u32 = 0;
++/// The GPU's NoC QoS registers (priority, mode, bandwidth, saturation,
++/// ext control), lost while the domain is off; Linux saves and restores them.
++const QOS_GPU_BASE: usize = 0xffae_0000;
++const QOS_REGS: [usize; 5] = [0x08, 0x0c, 0x10, 0x14, 0x18];
+ /// GPU clock for bring-up: at most this, from CPLL. The lowest operating
+ /// point in the device tree is 200 MHz at 0.8 V, so this is safe at any
+ /// supply voltage the regulator boots with.
+@@ -92,16 +105,77 @@ fn pll_hz(cru: &Mmio, con0: usize) -> u64 {
+     24_000_000 * fbdiv / refdiv / post1 / post2
+ }
+ 
+-/// Checks the GPU power domain, opens the clock gates and sets aclk_gpu
+-/// from CPLL. Returns the GPU clock in Hz.
++fn wait_bits(pmu: &Mmio, off: usize, mask: u32, want: u32) -> bool {
++    let start = std::time::Instant::now();
++    while start.elapsed() < Duration::from_millis(10) {
++        if pmu.r32(off) & mask == want {
++            return true;
++        }
++        std::thread::sleep(Duration::from_micros(20));
++    }
++    false
++}
++
++/// Whether the GPU power domain is on and its bus not idled.
++fn gpu_domain_on(pmu: &Mmio) -> bool {
++    pmu.r32(PMU_PWRDN_ST) & (1 << PD_GPU_STATUS_BIT) == 0 && pmu.r32(PMU_BUS_IDLE_ST) & (1 << PD_GPU_IDLE_BIT) == 0
++}
++
++/// Switches the GPU power domain like Linux's rockchip_pd_power: clocks
++/// running throughout; off = save QoS, idle the bus, power down; on =
++/// power up, release the bus, restore QoS. Gates the GPU clocks while off.
++fn set_gpu_domain(on: bool) -> Result<(), String> {
++    let pmu = Mmio::map(PMU_BASE, 0x100, true)?;
++    let cru = Mmio::map(CRU_BASE, 0x1000, true)?;
++    let qos = Mmio::map(QOS_GPU_BASE, 0x20, true)?;
++    if gpu_domain_on(&pmu) == on {
++        return Ok(());
++    }
++    let idle = 1u32 << PD_GPU_IDLE_BIT;
++    let pwr = 1u32 << PD_GPU_PWR_BIT;
++    let status = 1u32 << PD_GPU_STATUS_BIT;
++    // Clocks on for the transition.
++    cru.w32(CRU_CLKGATE_CON13, hiword_update(0, 1, 0));
++    cru.w32(CRU_CLKGATE_CON30, hiword_update(0, 1, 8));
++    if on {
++        pmu.w32(PMU_PWRDN_CON, pmu.r32(PMU_PWRDN_CON) & !pwr);
++        if !wait_bits(&pmu, PMU_PWRDN_ST, status, 0) {
++            return Err("the GPU domain did not power up".into());
++        }
++        pmu.w32(PMU_BUS_IDLE_REQ, pmu.r32(PMU_BUS_IDLE_REQ) & !idle);
++        if !wait_bits(&pmu, PMU_BUS_IDLE_ACK, idle, 0) || !wait_bits(&pmu, PMU_BUS_IDLE_ST, idle, 0) {
++            return Err("the GPU bus did not leave idle".into());
++        }
++        if let Ok(saved) = std::fs::read("/tmp/rk3399-gpud.qos") {
++            for (reg, v) in QOS_REGS.iter().zip(saved.chunks_exact(4)) {
++                qos.w32(*reg, u32::from_le_bytes([v[0], v[1], v[2], v[3]]));
++            }
++        }
++    } else {
++        let saved: Vec<u8> = QOS_REGS.iter().flat_map(|&r| qos.r32(r).to_le_bytes()).collect();
++        let _ = std::fs::write("/tmp/rk3399-gpud.qos", saved);
++        pmu.w32(PMU_BUS_IDLE_REQ, pmu.r32(PMU_BUS_IDLE_REQ) | idle);
++        if !wait_bits(&pmu, PMU_BUS_IDLE_ACK, idle, idle) || !wait_bits(&pmu, PMU_BUS_IDLE_ST, idle, idle) {
++            return Err("the GPU bus did not go idle".into());
++        }
++        pmu.w32(PMU_PWRDN_CON, pmu.r32(PMU_PWRDN_CON) | pwr);
++        if !wait_bits(&pmu, PMU_PWRDN_ST, status, status) {
++            return Err("the GPU domain did not power down".into());
++        }
++        cru.w32(CRU_CLKGATE_CON30, hiword_update(1, 1, 8));
++        cru.w32(CRU_CLKGATE_CON13, hiword_update(1, 1, 0));
++    }
++    Ok(())
++}
++
++/// Powers the GPU domain if needed, opens the clock gates and sets
++/// aclk_gpu from CPLL. Returns the GPU clock in Hz.
+ fn setup_clock_and_power() -> Result<u64, String> {
++    set_gpu_domain(true)?;
+     let pmu = Mmio::map(PMU_BASE, 0x100, false)?;
+-    if pmu.r32(PMU_PWRDN_ST) & (1 << PD_GPU_STATUS_BIT) != 0 {
++    if !gpu_domain_on(&pmu) {
+         return Err("the GPU power domain is off".into());
+     }
+-    if pmu.r32(PMU_BUS_IDLE_ST) & (1 << PD_GPU_IDLE_BIT) != 0 {
+-        return Err("the GPU bus is idled".into());
+-    }
+     let cru = Mmio::map(CRU_BASE, 0x1000, true)?;
+     let cpll = pll_hz(&cru, CRU_CPLL_CON0);
+     let div = cpll.div_ceil(GPU_CLOCK_MAX_HZ).clamp(1, 32);
+@@ -249,6 +323,41 @@ fn clear_test(gpu: &Mali) -> Result<(), String> {
+ fn main() {
+     common::init();
+     match std::env::args().nth(1).as_deref() {
++        Some("--park") => {
++            // Only where the device tree has this GPU: the PMU and CRU
++            // addresses are RK3399's.
++            let Ok((base, size)) = find_gpu() else {
++                println!("no Mali-T860, nothing to do");
++                return;
++            };
++            // Clock to the bring-up rate, cores off, then the whole domain.
++            let res = setup_clock_and_power().and_then(|_| {
++                let mut gpu = Mali::new(Mmio::map(base, size.min(0x4000), true)?);
++                gpu.reset()?;
++                gpu.power_off();
++                drop(gpu);
++                set_gpu_domain(false)
++            });
++            match res {
++                Ok(()) => println!("GPU powered down"),
++                Err(err) => {
++                    println!("FAIL: {err}");
++                    process::exit(1);
++                }
++            }
++        }
++        Some("--status") => {
++            let pmu = Mmio::map(PMU_BASE, 0x100, false).unwrap_or_else(|e| {
++                println!("FAIL: {e}");
++                process::exit(1)
++            });
++            println!(
++                "GPU domain {} (PWRDN_ST {:#x}, BUS_IDLE_ST {:#x})",
++                if gpu_domain_on(&pmu) { "on" } else { "off" },
++                pmu.r32(PMU_PWRDN_ST),
++                pmu.r32(PMU_BUS_IDLE_ST)
++            );
++        }
+         Some("--selftest") => {
+             let which = std::env::args().nth(2).unwrap_or_default();
+             if let Err(err) = selftest(&which) {
+@@ -257,7 +366,7 @@ fn main() {
+             }
+         }
+         _ => {
+-            eprintln!("usage: rk3399-gpud --selftest [info|write|clear]");
++            eprintln!("usage: rk3399-gpud --selftest [info|write|clear] | --park | --status");
+             process::exit(2);
+         }
+     }
+diff --git a/init.d/12_rk3399-gpud.service b/init.d/12_rk3399-gpud.service
+new file mode 100644
+index 0000000000000000000000000000000000000000..00628c69d45ff715e44de0b49a2066c9f8df32bf
+--- /dev/null
++++ b/init.d/12_rk3399-gpud.service
+@@ -0,0 +1,11 @@
++# RK3399 Mali-T860 GPU: power it down completely (cores, bus, power domain,
++# clocks) until something uses it, as Linux does. Does nothing on machines
++# without an arm,mali-t860 in the device tree.
++[unit]
++description = "RK3399 GPU power-down"
++condition_architecture = ["aarch64"]
++
++[service]
++cmd = "/usr/lib/drivers/rk3399-gpud"
++args = ["--park"]
++type = "oneshot_async"

@@ -1,0 +1,39 @@
+diff --git a/netstack/src/scheme/socket.rs b/netstack/src/scheme/socket.rs
+index 924f6f7baf427fe4882dff246336cc67d7cf7d2f..3c7feab9fd3a6f3b925a193eeba017ad600bd34e 100644
+--- a/netstack/src/scheme/socket.rs
++++ b/netstack/src/scheme/socket.rs
+@@ -763,6 +763,9 @@ where
+ 
+                 let file = match *file {
+                     Handle::File(ref mut f) => f,
++                    // Not bound or connected yet. EBADF made ssl's
++                    // wrap_socket() of an unconnected socket fail.
++                    Handle::Null(_) => return Err(SyscallError::new(syscall::ENOTCONN)),
+                     _ => return Err(SyscallError::new(syscall::EBADF)),
+                 };
+                 let mut socket_set = self.socket_set.borrow_mut();
+@@ -781,7 +784,7 @@ where
+ 
+                         SocketT::handle_recvmsg(socket, file, payload, flags)
+                     }
+-                    Handle::Null(_) => Err(SyscallError::new(syscall::EINVAL)),
++                    Handle::Null(_) => Err(SyscallError::new(syscall::ENOTCONN)),
+                     Handle::SchemeRoot | Handle::NullSetting { .. } => {
+                         Err(SyscallError::new(syscall::EBADF))
+                     }
+@@ -1004,6 +1007,7 @@ where
+                     }
+                     return ret;
+                 }
++                Handle::Null(_) => return Err(SyscallError::new(syscall::ENOTCONN)),
+                 _ => return Err(SyscallError::new(syscall::EBADF)),
+             }
+         };
+@@ -1038,6 +1042,7 @@ where
+ 
+                     return ret;
+                 }
++                Handle::Null(_) => return Err(SyscallError::new(syscall::ENOTCONN)),
+                 _ => return Err(SyscallError::new(syscall::EBADF)),
+             }
+         };

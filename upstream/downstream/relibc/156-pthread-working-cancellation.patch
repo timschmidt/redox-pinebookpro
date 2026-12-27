@@ -1,0 +1,649 @@
+diff --git a/src/header/bits_uio/mod.rs b/src/header/bits_uio/mod.rs
+index c0dbe27d485b1535a9417b42ecbb79cac5e7ae86..44a6b8fc8ac6f403e5023448f8a93fe327b4f8d6 100644
+--- a/src/header/bits_uio/mod.rs
++++ b/src/header/bits_uio/mod.rs
+@@ -30,6 +30,8 @@ pub unsafe extern "C" fn preadv(
+     iovcnt: c_int,
+     offset: off_t,
+ ) -> ssize_t {
++    // A cancellation point.
++    let _cancel = crate::pthread::CancelPoint::enter();
+     if !(0..=IOV_MAX).contains(&iovcnt) {
+         platform::ERRNO.set(errno::EINVAL);
+         return -1;
+@@ -63,6 +65,8 @@ pub unsafe extern "C" fn pwritev(
+     iovcnt: c_int,
+     offset: off_t,
+ ) -> ssize_t {
++    // A cancellation point.
++    let _cancel = crate::pthread::CancelPoint::enter();
+     if !(0..=IOV_MAX).contains(&iovcnt) {
+         platform::ERRNO.set(errno::EINVAL);
+         return -1;
+diff --git a/src/header/fcntl/mod.rs b/src/header/fcntl/mod.rs
+index 42a71f5a3e0f3a1fdbf9f8ebd1fbd57da81ffe7d..919a24fc5ecd80042bb71a1ab919591b271336a0 100644
+--- a/src/header/fcntl/mod.rs
++++ b/src/header/fcntl/mod.rs
+@@ -63,6 +63,8 @@ pub const F_UNLCK: c_int = 2;
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/creat.html>.
+ #[unsafe(no_mangle)]
+ pub unsafe extern "C" fn creat(path: *const c_char, mode: mode_t) -> c_int {
++    // A cancellation point.
++    let _cancel = crate::pthread::CancelPoint::enter();
+     unsafe { open(path, O_WRONLY | O_CREAT | O_TRUNC, mode) }
+ }
+ 
+@@ -133,6 +135,8 @@ pub unsafe extern "C" fn fcntl(fildes: c_int, cmd: c_int, mut __valist: ...) ->
+ /// modified.
+ #[unsafe(no_mangle)]
+ pub unsafe extern "C" fn open(path: *const c_char, oflag: c_int, mut __valist: ...) -> c_int {
++    // A cancellation point.
++    let _cancel = crate::pthread::CancelPoint::enter();
+     let mode = if oflag & O_CREAT == O_CREAT
+     /* || oflag & O_TMPFILE == O_TMPFILE */
+     {
+@@ -163,6 +167,8 @@ pub unsafe extern "C" fn openat(
+     oflag: c_int,
+     mut __valist: ...
+ ) -> c_int {
++    // A cancellation point.
++    let _cancel = crate::pthread::CancelPoint::enter();
+     let mode = if oflag & O_CREAT == O_CREAT
+     /* || oflag & O_TMPFILE == O_TMPFILE */
+     {
+diff --git a/src/header/poll/mod.rs b/src/header/poll/mod.rs
+index 05bd4460114858c98575186e45a86761d14bdf00..16f79c036b055ab00926fa300affdc1c03a36283 100644
+--- a/src/header/poll/mod.rs
++++ b/src/header/poll/mod.rs
+@@ -68,6 +68,8 @@ impl core::fmt::Debug for pollfd {
+ /// Note: Uses epoll internally.
+ #[unsafe(no_mangle)]
+ pub unsafe extern "C" fn poll(fds: *mut pollfd, nfds: nfds_t, timeout: c_int) -> c_int {
++    // A cancellation point.
++    let _cancel = crate::pthread::CancelPoint::enter();
+     let fd_buf =
+         unsafe { slice::from_raw_parts_mut(fds, usize::try_from(nfds).expect("within bounds")) };
+     trace_expr!(
+@@ -94,6 +96,8 @@ pub unsafe extern "C" fn ppoll(
+     tmo_p: *const timespec,
+     sigmask: *const sigset_t,
+ ) -> c_int {
++    // A cancellation point.
++    let _cancel = crate::pthread::CancelPoint::enter();
+     let fd_buf =
+         unsafe { slice::from_raw_parts_mut(fds, usize::try_from(nfds).expect("within bounds")) };
+     trace_expr!(
+diff --git a/src/header/pthread/cond.rs b/src/header/pthread/cond.rs
+index ca15ac264400954907d7187fd37e7ea0c88de1e5..e3963e62974a61807d647c1e0d7fb6935cb4d8c0 100644
+--- a/src/header/pthread/cond.rs
++++ b/src/header/pthread/cond.rs
+@@ -133,8 +133,12 @@ pub unsafe extern "C" fn pthread_cond_timedwait(
+     mutex: *mut pthread_mutex_t,
+     abstime: *const timespec,
+ ) -> c_int {
+-    e((unsafe { &*cond.cast::<RlctCond>() })
+-        .timedwait(unsafe { &*mutex.cast::<RlctMutex>() }, unsafe { &*abstime }))
++    // A cancellation point, acted on with the mutex held, as POSIX wants.
++    unsafe { crate::pthread::testcancel() };
++    let r = e((unsafe { &*cond.cast::<RlctCond>() })
++        .timedwait(unsafe { &*mutex.cast::<RlctMutex>() }, unsafe { &*abstime }));
++    unsafe { crate::pthread::testcancel() };
++    r
+ }
+ 
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/pthread_cond_clockwait.html>.
+@@ -187,7 +191,11 @@ pub unsafe extern "C" fn pthread_cond_wait(
+     cond: *mut pthread_cond_t,
+     mutex: *mut pthread_mutex_t,
+ ) -> c_int {
+-    e((unsafe { &*cond.cast::<RlctCond>() }).wait(unsafe { &*mutex.cast::<RlctMutex>() }))
++    // A cancellation point, acted on with the mutex held, as POSIX wants.
++    unsafe { crate::pthread::testcancel() };
++    let r = e((unsafe { &*cond.cast::<RlctCond>() }).wait(unsafe { &*mutex.cast::<RlctMutex>() }));
++    unsafe { crate::pthread::testcancel() };
++    r
+ }
+ 
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/pthread_condattr_destroy.html>.
+diff --git a/src/header/pthread/mod.rs b/src/header/pthread/mod.rs
+index e1877a0037576824159baf28dfd2594481117875..ec0f7c9c639b171e8413c016143ffc74a2846dbc 100644
+--- a/src/header/pthread/mod.rs
++++ b/src/header/pthread/mod.rs
+@@ -220,6 +220,8 @@ pub use tls::*;
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/pthread_join.html>.
+ #[unsafe(no_mangle)]
+ pub unsafe extern "C" fn pthread_join(thread: pthread_t, retval: *mut *mut c_void) -> c_int {
++    // A cancellation point.
++    let _cancel = crate::pthread::CancelPoint::enter();
+     match unsafe { pthread::join(&*thread.cast()) } {
+         Ok(pthread::Retval(ret)) => {
+             if !retval.is_null() {
+diff --git a/src/header/semaphore/mod.rs b/src/header/semaphore/mod.rs
+index fae27ec254cdce358fbf82116d9eab9effb14702..59b156ab03317d5e818779e621a9e4dcddb374d9 100644
+--- a/src/header/semaphore/mod.rs
++++ b/src/header/semaphore/mod.rs
+@@ -209,6 +209,8 @@ pub unsafe extern "C" fn sem_unlink(name: *const c_char) -> c_int {
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/sem_trywait.html>.
+ #[unsafe(no_mangle)]
+ pub unsafe extern "C" fn sem_wait(sem: *mut sem_t) -> c_int {
++    // A cancellation point.
++    let _cancel = crate::pthread::CancelPoint::enter();
+     unsafe { get(sem) }
+         .wait(None, time::CLOCK_MONOTONIC)
+         .map(|()| 0)
+@@ -222,6 +224,8 @@ pub unsafe extern "C" fn sem_clockwait(
+     clock_id: clockid_t,
+     abstime: *const timespec,
+ ) -> c_int {
++    // A cancellation point.
++    let _cancel = crate::pthread::CancelPoint::enter();
+     unsafe { get(sem) }
+         .wait(Some(&unsafe { (*abstime).clone() }), clock_id)
+         .map(|()| 0)
+@@ -231,6 +235,8 @@ pub unsafe extern "C" fn sem_clockwait(
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/sem_timedwait.html>.
+ #[unsafe(no_mangle)]
+ pub unsafe extern "C" fn sem_timedwait(sem: *mut sem_t, abstime: *const timespec) -> c_int {
++    // A cancellation point.
++    let _cancel = crate::pthread::CancelPoint::enter();
+     unsafe { get(sem) }
+         .wait(Some(&unsafe { (*abstime).clone() }), time::CLOCK_REALTIME)
+         .map(|()| 0)
+diff --git a/src/header/signal/mod.rs b/src/header/signal/mod.rs
+index d190c34d6e3419f755a3a79f5745627f7742e3e5..87b55da7132860e42156873c043c18cdf3e17212 100644
+--- a/src/header/signal/mod.rs
++++ b/src/header/signal/mod.rs
+@@ -804,6 +804,8 @@ pub unsafe extern "C" fn sigset(
+ /// the error.
+ #[unsafe(no_mangle)]
+ pub unsafe extern "C" fn sigsuspend(sigmask: *const sigset_t) -> c_int {
++    // A cancellation point.
++    let _cancel = crate::pthread::CancelPoint::enter();
+     Err(Sys::sigsuspend(unsafe { &*sigmask })).or_minus_one_errno()
+ }
+ 
+@@ -818,6 +820,8 @@ pub unsafe extern "C" fn sigsuspend(sigmask: *const sigset_t) -> c_int {
+ /// is returned to indicate the error.
+ #[unsafe(no_mangle)]
+ pub unsafe extern "C" fn sigwait(set: *const sigset_t, sig: *mut c_int) -> c_int {
++    // A cancellation point.
++    let _cancel = crate::pthread::CancelPoint::enter();
+     let mut pinfo = mem::MaybeUninit::<siginfo_t>::uninit();
+     if unsafe { sigtimedwait(set, pinfo.as_mut_ptr(), ptr::null_mut()) } < 0 {
+         return -1;
+@@ -849,6 +853,8 @@ pub unsafe extern "C" fn sigtimedwait(
+     // to differentiate between sigtimedwait and sigwaitinfo internally
+     tp: *const timespec,
+ ) -> c_int {
++    // A cancellation point.
++    let _cancel = crate::pthread::CancelPoint::enter();
+     Sys::sigtimedwait(unsafe { &*set }, unsafe { sig.as_mut() }, unsafe {
+         tp.as_ref()
+     })
+@@ -863,6 +869,8 @@ pub unsafe extern "C" fn sigtimedwait(
+ /// `-1` and sets errno to indicate the error.
+ #[unsafe(no_mangle)]
+ pub unsafe extern "C" fn sigwaitinfo(set: *const sigset_t, sig: *mut siginfo_t) -> c_int {
++    // A cancellation point.
++    let _cancel = crate::pthread::CancelPoint::enter();
+     unsafe { sigtimedwait(set, sig, core::ptr::null()) }
+ }
+ 
+diff --git a/src/header/sys_mman/mod.rs b/src/header/sys_mman/mod.rs
+index e48d0849618b002c4823d3290781d337a9f881d4..7481978ac80be909335be3e9e6025a310f00aa25 100644
+--- a/src/header/sys_mman/mod.rs
++++ b/src/header/sys_mman/mod.rs
+@@ -146,6 +146,8 @@ pub unsafe extern "C" fn mremap(
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/msync.html>.
+ #[unsafe(no_mangle)]
+ pub unsafe extern "C" fn msync(addr: *mut c_void, len: size_t, flags: c_int) -> c_int {
++    // A cancellation point.
++    let _cancel = crate::pthread::CancelPoint::enter();
+     unsafe { Sys::msync(addr, len, flags) }
+         .map(|()| 0)
+         .or_minus_one_errno()
+diff --git a/src/header/sys_select/mod.rs b/src/header/sys_select/mod.rs
+index 8c5fa15719a05c8b6b7f13400bafa83060064ea5..0fd34d5396b30e35b9090269034aecb15279f075 100644
+--- a/src/header/sys_select/mod.rs
++++ b/src/header/sys_select/mod.rs
+@@ -238,6 +238,8 @@ pub unsafe extern "C" fn select(
+     exceptfds: *mut fd_set,
+     timeout: *mut timeval,
+ ) -> c_int {
++    // A cancellation point.
++    let _cancel = crate::pthread::CancelPoint::enter();
+     trace_expr!(
+         unsafe {
+             select_epoll(
+@@ -294,6 +296,8 @@ pub unsafe extern "C" fn pselect(
+     timeout: *const timespec,
+     sigmask: *const sigset_t,
+ ) -> c_int {
++    // A cancellation point.
++    let _cancel = crate::pthread::CancelPoint::enter();
+     let mut micro_timeout = if timeout.is_null() {
+         None
+     } else {
+diff --git a/src/header/sys_socket/mod.rs b/src/header/sys_socket/mod.rs
+index 4176447f325b11c03e104f6b18d02c7df2795d69..74c90c19cf0e3244bdfd3bb2648fe5e2dfaae44f 100644
+--- a/src/header/sys_socket/mod.rs
++++ b/src/header/sys_socket/mod.rs
+@@ -181,6 +181,8 @@ pub unsafe extern "C" fn accept(
+     address: *mut sockaddr,
+     address_len: *mut socklen_t,
+ ) -> c_int {
++    // A cancellation point.
++    let _cancel = crate::pthread::CancelPoint::enter();
+     let dst = if address.is_null() || address_len.is_null() {
+         None
+     } else {
+@@ -218,6 +220,8 @@ pub unsafe extern "C" fn accept4(
+     address_len: *mut socklen_t,
+     flags: c_int,
+ ) -> c_int {
++    // A cancellation point.
++    let _cancel = crate::pthread::CancelPoint::enter();
+     use crate::{
+         header::{errno::EINVAL, fcntl},
+         platform::{ERRNO, Pal, types::c_ulonglong},
+@@ -279,6 +283,8 @@ pub unsafe extern "C" fn connect(
+     address: *const sockaddr,
+     address_len: socklen_t,
+ ) -> c_int {
++    // A cancellation point.
++    let _cancel = crate::pthread::CancelPoint::enter();
+     let address_raw =
+         unsafe { core::slice::from_raw_parts(address.cast::<u8>(), address_len as usize) };
+     trace_expr!(
+@@ -392,6 +398,8 @@ pub unsafe extern "C" fn recv(
+     length: size_t,
+     flags: c_int,
+ ) -> ssize_t {
++    // A cancellation point.
++    let _cancel = crate::pthread::CancelPoint::enter();
+     unsafe {
+         recvfrom(
+             socket,
+@@ -414,6 +422,8 @@ pub unsafe extern "C" fn recvfrom(
+     address: *mut sockaddr,
+     address_len: *mut socklen_t,
+ ) -> ssize_t {
++    // A cancellation point.
++    let _cancel = crate::pthread::CancelPoint::enter();
+     let buffer_out = unsafe { Out::from_raw_parts(buffer.cast::<u8>(), length) };
+     let address_slice = if address.is_null() || address_len.is_null() {
+         None
+@@ -446,6 +456,8 @@ pub unsafe extern "C" fn recvfrom(
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/recvmsg.html>.
+ #[unsafe(no_mangle)]
+ pub unsafe extern "C" fn recvmsg(socket: c_int, msg: *mut msghdr, flags: c_int) -> ssize_t {
++    // A cancellation point.
++    let _cancel = crate::pthread::CancelPoint::enter();
+     unsafe { Sys::recvmsg(socket, msg, flags) }
+         .map(|r| r as ssize_t)
+         .or_minus_one_errno()
+@@ -459,12 +471,16 @@ pub unsafe extern "C" fn send(
+     length: size_t,
+     flags: c_int,
+ ) -> ssize_t {
++    // A cancellation point.
++    let _cancel = crate::pthread::CancelPoint::enter();
+     unsafe { sendto(socket, message, length, flags, ptr::null(), 0) }
+ }
+ 
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/sendmsg.html>.
+ #[unsafe(no_mangle)]
+ pub unsafe extern "C" fn sendmsg(socket: c_int, msg: *const msghdr, flags: c_int) -> ssize_t {
++    // A cancellation point.
++    let _cancel = crate::pthread::CancelPoint::enter();
+     unsafe { Sys::sendmsg(socket, msg, flags) }
+         .map(|w| w as ssize_t)
+         .or_minus_one_errno()
+@@ -480,6 +496,8 @@ pub unsafe extern "C" fn sendto(
+     dest_addr: *const sockaddr,
+     dest_len: socklen_t,
+ ) -> ssize_t {
++    // A cancellation point.
++    let _cancel = crate::pthread::CancelPoint::enter();
+     let message = unsafe { core::slice::from_raw_parts(message.cast::<u8>(), length) };
+ 
+     let dest_addr_slice = if dest_addr.is_null() {
+diff --git a/src/header/sys_uio/mod.rs b/src/header/sys_uio/mod.rs
+index ae5b83a09b107b9ff88f25d82496c9ac7d69a5de..c0fb0891614728f5f59bc7aff0463a3f28cc4e71 100644
+--- a/src/header/sys_uio/mod.rs
++++ b/src/header/sys_uio/mod.rs
+@@ -22,6 +22,8 @@ pub use crate::header::bits_iovec::{gather, iovec, scatter};
+ /// bytes actually read. Upon failure, returns `-1`.
+ #[unsafe(no_mangle)]
+ pub unsafe extern "C" fn readv(fd: c_int, iov: *const iovec, iovcnt: c_int) -> ssize_t {
++    // A cancellation point.
++    let _cancel = crate::pthread::CancelPoint::enter();
+     if !(0..=IOV_MAX).contains(&iovcnt) {
+         platform::ERRNO.set(errno::EINVAL);
+         return -1;
+@@ -42,6 +44,8 @@ pub unsafe extern "C" fn readv(fd: c_int, iov: *const iovec, iovcnt: c_int) -> s
+ /// returns `-1`.
+ #[unsafe(no_mangle)]
+ pub unsafe extern "C" fn writev(fd: c_int, iov: *const iovec, iovcnt: c_int) -> ssize_t {
++    // A cancellation point.
++    let _cancel = crate::pthread::CancelPoint::enter();
+     if !(0..=IOV_MAX).contains(&iovcnt) {
+         platform::ERRNO.set(errno::EINVAL);
+         return -1;
+diff --git a/src/header/sys_wait/mod.rs b/src/header/sys_wait/mod.rs
+index f21d7842891ddd23dfab664e45757797788a9587..30444073a535cf2893a90f156e23e8707842982e 100644
+--- a/src/header/sys_wait/mod.rs
++++ b/src/header/sys_wait/mod.rs
+@@ -51,6 +51,8 @@ pub const __WCLONE: c_int = 0x8000_0000;
+ /// returns `-1` and sets errno.
+ #[unsafe(no_mangle)]
+ pub unsafe extern "C" fn wait(stat_loc: *mut c_int) -> pid_t {
++    // A cancellation point.
++    let _cancel = crate::pthread::CancelPoint::enter();
+     unsafe { waitpid(!0, stat_loc, 0) }
+ }
+ 
+@@ -64,6 +66,8 @@ pub unsafe extern "C" fn wait(stat_loc: *mut c_int) -> pid_t {
+  *     infop: siginfo_t,
+  *     options: c_int
+  *  ) -> c_int {
++    // A cancellation point.
++    let _cancel = crate::pthread::CancelPoint::enter();
+  *      unimplemented!();
+  *  }
+  */
+@@ -83,5 +87,7 @@ pub unsafe extern "C" fn wait(stat_loc: *mut c_int) -> pid_t {
+ /// sets errno.
+ #[unsafe(no_mangle)]
+ pub unsafe extern "C" fn waitpid(pid: pid_t, stat_loc: *mut c_int, options: c_int) -> pid_t {
++    // A cancellation point.
++    let _cancel = crate::pthread::CancelPoint::enter();
+     Sys::waitpid(pid, unsafe { Out::nullable(stat_loc) }, options).or_minus_one_errno()
+ }
+diff --git a/src/header/termios/mod.rs b/src/header/termios/mod.rs
+index b7073381c4afb630d078d8c7098323f0ed8c33e1..3a3e823ef9dc855343ba799ad068ee8d06556864 100644
+--- a/src/header/termios/mod.rs
++++ b/src/header/termios/mod.rs
+@@ -324,6 +324,8 @@ pub unsafe extern "C" fn tcflush(fildes: c_int, queue_selector: c_int) -> c_int
+ /// indicate the error.
+ #[unsafe(no_mangle)]
+ pub unsafe extern "C" fn tcdrain(fildes: c_int) -> c_int {
++    // A cancellation point.
++    let _cancel = crate::pthread::CancelPoint::enter();
+     unsafe { sys_ioctl::ioctl(fildes, sys_ioctl::TCSBRK, core::ptr::dangling_mut()) }
+ }
+ 
+diff --git a/src/header/time/mod.rs b/src/header/time/mod.rs
+index 8ef51cb011f5528fe6bb696bbe8360832bcf0f29..a6dec19b9f2f730078e83146d5babbdcb98a7c1e 100755
+--- a/src/header/time/mod.rs
++++ b/src/header/time/mod.rs
+@@ -277,6 +277,8 @@ pub unsafe extern "C" fn clock_nanosleep(
+     rqtp: *const timespec,
+     rmtp: *mut timespec,
+ ) -> c_int {
++    // A cancellation point.
++    let _cancel = crate::pthread::CancelPoint::enter();
+     let Some(req) = (unsafe { rqtp.as_ref().cloned() }) else {
+         return EINVAL;
+     };
+@@ -541,6 +543,8 @@ pub unsafe extern "C" fn mktime(timeptr: *mut tm) -> time_t {
+ /// not returned.
+ #[unsafe(no_mangle)]
+ pub unsafe extern "C" fn nanosleep(rqtp: *const timespec, rmtp: *mut timespec) -> c_int {
++    // A cancellation point.
++    let _cancel = crate::pthread::CancelPoint::enter();
+     // copied() to avoid UB if rmtp == rqtp by reference
+     let Some(rqtp) = (unsafe { rqtp.as_ref().cloned() }) else {
+         return Err(Errno(EINVAL)).or_minus_one_errno();
+diff --git a/src/header/unistd/mod.rs b/src/header/unistd/mod.rs
+index 0ce2120dd166f249e717a821f11d5d8b9e88353c..7d9a9ff392f1dcd3daf8d76f8a2d6bfd1c4e4d07 100644
+--- a/src/header/unistd/mod.rs
++++ b/src/header/unistd/mod.rs
+@@ -460,6 +460,8 @@ pub unsafe extern "C" fn fchownat(
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/fdatasync.html>.
+ #[unsafe(no_mangle)]
+ pub extern "C" fn fdatasync(fildes: c_int) -> c_int {
++    // A cancellation point.
++    let _cancel = crate::pthread::CancelPoint::enter();
+     Sys::fdatasync(fildes).map(|()| 0).or_minus_one_errno()
+ }
+ 
+@@ -499,6 +501,8 @@ pub unsafe extern "C" fn fork() -> pid_t {
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/fsync.html>.
+ #[unsafe(no_mangle)]
+ pub extern "C" fn fsync(fildes: c_int) -> c_int {
++    // A cancellation point.
++    let _cancel = crate::pthread::CancelPoint::enter();
+     Sys::fsync(fildes).map(|()| 0).or_minus_one_errno()
+ }
+ 
+@@ -859,6 +863,8 @@ pub unsafe extern "C" fn linkat(
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/lockf.html>.
+ #[unsafe(no_mangle)]
+ pub unsafe extern "C" fn lockf(fildes: c_int, function: c_int, size: off_t) -> c_int {
++    // A cancellation point.
++    let _cancel = crate::pthread::CancelPoint::enter();
+     let mut fl = fcntl::flock {
+         l_type: c_short::try_from(fcntl::F_WRLCK).expect("constant value within bounds"),
+         l_whence: c_short::try_from(SEEK_CUR).expect("constant value within bounds"),
+@@ -925,6 +931,8 @@ pub extern "C" fn nice(incr: c_int) -> c_int {
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/pause.html>.
+ #[unsafe(no_mangle)]
+ pub unsafe extern "C" fn pause() -> c_int {
++    // A cancellation point.
++    let _cancel = crate::pthread::CancelPoint::enter();
+     let mut pset = mem::MaybeUninit::<sigset_t>::uninit();
+     unsafe { sigprocmask(0, ptr::null_mut(), pset.as_mut_ptr()) };
+     let set = unsafe { pset.assume_init() };
+@@ -1008,6 +1016,8 @@ pub unsafe extern "C" fn pread(
+     nbyte: size_t,
+     offset: off_t,
+ ) -> ssize_t {
++    // A cancellation point.
++    let _cancel = crate::pthread::CancelPoint::enter();
+     Sys::pread(
+         fildes,
+         unsafe { slice::from_raw_parts_mut(buf.cast::<u8>(), nbyte) },
+@@ -1032,6 +1042,8 @@ pub unsafe extern "C" fn pwrite(
+     nbyte: size_t,
+     offset: off_t,
+ ) -> ssize_t {
++    // A cancellation point.
++    let _cancel = crate::pthread::CancelPoint::enter();
+     Sys::pwrite(
+         fildes,
+         unsafe { slice::from_raw_parts(buf.cast::<u8>(), nbyte) },
+@@ -1050,6 +1062,8 @@ pub unsafe extern "C" fn pwrite(
+ /// bytes actually read. Upon failure, returns `-1`.
+ #[unsafe(no_mangle)]
+ pub unsafe extern "C" fn read(fildes: c_int, buf: *mut c_void, nbyte: size_t) -> ssize_t {
++    // A cancellation point.
++    let _cancel = crate::pthread::CancelPoint::enter();
+     let buf = unsafe { slice::from_raw_parts_mut(buf.cast::<u8>(), nbyte) };
+     trace_expr!(
+         Sys::read(fildes, buf)
+@@ -1240,6 +1254,8 @@ pub extern "C" fn setuid(uid: uid_t) -> c_int {
+ /// unslept amount in seconds.
+ #[unsafe(no_mangle)]
+ pub extern "C" fn sleep(seconds: c_uint) -> c_uint {
++    // A cancellation point.
++    let _cancel = crate::pthread::CancelPoint::enter();
+     let rqtp = timespec {
+         tv_sec: time_t::from(seconds),
+         tv_nsec: 0,
+@@ -1471,6 +1487,8 @@ pub unsafe extern "C" fn unlinkat(fd: c_int, path: *const c_char, flags: c_int)
+ #[expect(deprecated)]
+ #[unsafe(no_mangle)]
+ pub extern "C" fn usleep(useconds: useconds_t) -> c_int {
++    // A cancellation point.
++    let _cancel = crate::pthread::CancelPoint::enter();
+     #[cfg(not(target_arch = "x86"))]
+     let tv_nsec = c_long::from((useconds % 1_000_000) * 1000);
+     #[cfg(target_arch = "x86")]
+@@ -1550,6 +1568,8 @@ unsafe fn with_argv(
+ /// returns `-1`.
+ #[unsafe(no_mangle)]
+ pub unsafe extern "C" fn write(fildes: c_int, buf: *const c_void, nbyte: size_t) -> ssize_t {
++    // A cancellation point.
++    let _cancel = crate::pthread::CancelPoint::enter();
+     let buf = unsafe { slice::from_raw_parts(buf.cast::<u8>(), nbyte) };
+     Sys::write(fildes, buf)
+         .map(|bytes| bytes as ssize_t)
+diff --git a/src/ld_so/tcb.rs b/src/ld_so/tcb.rs
+index c1a212a47e0e5de334c004ee3e32efaadd13ff75..d430a36eb5b6e73957cb2f34266fc433b66106e4 100644
+--- a/src/ld_so/tcb.rs
++++ b/src/ld_so/tcb.rs
+@@ -4,7 +4,7 @@ use core::{
+     mem,
+     ops::{Deref, DerefMut},
+     ptr, slice,
+-    sync::atomic::AtomicBool,
++    sync::atomic::{AtomicBool, AtomicUsize},
+ };
+ use generic_rt::GenericTcb;
+ 
+@@ -107,6 +107,7 @@ impl Tcb {
+                     has_enabled_cancelation: AtomicBool::new(true),
+                     has_queued_cancelation: AtomicBool::new(false),
+                     has_async_cancelation: AtomicBool::new(false),
++                    in_cancel_point: AtomicUsize::new(0),
+                     stack_base: core::ptr::null_mut(),
+                     stack_size: 0,
+                     os_tid: UnsafeCell::new(OsTid::default()),
+diff --git a/src/pthread/mod.rs b/src/pthread/mod.rs
+index 281387660671894da8f9a431be7edf54e333b2e4..94736f38f29db80dc4aab2743a025dec0a332925 100644
+--- a/src/pthread/mod.rs
++++ b/src/pthread/mod.rs
+@@ -38,6 +38,7 @@ pub unsafe fn init() {
+         has_enabled_cancelation: AtomicBool::new(true),
+         has_queued_cancelation: AtomicBool::new(false),
+         has_async_cancelation: AtomicBool::new(false),
++        in_cancel_point: AtomicUsize::new(0),
+         flags: PthreadFlags::empty().bits().into(),
+ 
+         //index: FIRST_THREAD_IDX,
+@@ -56,14 +57,27 @@ pub unsafe fn init() {
+     unsafe {
+         current_tcb.pthread.tcb_selfref.get().write(current_tcb);
+     }
++
++    // pthread_cancel signals the thread; this decides whether it goes.
++    let action = crate::header::signal::sigaction {
++        sa_handler: Some(cancel_sighandler),
++        sa_flags: crate::header::signal::SA_RESTART as c_int,
++        sa_restorer: None,
++        sa_mask: 0,
++    };
++    let _ = Sys::sigaction(SIGRT_RLCT_CANCEL as c_int, Some(&action), None);
+ }
+ 
+ //static NEXT_INDEX: AtomicU32 = AtomicU32::new(FIRST_THREAD_IDX + 1);
+ //const FIRST_THREAD_IDX: usize = 1;
+ 
+ pub unsafe fn terminate_from_main_thread() {
++    // Only flagged: exit ends them, and acting on it now would run their
++    // cleanup while this thread tears the process down.
+     for tcb in OS_TID_TO_PTHREAD.lock().values() {
+-        let _ = unsafe { cancel(&(*tcb.0).pthread) };
++        unsafe { &(*tcb.0).pthread }
++            .has_queued_cancelation
++            .store(true, Ordering::Release);
+     }
+ }
+ 
+@@ -81,6 +95,9 @@ pub struct Pthread {
+     pub(crate) has_queued_cancelation: AtomicBool,
+     pub(crate) has_enabled_cancelation: AtomicBool,
+     pub(crate) has_async_cancelation: AtomicBool,
++    /// Nonzero while the thread is in a cancellation point (a blocking
++    /// call cancellation may end; see `CancelPoint`).
++    pub(crate) in_cancel_point: AtomicUsize,
+     pub(crate) flags: AtomicUsize,
+ 
+     pub(crate) stack_base: *mut c_void,
+@@ -402,8 +419,45 @@ unsafe fn dealloc_thread(thread: &Pthread) {
+ pub const SIGRT_RLCT_CANCEL: usize = 33;
+ pub const SIGRT_RLCT_TIMER: usize = 34;
+ 
+-unsafe extern "C" fn cancel_sighandler(_: c_int) {
+-    unsafe { cancel_current_thread() };
++extern "C" fn cancel_sighandler(_: c_int) {
++    let Some(this) = current_thread() else {
++        return;
++    };
++    // Asynchronous cancellation acts anywhere, deferred cancellation only
++    // in a cancellation point: the blocking call it interrupted. Otherwise
++    // it waits, queued, for the next one.
++    if this.has_queued_cancelation.load(Ordering::Acquire)
++        && this.has_enabled_cancelation.load(Ordering::Acquire)
++        && (this.has_async_cancelation.load(Ordering::Acquire)
++            || this.in_cancel_point.load(Ordering::Acquire) != 0)
++    {
++        unsafe { cancel_current_thread() };
++    }
++}
++
++/// Marks the calling thread as in a cancellation point while alive: a
++/// cancellation request ends the thread now, or as it arrives.
++pub struct CancelPoint(Option<&'static Pthread>);
++
++impl CancelPoint {
++    pub fn enter() -> Self {
++        let this = current_thread();
++        if let Some(this) = this {
++            // Before the check, so that a request arriving after it finds
++            // the thread in the cancellation point.
++            this.in_cancel_point.fetch_add(1, Ordering::SeqCst);
++            unsafe { testcancel() };
++        }
++        Self(this)
++    }
++}
++
++impl Drop for CancelPoint {
++    fn drop(&mut self) {
++        if let Some(this) = self.0 {
++            this.in_cancel_point.fetch_sub(1, Ordering::SeqCst);
++        }
++    }
+ }
+ unsafe fn cancel_current_thread() {
+     // Terminate the thread
+@@ -414,9 +468,9 @@ pub unsafe fn cancel(thread: &Pthread) -> Result<(), Errno> {
+     // TODO: What order should these atomic bools be accessed in?
+     thread.has_queued_cancelation.store(true, Ordering::Release);
+ 
+-    if thread.has_enabled_cancelation.load(Ordering::Acquire)
+-        && thread.has_async_cancelation.load(Ordering::Acquire)
+-    {
++    // Interrupt whatever it's doing; the handler decides whether that's
++    // where it ends. With cancellation disabled, enabling it does that.
++    if thread.has_enabled_cancelation.load(Ordering::Acquire) {
+         (unsafe { Sys::rlct_kill(thread.os_tid.get().read(), SIGRT_RLCT_CANCEL) })?;
+     }
+ 
+@@ -444,7 +498,10 @@ pub fn set_cancel_state(state: c_int) -> Result<c_int, Errno> {
+                 .has_enabled_cancelation
+                 .swap(true, Ordering::Release);
+ 
+-            if this_thread.has_queued_cancelation.load(Ordering::Acquire) {
++            // Not a cancellation point: a deferred request waits for one.
++            if this_thread.has_queued_cancelation.load(Ordering::Acquire)
++                && this_thread.has_async_cancelation.load(Ordering::Acquire)
++            {
+                 unsafe {
+                     cancel_current_thread();
+                 }
+@@ -476,6 +533,12 @@ pub fn set_cancel_type(ty: c_int) -> Result<c_int, Errno> {
+     let was_async = this_thread
+         .has_async_cancelation
+         .swap(new_async, Ordering::AcqRel);
++    if new_async
++        && this_thread.has_queued_cancelation.load(Ordering::Acquire)
++        && this_thread.has_enabled_cancelation.load(Ordering::Acquire)
++    {
++        unsafe { cancel_current_thread() };
++    }
+ 
+     Ok(match was_async {
+         true => header::PTHREAD_CANCEL_ASYNCHRONOUS,

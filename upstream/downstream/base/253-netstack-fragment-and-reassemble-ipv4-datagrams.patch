@@ -1,0 +1,17 @@
+diff --git a/netstack/Cargo.toml b/netstack/Cargo.toml
+index 70e26b80e34e09523f71342f3a542eb213de86f7..4c3f97b000270017f9fb185a78612b4c41aca321 100644
+--- a/netstack/Cargo.toml
++++ b/netstack/Cargo.toml
+@@ -36,6 +36,12 @@ features = [
+     "std",
+     "medium-ethernet", "medium-ip",
+     "proto-ipv4",
++    # Datagrams larger than the 1486-byte router MTU (UDP up to 65507
++    # bytes) were dropped: fragment them, and reassemble up to 4 at once.
++    "proto-ipv4-fragmentation",
++    "fragmentation-buffer-size-65536",
++    "reassembly-buffer-size-65536",
++    "reassembly-buffer-count-4",
+     "socket-raw", "socket-icmp", "socket-udp", "socket-tcp", "socket-tcp-cubic",
+     "auto-icmp-echo-reply",
+     "iface-max-addr-count-8",

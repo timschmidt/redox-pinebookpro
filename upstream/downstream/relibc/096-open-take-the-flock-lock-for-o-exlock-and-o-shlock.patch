@@ -1,0 +1,35 @@
+diff --git a/src/platform/redox/mod.rs b/src/platform/redox/mod.rs
+index a87fcddc40c735ad4372486cbdc1f709d131e57d..34cadb97ca87f6e2e4674bddf5a91bf46160eb8b 100644
+--- a/src/platform/redox/mod.rs
++++ b/src/platform/redox/mod.rs
+@@ -1208,7 +1208,29 @@ impl Pal for Sys {
+         // all of which (the ones that exist thus far) currently call this function.
+         let effective_mode = mode & !(redox_rt::sys::get_umask() as mode_t);
+ 
+-        Ok(libredox::openat(dirfd, path, oflag, effective_mode)? as c_int)
++        let fd = libredox::openat(dirfd, path, oflag, effective_mode)? as c_int;
++
++        // BSD O_SHLOCK/O_EXLOCK: take the flock() lock as part of the open
++        // (waiting for it unless O_NONBLOCK).
++        let lock = if oflag & fcntl::O_EXLOCK == fcntl::O_EXLOCK {
++            sys_file::LOCK_EX
++        } else if oflag & fcntl::O_SHLOCK == fcntl::O_SHLOCK {
++            sys_file::LOCK_SH
++        } else {
++            0
++        };
++        if lock != 0 {
++            let nb = if oflag & fcntl::O_NONBLOCK == fcntl::O_NONBLOCK {
++                sys_file::LOCK_NB
++            } else {
++                0
++            };
++            if let Err(err) = Self::flock(fd, lock | nb) {
++                let _ = Self::close(fd);
++                return Err(err);
++            }
++        }
++        Ok(fd)
+     }
+ 
+     fn pipe2(mut fds: Out<[c_int; 2]>, flags: c_int) -> Result<()> {

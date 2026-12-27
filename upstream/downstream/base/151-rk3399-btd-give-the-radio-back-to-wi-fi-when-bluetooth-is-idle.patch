@@ -1,0 +1,363 @@
+diff --git a/drivers/bluetooth/rk3399-btd/src/a2dp.rs b/drivers/bluetooth/rk3399-btd/src/a2dp.rs
+index a7f4d7812a071dd76ed18206ef33f89b9f6d186b..1a3da74dcf6d17eb1ed9eeb8343236e5f07dd88c 100644
+--- a/drivers/bluetooth/rk3399-btd/src/a2dp.rs
++++ b/drivers/bluetooth/rk3399-btd/src/a2dp.rs
+@@ -58,6 +58,13 @@ const LOCAL_SEID: u8 = 1;
+ const LOCAL_SBC_CAPS: [u8; 4] = [0x2f, 0xff, 2, 53];
+ const MAX_BITPOOL: u8 = 53;
+ 
++/// After this long without sound the stream is suspended (AVDTP SUSPEND):
++/// a running stream takes radio time from Wi-Fi even when silent, about
++/// half its throughput. The next sound starts it again.
++const IDLE_SUSPEND: Duration = Duration::from_secs(4);
++/// Samples quieter than this count as silence.
++const SILENCE: u16 = 8;
++
+ /// PCM is dropped beyond this many samples (0.3 s of stereo).
+ const MAX_BUFFERED: usize = 44_100 * 2 * 3 / 10;
+ 
+@@ -113,6 +120,10 @@ pub struct A2dp {
+     pub packets: u64,
+     /// When to send START ourselves (the sink set the stream up).
+     start_at: Option<Instant>,
++    /// We suspended the stream for silence; audiod's writes are still
++    /// accepted (and dropped) so that it keeps sending here.
++    pub idle: bool,
++    last_sound: Instant,
+ }
+ 
+ impl A2dp {
+@@ -132,6 +143,8 @@ impl A2dp {
+             timestamp: 0,
+             packets: 0,
+             start_at: None,
++            idle: false,
++            last_sound: Instant::now(),
+         }
+     }
+ 
+@@ -142,7 +155,13 @@ impl A2dp {
+                 p.sample_rate,
+                 p.channel_mode,
+                 p.bitpool,
+-                if self.streaming { " streaming" } else { "" }
++                if self.idle {
++                    " idle (suspended)"
++                } else if self.streaming {
++                    " streaming"
++                } else {
++                    ""
++                }
+             ),
+             None => "not configured".into(),
+         }
+@@ -402,6 +421,8 @@ impl Controller {
+             Ok(enc) => {
+                 a.encoder = Some(enc);
+                 a.streaming = true;
++                a.idle = false;
++                a.last_sound = Instant::now();
+                 info!("A2DP streaming to {}: {}", fmt_addr(&a.addr), a.describe());
+                 set_active(true);
+             }
+@@ -506,6 +527,63 @@ impl Controller {
+         }
+     }
+ 
++    /// Suspends a silent stream and restarts it when sound arrives; false
++    /// while it stays suspended.
++    fn a2dp_idle_check(&mut self, handle: u16) -> bool {
++        let Some(a) = self.a2dp.as_mut() else { return false };
++        let seid = a.remote_seid;
++        if a.idle {
++            let sound = {
++                let mut input = AUDIO_IN.lock().unwrap_or_else(|e| e.into_inner());
++                let sound = input.samples.iter().any(|s| s.unsigned_abs() > SILENCE);
++                if !sound {
++                    input.samples.clear();
++                }
++                sound
++            };
++            if !sound {
++                return false;
++            }
++            self.br_wake(handle);
++            match self.avdtp_command(handle, START, &[seid << 2]) {
++                Ok(_) => {
++                    info!("A2DP: sound again, stream restarted");
++                    if let Some(a) = self.a2dp.as_mut() {
++                        a.idle = false;
++                        a.last_sound = Instant::now();
++                    }
++                    true
++                }
++                Err(err) => {
++                    // Try again with the next sound.
++                    warn!("A2DP restart: {err}");
++                    AUDIO_IN.lock().unwrap_or_else(|e| e.into_inner()).samples.clear();
++                    false
++                }
++            }
++        } else if a.last_sound.elapsed() >= IDLE_SUSPEND {
++            match self.avdtp_command(handle, SUSPEND, &[seid << 2]) {
++                Ok(_) => {
++                    info!("A2DP: silent for {} s, stream suspended", IDLE_SUSPEND.as_secs());
++                    if let Some(a) = self.a2dp.as_mut() {
++                        a.idle = true;
++                    }
++                    AUDIO_IN.lock().unwrap_or_else(|e| e.into_inner()).samples.clear();
++                    false
++                }
++                Err(err) => {
++                    warn!("A2DP suspend: {err}; streaming on");
++                    if let Some(a) = self.a2dp.as_mut() {
++                        a.last_sound = Instant::now() + Duration::from_secs(60);
++                    }
++                    true
++                }
++            }
++        } else {
++            true
++        }
++    }
++
+     /// Encodes buffered PCM and sends media packets (from the pump thread).
+     pub fn a2dp_tick(&mut self) {
+         self.a2dp_auto_start();
+@@ -525,6 +603,9 @@ impl Controller {
+         if !self.chan_open(handle, transport) {
+             return;
+         }
++        if !self.a2dp_idle_check(handle) {
++            return;
++        }
+         let mtu = usize::from(self.chan_mtu(handle, transport));
+         let frame_len = params.frame_length();
+         let frame_samples = params.frame_samples();
+@@ -539,6 +620,9 @@ impl Controller {
+                 input.samples.drain(..per_packet * frame_samples).collect()
+             };
+             let Some(a) = self.a2dp.as_mut() else { return };
++            if pcm.iter().any(|s| s.unsigned_abs() > SILENCE) {
++                a.last_sound = Instant::now();
++            }
+             let Some(enc) = a.encoder.as_mut() else { return };
+             let mut pkt = Vec::with_capacity(13 + per_packet * frame_len);
+             pkt.push(0x80); // RTP version 2
+diff --git a/drivers/bluetooth/rk3399-btd/src/bredr.rs b/drivers/bluetooth/rk3399-btd/src/bredr.rs
+index 1e2d429c791db8d7358528babb7b6154efd25639..a252f420edd7116e1558bfe70c0d61d57289ba0f 100644
+--- a/drivers/bluetooth/rk3399-btd/src/bredr.rs
++++ b/drivers/bluetooth/rk3399-btd/src/bredr.rs
+@@ -62,6 +62,19 @@ const OP_WRITE_INQUIRY_SCAN_TYPE: u16 = 0x0c43;
+ const OP_WRITE_CLASS_OF_DEVICE: u16 = 0x0c24;
+ const OP_WRITE_SIMPLE_PAIRING_MODE: u16 = 0x0c56;
+ const OP_READ_BUFFER_SIZE: u16 = 0x1005;
++const OP_SNIFF_MODE: u16 = 0x0803;
++const OP_EXIT_SNIFF_MODE: u16 = 0x0804;
++const OP_WRITE_DEFAULT_LINK_POLICY: u16 = 0x080f;
++const EVT_MODE_CHANGE: u8 = 0x14;
++/// Idle classic links go to sniff mode after this long without traffic:
++/// an active link polls every few slots, and on this combined chip that
++/// air time comes out of Wi-Fi (an idle connected headset cut TCP
++/// throughput about tenfold).
++const SNIFF_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
++/// Sniff interval bounds in 0.625 ms slots (250-500 ms): the latency of
++/// the first packet after a quiet spell (AVRCP, AT commands).
++const SNIFF_MIN: u16 = 400;
++const SNIFF_MAX: u16 = 800;
+ 
+ pub const CID_BR_SIGNAL: u16 = 0x0001;
+ const FIRST_DYNAMIC_CID: u16 = 0x0040;
+@@ -219,6 +232,12 @@ pub struct BrLink {
+     /// Interrupt channel carrying input reports to `Conn::hid`.
+     interrupt_cid: Option<u16>,
+     control_cid: Option<u16>,
++    /// Last ACL traffic either way (None: none yet).
++    pub last_activity: Option<Instant>,
++    /// The link is in sniff mode (Mode Change).
++    pub sniff: bool,
++    /// When we last asked for sniff mode (the peer may refuse).
++    sniff_asked: Option<Instant>,
+ }
+ 
+ impl BrLink {
+@@ -290,6 +309,10 @@ impl Controller {
+         }
+         self.br.acl_len = self.br.acl_len.max(27);
+         self.br.acl_slots = self.br.acl_slots.max(1);
++        // Allow role switch and sniff mode on new links.
++        if let Err(err) = self.hci.command(OP_WRITE_DEFAULT_LINK_POLICY, &0x0005u16.to_le_bytes()) {
++            warn!("default link policy: {err}");
++        }
+         // Hands-free voice over HCI rather than the PCM pins: routing 1
+         // (transport), other fields unused for it.
+         if let Err(err) = self.hci.command(crate::hfp::OP_WRITE_SCO_PCM_INT_PARAM, &[0x01, 0x00, 0x00, 0x00, 0x00]) {
+@@ -329,6 +352,16 @@ impl Controller {
+                 }
+             }
+             crate::hfp::EVT_SYNC_CONN_COMPLETE => self.hfp_sync_complete(p),
++            EVT_MODE_CHANGE if p.len() >= 6 => {
++                let handle = u16le(&p[1..3]) & 0xfff;
++                if p[0] == 0 {
++                    let sniff = p[3] == 2;
++                    debug!("link {handle}: {} mode", if sniff { "sniff" } else { "active" });
++                    if let Some(c) = self.conn_mut(handle) {
++                        c.br.sniff = sniff;
++                    }
++                }
++            }
+             EVT_CONNECTION_REQUEST if p.len() >= 10 && p[9] != 1 => {
+                 // A voice link (SCO or eSCO) from a hands-free headset.
+                 let addr: [u8; 6] = p[0..6].try_into().unwrap();
+@@ -1045,7 +1078,56 @@ impl Controller {
+     }
+ 
+     /// Secures connections bonded devices opened (from the pump thread).
++    /// Takes a link out of sniff mode before audio starts.
++    pub fn br_wake(&mut self, handle: u16) {
++        let Some(c) = self.conn_mut(handle) else { return };
++        c.br.last_activity = Some(Instant::now());
++        if c.br.sniff {
++            let _ = self.hci.send_command(OP_EXIT_SNIFF_MODE, &handle.to_le_bytes());
++        }
++    }
++
++    /// Puts quiet classic links into sniff mode, wakes busy ones.
++    fn br_sniff_tick(&mut self) {
++        let audio = |c: &Self, handle: u16| {
++            c.a2dp.as_ref().is_some_and(|a| a.handle == handle && a.streaming && !a.idle)
++                || c.hfp.as_ref().is_some_and(|h| h.handle == handle && h.sco.is_some())
++        };
++        let links: Vec<(u16, bool, bool, Option<Instant>, Option<Instant>, bool)> = self
++            .le
++            .conns
++            .iter()
++            .filter(|c| c.classic)
++            .map(|c| (c.handle, c.br.sniff, !c.hid.is_empty(), c.br.last_activity, c.br.sniff_asked, c.encrypted))
++            .collect();
++        for (handle, sniff, hid, last, asked, encrypted) in links {
++            let busy = audio(self, handle);
++            if busy {
++                if sniff {
++                    let _ = self.hci.send_command(OP_EXIT_SNIFF_MODE, &handle.to_le_bytes());
++                }
++                continue;
++            }
++            // Keyboards and mice manage their own power modes.
++            let quiet = last.is_none_or(|t| t.elapsed() >= SNIFF_AFTER);
++            let retry = asked.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(30));
++            if sniff || hid || !encrypted || !quiet || !retry {
++                continue;
++            }
++            let mut p = handle.to_le_bytes().to_vec();
++            p.extend_from_slice(&SNIFF_MAX.to_le_bytes());
++            p.extend_from_slice(&SNIFF_MIN.to_le_bytes());
++            p.extend_from_slice(&4u16.to_le_bytes()); // attempt
++            p.extend_from_slice(&1u16.to_le_bytes()); // timeout
++            let _ = self.hci.send_command(OP_SNIFF_MODE, &p);
++            if let Some(c) = self.conn_mut(handle) {
++                c.br.sniff_asked = Some(Instant::now());
++            }
++        }
++    }
++
+     pub fn br_tick(&mut self) {
++        self.br_sniff_tick();
+         if self.br.discoverable_until.is_some_and(|t| Instant::now() >= t) {
+             if let Err(err) = self.set_discoverable(0) {
+                 warn!("ending the discoverable window: {err}");
+diff --git a/drivers/bluetooth/rk3399-btd/src/hfp.rs b/drivers/bluetooth/rk3399-btd/src/hfp.rs
+index a5df6529c4d6ad58150603661985858a8ef74a10..cdec397da9cd775fcd512a93a30cd722368fafe9 100644
+--- a/drivers/bluetooth/rk3399-btd/src/hfp.rs
++++ b/drivers/bluetooth/rk3399-btd/src/hfp.rs
+@@ -339,6 +339,7 @@ impl Controller {
+             return Err("the headset has not finished the hands-free setup".into());
+         }
+         let handle = h.handle;
++        self.br_wake(handle);
+         // eSCO S3 first (2-EV3 allowed), then plain SCO (HV3).
+         for (pkt_types, latency, retrans) in [(0x0380u16, 0x000au16, 0x01u8), (0x03c4, 0xffff, 0xff)] {
+             if let Some(h) = self.hfp.as_mut() {
+@@ -418,6 +419,13 @@ impl Controller {
+         if !self.hfp.as_ref().is_some_and(|h| h.addr == addr && h.ag.slc) {
+             return false;
+         }
++        // Only while a program here uses voice: otherwise the microphone
++        // audio would go nowhere (and a computer acting as the hands-free
++        // unit would stream its microphone for nothing).
++        if VOICE_USERS.load(std::sync::atomic::Ordering::Relaxed) == 0 {
++            info!("hands-free: refusing a voice link nobody here asked for");
++            return false;
++        }
+         let mut p = addr.to_vec();
+         p.extend_from_slice(&8000u32.to_le_bytes());
+         p.extend_from_slice(&8000u32.to_le_bytes());
+@@ -483,6 +491,9 @@ impl Controller {
+     }
+ }
+ 
++/// Open `/scheme/bluetooth/voice` handles (kept by the scheme).
++pub static VOICE_USERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
++
+ /// Queues speaker audio; false if no voice link is up.
+ pub fn push_voice(bytes: &[u8]) -> bool {
+     let mut v = voice();
+diff --git a/drivers/bluetooth/rk3399-btd/src/le.rs b/drivers/bluetooth/rk3399-btd/src/le.rs
+index 9126d88eb728c38b3863f6b4280e4cdfc2e4cc53..4cbd8f76d1900c7dc98d9810b7a992f571edc1e5 100644
+--- a/drivers/bluetooth/rk3399-btd/src/le.rs
++++ b/drivers/bluetooth/rk3399-btd/src/le.rs
+@@ -289,6 +289,9 @@ impl Controller {
+         let Some(c) = self.conn_mut(handle) else {
+             return;
+         };
++        if c.classic {
++            c.br.last_activity = Some(Instant::now());
++        }
+         if !continuing {
+             c.rx.clear();
+         }
+@@ -454,6 +457,11 @@ impl Controller {
+         frame.extend_from_slice(&cid.to_le_bytes());
+         frame.extend_from_slice(payload);
+         let classic = self.conn(handle).is_some_and(|c| c.classic);
++        if classic {
++            if let Some(c) = self.conn_mut(handle) {
++                c.br.last_activity = Some(Instant::now());
++            }
++        }
+         let acl_len = if classic { self.br.acl_len } else { self.le.acl_len };
+         for (i, chunk) in frame.chunks(acl_len.max(27)).enumerate() {
+             self.wait_credit(classic);
+diff --git a/drivers/bluetooth/rk3399-btd/src/scheme.rs b/drivers/bluetooth/rk3399-btd/src/scheme.rs
+index 28c2020dd6f7981afb32b2b36e3b82c612603bfd..045a0bcac1d453ca5302733789e0aeba124b7f8f 100644
+--- a/drivers/bluetooth/rk3399-btd/src/scheme.rs
++++ b/drivers/bluetooth/rk3399-btd/src/scheme.rs
+@@ -232,7 +232,11 @@ impl BtScheme {
+             s.push_str(&format!(
+                 "{} link={} handle={} encrypted={} bonded={} hid={} reports={} battery={} name={}\n",
+                 fmt_addr(&c.addr),
+-                if c.classic { "bredr" } else { "le" },
++                match (c.classic, c.br.sniff) {
++                    (false, _) => "le",
++                    (true, false) => "bredr",
++                    (true, true) => "bredr(sniff)",
++                },
+                 c.handle,
+                 u8::from(c.encrypted),
+                 u8::from(c.bonded),
+@@ -448,6 +452,7 @@ impl SchemeSync for BtScheme {
+                 }
+                 drop(guard);
+                 self.voice_handles += 1;
++                crate::hfp::VOICE_USERS.store(self.voice_handles, std::sync::atomic::Ordering::Relaxed);
+             }
+             // Audio output switches to Bluetooth only while a stream runs.
+             if kind == Kind::Audio && !crate::a2dp::AUDIO_IN.lock().unwrap_or_else(|e| e.into_inner()).active {
+@@ -608,6 +613,7 @@ impl SchemeSync for BtScheme {
+         if let Some(h) = self.handles.remove(id) {
+             if h.kind == Kind::Voice && !h.stat {
+                 self.voice_handles = self.voice_handles.saturating_sub(1);
++                crate::hfp::VOICE_USERS.store(self.voice_handles, std::sync::atomic::Ordering::Relaxed);
+                 if self.voice_handles == 0 {
+                     if let Some(ctl) = self.lock().as_mut() {
+                         ctl.hfp_close_audio();

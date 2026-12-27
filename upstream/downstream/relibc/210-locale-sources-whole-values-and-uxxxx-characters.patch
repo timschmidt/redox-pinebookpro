@@ -1,0 +1,63 @@
+diff --git a/src/header/locale/data.rs b/src/header/locale/data.rs
+index 8ec305207cbdd6f76b560f40fc53b84de7ffc5e8..51ae27405ef22d658a670a3bab83c4586d3a3e1f 100644
+--- a/src/header/locale/data.rs
++++ b/src/header/locale/data.rs
+@@ -366,26 +366,24 @@ impl PosixLocaleDef {
+         let mut lines = content.lines();
+         while let Some(line) = lines.next() {
+             let trimmed = line.trim();
+-            if trimmed.is_empty() || trimmed.starts_with('#') {
++            // '#' is POSIX's default comment character, '%' the one glibc's
++            // locale sources declare.
++            if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('%') {
+                 continue;
+             }
+ 
+-            let mut parts = trimmed.split_ascii_whitespace();
+-            let Some(key) = parts.next() else {
+-                continue;
+-            };
+-            let mut val: String = String::new();
+-            while let Some(chunk) = parts.next() {
+-                if !chunk.ends_with('\\') {
+-                    val.push_str(chunk);
+-                    break;
+-                }
+-                // multiline values
+-                val.push_str(&chunk[0..chunk.len() - 1]);
++            let (key, rest) = trimmed
++                .split_once(|c: char| c.is_ascii_whitespace())
++                .unwrap_or((trimmed, ""));
++            // The value is the rest of the line (a quoted string may hold
++            // spaces: int_curr_symbol "USD "), continued by a final '\\'.
++            let mut val = String::from(rest.trim());
++            while val.ends_with('\\') {
++                val.pop();
+                 let Some(next_line) = lines.next() else {
+                     break;
+                 };
+-                parts = next_line.split_ascii_whitespace();
++                val.push_str(next_line.trim());
+             }
+ 
+             if key.is_empty() || val.is_empty() {
+@@ -453,7 +451,18 @@ impl PosixLocaleDef {
+                 }
+                 break;
+             }
+-            // TODO: Parse <..>
++            // <Uxxxx> names the character with that code point (as
++            // localedef sources write them); other symbolic names are not
++            // known here.
++            if c == '<' {
++                let name: String = v.by_ref().take_while(|&c| c != '>').collect();
++                let code = name
++                    .strip_prefix('U')
++                    .and_then(|hex| u32::from_str_radix(hex, 16).ok())
++                    .and_then(char::from_u32)?;
++                r.push(code);
++                continue;
++            }
+             r.push(c);
+         }
+         CString::new(r).ok()

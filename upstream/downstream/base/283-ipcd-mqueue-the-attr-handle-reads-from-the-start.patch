@@ -1,0 +1,23 @@
+diff --git a/ipcd/src/mqueue.rs b/ipcd/src/mqueue.rs
+index 1b09d2a22fb4872e206e2bac4a895603ec06502e..14cef34fbd0573dbbe6ce190df8404a2fedfb808 100644
+--- a/ipcd/src/mqueue.rs
++++ b/ipcd/src/mqueue.rs
+@@ -417,7 +417,7 @@ impl SchemeSync for MqueueScheme {
+         &mut self,
+         id: usize,
+         buf: &mut [u8],
+-        offset: u64,
++        _offset: u64,
+         fcntl_flags: u32,
+         _ctx: &CallerCtx,
+     ) -> Result<usize> {
+@@ -425,7 +425,8 @@ impl SchemeSync for MqueueScheme {
+             Handle::Attr(qid) => {
+                 let q = self.queue(qid)?;
+                 let words = [q.maxmsg as u64, q.msgsize as u64, q.count as u64];
+-                return Ok(read_out(&words_to_bytes(&words), buf, offset));
++                // Each read gives all of it (the handle has no position).
++                return Ok(read_out(&words_to_bytes(&words), buf, 0));
+             }
+             Handle::Notify { qid, fired } => {
+                 if fired {

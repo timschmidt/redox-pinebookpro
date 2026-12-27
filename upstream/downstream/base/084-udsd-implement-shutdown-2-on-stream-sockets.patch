@@ -1,0 +1,121 @@
+diff --git a/udsd/src/scheme.rs b/udsd/src/scheme.rs
+index 08c272ab13b582c47a0e1ba4759421658672a116..e3cf23587ef0b14af9e28d4ecc5435cf4a9f49a0 100644
+--- a/udsd/src/scheme.rs
++++ b/udsd/src/scheme.rs
+@@ -78,6 +78,15 @@ pub trait Socket: Sized {
+ 
+     fn handle_unbind(&mut self) -> Result<usize>;
+ 
++    /// shutdown(2) with `how` = SHUT_RD, SHUT_WR or SHUT_RDWR.
++    fn handle_shutdown(
++        _scheme: &UdsScheme<Self>,
++        _socket: &RefCell<Self>,
++        _how: usize,
++    ) -> Result<usize> {
++        Err(Error::new(EOPNOTSUPP))
++    }
++
+     fn handle_get_peer_name(
+         scheme: &UdsScheme<Self>,
+         socket: &RefCell<Self>,
+@@ -305,6 +314,11 @@ impl<'sock, S: Socket> SchemeSync for UdsScheme<'sock, S> {
+                 payload,
+             ),
+             SocketCall::Unbind => socket.borrow_mut().handle_unbind(),
++            SocketCall::Shutdown => S::handle_shutdown(
++                self,
++                &socket,
++                *metadata.get(1).ok_or(Error::new(EINVAL))? as usize,
++            ),
+             SocketCall::GetPeerName => S::handle_get_peer_name(self, socket, payload),
+             _ => Err(Error::new(EOPNOTSUPP)),
+         }
+diff --git a/udsd/src/stream.rs b/udsd/src/stream.rs
+index 8e0bc8ddf371a405828a205d80c47a8718d80ea8..300847282c3bd60bc5192c021c646229bd5110ad 100644
+--- a/udsd/src/stream.rs
++++ b/udsd/src/stream.rs
+@@ -169,6 +169,8 @@ pub struct Socket {
+     awaiting: VecDeque<usize>,
+     connection: Option<Connection>,
+     ucred: ucred,
++    /// shutdown(SHUT_WR) was called: further writes fail with EPIPE.
++    write_shutdown: bool,
+ }
+ 
+ impl Socket {
+@@ -189,6 +191,7 @@ impl Socket {
+             flags,
+             awaiting: VecDeque::new(),
+             connection,
++            write_shutdown: false,
+             //TODO: when should ucred be updated? man 7 unix for SO_PEERCRED says on connect, listen, or socketpair
+             ucred: ucred {
+                 pid: ctx.pid as _,
+@@ -656,6 +659,9 @@ impl super::scheme::Socket for Socket {
+             return Err(Error::new(EINVAL));
+         }
+ 
++        if socket.borrow().write_shutdown {
++            return Err(Error::new(EPIPE));
++        }
+         let (bytes_written, remote_id) = {
+             let name = socket.borrow().path.clone();
+             let (remote_id, remote_rc) = Socket::get_connected_peer(scheme, socket)?;
+@@ -720,6 +726,47 @@ impl super::scheme::Socket for Socket {
+         Self::recvmsg_inner(&mut socket, scheme, msg_flags, msg_stream)
+     }
+ 
++    fn handle_shutdown(
++        scheme: &UdsScheme<Self>,
++        socket_rc: &RefCell<Self>,
++        how: usize,
++    ) -> Result<usize> {
++        let (shut_rd, shut_wr) = match how as i32 {
++            libc::SHUT_RD => (true, false),
++            libc::SHUT_WR => (false, true),
++            libc::SHUT_RDWR => (true, true),
++            _ => return Err(Error::new(EINVAL)),
++        };
++        let own_id = {
++            let mut socket = socket_rc.borrow_mut();
++            if !matches!(socket.state, State::Established | State::Accepted) {
++                return Err(Error::new(ENOTCONN));
++            }
++            if shut_rd {
++                // Pending data can still be read, then reads return EOF.
++                socket.require_connection()?.is_peer_shutdown = true;
++            }
++            if shut_wr {
++                socket.write_shutdown = true;
++            }
++            socket.primary_id
++        };
++        if shut_wr {
++            // The peer reads what was already sent, then EOF. A peer that
++            // has already gone away needs nothing.
++            if let Ok((remote_id, remote_rc)) = Self::get_connected_peer(scheme, socket_rc) {
++                if let Ok(connection) = remote_rc.borrow_mut().require_connection() {
++                    connection.is_peer_shutdown = true;
++                }
++                scheme.post_fevent(remote_id, EVENT_READ)?;
++            }
++        }
++        if shut_rd {
++            scheme.post_fevent(own_id, EVENT_READ)?;
++        }
++        Ok(0)
++    }
++
+     fn handle_unbind(&mut self) -> Result<usize> {
+         if self.state != State::Bound {
+             return Err(Error::new(EINVAL));
+@@ -833,6 +880,9 @@ impl super::scheme::Socket for Socket {
+         buf: &[u8],
+         ctx: &CallerCtx,
+     ) -> Result<usize> {
++        if sender.borrow().write_shutdown {
++            return Err(Error::new(EPIPE));
++        }
+         let (receiver_id, receiver_rc) = Self::get_connected_peer(scheme, sender)?;
+         {
+             let mut receiver = receiver_rc.borrow_mut();

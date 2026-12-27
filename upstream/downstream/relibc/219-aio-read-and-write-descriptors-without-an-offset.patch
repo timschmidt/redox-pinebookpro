@@ -1,0 +1,47 @@
+diff --git a/src/header/aio/mod.rs b/src/header/aio/mod.rs
+index 327adaec0ede51ccd6599efc87301817fcc22e98..047e62ff163fdce3d45299cd1db766adec8b380b 100644
+--- a/src/header/aio/mod.rs
++++ b/src/header/aio/mod.rs
+@@ -18,7 +18,7 @@ use core::{
+ use crate::{
+     error::Errno,
+     header::{
+-        errno::{EAGAIN, EBADF, EINPROGRESS, EINTR, EINVAL, EIO, ETIMEDOUT},
++        errno::{EAGAIN, EBADF, EINPROGRESS, EINTR, EINVAL, EIO, ESPIPE, ETIMEDOUT},
+         fcntl::{F_GETFL, O_APPEND, O_DSYNC, O_SYNC, fcntl},
+         pthread::{pthread_create, pthread_detach},
+         signal::{
+@@ -28,7 +28,7 @@ use crate::{
+         bits_pthread_t::pthread_t,
+         bits_sigset_t::sigset_t,
+         time::{CLOCK_MONOTONIC, clock_gettime, timespec},
+-        unistd::{fdatasync, fsync, getpid, pread, pwrite, write},
++        unistd::{fdatasync, fsync, getpid, pread, pwrite, read, write},
+     },
+     platform::{
+         self, Pal, Sys,
+@@ -128,13 +128,23 @@ extern "C" fn worker(arg: *mut c_void) -> *mut c_void {
+         )
+     };
+     platform::ERRNO.set(0);
+-    let ret: ssize_t = match job.op {
++    let mut ret: ssize_t = match job.op {
+         Op::Read => unsafe { pread(fd, buf, n, off) },
+         Op::Write { append: true } => unsafe { write(fd, buf, n) },
+         Op::Write { append: false } => unsafe { pwrite(fd, buf, n, off) },
+         Op::Sync => fsync(fd) as ssize_t,
+         Op::DataSync => fdatasync(fd) as ssize_t,
+     };
++    // Pipes, sockets and terminals have no offset: plain read and write,
++    // as glibc.
++    if ret < 0 && platform::ERRNO.get() == ESPIPE {
++        platform::ERRNO.set(0);
++        ret = match job.op {
++            Op::Read => unsafe { read(fd, buf, n) },
++            Op::Write { .. } => unsafe { write(fd, buf, n) },
++            _ => ret,
++        };
++    }
+     let errno = if ret < 0 { platform::ERRNO.get() } else { 0 };
+     // The aiocb may be reused once its state says it is done, so the event
+     // is copied first.

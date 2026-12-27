@@ -1,0 +1,15 @@
+diff --git a/udsd/src/stream.rs b/udsd/src/stream.rs
+index 300847282c3bd60bc5192c021c646229bd5110ad..9d8c81987d0cf05047fca20e2673ef1e96211b35 100644
+--- a/udsd/src/stream.rs
++++ b/udsd/src/stream.rs
+@@ -584,7 +584,9 @@ impl super::scheme::Socket for Socket {
+                 }
+                 Ok(value_slice.len())
+             }
+-            libc::SO_SNDBUF => {
++            // Buffer sizes are hints; stream buffers here grow as needed.
++            // Node sets SO_RCVBUF on every child-process pipe.
++            libc::SO_SNDBUF | libc::SO_RCVBUF => {
+                 // FIXME: implement
+                 Ok(0)
+             }

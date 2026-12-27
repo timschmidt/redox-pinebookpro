@@ -1,0 +1,39 @@
+diff --git a/src/arch/aarch64/interrupt/exception.rs b/src/arch/aarch64/interrupt/exception.rs
+index 8336ae1e7e05927828b4d2848eba862294c96659..46868d0d51ab9a0015dbed8de26e7b57ffcce0ee 100644
+--- a/src/arch/aarch64/interrupt/exception.rs
++++ b/src/arch/aarch64/interrupt/exception.rs
+@@ -225,6 +225,21 @@ exception_stack!(synchronous_exception_at_el0, |stack| {
+     }
+ });
+ 
++// An SError (asynchronous external abort) taken while user code ran. On the
++// RK3399 a PCIe request the device does not answer (a driver touching a
++// wedged device) ends this way. It is asynchronous, so the process that was
++// running is only the likely culprit, but ending it beats rebooting the
++// system: the abort itself does not leave the kernel in a bad state.
++exception_stack!(serror_at_el0, |stack| {
++    let esr = stack.iret.esr_el1;
++    println!("SError while running user code (ESR {:#x}): ending the process", esr);
++    stack.trace();
++    excp_handler(Exception {
++        address: 0,
++        code: usize::from(exception_code(esr)),
++    });
++});
++
+ exception_stack!(unhandled_exception, |stack| {
+     println!("Unhandled exception");
+     stack.trace();
+diff --git a/src/arch/aarch64/vectors.rs b/src/arch/aarch64/vectors.rs
+index f8bf0e46d19790e6adcf4df631f83e70b93cccf8..da7fd9268973c8a3f1a81bcd226dbfb60e8b5f4a 100644
+--- a/src/arch/aarch64/vectors.rs
++++ b/src/arch/aarch64/vectors.rs
+@@ -79,7 +79,7 @@ __vec_10:
+     // SError
+     .align 7
+ __vec_11:
+-    b       unhandled_exception
++    b       serror_at_el0
+     b       __vec_11
+ 
+     // Synchronous

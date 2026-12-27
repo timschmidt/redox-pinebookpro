@@ -1,0 +1,251 @@
+diff --git a/redox-slot/src/copy.rs b/redox-slot/src/copy.rs
+index 9aef5932fbdeb9de8628af26b3e559a0d1236ea5..d0b8c901204c7e10e7217ff5d6d0a442d1104d9a 100644
+--- a/redox-slot/src/copy.rs
++++ b/redox-slot/src/copy.rs
+@@ -61,7 +61,7 @@ where
+     Box::pin(async move {
+         let meta = fs::symlink_metadata(src).map_err(|e| io_err(src, e))?;
+         if skip.contains(&(meta.dev(), meta.ino())) {
+-            println!("redox-slot: not keeping {}", src.display());
++            say!("redox-slot: not keeping {}", src.display());
+             return Ok(());
+         }
+         let kind = if meta.is_dir() {
+@@ -165,7 +165,7 @@ pub fn carry_over<D: Disk>(fs: &mut FileSystem<D>, root: &Path, paths: &[&str],
+             };
+             let parent = dir_at(tx, dirs).await?;
+             match copy_tree(tx, parent, name, src, &skip, &mut copied).await {
+-                Ok(()) => println!("redox-slot: kept {path}"),
++                Ok(()) => say!("redox-slot: kept {path}"),
+                 Err(err) if err.errno == EEXIST => {}
+                 Err(err) => return Err(err),
+             }
+diff --git a/redox-slot/src/main.rs b/redox-slot/src/main.rs
+index 05dbfbc6ee24bcdf7fde87789ad9f120766fe8f5..2faba5f010e7cafe104ca0b82422e4ba61ce968e 100644
+--- a/redox-slot/src/main.rs
++++ b/redox-slot/src/main.rs
+@@ -8,6 +8,16 @@
+ //! itself with `mark-good` (run by init late in boot), otherwise the
+ //! bootloader goes back to the old slot once the trial boots are used up.
+ 
++/// `println!` without the panic when stdout is gone (`redox-slot status |
++/// head`): the panic aborted the process and left the pipeline hanging, and
++/// an install must not stop halfway because nobody reads its progress.
++macro_rules! say {
++    ($($arg:tt)*) => {{
++        use std::io::Write as _;
++        let _ = writeln!(std::io::stdout(), $($arg)*);
++    }};
++}
++
+ mod copy;
+ mod esp;
+ mod gpt;
+@@ -108,7 +118,7 @@ fn run() {
+         args.remove(i);
+     }
+     let Some(cmd) = args.first().cloned() else {
+-        println!("{USAGE}");
++        say!("{USAGE}");
+         process::exit(1);
+     };
+     let rest = &args[1..];
+@@ -120,7 +130,7 @@ fn run() {
+         "install" => install(disk, rest),
+         "migrate" => migrate(disk, rest),
+         "-h" | "--help" | "help" => {
+-            println!("{USAGE}");
++            say!("{USAGE}");
+             Ok(())
+         }
+         _ => Err(format!("unknown command {cmd:?}\n{USAGE}")),
+@@ -316,9 +326,9 @@ fn status(disk: Option<PathBuf>) -> Result<()> {
+     let state = sd.state()?;
+     let running = running_slot();
+     let trial = boot_env("REDOX_SLOT_TRIAL").is_some();
+-    println!("disk: {}", sd.disk.display());
++    say!("disk: {}", sd.disk.display());
+     match running {
+-        Some(s) => println!(
++        Some(s) => say!(
+             "running: slot {s}{}",
+             match (trial, state.try_slot == Some(s)) {
+                 (true, true) => " (trial boot, not confirmed yet)",
+@@ -326,14 +336,14 @@ fn status(disk: Option<PathBuf>) -> Result<()> {
+                 (false, _) => "",
+             }
+         ),
+-        None => println!("running: not booted from a slot"),
++        None => say!("running: not booted from a slot"),
+     }
+-    println!("default: slot {}", state.default);
++    say!("default: slot {}", state.default);
+     if let Some(t) = state.try_slot {
+-        println!("next boot: trial of slot {t} ({} boots left)", state.tries);
++        say!("next boot: trial of slot {t} ({} boots left)", state.tries);
+     }
+     if let Some(f) = state.failed {
+-        println!("last trial that did not confirm: slot {f}");
++        say!("last trial that did not confirm: slot {f}");
+     }
+     for slot in [Slot::A, Slot::B] {
+         let desc = if running == Some(slot) {
+@@ -354,7 +364,7 @@ fn status(disk: Option<PathBuf>) -> Result<()> {
+                 Err(e) => format!("cannot open: {e}"),
+             }
+         };
+-        println!("slot {slot} (partition {}): {desc}", slot.partition());
++        say!("slot {slot} (partition {}): {desc}", slot.partition());
+     }
+     Ok(())
+ }
+@@ -373,7 +383,7 @@ fn try_slot(disk: Option<PathBuf>, args: &[String]) -> Result<()> {
+         state.failed = None;
+     }
+     sd.store(&state)?;
+-    println!("redox-slot: the next {tries} boots try slot {slot}; it becomes the default once it runs mark-good");
++    say!("redox-slot: the next {tries} boots try slot {slot}; it becomes the default once it runs mark-good");
+     Ok(())
+ }
+ 
+@@ -390,13 +400,13 @@ fn set_default(disk: Option<PathBuf>, args: &[String]) -> Result<()> {
+         state.failed = None;
+     }
+     sd.store(&state)?;
+-    println!("redox-slot: slot {slot} is the default");
++    say!("redox-slot: slot {slot} is the default");
+     Ok(())
+ }
+ 
+ fn mark_good(disk: Option<PathBuf>) -> Result<()> {
+     let Some(running) = running_slot() else {
+-        println!("redox-slot: not booted from a slot");
++        say!("redox-slot: not booted from a slot");
+         return Ok(());
+     };
+     let sd = slot_disk(disk)?;
+@@ -409,7 +419,7 @@ fn mark_good(disk: Option<PathBuf>) -> Result<()> {
+     state.tries = 0;
+     state.failed = None;
+     sd.store(&state)?;
+-    println!("redox-slot: slot {running} confirmed, it is the default now");
++    say!("redox-slot: slot {running} confirmed, it is the default now");
+     Ok(())
+ }
+ 
+@@ -439,18 +449,18 @@ fn clone_into<D: redoxfs::Disk>(src: &mut FileSystem<D>, dst: Part, what: &str)
+         .unwrap_or_default();
+     let mut fs = pollster::block_on(FileSystem::create(dst, None, now.as_secs(), now.subsec_nanos()))
+         .map_err(|e| format!("{what}: cannot create file system: {e}"))?;
+-    println!("redox-slot: copying {} into {what}", gib(used));
++    say!("redox-slot: copying {} into {what}", gib(used));
+     let start = Instant::now();
+     let mut shown = 0;
+     pollster::block_on(redoxfs::clone(src, &mut fs, |done| {
+         let pct = (done * 100).checked_div(used).unwrap_or(100).min(100);
+         if pct >= shown + 5 {
+             shown = pct - pct % 5;
+-            println!("redox-slot: {shown}% ({:.0} s)", start.elapsed().as_secs_f64());
++            say!("redox-slot: {shown}% ({:.0} s)", start.elapsed().as_secs_f64());
+         }
+     }))
+     .map_err(|e| format!("{what}: copy failed: {e}"))?;
+-    println!(
++    say!(
+         "redox-slot: copied in {:.0} s, new file system {}",
+         start.elapsed().as_secs_f64(),
+         uuid_string(&fs.header.uuid())
+@@ -492,7 +502,7 @@ fn install(disk: Option<PathBuf>, args: &[String]) -> Result<()> {
+     drop(src_fs);
+     if keep {
+         let copied = copy::carry_over(&mut fs, Path::new(keep_from.unwrap_or("/")), KEEP, &[Path::new(image)]).map_err(|e| format!("keeping user data: {e}"))?;
+-        println!("redox-slot: kept {:.1} MiB of user data and settings", copied as f64 / 1048576.0);
++        say!("redox-slot: kept {:.1} MiB of user data and settings", copied as f64 / 1048576.0);
+     }
+     drop(fs);
+ 
+@@ -500,7 +510,7 @@ fn install(disk: Option<PathBuf>, args: &[String]) -> Result<()> {
+     state.tries = tries;
+     state.failed = None;
+     sd.store(&state)?;
+-    println!("redox-slot: slot {target} installed; reboot to try it (slot {running} stays the default until slot {target} confirms itself)");
++    say!("redox-slot: slot {target} installed; reboot to try it (slot {running} stays the default until slot {target} confirms itself)");
+     Ok(())
+ }
+ 
+@@ -591,13 +601,13 @@ fn migrate(disk: Option<PathBuf>, args: &[String]) -> Result<()> {
+         }
+     }
+     let (disk, mut whole, mut gpt, root_i) = found.ok_or_else(|| format!("RedoxFS {uuid} not found"))?;
+-    println!("redox-slot: root file system {uuid} is partition {} of {}", root_i + 1, disk.display());
++    say!("redox-slot: root file system {uuid} is partition {} of {}", root_i + 1, disk.display());
+     if root_i != 1 || gpt.entries[0].type_guid != gpt::ESP_TYPE {
+         return Err("unsupported layout: expected the boot partition first and the root second".into());
+     }
+     let esp = Esp::open(part_at(&whole, &gpt.entries[0])?).map_err(|e| e.to_string())?;
+     if esp.slot_state().map_err(|e| e.to_string())?.is_some() {
+-        println!("redox-slot: the disk has A/B slots already");
++        say!("redox-slot: the disk has A/B slots already");
+         if !dry {
+             esp.remove_env("REDOX_AB_MIGRATE").map_err(|e| e.to_string())?;
+             esp.unmount().map_err(|e| e.to_string())?;
+@@ -624,13 +634,13 @@ fn migrate(disk: Option<PathBuf>, args: &[String]) -> Result<()> {
+         let a_sectors = half.max(min_a);
+         let b_first = root.first_lba + a_sectors;
+         let b_sectors = space_end.saturating_sub(b_first);
+-        println!(
++        say!(
+             "redox-slot: root {} with {} used; can shrink to {}",
+             gib(fs_a.header.size()),
+             gib(used),
+             gib(min_a_bytes)
+         );
+-        println!(
++        say!(
+             "redox-slot: plan: slot A {} (partition 2), slot B {} (partition 3)",
+             gib(a_sectors * SECTOR),
+             gib(b_sectors * SECTOR)
+@@ -643,13 +653,13 @@ fn migrate(disk: Option<PathBuf>, args: &[String]) -> Result<()> {
+             ));
+         }
+         if dry {
+-            println!("redox-slot: dry run, nothing changed");
++            say!("redox-slot: dry run, nothing changed");
+             return Ok(());
+         }
+         let start = Instant::now();
+         let fs_blocks = (a_sectors * SECTOR - fs_offset) / BLOCK_SIZE;
+         shrink(&mut fs_a, fs_blocks)?;
+-        println!("redox-slot: slot A shrunk in {:.1} s", start.elapsed().as_secs_f64());
++        say!("redox-slot: slot A shrunk in {:.1} s", start.elapsed().as_secs_f64());
+ 
+         gpt.entries[1].last_lba = root.first_lba + a_sectors - 1;
+         gpt.entries[1].name = "REDOX_A".into();
+@@ -662,16 +672,16 @@ fn migrate(disk: Option<PathBuf>, args: &[String]) -> Result<()> {
+             name: "REDOX_B".into(),
+         };
+         gpt.write(&mut whole).map_err(|e| format!("writing the partition table: {e}"))?;
+-        println!("redox-slot: partition table rewritten");
++        say!("redox-slot: partition table rewritten");
+     } else if gpt.entries[2].is_used()
+         && gpt.entries[2].type_guid == gpt.entries[1].type_guid
+         && gpt.entries[2].first_lba > gpt.entries[1].last_lba
+         && others_free
+     {
+         // An earlier run stopped before slot B was complete.
+-        println!("redox-slot: continuing an earlier migration");
++        say!("redox-slot: continuing an earlier migration");
+         if dry {
+-            println!("redox-slot: dry run, nothing changed");
++            say!("redox-slot: dry run, nothing changed");
+             return Ok(());
+         }
+     } else {
+@@ -687,6 +697,6 @@ fn migrate(disk: Option<PathBuf>, args: &[String]) -> Result<()> {
+     esp.remove_env("REDOX_AB_MIGRATE").map_err(|e| e.to_string())?;
+     esp.unmount().map_err(|e| e.to_string())?;
+     whole.sync().map_err(|e| e.to_string())?;
+-    println!("redox-slot: done: slot A is the default, slot B holds a copy");
++    say!("redox-slot: done: slot A is the default, slot B holds a copy");
+     Ok(())
+ }

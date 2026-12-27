@@ -1,0 +1,22 @@
+diff --git a/src/header/monetary/mod.rs b/src/header/monetary/mod.rs
+index 2c7c8f5afc7b6baf469b4d5afc70bb29edec295b..db6f5d20997d8a6e23cc06742e80f5b5a6107b09 100644
+--- a/src/header/monetary/mod.rs
++++ b/src/header/monetary/mod.rs
+@@ -433,7 +433,7 @@ pub unsafe extern "C" fn strfmon(
+     s: *mut c_char,
+     maxsize: size_t,
+     format: *const c_char,
+-    mut args: ...
++    args: ...
+ ) -> ssize_t {
+     let lc = unsafe { &*lconv_of(uselocale(core::ptr::null_mut())) };
+     unsafe { vstrfmon(s, maxsize, lc, format, args) }
+@@ -446,7 +446,7 @@ pub unsafe extern "C" fn strfmon_l(
+     maxsize: size_t,
+     locale: locale_t,
+     format: *const c_char,
+-    mut args: ...
++    args: ...
+ ) -> ssize_t {
+     let locale = if locale.is_null() {
+         LC_GLOBAL_LOCALE

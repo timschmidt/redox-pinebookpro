@@ -1,0 +1,761 @@
+diff --git a/drivers/storage/driver-block/src/lib.rs b/drivers/storage/driver-block/src/lib.rs
+index 82510490fad85302bc0a96d31f599684ecf8aa51..c867468c07b0366fa23e8caf8be127f5c27e0f40 100644
+--- a/drivers/storage/driver-block/src/lib.rs
++++ b/drivers/storage/driver-block/src/lib.rs
+@@ -694,6 +694,6 @@ impl<T: Disk> SchemeAsync for DiskSchemeInner<T> {
+ impl<D: Disk> DiskSchemeInner<D> {
+     pub fn on_close(&mut self, id: usize) {
+         let _handle = self.handles.remove(id);
+-        println!("removing handle: id: {}, {:?}", id, _handle);
++        log::trace!("removing handle: id: {}, {:?}", id, _handle);
+     }
+ }
+diff --git a/drivers/storage/rk3399-mmcd/src/cru.rs b/drivers/storage/rk3399-mmcd/src/cru.rs
+index 6c385db050e00fddf294e4637d449f820ae98916..e97ccd85ca8f04ca2515214103e8a587e8d5ba87 100644
+--- a/drivers/storage/rk3399-mmcd/src/cru.rs
++++ b/drivers/storage/rk3399-mmcd/src/cru.rs
+@@ -188,6 +188,26 @@ impl Cru {
+         Some(rate)
+     }
+ 
++    /// Set clk_emmc (the SDHCI base clock) from GPLL to at most `max_hz`
++    /// and ungate it, like Linux's assigned-clock-rates of 200 MHz. Must be
++    /// called before the controller is initialized. Returns the new rate.
++    pub fn set_clk_emmc(&self, max_hz: u64) -> Option<u64> {
++        let gpll = self.src_rate(Src::Gpll)?;
++        let div = gpll.div_ceil(max_hz).clamp(1, 128);
++        let before = self.cru.r32(CLKSEL_CON22);
++        self.cru.w32(
++            CLKSEL_CON22,
++            hiword_update(1, 7, 8) | hiword_update((div - 1) as u32, 0x7f, 0),
++        );
++        self.cru.w32(CLKGATE_CON6, hiword_update(0, 1, 14));
++        let rate = gpll / div;
++        info!(
++            "rk3399-mmcd: clk_emmc = GPLL ({gpll} Hz) / {div} = {rate} Hz (CLKSEL_CON22 {before:#010x} -> {:#010x})",
++            self.cru.r32(CLKSEL_CON22)
++        );
++        Some(rate)
++    }
++
+     /// Set clk_sdmmc from GPLL to at most `max_hz` and ungate it. Returns
+     /// the new rate.
+     pub fn set_clk_sdmmc(&self, max_hz: u64) -> Option<u64> {
+diff --git a/drivers/storage/rk3399-mmcd/src/main.rs b/drivers/storage/rk3399-mmcd/src/main.rs
+index 94720dc0c02544439c23d69f7108a21ee9e60c8d..f79ff515f9b8f8c3bb02a320b9a86177779137c9 100644
+--- a/drivers/storage/rk3399-mmcd/src/main.rs
++++ b/drivers/storage/rk3399-mmcd/src/main.rs
+@@ -6,10 +6,11 @@
+ //!     "rockchip,rk3399-dw-mshc"/"rockchip,rk3288-dw-mshc"), read/write,
+ //!     and registers the `disk.sdmmc` scheme.
+ //!
+-//! `rk3399-mmcd emmc [--max-khz N] [--bus-width 1|4|8] [--no-phy]`
++//! `rk3399-mmcd emmc [--rw] [--pio] [--no-high-speed] [--max-khz N] [--bus-width 1|4|8] [--no-phy]`
+ //!     Drives the eMMC (Arasan SDHCI 5.1, compatible
+-//!     "rockchip,rk3399-sdhci-5.1"), strictly READ-ONLY, and registers the
+-//!     `disk.emmc` scheme.
++//!     "rockchip,rk3399-sdhci-5.1") and registers the `disk.emmc` scheme.
++//!     Read-only unless `--rw`; blocks 34..65535 (the boot loader) are
++//!     never written.
+ //!
+ //! Controllers are found in the device tree from `/scheme/kernel.dtb`.
+ //! If no matching enabled controller (or no card) is found, the daemon
+@@ -47,6 +48,7 @@ struct Args {
+     max_hz: Option<u32>,
+     bus_width: Option<u32>,
+     no_phy: bool,
++    writable: bool,
+ }
+ 
+ fn parse_args() -> Result<Args, String> {
+@@ -63,12 +65,14 @@ fn parse_args() -> Result<Args, String> {
+         max_hz: None,
+         bus_width: None,
+         no_phy: false,
++        writable: false,
+     };
+     while let Some(arg) = it.next() {
+         match arg.as_str() {
+             "--high-speed" => args.high_speed = true,
+             "--no-high-speed" => args.high_speed = false,
+             "--pio" => args.pio = true,
++            "--rw" => args.writable = true,
+             "--no-phy" => args.no_phy = true,
+             "--max-khz" => {
+                 let v: u32 = it
+@@ -144,8 +148,9 @@ fn daemon_main(daemon: daemon::Daemon) -> ! {
+             .map_or(cru::CRU_DEFAULT_BASE, |r| r.0);
+         let pmucru_base = dt::find_reg_by_compatible(&fdt, "rockchip,rk3399-pmucru")
+             .map_or(cru::PMUCRU_DEFAULT_BASE, |r| r.0);
+-        // Only the SD driver changes clocks; the eMMC side stays read-only.
+-        match cru::Cru::new(cru_base, Some(pmucru_base), args.mode == Mode::Sd) {
++        // clk_sdmmc and clk_emmc are reprogrammed (like Linux does) unless
++        // the eMMC is accessed read-only.
++        match cru::Cru::new(cru_base, Some(pmucru_base), args.mode == Mode::Sd || args.writable) {
+             Ok(c) => Some(c),
+             Err(err) => {
+                 warn!("{logname}: cannot map CRU: {err}");
+@@ -252,7 +257,16 @@ fn daemon_main(daemon: daemon::Daemon) -> ! {
+                     info!("{logname}: skipping disabled controller {desc}");
+                     continue;
+                 }
+-                let base_hz = cru.as_ref().and_then(|c| c.clk_emmc_hz());
++                let base_hz = match cru.as_ref() {
++                    Some(c) if args.writable => c.set_clk_emmc(200_000_000),
++                    Some(c) => c.clk_emmc_hz(),
++                    None => None,
++                };
++                info!(
++                    "{logname}: {desc}: device tree max-frequency {:?}, --max-khz {:?}",
++                    node.max_frequency,
++                    args.max_hz.map(|hz| hz / 1000)
++                );
+                 let phy = if args.no_phy || !node.has_phys {
+                     info!("{logname}: not managing the eMMC PHY");
+                     None
+@@ -273,19 +287,35 @@ fn daemon_main(daemon: daemon::Daemon) -> ! {
+                 };
+                 let opts = sdhci::Options {
+                     bus_width: args.bus_width.unwrap_or(node.bus_width.unwrap_or(1)),
+-                    max_hz: match (args.max_hz, node.max_frequency) {
+-                        (Some(a), Some(b)) => Some(a.min(b)),
+-                        (a, b) => a.or(b),
+-                    },
++                    // As for SD, --max-khz overrides the device tree (U-Boot's
++                    // tree caps the eMMC far below what Linux uses).
++                    max_hz: args.max_hz.or(node.max_frequency).map(|hz| if args.high_speed { hz } else { hz.min(26_000_000) }),
++                    writable: args.writable,
++                    pio: args.pio,
+                 };
+                 let name = format!("emmc{}", disks.len());
+                 match sdhci::Sdhci::new(node.reg_addr, node.reg_size, base_hz, phy, &opts, name) {
+-                    Ok(host) => {
++                    Ok(mut host) => {
++                        match node.irq.as_deref().map(hw::IrqWaiter::open) {
++                            Some(Ok(irq)) if host.has_dma() => {
++                                info!(
++                                    "{logname}: {desc}: DMA completion interrupt {}",
++                                    node.irq.as_deref().unwrap()
++                                );
++                                host.set_irq(irq);
++                            }
++                            Some(Err(err)) => {
++                                warn!("{logname}: {desc}: cannot open interrupt: {err}; polling")
++                            }
++                            _ => {}
++                        }
+                         info!(
+-                            "{logname}: {desc}: eMMC ready (read-only) as disk.emmc/{}: {} ({} bytes)",
++                            "{logname}: {desc}: eMMC ready ({}) as disk.emmc/{}: {} ({} bytes), clock {} Hz",
++                            if args.writable { "read/write" } else { "read-only" },
+                             disks.len(),
+                             card::size_string(host.size() / card::BLOCK_SIZE as u64),
+-                            host.size()
++                            host.size(),
++                            host.clock_hz()
+                         );
+                         disks.push(host);
+                     }
+diff --git a/drivers/storage/rk3399-mmcd/src/sdhci.rs b/drivers/storage/rk3399-mmcd/src/sdhci.rs
+index 6b192fa6505d15013f5316dc4ef857bbbbadee0f..db3c2f4312ab9b2b4ba0186feb82d516f876b224 100644
+--- a/drivers/storage/rk3399-mmcd/src/sdhci.rs
++++ b/drivers/storage/rk3399-mmcd/src/sdhci.rs
+@@ -1,16 +1,17 @@
+-//! Arasan SDHCI 5.1 (SD Host Controller spec 3.0) eMMC driver for RK3399,
+-//! PIO mode, polled, READ-ONLY.
++//! Arasan SDHCI 5.1 (SD Host Controller spec 3.0) eMMC driver for RK3399.
+ //!
+-//! The eMMC holds the owner's existing operating system, so this driver
+-//! never issues a data write, erase, write-protect or lock command; the
+-//! `Disk::write` implementation always fails with EROFS and `send_cmd`
+-//! refuses any such opcode. The only state-changing command sent to the
+-//! device is CMD6 SWITCH of the volatile BUS_WIDTH byte (EXT_CSD[183]),
+-//! which is reset by CMD0/power cycle and is what every host does during
+-//! initialization.
++//! Data transfers use ADMA2 through a bounce buffer, with completion
++//! interrupts when the device tree interrupt can be opened (PIO reads
++//! otherwise). The device is read-only unless writes are enabled
++//! (`--rw`); even then, writes to blocks 34..65535 are refused: on the
++//! Pinebook Pro that range holds the boot loader (idbloader at block 64,
++//! U-Boot at 16384), while blocks 0..33 (protective MBR and primary GPT)
++//! stay writable for partitioning. Erase, write-protect, lock and
++//! CID/CSD programming commands are never sent; CMD6 SWITCH is limited to
++//! the volatile BUS_WIDTH and HS_TIMING bytes.
+ //!
+-//! Speed: legacy (backwards compatible) timing at <= 26 MHz, 8/4/1-bit
+-//! SDR. No HS200/HS400, no tuning.
++//! Speed: High Speed SDR at 52 MHz when the device supports it (legacy
++//! timing at <= 26 MHz otherwise), 8/4/1-bit. No HS200/HS400, no tuning.
+ //!
+ //! Reset strategy: we never use SOFTWARE_RESET_ALL, which would reset the
+ //! clock/power configuration done by firmware; only the CMD and DAT line
+@@ -25,10 +26,12 @@ use std::time::Duration;
+ 
+ use driver_block::Disk;
+ use log::{error, info, warn};
+-use syscall::{Error, Result, EINVAL, EIO, EOVERFLOW, EROFS};
++use syscall::{Error, Result, EACCES, EINVAL, EIO, EOVERFLOW, EROFS};
++
++use common::dma::Dma;
+ 
+ use crate::card::{self, Reg128, BLOCK_SIZE, MAX_BLOCKS_PER_CMD};
+-use crate::hw::{delay_us, hiword_update, poll_until, sleep_ms, Deadline, Mmio};
++use crate::hw::{delay_us, hiword_update, poll_until, sleep_ms, Deadline, IrqWaiter, Mmio};
+ 
+ // SDHCI registers
+ const BLOCK_SIZE_REG: usize = 0x04;
+@@ -50,9 +53,13 @@ const SIGNAL_ENABLE: usize = 0x38;
+ const HOST_CONTROL2: usize = 0x3e;
+ const CAPABILITIES: usize = 0x40;
+ const CAPABILITIES_1: usize = 0x44;
++const ADMA_ERROR: usize = 0x54;
++const ADMA_ADDRESS: usize = 0x58;
++const ADMA_ADDRESS_HI: usize = 0x5c;
+ const HOST_VERSION: usize = 0xfe;
+ 
+ // TRANSFER_MODE
++const TRNS_DMA: u16 = 0x01;
+ const TRNS_BLK_CNT_EN: u16 = 0x02;
+ const TRNS_AUTO_CMD12: u16 = 0x04;
+ const TRNS_READ: u16 = 0x10;
+@@ -75,6 +82,7 @@ const PRES_BUF_RD_EN: u32 = 1 << 11;
+ const CTRL_4BITBUS: u8 = 0x02;
+ const CTRL_HISPD: u8 = 0x04;
+ const CTRL_DMA_MASK: u8 = 0x18;
++const CTRL_ADMA2_32: u8 = 0x10;
+ const CTRL_8BITBUS: u8 = 0x20;
+ 
+ // HOST_CONTROL2
+@@ -106,15 +114,81 @@ const INT_BUF_WR_READY: u32 = 1 << 4;
+ const INT_BUF_RD_READY: u32 = 1 << 5;
+ const INT_ERROR: u32 = 1 << 15;
+ const INT_CMD_TIMEOUT: u32 = 1 << 16;
+-const INT_ERR_MASK: u32 = 0x01ff_0000;
++const INT_ADMA_ERROR: u32 = 1 << 25;
++const INT_ERR_MASK: u32 = 0x03ff_0000;
+ const INT_ENABLE_MASK: u32 =
+     INT_CMD_COMPLETE | INT_XFER_COMPLETE | INT_BUF_WR_READY | INT_BUF_RD_READY | INT_ERR_MASK;
+ 
+-/// Opcodes this driver must never send to the eMMC (data writes, erase,
+-/// write protection, lock/unlock, program CID/CSD, ...).
+-const FORBIDDEN_OPCODES: &[u32] = &[
+-    20, 24, 25, 26, 27, 28, 29, 35, 36, 38, 39, 40, 42, 49, 53, 54,
+-];
++/// Opcodes this driver must never send to the eMMC (erase, write
++/// protection, lock/unlock, program CID/CSD, ...).
++const FORBIDDEN_OPCODES: &[u32] = &[20, 26, 27, 28, 29, 35, 36, 38, 39, 40, 42, 49, 53, 54];
++/// Data writes; only sent when writes are enabled.
++const WRITE_OPCODES: &[u32] = &[24, 25];
++
++/// Blocks that are never written: after the primary GPT (blocks 0..33) up
++/// to 32 MiB, where the RK3399 boot loader lives.
++pub const PROTECTED_BLOCKS: std::ops::Range<u64> = 34..65536;
++
++/// ADMA2 bounce buffer: the largest single block command.
++const BOUNCE_LEN: usize = MAX_BLOCKS_PER_CMD * BLOCK_SIZE;
++/// Bytes per ADMA2 descriptor (at most 64 KiB).
++const ADMA_DESC_LEN: usize = 32 * 1024;
++const ADMA_NDESC: usize = BOUNCE_LEN / ADMA_DESC_LEN;
++const ADMA_VALID: u32 = 1 << 0;
++const ADMA_END: u32 = 1 << 1;
++const ADMA_TRAN: u32 = 2 << 4;
++
++/// ADMA2 (32-bit) descriptor table and bounce buffer in uncached DMA memory
++/// below 4 GiB.
++struct Adma {
++    desc: Dma<[[u32; 2]; ADMA_NDESC]>,
++    buf: Dma<[u8; BOUNCE_LEN]>,
++}
++
++impl Adma {
++    fn new() -> std::result::Result<Self, String> {
++        let desc = Dma::<[[u32; 2]; ADMA_NDESC]>::zeroed()
++            .map(|d| unsafe { d.assume_init() })
++            .map_err(|e| format!("descriptor allocation failed: {e}"))?;
++        let buf = Dma::<[u8; BOUNCE_LEN]>::zeroed()
++            .map(|d| unsafe { d.assume_init() })
++            .map_err(|e| format!("bounce buffer allocation failed: {e}"))?;
++        if desc.physical() + size_of::<[[u32; 2]; ADMA_NDESC]>() > 1 << 32
++            || buf.physical() + BOUNCE_LEN > 1 << 32
++        {
++            return Err("DMA memory above 4 GiB".into());
++        }
++        Ok(Self { desc, buf })
++    }
++
++    /// Describe the first `len` bytes of the bounce buffer.
++    fn prepare(&mut self, len: usize) {
++        let buf_phys = self.buf.physical() as u32;
++        let n = len.div_ceil(ADMA_DESC_LEN);
++        for i in 0..n {
++            let size = (len - i * ADMA_DESC_LEN).min(ADMA_DESC_LEN) as u32;
++            let mut attr = ADMA_VALID | ADMA_TRAN;
++            if i == n - 1 {
++                attr |= ADMA_END;
++            }
++            let d = &mut self.desc[i];
++            unsafe {
++                std::ptr::write_volatile(&mut d[1], buf_phys + (i * ADMA_DESC_LEN) as u32);
++                std::ptr::write_volatile(&mut d[0], attr | (size & 0xffff) << 16);
++            }
++        }
++        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
++    }
++}
++
++/// Data phase of a command.
++#[derive(Clone, Copy)]
++struct DataSetup {
++    blksz: usize,
++    blocks: usize,
++    write: bool,
++    dma: bool,
++}
+ 
+ /// EXT_CSD byte indices
+ const EXT_CSD_PARTITION_CONFIG: usize = 179;
+@@ -125,6 +199,8 @@ const EXT_CSD_SEC_COUNT: usize = 212;
+ 
+ const ID_CLOCK_HZ: u32 = 400_000;
+ const LEGACY_CLOCK_HZ: u32 = 26_000_000;
++const HS_CLOCK_HZ: u32 = 52_000_000;
++const EXT_CSD_HS_TIMING: u32 = 185;
+ /// Clocks at or below this are "too slow" for the PHY DLL (Linux
+ /// PHY_CLK_TOO_SLOW_HZ).
+ const PHY_CLK_TOO_SLOW_HZ: u32 = 400_000;
+@@ -262,6 +338,10 @@ impl EmmcPhy {
+ pub struct Options {
+     pub bus_width: u32,
+     pub max_hz: Option<u32>,
++    /// Allow data writes (outside `PROTECTED_BLOCKS`).
++    pub writable: bool,
++    /// Use PIO instead of ADMA2.
++    pub pio: bool,
+ }
+ 
+ pub struct Sdhci {
+@@ -273,6 +353,9 @@ pub struct Sdhci {
+     blocks: u64,
+     sector_mode: bool,
+     name: String,
++    writable: bool,
++    adma: Option<Adma>,
++    irq: Option<IrqWaiter>,
+ }
+ 
+ impl Sdhci {
+@@ -347,7 +430,16 @@ impl Sdhci {
+             blocks: 0,
+             sector_mode: false,
+             name,
++            writable: opts.writable,
++            adma: None,
++            irq: None,
+         };
++        if !opts.pio && caps & (1 << 19) != 0 {
++            match Adma::new() {
++                Ok(adma) => host.adma = Some(adma),
++                Err(err) => warn!("{}: ADMA2 unavailable: {err}; using PIO", host.name),
++            }
++        }
+         host.init_controller(caps)?;
+         host.init_card(opts, caps)?;
+         Ok(host)
+@@ -382,9 +474,10 @@ impl Sdhci {
+             new2 & CTRL2_VDD_180 != 0
+         );
+         let ctrl = self.regs.r8(HOST_CONTROL);
++        let dma = if self.adma.is_some() { CTRL_ADMA2_32 } else { 0 };
+         self.regs.w8(
+             HOST_CONTROL,
+-            ctrl & !(CTRL_4BITBUS | CTRL_8BITBUS | CTRL_HISPD | CTRL_DMA_MASK),
++            (ctrl & !(CTRL_4BITBUS | CTRL_8BITBUS | CTRL_HISPD | CTRL_DMA_MASK)) | dma,
+         );
+ 
+         let pwr = self.regs.r8(POWER_CONTROL);
+@@ -516,21 +609,32 @@ impl Sdhci {
+         idx: u32,
+         arg: u32,
+         resp: Resp,
+-        read_blocks: Option<(usize, usize)>,
++        data: Option<DataSetup>,
+     ) -> CmdResult<[u32; 4]> {
+-        // Hard read-only guard.
++        // Hard guards: no erase/protect/lock commands, data writes only when
++        // enabled, CMD6 only for the volatile bus width and timing bytes.
+         assert!(
+             !FORBIDDEN_OPCODES.contains(&idx),
+-            "emmc: refusing to send write/erase class command CMD{idx}"
++            "emmc: refusing to send erase/protect class command CMD{idx}"
++        );
++        assert!(
++            self.writable || !WRITE_OPCODES.contains(&idx),
++            "emmc: refusing write command CMD{idx} on a read-only device"
++        );
++        assert_eq!(
++            data.is_some_and(|d| d.write),
++            WRITE_OPCODES.contains(&idx),
++            "emmc: CMD{idx} with mismatched data direction"
+         );
+         if idx == 6 {
++            let index = (arg >> 16) & 0xff;
+             assert!(
+-                (arg >> 16) & 0xff == EXT_CSD_BUS_WIDTH && (arg >> 24) & 3 == 3,
++                (index == EXT_CSD_BUS_WIDTH || index == EXT_CSD_HS_TIMING) && (arg >> 24) & 3 == 3,
+                 "emmc: refusing CMD6 with argument {arg:#x}"
+             );
+         }
+ 
+-        let busy = read_blocks.is_some() || resp == Resp::R1b;
++        let busy = data.is_some() || resp == Resp::R1b;
+         let inhibit = if busy {
+             PRES_CMD_INHIBIT | PRES_DATA_INHIBIT
+         } else {
+@@ -550,11 +654,18 @@ impl Sdhci {
+         self.regs.w32(INT_STATUS, 0xffff_ffff);
+ 
+         let mut cmd = ((idx as u16 & 0x3f) << 8) | Self::resp_flags(resp);
+-        if let Some((blksz, blocks)) = read_blocks {
+-            self.regs.w16(BLOCK_SIZE_REG, blksz as u16);
+-            self.regs.w16(BLOCK_COUNT, blocks as u16);
+-            let mut mode = TRNS_READ | TRNS_BLK_CNT_EN;
+-            if blocks > 1 {
++        if let Some(d) = data {
++            // SDMA buffer boundary 512 KiB (unused with ADMA2) | block size.
++            self.regs.w16(BLOCK_SIZE_REG, (7 << 12) | d.blksz as u16);
++            self.regs.w16(BLOCK_COUNT, d.blocks as u16);
++            let mut mode = TRNS_BLK_CNT_EN;
++            if !d.write {
++                mode |= TRNS_READ;
++            }
++            if d.dma {
++                mode |= TRNS_DMA;
++            }
++            if d.blocks > 1 {
+                 mode |= TRNS_MULTI | TRNS_AUTO_CMD12;
+             }
+             self.regs.w16(TRANSFER_MODE, mode);
+@@ -571,7 +682,7 @@ impl Sdhci {
+             st & (INT_CMD_COMPLETE | INT_ERROR) != 0
+         });
+         if st & INT_ERROR != 0 {
+-            return Err(self.fail(st, read_blocks.is_some()));
++            return Err(self.fail(st, data.is_some()));
+         }
+         if !ok {
+             self.fail(st, true);
+@@ -590,7 +701,7 @@ impl Sdhci {
+             _ => r[0] = self.regs.r32(RESPONSE),
+         }
+ 
+-        if resp == Resp::R1b && read_blocks.is_none() {
++        if resp == Resp::R1b && data.is_none() {
+             let ok = poll_until(Duration::from_secs(3), || {
+                 st = self.regs.r32(INT_STATUS);
+                 st & (INT_XFER_COMPLETE | INT_ERROR) != 0
+@@ -617,7 +728,13 @@ impl Sdhci {
+         buf: &mut [u8],
+     ) -> CmdResult<u32> {
+         assert!(buf.len() >= blksz * blocks && blksz.is_multiple_of(4));
+-        let r = self.send_cmd(idx, arg, Resp::R1, Some((blksz, blocks)))?;
++        let setup = DataSetup {
++            blksz,
++            blocks,
++            write: false,
++            dma: false,
++        };
++        let r = self.send_cmd(idx, arg, Resp::R1, Some(setup))?;
+         let words_per_block = blksz / 4;
+         let deadline = Deadline::new(Duration::from_millis(
+             2000 + 4 * ((blksz * blocks) / 1024) as u64,
+@@ -660,6 +777,88 @@ impl Sdhci {
+         Ok(r[0])
+     }
+ 
++    /// Waits for Transfer Complete (or an error) of a DMA data command,
++    /// on the interrupt when there is one.
++    fn wait_xfer(&mut self, timeout: Duration) -> CmdResult<()> {
++        let deadline = Deadline::new(timeout);
++        loop {
++            let st = self.regs.r32(INT_STATUS);
++            if st & INT_ERROR != 0 {
++                if st & INT_ADMA_ERROR != 0 {
++                    error!(
++                        "{}: ADMA error, ADMA_ERROR {:#x} address {:#x}",
++                        self.name,
++                        self.regs.r32(ADMA_ERROR),
++                        self.regs.r32(ADMA_ADDRESS)
++                    );
++                }
++                return Err(self.fail(st, true));
++            }
++            if st & INT_XFER_COMPLETE != 0 {
++                self.regs.w32(INT_STATUS, 0xffff_ffff);
++                return Ok(());
++            }
++            if deadline.expired() {
++                self.fail(st, true);
++                return Err(CmdError::Hw("transfer complete timeout"));
++            }
++            // The interrupt is signalled only for completion and errors,
++            // which the next status check sees; the caller unmasks the line
++            // after the status is cleared.
++            match self.irq.as_mut() {
++                Some(irq) => {
++                    irq.wait(Duration::from_millis(100));
++                }
++                None => std::thread::yield_now(),
++            }
++        }
++    }
++
++    /// A block read or write of `blocks` blocks through the ADMA2 bounce
++    /// buffer (written data must already be there). Returns R1.
++    fn data_dma(&mut self, idx: u32, arg: u32, blocks: usize, write: bool) -> CmdResult<u32> {
++        let len = blocks * BLOCK_SIZE;
++        let adma = self.adma.as_mut().expect("data_dma without ADMA2");
++        adma.prepare(len);
++        let desc = adma.desc.physical() as u32;
++        self.regs.w32(ADMA_ADDRESS, desc);
++        self.regs.w32(ADMA_ADDRESS_HI, 0);
++        let signal = if self.irq.is_some() {
++            INT_XFER_COMPLETE | INT_ERR_MASK
++        } else {
++            0
++        };
++        let setup = DataSetup {
++            blksz: BLOCK_SIZE,
++            blocks,
++            write,
++            dma: true,
++        };
++        let r = self.send_cmd(idx, arg, Resp::R1, Some(setup))?;
++        self.regs.w32(SIGNAL_ENABLE, signal);
++        // Writes include the device's programming time.
++        let timeout = Duration::from_millis(if write { 5000 } else { 2000 } + 4 * (len / 1024) as u64);
++        let result = self.wait_xfer(timeout);
++        self.regs.w32(SIGNAL_ENABLE, 0);
++        if let Some(irq) = self.irq.as_mut() {
++            irq.ack();
++        }
++        result.map(|()| r[0])
++    }
++
++    /// Use the controller interrupt for DMA completion.
++    pub fn set_irq(&mut self, irq: IrqWaiter) {
++        self.irq = Some(irq);
++    }
++
++    pub fn has_dma(&self) -> bool {
++        self.adma.is_some()
++    }
++
++    pub fn clock_hz(&self) -> u32 {
++        self.clock_hz
++    }
++
+     fn recover(&self) {
+         warn!("{}: recovering after error", self.name);
+         self.regs.w32(INT_STATUS, 0xffff_ffff);
+@@ -869,11 +1068,29 @@ impl Sdhci {
+         }
+         info!("{name}: bus width {width} bit");
+ 
++        // High Speed (52 MHz SDR) when the device supports it.
++        let hs_ok = ext.as_ref().is_some_and(|e| e[EXT_CSD_CARD_TYPE] & 0x02 != 0)
++            && opts.max_hz.is_none_or(|max| max >= HS_CLOCK_HZ);
++        let mut timing = "legacy";
++        if hs_ok {
++            if self.switch_hs_timing() {
++                timing = "high speed";
++            } else {
++                warn!("{name}: staying at legacy timing");
++            }
++        }
++
+         info!(
+-            "{name}: {} blocks ({}), legacy timing {} Hz, {width}-bit, READ-ONLY",
++            "{name}: {} blocks ({}), {timing} timing {} Hz, {width}-bit, {}, {}",
+             self.blocks,
+             card::size_string(self.blocks),
+-            self.clock_hz
++            self.clock_hz,
++            if self.adma.is_some() { "ADMA2" } else { "PIO" },
++            if self.writable {
++                "read/write (boot loader area protected)"
++            } else {
++                "READ-ONLY"
++            }
+         );
+ 
+         let mut blk = [0u8; BLOCK_SIZE];
+@@ -886,15 +1103,79 @@ impl Sdhci {
+         Ok(())
+     }
+ 
+-    fn read_blocks(&self, block: u64, buf: &mut [u8]) -> CmdResult<()> {
+-        let count = buf.len() / BLOCK_SIZE;
+-        let arg = if self.sector_mode {
++    /// CMD6 HS_TIMING = 1, then the host side: high-speed enable and the
++    /// 52 MHz clock. Verified with CMD13 and an EXT_CSD read.
++    fn switch_hs_timing(&mut self) -> bool {
++        let arg = (3 << 24) | (EXT_CSD_HS_TIMING << 16) | (1 << 8);
++        if let Err(e) = self.send_cmd(6, arg, Resp::R1b, None) {
++            warn!("{}: CMD6 HS_TIMING=1 failed: {e:?}", self.name);
++            return false;
++        }
++        let ctrl = self.regs.r8(HOST_CONTROL);
++        self.regs.w8(HOST_CONTROL, ctrl | CTRL_HISPD);
++        self.set_clock(HS_CLOCK_HZ);
++        let ok = match self.send_cmd(13, RCA << 16, Resp::R1, None) {
++            Ok(r) if r[0] & card::R1_SWITCH_ERROR != 0 => false,
++            Ok(_) => self.read_ext_csd().is_ok_and(|e| e[EXT_CSD_HS_TIMING as usize] == 1),
++            Err(_) => false,
++        };
++        if !ok {
++            warn!("{}: high speed verification failed", self.name);
++            self.recover();
++            let arg = (3 << 24) | (EXT_CSD_HS_TIMING << 16);
++            let _ = self.send_cmd(6, arg, Resp::R1b, None);
++            self.regs.w8(HOST_CONTROL, ctrl & !CTRL_HISPD);
++            self.set_clock(LEGACY_CLOCK_HZ);
++        }
++        ok
++    }
++
++    fn block_arg(&self, block: u64) -> u32 {
++        if self.sector_mode {
+             block as u32
+         } else {
+             (block * BLOCK_SIZE as u64) as u32
+-        };
++        }
++    }
++
++    fn write_blocks(&mut self, block: u64, buf: &[u8]) -> CmdResult<()> {
++        let count = buf.len() / BLOCK_SIZE;
++        assert!(self.writable && count <= MAX_BLOCKS_PER_CMD);
++        assert!(
++            block + count as u64 <= PROTECTED_BLOCKS.start || block >= PROTECTED_BLOCKS.end,
++            "emmc: write into the protected boot loader area"
++        );
++        let arg = self.block_arg(block);
++        let idx = if count == 1 { 24 } else { 25 };
++        self.adma.as_mut().expect("writes need ADMA2").buf[..buf.len()].copy_from_slice(buf);
++        match self.data_dma(idx, arg, count, true) {
++            Ok(r1) if r1 & card::R1_XFER_ERRORS != 0 => {
++                error!("{}: write status error {r1:#010x}", self.name);
++                self.recover();
++                Err(CmdError::Error(r1))
++            }
++            Ok(_) => Ok(()),
++            Err(e) => {
++                error!("{}: write of {count} blocks at {block} failed: {e:?}", self.name);
++                self.recover();
++                Err(e)
++            }
++        }
++    }
++
++    fn read_blocks(&mut self, block: u64, buf: &mut [u8]) -> CmdResult<()> {
++        let count = buf.len() / BLOCK_SIZE;
++        let arg = self.block_arg(block);
+         let idx = if count == 1 { 17 } else { 18 };
+-        match self.read_data(idx, arg, BLOCK_SIZE, count, buf) {
++        let result = if self.adma.is_some() {
++            self.data_dma(idx, arg, count, false).inspect(|_| {
++                let adma = self.adma.as_ref().unwrap();
++                buf.copy_from_slice(&adma.buf[..buf.len()]);
++            })
++        } else {
++            self.read_data(idx, arg, BLOCK_SIZE, count, buf)
++        };
++        match result {
+             Ok(r1) if r1 & card::R1_XFER_ERRORS != 0 => {
+                 error!("{}: read status error {r1:#010x}", self.name);
+                 self.recover();
+@@ -973,8 +1254,34 @@ impl Disk for Sdhci {
+         Ok(done)
+     }
+ 
+-    async fn write(&mut self, _block: u64, _buffer: &[u8]) -> Result<usize> {
+-        // The eMMC is strictly read-only in this driver.
+-        Err(Error::new(EROFS))
++    async fn write(&mut self, block: u64, buffer: &[u8]) -> Result<usize> {
++        if !self.writable || self.adma.is_none() {
++            return Err(Error::new(EROFS));
++        }
++        if !buffer.len().is_multiple_of(BLOCK_SIZE) {
++            return Err(Error::new(EINVAL));
++        }
++        let count = (buffer.len() / BLOCK_SIZE) as u64;
++        if block >= self.blocks || count > self.blocks - block {
++            return Err(Error::new(EOVERFLOW));
++        }
++        if block < PROTECTED_BLOCKS.end && block + count > PROTECTED_BLOCKS.start {
++            error!(
++                "{}: refusing write of {count} blocks at {block}: blocks {}..{} hold the boot loader",
++                self.name, PROTECTED_BLOCKS.start, PROTECTED_BLOCKS.end
++            );
++            return Err(Error::new(EACCES));
++        }
++        let mut done = 0;
++        while done < buffer.len() {
++            let chunk = (buffer.len() - done).min(MAX_BLOCKS_PER_CMD * BLOCK_SIZE);
++            let lba = block + (done / BLOCK_SIZE) as u64;
++            if self.write_blocks(lba, &buffer[done..done + chunk]).is_err() {
++                self.write_blocks(lba, &buffer[done..done + chunk])
++                    .map_err(|_| Error::new(EIO))?;
++            }
++            done += chunk;
++        }
++        Ok(done)
+     }
+ }
+diff --git a/init.d/40_rk3399-emmc.service b/init.d/40_rk3399-emmc.service
+deleted file mode 100644
+index dec44b232d698b44d3b68d6c0868723d76a5d57a..0000000000000000000000000000000000000000
+--- a/init.d/40_rk3399-emmc.service
++++ /dev/null
+@@ -1,10 +0,0 @@
+-# Read-only eMMC access on RK3399 (Arasan SDHCI 5.1). Started after the
+-# root switch so that it never delays mounting the root filesystem.
+-[unit]
+-description = "RK3399 eMMC driver (read-only)"
+-condition_architecture = ["aarch64"]
+-
+-[service]
+-cmd = "/usr/lib/drivers/rk3399-mmcd"
+-args = ["emmc"]
+-type = "notify"
+diff --git a/init.initfs.d/40_drivers.target b/init.initfs.d/40_drivers.target
+index 5f489bc60e66e52455e3b1a5dcbc186b2eae3dac..11297226170f62707facd5bb8a2d9ae33d33d3d9 100644
+--- a/init.initfs.d/40_drivers.target
++++ b/init.initfs.d/40_drivers.target
+@@ -6,6 +6,7 @@ requires_weak = [
+     "40_ps2d.service",
+     "40_bcm2835-sdhcid.service",
+     "40_rk3399-sdmmc.service",
++    "40_rk3399-emmc.service",
+     "40_hwd.service",
+     "40_pcid-spawner-initfs.service",
+ ]
+diff --git a/init.initfs.d/40_rk3399-emmc.service b/init.initfs.d/40_rk3399-emmc.service
+new file mode 100644
+index 0000000000000000000000000000000000000000..62c536267edfadc93ff338387cbf5ab9a97bf87e
+--- /dev/null
++++ b/init.initfs.d/40_rk3399-emmc.service
+@@ -0,0 +1,13 @@
++[unit]
++description = "RK3399 eMMC driver (Arasan SDHCI 5.1)"
++requires_weak = ["10_inputd.service", "10_lived.service", "20_graphics.target"]
++condition_architecture = ["aarch64"]
++
++[service]
++cmd = "rk3399-mmcd"
++# Started in the initfs so the root filesystem can live on the eMMC.
++# Read/write; the driver refuses writes to blocks 34..65535, which hold the
++# boot loader. U-Boot's device tree caps the slot at a legacy clock; run
++# high speed (52 MHz) like Linux.
++args = ["emmc", "--rw", "--max-khz", "52000"]
++type = "notify"

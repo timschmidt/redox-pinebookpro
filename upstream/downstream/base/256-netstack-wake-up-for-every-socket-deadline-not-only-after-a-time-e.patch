@@ -1,0 +1,104 @@
+diff --git a/netstack/src/scheme/mod.rs b/netstack/src/scheme/mod.rs
+index 719d075d3a6bbc4686a6e49f5edcf8a3b129d06e..32218708e2578206893142a452da0a960aa3038d 100644
+--- a/netstack/src/scheme/mod.rs
++++ b/netstack/src/scheme/mod.rs
+@@ -133,6 +133,9 @@ pub struct Smolnetd {
+ 
+     socket_set: Rc<RefCell<SocketSet>>,
+     timer: ::std::time::Instant,
++    /// Time events asked of the time scheme and not yet due, in
++    /// milliseconds since `timer`. Each write to the time file adds one.
++    wakeups: std::collections::BTreeSet<u64>,
+ 
+     ip_scheme: IpScheme,
+     udp_scheme: UdpScheme,
+@@ -204,6 +207,7 @@ impl Smolnetd {
+             router_device: network_device,
+             socket_set: Rc::clone(&socket_set),
+             timer: ::std::time::Instant::now(),
++            wakeups: std::collections::BTreeSet::new(),
+             time_file: unsafe { File::from_raw_fd(time_file.into_raw() as RawFd) },
+             devices: Rc::clone(&devices),
+             route_table: Rc::clone(&route_table),
+@@ -362,40 +366,44 @@ impl Smolnetd {
+     }
+ 
+     pub fn on_network_scheme_event(&mut self) -> Result<()> {
+-        self.poll()?;
+-        Ok(())
++        let timeout = self.poll()?;
++        self.request_wakeup(timeout)
+     }
+ 
+     pub fn on_ip_scheme_event(&mut self) -> Result<()> {
+         self.ip_scheme.on_scheme_event()?;
+-        let _ = self.poll()?;
+-        Ok(())
++        let timeout = self.poll()?;
++        self.request_wakeup(timeout)
+     }
+ 
+     pub fn on_udp_scheme_event(&mut self) -> Result<()> {
+         self.udp_scheme.on_scheme_event()?;
+-        let _ = self.poll()?;
+-        Ok(())
++        let timeout = self.poll()?;
++        self.request_wakeup(timeout)
+     }
+ 
+     pub fn on_tcp_scheme_event(&mut self) -> Result<()> {
+         self.tcp_scheme.on_scheme_event()?;
+-        let _ = self.poll()?;
+-        Ok(())
++        let timeout = self.poll()?;
++        self.request_wakeup(timeout)
+     }
+ 
+     pub fn on_icmp_scheme_event(&mut self) -> Result<()> {
+         self.icmp_scheme.on_scheme_event()?;
+-        let _ = self.poll()?;
+-        Ok(())
++        let timeout = self.poll()?;
++        self.request_wakeup(timeout)
+     }
+ 
+     pub fn on_time_event(&mut self) -> Result<()> {
+         if self.last_adapter_scan.elapsed() >= ADAPTER_SCAN_INTERVAL {
+             self.scan_adapters();
+         }
++        // The earliest wakeup is the one that fired, even if this clock
++        // reads a millisecond short of it: never let it stand for the
++        // next one, or the time events would stop.
++        self.wakeups.pop_first();
+         let timeout = self.poll()?;
+-        self.schedule_time_event(timeout)?;
++        self.request_wakeup(timeout)?;
+         //TODO: Fix network scheme to ensure events are not missed
+         self.on_network_scheme_event()
+     }
+@@ -405,6 +413,25 @@ impl Smolnetd {
+         Ok(())
+     }
+ 
++    /// Makes sure a time event comes within `timeout` (the next deadline
++    /// of the sockets, such as a delayed ACK or a retransmission). Only the
++    /// time event scheduled the next one, and the other events dropped
++    /// their poll's deadline: a deadline that came up between time events
++    /// waited for the one already scheduled, up to MAX_CHECK_TIMEOUT. The
++    /// first delayed ACK of a connection took about 280 ms on loopback, a
++    /// TLS handshake 500 ms.
++    fn request_wakeup(&mut self, timeout: Duration) -> Result<()> {
++        let now = self.timer.elapsed().as_millis() as u64;
++        let due = now + timeout.total_millis();
++        self.wakeups = self.wakeups.split_off(&(now + 1));
++        if self.wakeups.range(..=due).next().is_some() {
++            return Ok(());
++        }
++        self.schedule_time_event(timeout)?;
++        self.wakeups.insert(due);
++        Ok(())
++    }
++
+     fn schedule_time_event(&mut self, timeout: Duration) -> Result<()> {
+         let mut time = TimeSpec::default();
+         if self.time_file.read(&mut time)? < size_of::<TimeSpec>() {

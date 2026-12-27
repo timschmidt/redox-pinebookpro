@@ -1,0 +1,131 @@
+diff --git a/drivers/usb/xhcid/src/main.rs b/drivers/usb/xhcid/src/main.rs
+index 110ed6e09a697037b3def90cc21dabdfb401e143..f76d77ab10e21b76d411805fcfbc54a22aa78799 100644
+--- a/drivers/usb/xhcid/src/main.rs
++++ b/drivers/usb/xhcid/src/main.rs
+@@ -179,6 +179,7 @@ fn platform_daemon(daemon: daemon::Daemon) -> ! {
+             std::process::exit(1);
+         }
+     };
++    platform::watch_typec(&controller);
+     // The controller's interrupt line from the device tree, unless disabled
+     // (`DRIVER_DISABLE=xhcid-irq` polls the event ring instead).
+     let irq = controller
+diff --git a/drivers/usb/xhcid/src/platform.rs b/drivers/usb/xhcid/src/platform.rs
+index d2120a7784ba3f0e7b50926a47e77e7353788e86..8866b2786cff90d1d891267f505c2770f5ba426c 100644
+--- a/drivers/usb/xhcid/src/platform.rs
++++ b/drivers/usb/xhcid/src/platform.rs
+@@ -17,6 +17,7 @@
+ use std::env;
+ use std::process;
+ use std::thread;
++use std::sync::atomic::{AtomicU8, Ordering};
+ use std::time::Duration;
+ 
+ use fdt::Fdt;
+@@ -238,10 +239,9 @@ fn rk3399_setup(phys: usize) -> Result<(), String> {
+     // into the USB-C port later stays at USB 2.0.
+     let (tcphy, flip) = match phys {
+         0xfe90_0000 => (Some(1), false),
+-        0xfe80_0000 => match typec_orientation() {
+-            Some(flip) => (Some(0), flip),
+-            None => (None, false),
+-        },
++        // Nothing attached: assume the normal orientation; the watcher
++        // (`watch_typec`) corrects it when a device turns up the other way.
++        0xfe80_0000 => (Some(0), typec_orientation().unwrap_or(false)),
+         _ => (None, false),
+     };
+     let superspeed = tcphy.is_some()
+@@ -259,6 +259,9 @@ fn rk3399_setup(phys: usize) -> Result<(), String> {
+                 false
+             }
+         });
++    if superspeed && tcphy == Some(0) {
++        TYPEC_PHY0.store(if flip { PHY0_REVERSE } else { PHY0_NORMAL }, Ordering::Relaxed);
++    }
+     if !superspeed {
+         // usb3tousb2_en, usb3_host_disable on; usb3_host_port off.
+         grf.w32(tcphy_con0, hiword(1, 1, 3));
+@@ -275,22 +278,74 @@ fn rk3399_setup(phys: usize) -> Result<(), String> {
+     Ok(())
+ }
+ 
+-/// Orientation of whatever is plugged into the USB-C port (`true`:
+-/// reversed), from rk3399-powerd. Waits briefly for the FUSB302 to settle
+-/// after boot; `None` when nothing is attached or powerd is not running.
++/// How Type-C PHY 0 (the USB-C port) is set up.
++static TYPEC_PHY0: AtomicU8 = AtomicU8::new(PHY0_USB2);
++const PHY0_USB2: u8 = 0;
++const PHY0_NORMAL: u8 = 1;
++const PHY0_REVERSE: u8 = 2;
++
++/// The plug orientation rk3399-powerd reports for the USB-C port (`true`:
++/// reversed), or `None` when nothing is attached or powerd is not running.
++fn read_typec_orientation() -> Option<bool> {
++    let text = std::fs::read_to_string("/scheme/power/typec").ok()?;
++    let o = text.lines().find_map(|l| l.strip_prefix("orientation="))?;
++    Some(o.trim() == "reverse")
++}
++
++/// Like `read_typec_orientation`, giving the FUSB302 a moment to settle
++/// after boot.
+ fn typec_orientation() -> Option<bool> {
+     for _ in 0..10 {
+-        let text = std::fs::read_to_string("/scheme/power/typec").ok()?;
+-        if let Some(o) = text.lines().find_map(|l| l.strip_prefix("orientation=")) {
+-            info!("USB-C: {} plug orientation", o.trim());
+-            return Some(o.trim() == "reverse");
++        if let Some(reverse) = read_typec_orientation() {
++            info!("USB-C: {} plug orientation", if reverse { "reverse" } else { "normal" });
++            return Some(reverse);
+         }
+         thread::sleep(Duration::from_millis(50));
+     }
+-    info!("USB-C: nothing attached, USB 2.0 only");
++    info!("USB-C: nothing attached yet, assuming the normal orientation");
+     None
+ }
+ 
++/// Keep Type-C PHY 0 matched to the plug: when a device turns up in the
++/// other orientation, set the PHY up again and have rk3399-powerd replug
++/// the port, so the device trains its SuperSpeed link on the right lanes
++/// (some, like the RTL8156, never fall back to USB 2.0).
++pub fn watch_typec(controller: &Controller) {
++    if !controller.rk3399 || controller.phys != 0xfe80_0000 {
++        return;
++    }
++    let spawned = thread::Builder::new().name("typec".into()).spawn(|| loop {
++        thread::sleep(Duration::from_millis(500));
++        let current = TYPEC_PHY0.load(Ordering::Relaxed);
++        if current == PHY0_USB2 {
++            continue;
++        }
++        let Some(reverse) = read_typec_orientation() else { continue };
++        if (current == PHY0_REVERSE) == reverse {
++            continue;
++        }
++        info!(
++            "USB-C: device attached in the {} orientation, setting up Type-C PHY0 again",
++            if reverse { "reverse" } else { "normal" }
++        );
++        match crate::tcphy::usb3_power_on(0, reverse) {
++            Ok(()) => {
++                TYPEC_PHY0.store(if reverse { PHY0_REVERSE } else { PHY0_NORMAL }, Ordering::Relaxed);
++            }
++            Err(err) => {
++                warn!("Type-C PHY0: {err}");
++                continue;
++            }
++        }
++        if let Err(err) = std::fs::write("/scheme/power/typec", "replug") {
++            warn!("USB-C: cannot replug the port: {err}");
++        }
++    });
++    if let Err(err) = spawned {
++        warn!("USB-C: cannot start the orientation watcher: {err}");
++    }
++}
++
+ /// Reset the DWC3 core and put it in host mode. Returns the mapped base.
+ pub fn dwc3_host_init(controller: &Controller) -> Result<usize, String> {
+     if controller.rk3399 {

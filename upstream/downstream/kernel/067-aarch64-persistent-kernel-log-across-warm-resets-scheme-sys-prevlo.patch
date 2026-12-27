@@ -1,0 +1,289 @@
+diff --git a/src/arch/aarch64/device/hangdiag.rs b/src/arch/aarch64/device/hangdiag.rs
+index 8993eb17c1044988c68c64f86f805fba193f8b0c..65daf53ce1213497abadfecf301d3bdf0dcb24f2 100644
+--- a/src/arch/aarch64/device/hangdiag.rs
++++ b/src/arch/aarch64/device/hangdiag.rs
+@@ -122,6 +122,7 @@ fn putc(c: u8) {
+ pub(crate) struct Raw;
+ impl core::fmt::Write for Raw {
+     fn write_str(&mut self, s: &str) -> core::fmt::Result {
++        crate::plog::write(s.as_bytes());
+         for b in s.bytes() {
+             if b == b'\n' {
+                 putc(b'\r');
+diff --git a/src/arch/aarch64/device/watchdog.rs b/src/arch/aarch64/device/watchdog.rs
+index fb9f44f917ea6a19c5262ea6cfc8a940d221ad91..b3796f5c81d4e6cd9fdcd7ed9484e9c0e86e4779 100644
+--- a/src/arch/aarch64/device/watchdog.rs
++++ b/src/arch/aarch64/device/watchdog.rs
+@@ -160,11 +160,38 @@ pub fn pet() {
+     }
+ }
+ 
++/// Writes the context and syscall tables to the console and persistent log.
++fn dump_tables() {
++    use core::fmt::Write;
++    let mut token = unsafe { crate::sync::CleanLockToken::new() };
++    let mut w = super::hangdiag::Raw;
++    for (name, table) in [
++        ("context", crate::scheme::sys::context_table(&mut token)),
++        ("syscall", crate::scheme::sys::syscall_table(&mut token)),
++    ] {
++        let _ = writeln!(w, "==== {name} ====");
++        if let Ok(table) = table {
++            let _ = w.write_str(&alloc::string::String::from_utf8_lossy(&table));
++        }
++    }
++    let _ = writeln!(w, "==== end tables ====");
++}
++
+ struct WatchdogIrq;
+ 
+ impl crate::dtb::irqchip::InterruptHandler for WatchdogIrq {
+     fn irq_handler(&mut self, irq: u32, _token: &mut crate::sync::CleanLockToken) {
+-        super::hangdiag::report("watchdog pre-timeout: BSP timer ticks stopped");
++        let expired = TRIAL.load(Ordering::Acquire) == TRIAL_EXPIRED;
++        super::hangdiag::report(if expired {
++            "watchdog pre-timeout: trial boot not confirmed"
++        } else {
++            "watchdog pre-timeout: BSP timer ticks stopped"
++        });
++        if expired {
++            // Kernel still alive, so userspace is stuck: say where. This takes
++            // locks; if one is held forever, the reset still comes.
++            dump_tables();
++        }
+         // Leave the watchdog interrupt pending so the second timeout resets
+         // the board, but stop it from re-firing here.
+         unsafe {
+diff --git a/src/arch/aarch64/start.rs b/src/arch/aarch64/start.rs
+index e92dfce29adc2259c92e71da1a80af08c72238a9..85790d20b37d7277e2d86b71447a4c85bf9bda38 100644
+--- a/src/arch/aarch64/start.rs
++++ b/src/arch/aarch64/start.rs
+@@ -132,6 +132,7 @@ unsafe extern "C" fn start(args_ptr: *const KernelArgs) -> ! {
+ 
+             // Activate memory logging
+             crate::log::init();
++            crate::log::init_persistent();
+ 
+             // Initialize devices
+             match dtb_res {
+diff --git a/src/log.rs b/src/log.rs
+index 4be27d5aa36fb650c23de66c73c8922ffcdaf884..d0380256241419bb752a0bcfab99fc64012d1a9a 100644
+--- a/src/log.rs
++++ b/src/log.rs
+@@ -10,6 +10,13 @@ pub fn init() {
+     *LOG.lock() = Some(Log::new(1024 * 1024));
+ }
+ 
++/// Starts the persistent copy of the log with what was logged so far.
++pub fn init_persistent() {
++    let log = LOG.lock();
++    let early = log.as_ref().map_or((&[][..], &[][..]), |log| log.read());
++    crate::plog::init(early);
++}
++
+ pub struct Log {
+     data: VecDeque<u8>,
+     size: usize,
+@@ -55,6 +62,7 @@ impl<'a> Writer<'a> {
+     pub fn write(&mut self, buf: &[u8], preserve: bool) {
+         if preserve && let Some(ref mut log) = *self.log {
+             log.write(buf);
++            crate::plog::write(buf);
+         }
+ 
+         if let Some(display) = &mut *self.display {
+diff --git a/src/main.rs b/src/main.rs
+index a29621fad8f2560d775e89f9a61cfa87841db8ac..bf50a5b8b970907d95be1e4ada2140cbebdc2566 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -64,6 +64,7 @@ mod event;
+ 
+ /// Logging
+ mod log;
++mod plog;
+ 
+ /// Memory management
+ mod memory;
+diff --git a/src/plog.rs b/src/plog.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..6907b14710f2fbf72b4eb9e7105f5cce9e78eac0
+--- /dev/null
++++ b/src/plog.rs
+@@ -0,0 +1,119 @@
++//! Persistent kernel log: a copy of the kernel log kept in a fixed RAM region
++//! that survives a warm reset (watchdog, PSCI reset), so the next boot can
++//! show what the previous one printed last, as `/scheme/sys/prevlog`.
++//!
++//! The region is mapped as device memory: stores bypass the caches, so
++//! nothing is lost in dirty cache lines when the board resets. Writers only
++//! reserve their bytes with an atomic, so the lock-free hang report can use
++//! it too. DRAM goes unrefreshed for a moment during the reset, so a few
++//! bits of the previous log may be wrong.
++
++use alloc::vec::Vec;
++use core::{
++    ptr::{read_volatile, write_volatile},
++    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
++};
++
++use spin::Mutex;
++
++/// Physical base of the region. It is used only where the bootloader's
++/// memory map says this range is free RAM.
++#[cfg(target_arch = "aarch64")]
++pub const PHYS: usize = 0x2000_0000;
++#[cfg(not(target_arch = "aarch64"))]
++pub const PHYS: usize = 0;
++/// The whole region; 2 MiB aligned so huge-page mappings of the RAM next to
++/// it never cover it.
++pub const REGION: usize = 2 * 1024 * 1024;
++const HEADER: usize = 4096;
++const DATA: usize = 1024 * 1024;
++const MAGIC: u64 = u64::from_le_bytes(*b"RDXPLOG1");
++
++static RESERVED: AtomicBool = AtomicBool::new(false);
++static BASE: AtomicUsize = AtomicUsize::new(0);
++static POS: AtomicU64 = AtomicU64::new(0);
++static PREVIOUS: Mutex<Option<Vec<u8>>> = Mutex::new(None);
++
++/// Called while the early memory map is built: whether to take the region.
++pub fn want_region() -> bool {
++    cfg!(target_arch = "aarch64") && PHYS != 0
++}
++
++/// The region was registered as reserved memory.
++pub fn reserved() {
++    RESERVED.store(true, Ordering::Release);
++}
++
++/// Maps the region, saves the previous boot's log and starts this one's
++/// with `early` (what was logged before the heap existed).
++pub fn init(early: (&[u8], &[u8])) {
++    if !RESERVED.load(Ordering::Acquire) {
++        return;
++    }
++    let base = unsafe {
++        crate::memory::map_device_memory(rmm::PhysicalAddress::new(PHYS), REGION)
++    }
++    .data();
++    let header = base as *mut u64;
++    let data = base + HEADER;
++    unsafe {
++        if read_volatile(header) == MAGIC {
++            let pos = read_volatile(header.add(1));
++            let mut raw = Vec::with_capacity(DATA);
++            for i in 0..DATA / 8 {
++                let word = read_volatile((data as *const u64).add(i));
++                raw.extend_from_slice(&word.to_le_bytes());
++            }
++            let prev = if pos as usize <= DATA {
++                raw.truncate(pos as usize);
++                raw
++            } else {
++                let split = (pos % DATA as u64) as usize;
++                let mut prev = Vec::with_capacity(DATA);
++                prev.extend_from_slice(&raw[split..]);
++                prev.extend_from_slice(&raw[..split]);
++                prev
++            };
++            *PREVIOUS.lock() = Some(prev);
++        }
++        write_volatile(header.add(1), 0);
++        write_volatile(header, MAGIC);
++    }
++    BASE.store(base, Ordering::Release);
++    write(early.0);
++    write(early.1);
++    match &*PREVIOUS.lock() {
++        Some(prev) => {
++            info!("plog: kept {} bytes of the previous boot's log", prev.len());
++        }
++        None => {
++            info!("plog: no previous log");
++        }
++    }
++}
++
++/// Appends `buf`. Lock-free; concurrent writers get separate byte ranges.
++pub fn write(buf: &[u8]) {
++    let base = BASE.load(Ordering::Acquire);
++    if base == 0 || buf.is_empty() {
++        return;
++    }
++    let start = POS.fetch_add(buf.len() as u64, Ordering::Relaxed);
++    let data = (base + HEADER) as *mut u8;
++    for (i, &b) in buf.iter().enumerate() {
++        let at = ((start + i as u64) % DATA as u64) as usize;
++        unsafe { write_volatile(data.add(at), b) };
++    }
++    let end = start + buf.len() as u64;
++    unsafe {
++        let pos = (base as *mut u64).add(1);
++        if read_volatile(pos) < end {
++            write_volatile(pos, end);
++        }
++    }
++}
++
++/// `/scheme/sys/prevlog`.
++pub fn previous(_token: &mut crate::sync::CleanLockToken) -> crate::syscall::error::Result<Vec<u8>> {
++    Ok(PREVIOUS.lock().clone().unwrap_or_default())
++}
+diff --git a/src/scheme/sys/mod.rs b/src/scheme/sys/mod.rs
+index 31c7cd126bffd677b7fbf43355ef3e70336bb79f..d3aa5d36c0cf1ce8ee2f3f7d3d7ff9e675bc19b7 100644
+--- a/src/scheme/sys/mod.rs
++++ b/src/scheme/sys/mod.rs
+@@ -39,6 +39,16 @@ mod stat;
+ mod syscall;
+ mod uname;
+ 
++/// The `context` table, for hang reports.
++pub fn context_table(token: &mut CleanLockToken) -> Result<Vec<u8>> {
++    context::resource(token)
++}
++
++/// The `syscall` table, for hang reports.
++pub fn syscall_table(token: &mut CleanLockToken) -> Result<Vec<u8>> {
++    syscall::resource(token)
++}
++
+ enum Handle {
+     TopLevel,
+     Resource {
+@@ -84,6 +94,7 @@ const FILES: &[(&str, Kind)] = &[
+     ("irq", Rd(irq::resource)),
+     ("loadavg", Rd(crate::context::loadavg::resource)),
+     ("log", Rd(log::resource)),
++    ("prevlog", Rd(crate::plog::previous)),
+     #[cfg(all(feature = "numa", target_arch = "x86_64"))]
+     ("numa", Rd(numa::resource)),
+     ("syscall", Rd(syscall::resource)),
+diff --git a/src/startup/memory.rs b/src/startup/memory.rs
+index b9d1ef408ca4322f6d3e55018fc29064b4643a31..e1d8e0ee6df09f1f8100a66e3b5a6c9b555eaeb9 100644
+--- a/src/startup/memory.rs
++++ b/src/startup/memory.rs
+@@ -132,6 +132,12 @@ impl MemoryMap {
+         self.iter().filter(|x| x.kind != BootloaderMemoryKind::Free)
+     }
+ 
++    /// Whether `start..end` is free RAM that nothing else claims.
++    fn is_free(&self, start: usize, end: usize) -> bool {
++        self.free().any(|e| e.start <= start && end <= e.end)
++            && !self.non_free().any(|e| e.start < end && start < e.end)
++    }
++
+     pub fn kernel(&self) -> Option<&MemoryEntry> {
+         self.iter().find(|x| x.kind == BootloaderMemoryKind::Kernel)
+     }
+@@ -196,6 +202,11 @@ fn register_memory_from_kernel_args(args: &KernelArgs) {
+         args.stack_size as usize,
+         BootloaderMemoryKind::IdentityMap, // TODO: reclaim
+     );
++    let (base, size) = (crate::plog::PHYS, crate::plog::REGION);
++    if crate::plog::want_region() && unsafe { (*MEMORY_MAP.get()).is_free(base, base + size) } {
++        register_memory_region(base, size, BootloaderMemoryKind::Reserved);
++        crate::plog::reserved();
++    }
+ }
+ 
+ pub fn register_memory_region(base: usize, size: usize, kind: BootloaderMemoryKind) {

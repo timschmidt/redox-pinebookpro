@@ -1,0 +1,85 @@
+diff --git a/src/header/stdio/printf.rs b/src/header/stdio/printf.rs
+index be098bbb9fb74813fb5d7e499a492a0c3500f4c3..418e5da3c3e2eefe1db644fa3b80cd34c9a2e248 100644
+--- a/src/header/stdio/printf.rs
++++ b/src/header/stdio/printf.rs
+@@ -487,6 +487,17 @@ fn float_string(float: c_double, precision: usize, trim: bool, alternate: bool)
+     string
+ }
+ 
++/// `float` as mantissa and decimal exponent once rounded to `precision`
++/// digits after the mantissa's point. core's formatting rounds exactly;
++/// dividing by 10 until below 10 does not, and the rounding can carry
++/// (999999.99 at 6 digits is 1.000000e+06, not 10.000000e+05).
++fn float_exp_rounded(float: c_double, precision: usize) -> (c_double, isize) {
++    let sci = alloc::format!("{:.*e}", precision, float);
++    sci.split_once('e')
++        .and_then(|(m, e)| Some((m.parse::<c_double>().ok()?, e.parse::<isize>().ok()?)))
++        .unwrap_or_else(|| float_exp(float))
++}
++
+ fn float_exp(mut float: c_double) -> (c_double, isize) {
+     let mut exp: isize = 0;
+     while float.abs() >= 10.0 {
+@@ -996,8 +1007,8 @@ pub(crate) unsafe fn inner_printf<T: c_str::Kind>(
+                     _ => panic!("this should not be possible"),
+                 };
+                 if float.is_finite() {
+-                    let (float, exp) = float_exp(float);
+                     let precision = precision.unwrap_or(6);
++                    let (float, exp) = float_exp_rounded(float, precision);
+ 
+                     fmt_float_exp(
+                         w, fmt, false, alternate, precision, float, exp, left, pad_space, pad_zero,
+@@ -1033,7 +1044,6 @@ pub(crate) unsafe fn inner_printf<T: c_str::Kind>(
+                     _ => panic!("this should not be possible"),
+                 };
+                 if float.is_finite() {
+-                    let (log, exp) = float_exp(float);
+                     // TODO: .is_uppercase()?
+                     let exp_fmt = if fmt as u32 & 32 == 32 { 'e' } else { 'E' };
+                     // C: P is the precision (6 if omitted, 1 if zero) and X
+@@ -1042,13 +1052,7 @@ pub(crate) unsafe fn inner_printf<T: c_str::Kind>(
+                         0 => 1,
+                         p => p,
+                     };
+-                    // core's formatting rounds exactly (repeated division
+-                    // by 10 does not), so take both from it.
+-                    let sci = alloc::format!("{:.*e}", precision - 1, float);
+-                    let (log, exp) = sci
+-                        .split_once('e')
+-                        .and_then(|(m, e)| Some((m.parse::<c_double>().ok()?, e.parse::<isize>().ok()?)))
+-                        .unwrap_or((log, exp));
++                    let (log, exp) = float_exp_rounded(float, precision - 1);
+                     let use_exp_format = exp < -4 || exp >= precision as isize;
+ 
+                     if use_exp_format {
+diff --git a/tests/expected/stdio/printf.stdout b/tests/expected/stdio/printf.stdout
+index c8f7f0714fdd58ef3f1d0b300cccca4721843b3b..ddde1ba982130cd2098b76d4bb565d776c57981f 100644
+--- a/tests/expected/stdio/printf.stdout
++++ b/tests/expected/stdio/printf.stdout
+@@ -61,6 +61,10 @@ Float madness:
+ 0.5
+ 0.500000
+ 123456
++1.000000e+06
++1.00e+01
++1e+01
++-1.000000E-04
+ 001234.56
+ 01234.567
+ 005.0E-01
+diff --git a/tests/stdio/printf.c b/tests/stdio/printf.c
+index 9e726a17f0735461b0c53a715fbd91cdeb9d3ec2..a729ad7af0c5c8e1c39c7e8b5dacb193cf19f0f3 100644
+--- a/tests/stdio/printf.c
++++ b/tests/stdio/printf.c
+@@ -73,6 +73,10 @@ int main(void) {
+     printf("%.0g\n", 0.5);
+     printf("%#g\n", 0.5);
+     printf("%g\n", 123456.0);
++    printf("%e\n", 999999.99);
++    printf("%.2e\n", 9.999);
++    printf("%.0e\n", 9.6);
++    printf("%E\n", -0.000099999999);
+ 
+     printf("%2$0*1$.*3$lf\n", 9, 1234.56, 2);
+     printf("%2$0*1$.*3$Lf\n", 9, 1234.567L, 3);

@@ -1,0 +1,79 @@
+diff --git a/src/header/devctl/cbindgen.toml b/src/header/devctl/cbindgen.toml
+new file mode 100644
+index 0000000000000000000000000000000000000000..6729d7ec069ecd50e66cfc281c9811f80d787d6d
+--- /dev/null
++++ b/src/header/devctl/cbindgen.toml
+@@ -0,0 +1,16 @@
++# POSIX header spec: https://pubs.opengroup.org/onlinepubs/9799919799/basedefs/devctl.h.html
++#
++# Spec quotations relating to includes:
++# - "The <devctl.h> header shall define the size_t type as described in <sys/types.h>."
++after_includes = """
++#include <bits/size-t.h> // for size_t from sys/types.h
++"""
++include_guard = "_RELIBC_DEVCTL_H"
++language = "C"
++style = "Tag"
++no_includes = true
++cpp_compat = true
++usize_is_size_t = true
++
++[enum]
++prefix_with_name = true
+diff --git a/src/header/devctl/mod.rs b/src/header/devctl/mod.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..841f0bd2038327c52febd69ff058dacb56a1c123
+--- /dev/null
++++ b/src/header/devctl/mod.rs
+@@ -0,0 +1,38 @@
++//! `devctl.h` implementation.
++//!
++//! See <https://pubs.opengroup.org/onlinepubs/9799919799/basedefs/devctl.h.html>.
++
++use crate::{
++    header::sys_ioctl::ioctl,
++    platform::{
++        self,
++        types::{c_int, c_ulong, c_void, size_t},
++    },
++};
++
++/// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/posix_devctl.html>.
++///
++/// The command is an ioctl request: `dev_data_ptr` is its argument and
++/// `dev_info_ptr` gets what it returns. `nbyte` is not needed (the request
++/// says how much it reads and writes). Errors are returned, not in errno.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn posix_devctl(
++    fildes: c_int,
++    dcmd: c_int,
++    dev_data_ptr: *mut c_void,
++    _nbyte: size_t,
++    dev_info_ptr: *mut c_int,
++) -> c_int {
++    let saved = platform::ERRNO.get();
++    // The command is unsigned to ioctl (request numbers use the top bit).
++    let r = unsafe { ioctl(fildes, dcmd as u32 as c_ulong, dev_data_ptr) };
++    if r < 0 {
++        let e = platform::ERRNO.get();
++        platform::ERRNO.set(saved);
++        return e;
++    }
++    if !dev_info_ptr.is_null() {
++        unsafe { *dev_info_ptr = r };
++    }
++    0
++}
+diff --git a/src/header/mod.rs b/src/header/mod.rs
+index f8c1a7ae43fdaa948c1f6ab3f09f93be02761e3e..2bec2046e04e45e8753f00720e835acfdf57509e 100644
+--- a/src/header/mod.rs
++++ b/src/header/mod.rs
+@@ -85,7 +85,7 @@ pub mod cpio;
+ pub mod crypt;
+ pub mod ctype;
+ // TODO: curses.h (deprecated)
+-// TODO: devctl.h
++pub mod devctl;
+ pub mod dirent;
+ #[path = "dl-tls/mod.rs"]
+ pub mod dl_tls;

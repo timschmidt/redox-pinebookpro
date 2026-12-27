@@ -1,0 +1,284 @@
+diff --git a/src/arch/aarch64/device/serial.rs b/src/arch/aarch64/device/serial.rs
+index 122c5411781ef1d91f987fc9a6c83d9f13d81441..19cc6eb3ece49c771414879f9f5917a69a755fe6 100644
+--- a/src/arch/aarch64/device/serial.rs
++++ b/src/arch/aarch64/device/serial.rs
+@@ -32,11 +32,11 @@ pub unsafe fn init(fdt: &Fdt<'_>) {
+             error!("diagnostic serial port not found in devicetree");
+             return;
+         };
+-        let Some(irq) = get_interrupt(&node, 0) else {
++        let Some(irq) = get_interrupt(fdt, &node, 0) else {
+             error!("diagnostic serial port interrupt not found");
+             return;
+         };
+-        let Some(ic_idx) = ic_for_chip(&fdt, &node) else {
++        let Some(ic_idx) = ic_for_chip(fdt, &node, 0) else {
+             error!("serial port irq parent not found");
+             return;
+         };
+diff --git a/src/arch/riscv64/device/serial.rs b/src/arch/riscv64/device/serial.rs
+index f0981529f8aac3a89c1da76f3d75564062ca09b1..a71c0ab958b7d8becaf87400e3a9b6dedcf93457 100644
+--- a/src/arch/riscv64/device/serial.rs
++++ b/src/arch/riscv64/device/serial.rs
+@@ -29,7 +29,7 @@ impl InterruptHandler for Com1Irq {
+ pub unsafe fn init(fdt: &Fdt) -> Option<()> {
+     unsafe {
+         if let Some(node) = fdt.all_compatible(&["ns16550a", "snps,dw-apb-uart"]).next() {
+-            let intr = get_interrupt(&node, 0).unwrap();
++            let intr = get_interrupt(fdt, &node, 0).unwrap();
+             let interrupt_parent = interrupt_parent(fdt, node)?;
+             let phandle = interrupt_parent.property::<PHandle>()?;
+             let ic_idx = IRQ_CHIP.phandle_to_ic_idx(phandle)?;
+diff --git a/src/devices/mod.rs b/src/devices/mod.rs
+index dc475689af16548d5951d88d90fc7b2a1ac83a76..ac92a3009ce6fb4c4b2a12164ee692fb59b538bf 100644
+--- a/src/devices/mod.rs
++++ b/src/devices/mod.rs
+@@ -2,5 +2,6 @@
+ pub mod graphical_debug;
+ pub mod serial;
+ pub mod uart_16550;
++pub mod uart_dw_apb;
+ pub mod uart_meson;
+ pub mod uart_pl011;
+diff --git a/src/devices/serial.rs b/src/devices/serial.rs
+index 1b3435dcf9c3ac7c9d3ec498ad29545ae4bbf8b1..a0cf638d2680f8264649c7944e23e0bf7efb16fb 100644
+--- a/src/devices/serial.rs
++++ b/src/devices/serial.rs
+@@ -3,7 +3,7 @@ use syscall::MmioPtr;
+ use syscall::Pio;
+ 
+ use crate::{
+-    devices::{uart_16550, uart_meson, uart_pl011},
++    devices::{uart_16550, uart_dw_apb, uart_meson, uart_pl011},
+     scheme::debug::{debug_input, debug_notify},
+     sync::CleanLockToken,
+ };
+@@ -15,6 +15,7 @@ pub enum SerialKind {
+     Ns16550Pio(uart_16550::SerialPort<Pio<u8>>),
+     Ns16550u8(uart_16550::SerialPort<MmioPtr<u8>>),
+     Ns16550u32(uart_16550::SerialPort<MmioPtr<u32>>),
++    DwApb(uart_dw_apb::SerialPort),
+     Meson(uart_meson::SerialPort),
+     Pl011(uart_pl011::SerialPort),
+ }
+@@ -38,6 +39,7 @@ impl SerialKind {
+             Self::Ns16550Pio(_) => {}
+             Self::Ns16550u8(_) => {}
+             Self::Ns16550u32(_) => {}
++            Self::DwApb(inner) => inner.enable_irq(),
+             Self::Meson(inner) => inner.enable_irq(),
+             Self::Pl011(inner) => inner.enable_irq(),
+         }
+@@ -66,6 +68,12 @@ impl SerialKind {
+                 }
+                 debug_notify(token);
+             }
++            Self::DwApb(inner) => {
++                while let Some(c) = inner.receive() {
++                    debug_input(c, token);
++                }
++                debug_notify(token);
++            }
+             Self::Meson(inner) => inner.receive(token),
+             Self::Pl011(inner) => inner.receive(token),
+         }
+@@ -78,6 +86,7 @@ impl SerialKind {
+             Self::Ns16550Pio(inner) => inner.write(buf),
+             Self::Ns16550u8(inner) => inner.write(buf),
+             Self::Ns16550u32(inner) => inner.write(buf),
++            Self::DwApb(inner) => inner.write(buf),
+             Self::Meson(inner) => inner.write(buf),
+             Self::Pl011(inner) => inner.write(buf),
+         }
+diff --git a/src/devices/uart_dw_apb.rs b/src/devices/uart_dw_apb.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..c3ed746213b6ad22b9fbfc463a2b34a1767e725f
+--- /dev/null
++++ b/src/devices/uart_dw_apb.rs
+@@ -0,0 +1,138 @@
++//! Firmware-initialized DesignWare APB console, with 32-bit registers at stride 4.
++//!
++//! Keep the firmware baud clock, divisor, line format and pinmux. In particular,
++//! RK3399 uses a programmable CRU clock and cannot use the PC's 115200 divisor.
++
++use core::ptr::{read_volatile, write_volatile};
++
++const DATA: usize = 0x00;
++const IER: usize = 0x04;
++const IIR: usize = 0x08;
++const LCR: usize = 0x0c;
++const LSR: usize = 0x14;
++const USR: usize = 0x7c;
++const DLAB: u32 = 1 << 7;
++const DATA_READY: u32 = 1;
++const THR_EMPTY: u32 = 1 << 5;
++
++pub const REGISTER_SIZE: usize = USR + size_of::<u32>();
++
++pub struct SerialPort {
++    base: usize,
++}
++
++impl SerialPort {
++    /// # Safety
++    /// `base` must map at least REGISTER_SIZE bytes of exclusively owned,
++    /// aligned device memory for a clocked, firmware-configured DW APB UART.
++    pub unsafe fn new(base: usize) -> Self {
++        Self { base }
++    }
++
++    fn read(&self, offset: usize) -> u32 {
++        unsafe { read_volatile((self.base + offset) as *const u32) }
++    }
++
++    fn write_reg(&mut self, offset: usize, value: u32) {
++        unsafe { write_volatile((self.base + offset) as *mut u32, value) }
++    }
++
++    pub fn init_early(&mut self) -> Result<(), ()> {
++        // DLAB aliases DATA and IER to the baud divisor registers. Do not
++        // change LCR to recover: DW may reject that write while busy.
++        if self.read(LCR) & DLAB != 0 {
++            return Err(());
++        }
++        // RX interrupts must wait until the kernel's interrupt handler exists.
++        self.write_reg(IER, 0);
++        self.ack_busy();
++        Ok(())
++    }
++
++    pub fn enable_irq(&mut self) {
++        // Receive-data and receive-timeout interrupts, without TX interrupts.
++        self.write_reg(IER, 1);
++    }
++
++    fn ack_busy(&self) {
++        // DW's busy-detect interrupt (IIR=7) is cleared by reading USR.
++        // A normal 16550 LSR/RBR drain alone leaves this interrupt asserted.
++        if self.read(IIR) & 0x0f == 7 {
++            let _ = self.read(USR);
++        }
++    }
++
++    pub fn receive(&mut self) -> Option<u8> {
++        self.ack_busy();
++        (self.read(LSR) & DATA_READY != 0).then(|| self.read(DATA) as u8)
++    }
++
++    fn send(&mut self, byte: u8) {
++        while self.read(LSR) & THR_EMPTY == 0 {
++            core::hint::spin_loop();
++        }
++        self.write_reg(DATA, u32::from(byte));
++    }
++
++    pub fn write(&mut self, bytes: &[u8]) {
++        for &byte in bytes {
++            match byte {
++                8 | 0x7f => {
++                    self.send(8);
++                    self.send(b' ');
++                    self.send(8);
++                }
++                b'\n' => {
++                    self.send(b'\r');
++                    self.send(b'\n');
++                }
++                _ => self.send(byte),
++            }
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn handoff_preserves_firmware_line_and_clock_configuration() {
++        let mut registers = [0xa5a5_0000u32; REGISTER_SIZE / 4];
++        registers[LCR / 4] = 3;
++        let before = registers;
++        let mut port = unsafe { SerialPort::new(registers.as_mut_ptr() as usize) };
++        port.init_early().unwrap();
++        assert_eq!(registers[IER / 4], 0);
++        for index in 0..registers.len() {
++            if index != IER / 4 {
++                assert_eq!(registers[index], before[index]);
++            }
++        }
++        port.enable_irq();
++        assert_eq!(registers[IER / 4], 1);
++    }
++
++    #[test]
++    fn refuses_divisor_alias_without_touching_hardware() {
++        let mut registers = [0x1357u32; REGISTER_SIZE / 4];
++        registers[LCR / 4] = DLAB | 3;
++        let before = registers;
++        let mut port = unsafe { SerialPort::new(registers.as_mut_ptr() as usize) };
++        assert_eq!(port.init_early(), Err(()));
++        assert_eq!(registers, before);
++    }
++
++    #[test]
++    fn transmits_and_polls_receive_at_dw_register_offsets() {
++        let mut registers = [0u32; REGISTER_SIZE / 4];
++        registers[LSR / 4] = THR_EMPTY;
++        let mut port = unsafe { SerialPort::new(registers.as_mut_ptr() as usize) };
++        assert_eq!(port.receive(), None);
++        port.write(b"Z");
++        assert_eq!(registers[DATA / 4], u32::from(b'Z'));
++        port.write_reg(LSR, THR_EMPTY | DATA_READY);
++        port.write_reg(DATA, 0x141);
++        assert_eq!(port.receive(), Some(b'A'));
++    }
++}
+diff --git a/src/dtb/serial.rs b/src/dtb/serial.rs
+index f006d88579b29601c10dc2bed73eca203d3aae76..80dd383cfafffe423645e6b7acf8f9a18761cced 100644
+--- a/src/dtb/serial.rs
++++ b/src/dtb/serial.rs
+@@ -3,7 +3,7 @@ use spin::Mutex;
+ use syscall::MmioPtr;
+ 
+ use crate::{
+-    devices::{serial::SerialKind, uart_16550, uart_meson, uart_pl011},
++    devices::{serial::SerialKind, uart_16550, uart_dw_apb, uart_meson, uart_pl011},
+     dtb::{diag_uart_params, diag_uart_range, Fdt, FdtNode},
+     memory::{RmmA, RmmArch},
+ };
+@@ -92,12 +92,29 @@ pub unsafe fn init_early(dtb: &Fdt<'_>) {
+                     Some(SerialKind::Ns16550u32(serial_port))
+                 }
+             } else if compatible.compatible_with("snps,dw-apb-uart") {
+-                //TODO: get actual register size from device tree
+-                let mut serial_port = uart_16550::SerialPort::<MmioPtr<u32>>::new(virt);
+-                if !skip_init {
+-                    let _ = serial_port.init();
++                let Some(node) = crate::dtb::diag_uart_node(dtb) else {
++                    return;
++                };
++                let property = |name| {
++                    node.raw_property(name)
++                        .and_then(|value| value.as_value::<u32>().ok())
++                };
++                // This driver implements the RK3399's 32-bit/stride-4 layout.
++                // Reject other layouts rather than accessing the wrong registers.
++                if property("reg-io-width").unwrap_or(1) != 4
++                    || property("reg-shift").unwrap_or(0) != 2
++                    || size < uart_dw_apb::REGISTER_SIZE
++                    || !virt.is_multiple_of(size_of::<u32>())
++                {
++                    warn!("unsupported DesignWare UART register layout");
++                    return;
++                }
++                let mut serial_port = uart_dw_apb::SerialPort::new(virt);
++                if serial_port.init_early().is_err() {
++                    warn!("DesignWare UART firmware left DLAB set");
++                    return;
+                 }
+-                Some(SerialKind::Ns16550u32(serial_port))
++                Some(SerialKind::DwApb(serial_port))
+             } else if uart_meson::is_compatible(compatible) {
+                 if size < MESON_UART_REGISTER_SIZE || !virt.is_multiple_of(size_of::<u32>()) {
+                     warn!(

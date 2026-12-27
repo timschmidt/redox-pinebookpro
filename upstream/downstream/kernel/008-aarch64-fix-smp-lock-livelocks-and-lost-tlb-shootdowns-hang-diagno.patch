@@ -1,0 +1,765 @@
+diff --git a/src/arch/aarch64/device/generic_timer.rs b/src/arch/aarch64/device/generic_timer.rs
+index 8fe04d07bd1df3e6d693c15a118dd52a92f7e8cd..07925974c265a9180055a08adea63b09176ee68a 100644
+--- a/src/arch/aarch64/device/generic_timer.rs
++++ b/src/arch/aarch64/device/generic_timer.rs
+@@ -205,6 +205,7 @@ pub(crate) fn handle(hwirq: u32, raw_iar: u32, token: &mut CleanLockToken) -> bo
+     }
+ 
+     let cpu_id = crate::cpu_id();
++    super::hangdiag::tick(cpu_id.get() as usize);
+ 
+     if cpu_id == crate::cpu_set::LogicalCpuId::BSP {
+         *time::OFFSET.write(token.token()) += config.clk_freq as u128;
+diff --git a/src/arch/aarch64/device/hangdiag.rs b/src/arch/aarch64/device/hangdiag.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..8cdb548b2de2f55763178356147ae5a42d36e004
+--- /dev/null
++++ b/src/arch/aarch64/device/hangdiag.rs
+@@ -0,0 +1,172 @@
++//! Lock-free hang diagnostics for SMP bring-up.
++//!
++//! - Every CPU counts its own timer ticks.
++//! - CoreSight external debug (EDPCSR) samples each core's PC without halting
++//!   it, so a CPU stuck with interrupts masked can still be located.
++//! - `report` writes straight to the UART registers, never taking a lock,
++//!   because the stuck CPU may hold the console lock.
++
++use core::ptr::{read_volatile, write_volatile};
++use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
++
++use crate::dtb::{get_mmio_address, Fdt};
++
++const MAX_CPUS: usize = 8;
++static TICKS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
++static LAST_TICK: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
++static REPORTING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
++
++/// RK3399 per-core CoreSight debug blocks (cpu_l0-3, cpu_b0-1), from Linux
++/// rk3399.dtsi; firmware DTBs often omit these nodes.
++const RK3399_DEBUG: [usize; 6] = [0xfe43_0000, 0xfe43_2000, 0xfe43_4000, 0xfe43_6000, 0xfe61_0000, 0xfe71_0000];
++
++fn cntpct() -> u64 {
++    let v: u64;
++    unsafe { core::arch::asm!("isb", "mrs {}, cntpct_el0", out(reg) v, options(nostack)) };
++    v
++}
++static DEBUG_BASES: [AtomicUsize; MAX_CPUS] = [const { AtomicUsize::new(0) }; MAX_CPUS];
++static DEBUG_COUNT: AtomicUsize = AtomicUsize::new(0);
++static UART: AtomicUsize = AtomicUsize::new(0);
++
++const EDPCSR_LO: usize = 0x0a0;
++const EDPCSR_HI: usize = 0x0ac;
++const EDPRSR: usize = 0x314;
++const EDLAR: usize = 0xfb0;
++
++#[inline]
++pub fn tick(cpu: usize) {
++    if let Some(t) = TICKS.get(cpu) {
++        t.fetch_add(1, Ordering::Relaxed);
++        LAST_TICK[cpu].store(cntpct(), Ordering::Relaxed);
++    }
++}
++
++/// Clear the OS lock and OS double lock on the calling CPU so external debug
++/// (PC sampling) can observe it. Call once on every CPU.
++pub fn os_unlock_current() {
++    unsafe {
++        core::arch::asm!(
++            "msr osdlr_el1, xzr",
++            "msr oslar_el1, xzr",
++            "isb",
++            options(nostack, preserves_flags)
++        );
++    }
++}
++
++fn map(phys: usize, len: usize) -> usize {
++    unsafe { crate::memory::map_device_memory(rmm::PhysicalAddress::new(phys), len) }.data()
++}
++
++pub unsafe fn init(fdt: &Fdt<'_>) {
++    os_unlock_current();
++    let mut n = 0;
++    for node in fdt.all_compatible(&["arm,coresight-cpu-debug"]) {
++        if n >= MAX_CPUS {
++            break;
++        }
++        let Some(phys) = node
++            .reg()
++            .and_then(|iter| iter.iter::<usize, usize>().next())
++            .and_then(|region| region.ok())
++            .and_then(|region| get_mmio_address(fdt, &node, &region))
++        else {
++            continue;
++        };
++        let virt = map(phys, 0x1000);
++        unsafe { write_volatile((virt + EDLAR) as *mut u32, 0xc5ac_ce55) };
++        DEBUG_BASES[n].store(virt, Ordering::Relaxed);
++        n += 1;
++    }
++    if n == 0 && fdt.all_compatible(&["rockchip,rk3399"]).next().is_some() {
++        for phys in RK3399_DEBUG {
++            let virt = map(phys, 0x1000);
++            unsafe { write_volatile((virt + EDLAR) as *mut u32, 0xc5ac_ce55) };
++            DEBUG_BASES[n].store(virt, Ordering::Relaxed);
++            n += 1;
++        }
++    }
++    DEBUG_COUNT.store(n, Ordering::Release);
++    if let Some(node) = crate::dtb::diag_uart_node(fdt)
++        && let Some(phys) = node
++            .reg()
++            .and_then(|iter| iter.iter::<usize, usize>().next())
++            .and_then(|region| region.ok())
++            .and_then(|region| get_mmio_address(fdt, &node, &region))
++    {
++        UART.store(map(phys, 0x100), Ordering::Release);
++    }
++    info!("hang diagnostics: {} CoreSight debug interfaces", n);
++}
++
++fn putc(c: u8) {
++    let base = UART.load(Ordering::Acquire);
++    if base == 0 {
++        return;
++    }
++    unsafe {
++        // DesignWare/16550 with 32-bit registers: LSR at 0x14, THRE bit 5.
++        let mut spins = 0u32;
++        while read_volatile((base + 0x14) as *const u32) & 0x20 == 0 && spins < 1_000_000 {
++            spins += 1;
++            core::hint::spin_loop();
++        }
++        write_volatile(base as *mut u32, c as u32);
++    }
++}
++
++struct Raw;
++impl core::fmt::Write for Raw {
++    fn write_str(&mut self, s: &str) -> core::fmt::Result {
++        for b in s.bytes() {
++            if b == b'\n' {
++                putc(b'\r');
++            }
++            putc(b);
++        }
++        Ok(())
++    }
++}
++
++/// Print per-CPU tick counts and PC samples, lock-free.
++pub fn report(reason: &str) {
++    use core::fmt::Write;
++    if REPORTING.swap(true, Ordering::AcqRel) {
++        return;
++    }
++    let mut w = Raw;
++    let me = crate::cpu_id().get();
++    let now = cntpct();
++    let freq: u64;
++    unsafe { core::arch::asm!("mrs {}, cntfrq_el0", out(reg) freq, options(nostack)) };
++    let freq = freq.max(1);
++    let _ = writeln!(w, "\n==== hang report ({}) from cpu {} ====", reason, me);
++    let cpus = (crate::cpu_count() as usize).min(MAX_CPUS);
++    for cpu in 0..cpus {
++        let last = LAST_TICK[cpu].load(Ordering::Relaxed);
++        let _ = write!(
++            w,
++            "cpu{} ticks={} last_tick_ago={}ms",
++            cpu,
++            TICKS[cpu].load(Ordering::Relaxed),
++            now.saturating_sub(last) * 1000 / freq
++        );
++        if cpu < DEBUG_COUNT.load(Ordering::Acquire) {
++            let base = DEBUG_BASES[cpu].load(Ordering::Relaxed);
++            let prsr = unsafe { read_volatile((base + EDPRSR) as *const u32) };
++            let _ = write!(w, " edprsr={:#x} pc:", prsr);
++            for _ in 0..6 {
++                let lo = unsafe { read_volatile((base + EDPCSR_LO) as *const u32) };
++                let hi = unsafe { read_volatile((base + EDPCSR_HI) as *const u32) };
++                let _ = write!(w, " {:x}", (u64::from(hi) << 32) | u64::from(lo));
++                for _ in 0..20000 {
++                    core::hint::spin_loop();
++                }
++            }
++        }
++        let _ = writeln!(w);
++    }
++    let _ = writeln!(w, "==== end hang report ====");
++    REPORTING.store(false, Ordering::Release);
++}
+diff --git a/src/arch/aarch64/device/irqchip/gicv3.rs b/src/arch/aarch64/device/irqchip/gicv3.rs
+index d4fe5d5bc0e400b48b0f2aa127ecc584c74491cf..620427181755a547112303227f2513fff4940845 100644
+--- a/src/arch/aarch64/device/irqchip/gicv3.rs
++++ b/src/arch/aarch64/device/irqchip/gicv3.rs
+@@ -57,6 +57,17 @@ struct Shared {
+ // initialization must not borrow the BSP's mutable IRQ_CHIP trait object.
+ static SHARED: Once<Shared> = Once::new();
+ 
++/// Route a shared peripheral interrupt (hardware INTID >= 32) to one CPU.
++pub(crate) fn route_spi(hwirq: u32, mpidr: u64) -> Result<()> {
++    let shared = SHARED.get().ok_or(Error::new(ENODEV))?;
++    if hwirq < 32 || hwirq >= shared.irq_count {
++        return Err(Error::new(EINVAL));
++    }
++    let address = shared.distributor.0 + 0x6000 + hwirq as usize * 8;
++    unsafe { write_volatile(address as *mut u64, mpidr & 0xff_00ff_ffff) };
++    Ok(())
++}
++
+ pub(crate) fn active() -> bool {
+     SHARED.get().is_some()
+ }
+diff --git a/src/arch/aarch64/device/mod.rs b/src/arch/aarch64/device/mod.rs
+index a6f072fbc108f83f2657a9f077c5ad4651f9bc09..bee688414399645fb9bf4ec0d8a814ea65ea226d 100644
+--- a/src/arch/aarch64/device/mod.rs
++++ b/src/arch/aarch64/device/mod.rs
+@@ -2,6 +2,7 @@ use core::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
+ 
+ pub mod cpu;
+ pub mod generic_timer;
++pub mod hangdiag;
+ pub mod irqchip;
+ pub mod psci;
+ pub mod rtc;
+@@ -55,6 +56,7 @@ pub unsafe fn init_devicetree(fdt: &Fdt) {
+         serial::init(fdt);
+         info!("RTC INIT");
+         rtc::init(fdt);
++        hangdiag::init(fdt);
+         watchdog::init(fdt);
+     }
+ }
+diff --git a/src/arch/aarch64/device/watchdog.rs b/src/arch/aarch64/device/watchdog.rs
+index a7efecbba13b4c3d9a1b7682497d2fdbe983b6db..dd64e2fd7bc932d990b5857aab0d673878b897e2 100644
+--- a/src/arch/aarch64/device/watchdog.rs
++++ b/src/arch/aarch64/device/watchdog.rs
+@@ -36,9 +36,12 @@ pub unsafe fn init(fdt: &Fdt<'_>) {
+         // TOP_INIT = TOP = 15: 2^31 watchdog clock cycles (~20 s at 100 MHz).
+         write_volatile((virt + WDT_TORR) as *mut u32, 0xff);
+         write_volatile((virt + WDT_CRR) as *mut u32, WDT_CRR_RESTART);
+-        // Enable, response mode 0: reset the system on the first timeout.
++        // Response mode 1 when the interrupt can be delivered: the first
++        // timeout interrupts (hang report from another CPU), the second
++        // resets. Otherwise reset on the first timeout.
++        let rmod = if register_interrupt(fdt, &node) { 0x2 } else { 0 };
+         let cr = read_volatile((virt + WDT_CR) as *const u32);
+-        write_volatile((virt + WDT_CR) as *mut u32, (cr & !0x2) | 0x1);
++        write_volatile((virt + WDT_CR) as *mut u32, (cr & !0x2) | rmod | 0x1);
+         write_volatile((virt + WDT_CRR) as *mut u32, WDT_CRR_RESTART);
+     }
+     BASE.store(virt, Ordering::Release);
+@@ -52,3 +55,48 @@ pub fn pet() {
+         unsafe { write_volatile((base + WDT_CRR) as *mut u32, WDT_CRR_RESTART) };
+     }
+ }
++
++struct WatchdogIrq;
++
++impl crate::dtb::irqchip::InterruptHandler for WatchdogIrq {
++    fn irq_handler(&mut self, irq: u32, _token: &mut crate::sync::CleanLockToken) {
++        super::hangdiag::report("watchdog pre-timeout: BSP timer ticks stopped");
++        // Leave the watchdog interrupt pending so the second timeout resets
++        // the board, but stop it from re-firing here.
++        unsafe {
++            crate::dtb::irqchip::IRQ_CHIP.irq_disable(irq);
++            crate::dtb::irqchip::IRQ_CHIP.irq_eoi(irq);
++        }
++    }
++}
++
++fn register_interrupt<'a>(fdt: &Fdt<'a>, node: &crate::dtb::FdtNode<'a>) -> bool {
++    use crate::dtb::{get_interrupt, irqchip::IRQ_CHIP};
++    unsafe {
++        let Some(irq) = get_interrupt(fdt, node, 0) else {
++            return false;
++        };
++        let Some(ic_idx) = super::irqchip::ic_for_chip(fdt, node, 0) else {
++            return false;
++        };
++        let ic = &mut IRQ_CHIP.irq_chip_list.chips[ic_idx].ic;
++        if ic.irq_configure(irq).is_err() {
++            return false;
++        }
++        let Ok(virq) = ic.irq_xlate(irq) else {
++            return false;
++        };
++        let hwirq = match irq.gic_v3() {
++            Some((0, id, _)) => id + 32,
++            _ => return false,
++        };
++        // CPU logical 1 (MPIDR 0x1 on RK3399); delivered once it is online.
++        if super::irqchip::gicv3::route_spi(hwirq, 0x1).is_err() {
++            return false;
++        }
++        crate::dtb::irqchip::register_irq(virq as u32, alloc::boxed::Box::new(WatchdogIrq));
++        IRQ_CHIP.irq_enable(virq as u32);
++        info!("Watchdog interrupt hwirq {} routed to MPIDR 0x1", hwirq);
++        true
++    }
++}
+diff --git a/src/context/memory.rs b/src/context/memory.rs
+index 4930295a0c85df384e44ea0ae9714f791f11786a..0ed6fe528cb8d93e8dbdfa5e749bcf8492f71dac 100644
+--- a/src/context/memory.rs
++++ b/src/context/memory.rs
+@@ -3015,6 +3015,25 @@ impl<'a, 'addrsp> Flusher<'a, 'addrsp> {
+             return;
+         }
+ 
++        // AArch64 TLB maintenance is broadcast in hardware: `tlbi vmalle1is`
++        // invalidates every core in the inner-shareable domain and the
++        // trailing `dsb ish` waits for all of them. IPI shootdowns are not
++        // needed, and their acknowledgements can be lost when the target has
++        // switched address spaces, deadlocking the flusher while it holds
++        // address-space and context locks.
++        #[cfg(target_arch = "aarch64")]
++        {
++            <crate::memory::RmmA as rmm::Arch>::invalidate_all();
++            Self::free_pages(pages);
++            return;
++        }
++
++        #[cfg(not(target_arch = "aarch64"))]
++        self.flush_ipi(pages);
++    }
++
++    #[cfg(not(target_arch = "aarch64"))]
++    fn flush_ipi(&mut self, pages: ArrayVec<PageQueueEntry, 32>) {
+         self.state.ackword.store(0, Ordering::SeqCst);
+ 
+         let mut affected_cpu_count = 0;
+@@ -3039,23 +3058,15 @@ impl<'a, 'addrsp> Flusher<'a, 'addrsp> {
+             rmm::PageFlushAll::<RmmA>::new().flush();
+         }
+ 
+-        #[cfg(target_arch = "aarch64")]
+-        let mut stall_watch = crate::arch::misc::StallWatch::start(2);
+-
+         while self.state.ackword.load(Ordering::SeqCst) < affected_cpu_count {
+             PercpuBlock::current().maybe_handle_tlb_shootdown();
+-            #[cfg(target_arch = "aarch64")]
+-            if stall_watch.stalled() {
+-                error!(
+-                    "TLB shootdown stalled on CPU {}: acknowledgements {}/{}",
+-                    current_cpu_id,
+-                    self.state.ackword.load(Ordering::SeqCst),
+-                    affected_cpu_count
+-                );
+-            }
+             core::hint::spin_loop();
+         }
+ 
++        Self::free_pages(pages);
++    }
++
++    fn free_pages(pages: ArrayVec<PageQueueEntry, 32>) {
+         for entry in pages {
+             match entry {
+                 PageQueueEntry::Free {
+diff --git a/src/context/switch.rs b/src/context/switch.rs
+index 39b3d4aef020ef7e15b43c685e6ff990d597f19d..6a160b7c1f4bc8c53b2152a7be1d12cea748e32e 100644
+--- a/src/context/switch.rs
++++ b/src/context/switch.rs
+@@ -1107,7 +1107,13 @@ pub fn direct_switch_to(
+     let was_idle = prev_context_ptr
+         == Arc::as_ptr(percpu.switch_internals.idle_ctxt.borrow().as_ref().unwrap());
+ 
+-    let mut next_context_guard = unsafe { next_context.write_arc() };
++    // The target is usually a scheme handler that may be running, or being
++    // locked, on another CPU. Never spin on its lock here: if it is busy, the
++    // direct switch would fail anyway, so let the scheduler pick instead.
++    let Some(mut next_context_guard) = (unsafe { next_context.try_write_arc() }) else {
++        drop(prev_context_guard);
++        return switch_inner(percpu, schedule_time, token);
++    };
+ 
+     let next_is_current_sched = Arc::ptr_eq(
+         percpu
+diff --git a/src/devices/serial.rs b/src/devices/serial.rs
+index 6f01e91659b8ee281dcfd9f7db27eac2fa60329a..26a76c81e1390bf7f131101ca6256091a5641837 100644
+--- a/src/devices/serial.rs
++++ b/src/devices/serial.rs
+@@ -74,6 +74,8 @@ impl SerialKind {
+                         let mut buf = [0u8; 64];
+                         let msg = magic_report(&mut buf);
+                         inner.write(msg);
++                        #[cfg(target_arch = "aarch64")]
++                        crate::arch::device::hangdiag::report("magic key");
+                     }
+                     debug_input(c, token);
+                 }
+diff --git a/src/startup/mod.rs b/src/startup/mod.rs
+index b3617c38ab47d22e733b2812d754b7617b544466..ea11bc0559067ce70412a03e718767b9ff7ecb9f 100644
+--- a/src/startup/mod.rs
++++ b/src/startup/mod.rs
+@@ -243,6 +243,9 @@ pub(crate) fn kmain_ap(cpu_id: crate::cpu_set::LogicalCpuId, kmain_kstack: Kstac
+ 
+     context::init(&mut token, kmain_kstack);
+ 
++    #[cfg(target_arch = "aarch64")]
++    crate::arch::device::hangdiag::os_unlock_current();
++
+     // The BSP has picked its system timer by now. If it ticks from its local APIC, arm this
+     // AP's own instead of relying on `IpiKind::Pit` broadcasts. This comes after
+     // `context::init` so the first tick has a context to switch from.
+diff --git a/src/sync/ordered.rs b/src/sync/ordered.rs
+index 51587c0d2bcb286d3bc681dbe0b063c92edb0834..6fcc7d27f53c154cc00134e917ff92823385a683 100644
+--- a/src/sync/ordered.rs
++++ b/src/sync/ordered.rs
+@@ -198,15 +198,12 @@ pub struct Mutex<L: Level, T> {
+ 
+ impl<L: Level, T: Default> Default for Mutex<L, T> {
+     fn default() -> Self {
+-        Self {
+-            inner: Default::default(),
+-            _phantom: Default::default(),
+-        }
++        Self::new(T::default())
+     }
+ }
+ 
+ #[cfg(feature = "busy_panic")]
+-pub const DEADLOCK_SPIN_CAP: usize = 5000;
++pub const DEADLOCK_SPIN_CAP: usize = 4_000_000;
+ 
+ impl<L: Level, T> Mutex<L, T> {
+     /// Creates a new mutex in an unlocked state ready for use
+@@ -230,17 +227,20 @@ impl<L: Level, T> Mutex<L, T> {
+             #[cfg(feature = "busy_panic")]
+             let mut i = DEADLOCK_SPIN_CAP;
+             let my_percpu = PercpuBlock::current();
++            let mut backoff = Backoff::new();
+ 
+             loop {
+                 match self.inner.try_lock() {
+                     Some(inner) => break inner,
+                     None => {
+                         my_percpu.maybe_handle_tlb_shootdown();
+-                        core::hint::spin_loop();
++                        backoff.snooze();
+                         #[cfg(feature = "busy_panic")]
+                         {
+                             i -= 1;
+                             if i == 0 {
++                                #[cfg(target_arch = "aarch64")]
++                                crate::arch::device::hangdiag::report("deadlock mutex");
+                                 panic!("Deadlock at mutex may have triggered")
+                             }
+                         }
+@@ -315,18 +315,51 @@ impl<'a, L: Level, T: ?Sized + 'a> core::ops::DerefMut for MutexGuard<'a, L, T>
+     }
+ }
+ 
++#[derive(Debug)]
++/// Exponential backoff for spin loops.
++///
++/// ARMv8.0 cores (e.g. RK3399's A53/A72) have no LSE atomics, so every lock
++/// attempt is an exclusive load/store pair that takes the cache line. Retrying
++/// back-to-back from several CPUs can starve both other acquirers and the
++/// holder's release; backing off keeps the line quiet between attempts.
++struct Backoff {
++    step: u32,
++}
++
++impl Backoff {
++    const MAX: u32 = 1 << 8;
++
++    #[inline(always)]
++    const fn new() -> Self {
++        Self { step: 1 }
++    }
++
++    #[inline(always)]
++    fn snooze(&mut self) {
++        for _ in 0..self.step {
++            core::hint::spin_loop();
++        }
++        if self.step < Self::MAX {
++            self.step <<= 1;
++        }
++    }
++}
++
+ #[derive(Debug)]
+ pub struct RwLock<L: Level, T> {
+     inner: spin::RwLock<T>,
+     _phantom: PhantomData<L>,
++    /// busy_panic diagnostics: last exclusive/upgradeable acquirer,
++    /// `Location` pointer and CPU id.
++    #[cfg(feature = "busy_panic")]
++    owner_loc: core::sync::atomic::AtomicPtr<core::panic::Location<'static>>,
++    #[cfg(feature = "busy_panic")]
++    owner_cpu: core::sync::atomic::AtomicUsize,
+ }
+ 
+ impl<L: Level, T: Default> Default for RwLock<L, T> {
+     fn default() -> Self {
+-        Self {
+-            inner: Default::default(),
+-            _phantom: Default::default(),
+-        }
++        Self::new(T::default())
+     }
+ }
+ 
+@@ -346,6 +379,48 @@ impl<L: Level, T> RwLock<L, T> {
+         Self {
+             inner: spin::RwLock::new(val),
+             _phantom: PhantomData,
++            #[cfg(feature = "busy_panic")]
++            owner_loc: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
++            #[cfg(feature = "busy_panic")]
++            owner_cpu: core::sync::atomic::AtomicUsize::new(usize::MAX),
++        }
++    }
++
++    #[inline(always)]
++    #[track_caller]
++    fn note_owner(&self) {
++        #[cfg(feature = "busy_panic")]
++        {
++            let loc = core::panic::Location::caller() as *const _ as *mut _;
++            self.owner_loc.store(loc, core::sync::atomic::Ordering::Relaxed);
++            self.owner_cpu
++                .store(crate::cpu_id().get() as usize, core::sync::atomic::Ordering::Relaxed);
++        }
++    }
++
++    #[cfg(feature = "busy_panic")]
++    #[track_caller]
++    fn deadlock(&self, what: &str) -> ! {
++        let loc = self.owner_loc.load(core::sync::atomic::Ordering::Relaxed);
++        let cpu = self.owner_cpu.load(core::sync::atomic::Ordering::Relaxed);
++        #[cfg(target_arch = "aarch64")]
++        crate::arch::device::hangdiag::report(what);
++        if loc.is_null() {
++            panic!(
++                "Deadlock at {} may have triggered: readers={} writers={} owner unknown",
++                what,
++                self.inner.reader_count(),
++                self.inner.writer_count()
++            )
++        } else {
++            panic!(
++                "Deadlock at {} may have triggered: readers={} writers={} last exclusive owner cpu {} at {}",
++                what,
++                self.inner.reader_count(),
++                self.inner.writer_count(),
++                cpu,
++                unsafe { &*loc }
++            )
+         }
+     }
+ 
+@@ -369,6 +444,7 @@ impl<L: Level, T> RwLock<L, T> {
+     /// Locks this RwLock with exclusive write access, blocking the current thread until it can be acquired.
+     /// This function will not return while other writers or other readers currently have access to the lock.
+     /// Returns an RAII guard which will drop the write access of this RwLock when dropped.
++    #[track_caller]
+     pub fn write<'a, LP: Lower<L> + 'a>(
+         &'a self,
+         lock_token: LockToken<'a, LP>,
+@@ -377,23 +453,25 @@ impl<L: Level, T> RwLock<L, T> {
+             #[cfg(feature = "busy_panic")]
+             let mut i = DEADLOCK_SPIN_CAP;
+             let my_percpu = PercpuBlock::current();
++            let mut backoff = Backoff::new();
+             loop {
+                 match self.inner.try_write() {
+                     Some(inner) => break inner,
+                     None => {
+                         my_percpu.maybe_handle_tlb_shootdown();
+-                        core::hint::spin_loop();
++                        backoff.snooze();
+                         #[cfg(feature = "busy_panic")]
+                         {
+                             i -= 1;
+                             if i == 0 {
+-                                panic!("Deadlock at write may have triggered")
++                                self.deadlock("write")
+                             }
+                         }
+                     }
+                 }
+             }
+         };
++        self.note_owner();
+         RwLockWriteGuard {
+             inner,
+             lock_token: LockToken::downgraded(lock_token),
+@@ -409,6 +487,7 @@ impl<L: Level, T> RwLock<L, T> {
+     /// already holds one may result in a deadlock.
+     ///
+     /// Returns an RAII guard which will release this thread’s shared access once it is dropped.
++    #[track_caller]
+     pub fn read<'a, LP: Lower<L> + 'a>(
+         &'a self,
+         lock_token: LockToken<'a, LP>,
+@@ -417,17 +496,18 @@ impl<L: Level, T> RwLock<L, T> {
+             #[cfg(feature = "busy_panic")]
+             let mut i = DEADLOCK_SPIN_CAP;
+             let my_percpu = PercpuBlock::current();
++            let mut backoff = Backoff::new();
+             loop {
+                 match self.inner.try_read() {
+                     Some(inner) => break inner,
+                     None => {
+                         my_percpu.maybe_handle_tlb_shootdown();
+-                        core::hint::spin_loop();
++                        backoff.snooze();
+                         #[cfg(feature = "busy_panic")]
+                         {
+                             i -= 1;
+                             if i == 0 {
+-                                panic!("Deadlock at read may have triggered")
++                                self.deadlock("read")
+                             }
+                         }
+                     }
+@@ -440,6 +520,7 @@ impl<L: Level, T> RwLock<L, T> {
+         }
+     }
+ 
++    #[track_caller]
+     pub fn upgradeable_read<'a, LP: Lower<L> + 'a>(
+         &'a self,
+         lock_token: LockToken<'a, LP>,
+@@ -448,23 +529,25 @@ impl<L: Level, T> RwLock<L, T> {
+             #[cfg(feature = "busy_panic")]
+             let mut i = DEADLOCK_SPIN_CAP;
+             let my_percpu = PercpuBlock::current();
++            let mut backoff = Backoff::new();
+             loop {
+                 match self.inner.try_upgradeable_read() {
+                     Some(inner) => break inner,
+                     None => {
+                         my_percpu.maybe_handle_tlb_shootdown();
+-                        core::hint::spin_loop();
++                        backoff.snooze();
+                         #[cfg(feature = "busy_panic")]
+                         {
+                             i -= 1;
+                             if i == 0 {
+-                                panic!("Deadlock at upgradeable_read may have triggered")
++                                self.deadlock("upgradeable_read")
+                             }
+                         }
+                     }
+                 }
+             }
+         };
++        self.note_owner();
+         RwLockUpgradableGuard {
+             inner,
+             lock_token: LockToken::downgraded(lock_token),
+@@ -482,11 +565,13 @@ impl<L: Level, T> RwLock<L, T> {
+         })
+     }
+ 
++    #[track_caller]
+     pub fn try_write<'a, LP: Lower<L> + 'a>(
+         &'a self,
+         lock_token: LockToken<'a, LP>,
+     ) -> Option<RwLockWriteGuard<'a, L, T>> {
+         let inner = self.inner.try_write()?;
++        self.note_owner();
+         Some(RwLockWriteGuard {
+             inner,
+             lock_token: LockToken::downgraded(lock_token),
+@@ -496,6 +581,7 @@ impl<L: Level, T> RwLock<L, T> {
+     /// Arcquires the lock_token to replace older LockWriteGuard.
+     /// SAFETY: Caller must guarantee lock_token is coming from RwLockWriteGuard::into_token() from the same lock.
+     ///         OR Caller must guarantee lock_token is coming from different lock, which can happen when two lock need to copy data each other.
++    #[track_caller]
+     pub unsafe fn rewrite<'a>(
+         &'a self,
+         lock_token: LockToken<'a, L>,
+@@ -504,28 +590,31 @@ impl<L: Level, T> RwLock<L, T> {
+             #[cfg(feature = "busy_panic")]
+             let mut i = DEADLOCK_SPIN_CAP;
+             let my_percpu = PercpuBlock::current();
++            let mut backoff = Backoff::new();
+             loop {
+                 match self.inner.try_write() {
+                     Some(inner) => break inner,
+                     None => {
+                         my_percpu.maybe_handle_tlb_shootdown();
+-                        core::hint::spin_loop();
++                        backoff.snooze();
+                         #[cfg(feature = "busy_panic")]
+                         {
+                             i -= 1;
+                             if i == 0 {
+-                                panic!("Deadlock at write may have triggered")
++                                self.deadlock("write")
+                             }
+                         }
+                     }
+                 }
+             }
+         };
++        self.note_owner();
+         RwLockWriteGuard { inner, lock_token }
+     }
+ 
+     /// Arcquires the lock_token to replace older LockUpgradableGuard.
+     /// SAFETY: Caller must guarantee lock_token is coming from RwLockUpgradableGuard::into_token() from the same lock.
++    #[track_caller]
+     pub unsafe fn reupgradeable_read<'a>(
+         &'a self,
+         lock_token: LockToken<'a, L>,
+@@ -534,38 +623,51 @@ impl<L: Level, T> RwLock<L, T> {
+             #[cfg(feature = "busy_panic")]
+             let mut i = DEADLOCK_SPIN_CAP;
+             let my_percpu = PercpuBlock::current();
++            let mut backoff = Backoff::new();
+             loop {
+                 match self.inner.try_upgradeable_read() {
+                     Some(inner) => break inner,
+                     None => {
+                         my_percpu.maybe_handle_tlb_shootdown();
+-                        core::hint::spin_loop();
++                        backoff.snooze();
+                         #[cfg(feature = "busy_panic")]
+                         {
+                             i -= 1;
+                             if i == 0 {
+-                                panic!("Deadlock at reupgradeable_read may have triggered")
++                                self.deadlock("reupgradeable_read")
+                             }
+                         }
+                     }
+                 }
+             }
+         };
++        self.note_owner();
+         RwLockUpgradableGuard { inner, lock_token }
+     }
+ 
+     // Unsafe due to not using token, currently required by context::switch
++    #[track_caller]
+     pub unsafe fn write_arc(self: &Arc<Self>) -> ArcRwLockWriteGuard<L, T> {
+-        core::mem::forget(self.inner.write());
++        let mut backoff = Backoff::new();
++        let guard = loop {
++            match self.inner.try_write() {
++                Some(guard) => break guard,
++                None => backoff.snooze(),
++            }
++        };
++        core::mem::forget(guard);
++        self.note_owner();
+         ArcRwLockWriteGuard {
+             rwlock: self.clone(),
+         }
+     }
+ 
+     // Unsafe due to not using token, currently required by context::switch
++    #[track_caller]
+     pub unsafe fn try_write_arc(self: &Arc<Self>) -> Option<ArcRwLockWriteGuard<L, T>> {
+         let guard = self.inner.try_write()?;
+         core::mem::forget(guard);
++        self.note_owner();
+         Some(ArcRwLockWriteGuard {
+             rwlock: self.clone(),
+         })

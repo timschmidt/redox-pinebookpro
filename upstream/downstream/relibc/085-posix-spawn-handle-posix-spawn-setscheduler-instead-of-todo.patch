@@ -1,0 +1,34 @@
+diff --git a/src/header/spawn/spawn_attr.rs b/src/header/spawn/spawn_attr.rs
+index 2c541585eb683730a5e09c3354790676b9081da4..409c3498cb1cc52db597ca27e50d028382045ff1 100644
+--- a/src/header/spawn/spawn_attr.rs
++++ b/src/header/spawn/spawn_attr.rs
+@@ -41,7 +41,7 @@ pub struct posix_spawnattr_t {
+     pub param: sched_param,
+     pub flags: c_short,
+     pub pgroup: c_int,
+-    policy: c_int,
++    pub policy: c_int,
+     pub sigdefault: sigset_t,
+     pub sigmask: sigset_t,
+ }
+diff --git a/src/platform/redox/mod.rs b/src/platform/redox/mod.rs
+index 0bb3143f272eec4c81fe2ec6702a8be2099bb79d..4ffb1e43fdeff0b9c99e2c92fa5f5356eb0f5d87 100644
+--- a/src/platform/redox/mod.rs
++++ b/src/platform/redox/mod.rs
+@@ -1718,7 +1718,15 @@ impl Pal for Sys {
+                     Ok(())
+                 }
+             };
+-            let set_scheduler = || -> Result<()> { todo!() };
++            // As sched_setscheduler: only SCHED_OTHER is available.
++            let set_scheduler = || -> Result<()> {
++                use crate::header::sched::{SCHED_FIFO, SCHED_OTHER, SCHED_RR};
++                match attr.policy {
++                    SCHED_OTHER => Ok(()),
++                    SCHED_FIFO | SCHED_RR => Err(Errno(EPERM)),
++                    _ => Err(Errno(EINVAL)),
++                }
++            };
+ 
+             // scheduling paramters must be set regardless of whether the flag POSIX_SPAWN_SETSCHEDPARAM is set
+             if flags.contains(Flags::POSIX_SPAWN_SETSCHEDULER) {

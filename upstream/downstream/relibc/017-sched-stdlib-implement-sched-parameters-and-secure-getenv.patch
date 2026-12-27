@@ -1,0 +1,279 @@
+diff --git a/src/header/sched/mod.rs b/src/header/sched/mod.rs
+index db38b9b79ff153218114b9dd101a06848da7ebde..a72c98f0a4cbfe80dd9f5bcd438df34d5433baac 100644
+--- a/src/header/sched/mod.rs
++++ b/src/header/sched/mod.rs
+@@ -3,8 +3,11 @@
+ //! See <https://pubs.opengroup.org/onlinepubs/9799919799/basedefs/sched.h.html>.
+ 
+ use crate::{
+-    error::ResultExt,
+-    header::time::timespec,
++    error::{Errno, ResultExt},
++    header::{
++        errno::{EINVAL, EPERM},
++        time::timespec,
++    },
+     platform::{
+         Pal, Sys,
+         types::{c_int, pid_t},
+@@ -35,25 +38,53 @@ pub const SCHED_RR: c_int = 1;
+ /// Another scheduling policy.
+ pub const SCHED_OTHER: c_int = 2;
+ 
++// Redox schedules every thread with the time-sharing policy (SCHED_OTHER,
++// static priority 0). The real-time policies are known, so their priority
++// ranges match Linux, but switching to them fails with EPERM, the error an
++// unprivileged Linux process gets.
++
++fn priority_range(policy: c_int) -> Result<(c_int, c_int), Errno> {
++    match policy {
++        SCHED_FIFO | SCHED_RR => Ok((1, 99)),
++        SCHED_OTHER => Ok((0, 0)),
++        _ => Err(Errno(EINVAL)),
++    }
++}
++
++fn check_pid(pid: pid_t) -> Result<(), Errno> {
++    if pid < 0 { Err(Errno(EINVAL)) } else { Ok(()) }
++}
++
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/sched_get_priority_max.html>.
+-// #[unsafe(no_mangle)]
+-#[expect(unused_variables, reason = "function not yet implemented")]
++#[unsafe(no_mangle)]
+ pub extern "C" fn sched_get_priority_max(policy: c_int) -> c_int {
+-    todo!()
++    priority_range(policy).map(|(_, max)| max).or_minus_one_errno()
+ }
+ 
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/sched_get_priority_max.html>.
+-// #[unsafe(no_mangle)]
+-#[expect(unused_variables, reason = "function not yet implemented")]
++#[unsafe(no_mangle)]
+ pub extern "C" fn sched_get_priority_min(policy: c_int) -> c_int {
+-    todo!()
++    priority_range(policy).map(|(min, _)| min).or_minus_one_errno()
+ }
+ 
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/sched_getparam.html>.
+-// #[unsafe(no_mangle)]
+-#[expect(unused_variables, reason = "function not yet implemented")]
++#[unsafe(no_mangle)]
+ pub unsafe extern "C" fn sched_getparam(pid: pid_t, param: *mut sched_param) -> c_int {
+-    todo!()
++    (|| {
++        check_pid(pid)?;
++        if param.is_null() {
++            return Err(Errno(EINVAL));
++        }
++        unsafe { param.write(sched_param { sched_priority: 0 }) };
++        Ok(0)
++    })()
++    .or_minus_one_errno()
++}
++
++/// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/sched_getscheduler.html>.
++#[unsafe(no_mangle)]
++pub extern "C" fn sched_getscheduler(pid: pid_t) -> c_int {
++    check_pid(pid).map(|()| SCHED_OTHER).or_minus_one_errno()
+ }
+ 
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/sched_rr_get_interval.html>.
+@@ -64,21 +95,39 @@ pub extern "C" fn sched_rr_get_interval(pid: pid_t, time: *const timespec) -> c_
+ }
+ 
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/sched_setparam.html>.
+-// #[unsafe(no_mangle)]
+-#[expect(unused_variables, reason = "function not yet implemented")]
++#[unsafe(no_mangle)]
+ pub unsafe extern "C" fn sched_setparam(pid: pid_t, param: *const sched_param) -> c_int {
+-    todo!()
++    match unsafe { sched_setscheduler(pid, SCHED_OTHER, param) } {
++        -1 => -1,
++        _ => 0,
++    }
+ }
+ 
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/sched_setscheduler.html>.
+-// #[unsafe(no_mangle)]
+-#[expect(unused_variables, reason = "function not yet implemented")]
+-pub extern "C" fn sched_setscheduler(
++///
++/// Returns the previous policy.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn sched_setscheduler(
+     pid: pid_t,
+     policy: c_int,
+     param: *const sched_param,
+ ) -> c_int {
+-    todo!()
++    (|| {
++        check_pid(pid)?;
++        if param.is_null() {
++            return Err(Errno(EINVAL));
++        }
++        let (min, max) = priority_range(policy)?;
++        let prio = unsafe { (*param).sched_priority };
++        if prio < min || prio > max {
++            return Err(Errno(EINVAL));
++        }
++        if policy != SCHED_OTHER {
++            return Err(Errno(EPERM));
++        }
++        Ok(SCHED_OTHER)
++    })()
++    .or_minus_one_errno()
+ }
+ 
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/sched_yield.html>.
+diff --git a/src/header/stdlib/mod.rs b/src/header/stdlib/mod.rs
+index e49a982ff80298a6f88d716c04e6e51075494987..aa68a64b648d81d8b47ac6a4bafd0d6dc25bdfd3 100644
+--- a/src/header/stdlib/mod.rs
++++ b/src/header/stdlib/mod.rs
+@@ -1274,11 +1274,17 @@ pub unsafe extern "C" fn realpath(pathname: *const c_char, resolved: *mut c_char
+     ptr
+ }
+ 
+-/// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/getenv.html>.
+-// #[unsafe(no_mangle)]
+-#[expect(unused_variables, reason = "function not yet implemented")]
++/// Non-POSIX, see <https://man7.org/linux/man-pages/man3/secure_getenv.3.html>.
++///
++/// Like `getenv()`, but returns NULL when the process runs with different
++/// real and effective user or group IDs, so a privileged program doesn't
++/// trust its caller's environment.
++#[unsafe(no_mangle)]
+ pub unsafe extern "C" fn secure_getenv(name: *const c_char) -> *mut c_char {
+-    unimplemented!();
++    if Sys::getuid() != Sys::geteuid() || Sys::getgid() != Sys::getegid() {
++        return ptr::null_mut();
++    }
++    unsafe { getenv(name) }
+ }
+ 
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/drand48.html>.
+diff --git a/tests/Makefile.tests.mk b/tests/Makefile.tests.mk
+index 06e9ca25a7800fb5d9f2cb6019db40ae0c5076e9..fac369a88909884cf9d74f9f552e1cb843a6d533 100644
+--- a/tests/Makefile.tests.mk
++++ b/tests/Makefile.tests.mk
+@@ -71,6 +71,7 @@ EXPECT_NAMES=\
+ 	poll/pollnval \
+ 	regex \
+ 	semaphore/lock \
++	sched/sched_param \
+ 	setjmp \
+ 	sigaction \
+ 	sigaltstack \
+@@ -112,6 +113,7 @@ EXPECT_NAMES=\
+ 	stdlib/qsort \
+ 	stdlib/rand \
+ 	stdlib/rand48 \
++	stdlib/secure_getenv \
+ 	stdlib/random \
+ 	stdlib/strtod \
+ 	stdlib/strtol \
+diff --git a/tests/expected/sched/sched_param.stdout b/tests/expected/sched/sched_param.stdout
+new file mode 100644
+index 0000000000000000000000000000000000000000..3d6a7d2fad1670be47b1e7ca1c0fe4dac59afcfd
+--- /dev/null
++++ b/tests/expected/sched/sched_param.stdout
+@@ -0,0 +1,10 @@
++fifo range ok: 1
++rr range ok: 1
++other: 0..0
++bad policy: -1 Invalid argument
++policy is SCHED_OTHER: 1
++getparam: 0 priority 0
++set SCHED_OTHER returns old policy: 1
++setparam 0: 0
++setparam 5: -1 Invalid argument
++fifo 1000: -1 Invalid argument
+diff --git a/tests/expected/stdlib/secure_getenv.stdout b/tests/expected/stdlib/secure_getenv.stdout
+new file mode 100644
+index 0000000000000000000000000000000000000000..e1c2dce5a8c7a2fe89519ab4c952667b5b850b68
+--- /dev/null
++++ b/tests/expected/stdlib/secure_getenv.stdout
+@@ -0,0 +1,2 @@
++set: value
++unset: (null)
+diff --git a/tests/sched/sched_param.c b/tests/sched/sched_param.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..c259012cbed6e9e2ddb017a408d80e58798f31c1
+--- /dev/null
++++ b/tests/sched/sched_param.c
+@@ -0,0 +1,48 @@
++#include <errno.h>
++#include <sched.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "test_helpers.h"
++
++int main(void) {
++    // POSIX requires at least 32 priorities for the real-time policies.
++    int fifo_min = sched_get_priority_min(SCHED_FIFO);
++    int fifo_max = sched_get_priority_max(SCHED_FIFO);
++    int rr_min = sched_get_priority_min(SCHED_RR);
++    int rr_max = sched_get_priority_max(SCHED_RR);
++    printf("fifo range ok: %d\n", fifo_min >= 0 && fifo_max - fifo_min >= 31);
++    printf("rr range ok: %d\n", rr_min >= 0 && rr_max - rr_min >= 31);
++    printf("other: %d..%d\n", sched_get_priority_min(SCHED_OTHER),
++           sched_get_priority_max(SCHED_OTHER));
++
++    errno = 0;
++    int ret = sched_get_priority_max(12345);
++    printf("bad policy: %d %s\n", ret, strerror(errno));
++
++    printf("policy is SCHED_OTHER: %d\n", sched_getscheduler(0) == SCHED_OTHER);
++
++    struct sched_param param = {.sched_priority = 42};
++    ret = sched_getparam(0, &param);
++    printf("getparam: %d priority %d\n", ret, param.sched_priority);
++
++    param.sched_priority = 0;
++    ret = sched_setscheduler(0, SCHED_OTHER, &param);
++    printf("set SCHED_OTHER returns old policy: %d\n", ret == SCHED_OTHER);
++
++    ret = sched_setparam(0, &param);
++    printf("setparam 0: %d\n", ret);
++
++    errno = 0;
++    param.sched_priority = 5;
++    ret = sched_setparam(0, &param);
++    printf("setparam 5: %d %s\n", ret, strerror(errno));
++
++    errno = 0;
++    param.sched_priority = 1000;
++    ret = sched_setscheduler(0, SCHED_FIFO, &param);
++    printf("fifo 1000: %d %s\n", ret, strerror(errno));
++
++    return EXIT_SUCCESS;
++}
+diff --git a/tests/stdlib/secure_getenv.c b/tests/stdlib/secure_getenv.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..949a3f702500a9c8f38a3370bb26e6566275f950
+--- /dev/null
++++ b/tests/stdlib/secure_getenv.c
+@@ -0,0 +1,21 @@
++#define _GNU_SOURCE
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "test_helpers.h"
++
++int main(void) {
++    int status = setenv("RELIBC_SECURE_GETENV", "value", 1);
++    ERROR_IF(setenv, status, == -1);
++
++    // The test runs with equal real and effective IDs, so secure_getenv
++    // behaves like getenv.
++    char *value = secure_getenv("RELIBC_SECURE_GETENV");
++    printf("set: %s\n", value ? value : "(null)");
++
++    value = secure_getenv("RELIBC_SECURE_GETENV_UNSET");
++    printf("unset: %s\n", value ? value : "(null)");
++
++    return EXIT_SUCCESS;
++}

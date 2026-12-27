@@ -1,0 +1,286 @@
+diff --git a/drivers/power/rk3399-powerd/src/cpufreq.rs b/drivers/power/rk3399-powerd/src/cpufreq.rs
+index e2c0d7fe989c4474231e75f10083f8a0a87d608a..ec49c2f87f8a3dcb9b1ca39e6eb7ce3a1522d1da 100644
+--- a/drivers/power/rk3399-powerd/src/cpufreq.rs
++++ b/drivers/power/rk3399-powerd/src/cpufreq.rs
+@@ -9,7 +9,7 @@
+ use std::thread;
+ use std::time::{Duration, Instant};
+ 
+-use log::{error, info};
++use log::{debug, error, info, warn};
+ 
+ use crate::i2c::I2c;
+ use crate::mmio::{hiword_update, Mmio};
+@@ -73,9 +73,91 @@ fn level_for(milli_c: i32) -> usize {
+     LEVEL_LIMITS_MILLI_C.iter().filter(|l| milli_c >= **l).count()
+ }
+ 
++/// Per-CPU load from the kernel's `/scheme/sys/stat` (opened through a
++/// handle to `/scheme/sys` taken before the daemon drops its namespace;
++/// the kernel generates the file once per open).
++pub struct LoadSampler {
++    sys: libredox::Fd,
++    /// Busy and total ticks per CPU at the previous sample.
++    last: Vec<(u64, u64)>,
++}
++
++impl LoadSampler {
++    pub fn open() -> Result<Self, String> {
++        let sys = libredox::Fd::open("/scheme/sys", libredox::flag::O_CLOEXEC | libredox::flag::O_DIRECTORY, 0)
++            .map_err(|e| format!("/scheme/sys: {e}"))?;
++        let mut s = Self { sys, last: Vec::new() };
++        s.ticks().ok_or("no CPU lines in /scheme/sys/stat")?;
++        Ok(s)
++    }
++
++    fn ticks(&mut self) -> Option<Vec<(u64, u64)>> {
++        let fd = self.sys.openat("stat", libredox::flag::O_RDONLY | libredox::flag::O_CLOEXEC, 0).ok()?;
++        let mut buf = vec![0u8; 8192];
++        let mut len = 0;
++        while len < buf.len() {
++            match fd.read(&mut buf[len..]) {
++                Ok(0) | Err(_) => break,
++                Ok(n) => len += n,
++            }
++        }
++        let text = std::str::from_utf8(&buf[..len]).ok()?;
++        let mut out = Vec::new();
++        for line in text.lines() {
++            let mut it = line.split_whitespace();
++            let Some(name) = it.next() else { continue };
++            // "cpuN user nice kernel idle irq ...", not the "cpu" total.
++            if !name.starts_with("cpu") || name.len() == 3 {
++                continue;
++            }
++            let v: Vec<u64> = it.take(5).filter_map(|x| x.parse().ok()).collect();
++            if v.len() < 4 {
++                continue;
++            }
++            let busy = v[0] + v[1] + v[2] + v.get(4).copied().unwrap_or(0);
++            out.push((busy, busy + v[3]));
++        }
++        (!out.is_empty()).then_some(out)
++    }
++
++    /// Busy fraction per CPU since the previous call.
++    pub fn sample(&mut self) -> Option<Vec<f32>> {
++        let now = self.ticks()?;
++        let util = if self.last.len() == now.len() {
++            Some(
++                now.iter()
++                    .zip(&self.last)
++                    .map(|(n, l)| {
++                        let total = n.1.saturating_sub(l.1);
++                        if total == 0 { 0.0 } else { n.0.saturating_sub(l.0) as f32 / total as f32 }
++                    })
++                    .collect(),
++            )
++        } else {
++            None
++        };
++        self.last = now;
++        util
++    }
++}
++
++/// CPUs 0-3 are the Cortex-A53 cluster, 4-5 the Cortex-A72 cluster.
++fn cluster_of(cpu: usize) -> Cluster {
++    if cpu < 4 { Cluster::Little } else { Cluster::Big }
++}
++
++/// Samples a cluster must want a lower speed before it slows down.
++const SLOWDOWN_SAMPLES: u32 = 3;
++
+ pub struct CpuFreq {
+     cru: Mmio,
+-    level: Option<usize>,
++    /// Highest performance allowed by temperature (an OPP index).
++    thermal_level: usize,
++    thermal_known: bool,
++    /// Current OPP index per cluster.
++    cur: [Option<usize>; 2],
++    slow_votes: [u32; 2],
++    load: Option<LoadSampler>,
+     /// Supply voltages found at boot; never go below them.
+     boot_uv: [u32; 2],
+     failed: bool,
+@@ -91,9 +173,16 @@ impl CpuFreq {
+         let big = i2c
+             .read_reg(SYR827_ADDR, SYR827_VSEL0)
+             .map_err(|e| format!("SYR827: {e}"))?;
++        let load = LoadSampler::open()
++            .inspect_err(|e| warn!("cpufreq: no CPU load ({e}); running at full speed"))
++            .ok();
+         Ok(Self {
+             cru,
+-            level: None,
++            thermal_level: 0,
++            thermal_known: false,
++            cur: [None, None],
++            slow_votes: [0, 0],
++            load,
+             boot_uv: [sel_to_uv(little), sel_to_uv(big)],
+             failed: false,
+         })
+@@ -123,41 +212,111 @@ impl CpuFreq {
+         }
+         if self.failed {
+             s.push_str("cpufreq=disabled\n");
++        } else {
++            s.push_str(if self.load.is_some() { "governor=ondemand\n" } else { "governor=performance\n" });
+         }
+         s
+     }
+ 
+-    /// Pick the performance level for a CPU temperature and apply it.
++    /// Record the performance cap for a CPU temperature and apply it.
+     pub fn update(&mut self, i2c: &I2c, milli_c: i32) {
+         if self.failed {
+             return;
+         }
+         let mut level = level_for(milli_c);
+-        if let Some(cur) = self.level {
+-            if level < cur {
+-                // Speed up only once clearly below the limit.
+-                level = level_for(milli_c + HYSTERESIS_MILLI_C).min(cur);
++        if self.thermal_known && level < self.thermal_level {
++            // Speed up only once clearly below the limit.
++            level = level_for(milli_c + HYSTERESIS_MILLI_C).min(self.thermal_level);
++        }
++        if !self.thermal_known || level != self.thermal_level {
++            info!(
++                "cpufreq: CPU at {} mC: limit LITTLE {} MHz, big {} MHz",
++                milli_c,
++                Self::opp_at(Cluster::Little, level).mhz,
++                Self::opp_at(Cluster::Big, level).mhz
++            );
++        }
++        self.thermal_level = level;
++        self.thermal_known = true;
++        if self.load.is_none() {
++            // No load information: run at the thermal limit.
++            for c in [Cluster::Little, Cluster::Big] {
++                self.apply(i2c, c, level);
+             }
+-            if level == cur {
+-                return;
++        } else {
++            // Apply a tighter limit now; the governor does the rest.
++            for (i, c) in [Cluster::Little, Cluster::Big].into_iter().enumerate() {
++                if self.cur[i].is_none_or(|cur| cur < level) {
++                    self.apply(i2c, c, level);
++                }
+             }
+         }
+-        let opps: Vec<Opp> = [Cluster::Little, Cluster::Big]
+-            .iter()
+-            .map(|c| Self::opp_at(*c, level))
+-            .collect();
+-        info!(
+-            "cpufreq: CPU at {} mC: LITTLE {} MHz, big {} MHz",
+-            milli_c, opps[0].mhz, opps[1].mhz
+-        );
++    }
++
++    /// The ondemand governor, every tick: each cluster runs at the slowest
++    /// OPP with headroom for its load (schedutil's 1.25 x util x max),
++    /// speeding up at once and slowing down after SLOWDOWN_SAMPLES samples.
++    pub fn govern(&mut self, i2c: &I2c) {
++        if self.failed || !self.thermal_known {
++            return;
++        }
++        let Some(util) = self.load.as_mut().and_then(|l| l.sample()) else {
++            return;
++        };
+         for (i, c) in [Cluster::Little, Cluster::Big].into_iter().enumerate() {
+-            if let Err(err) = self.set(i2c, c, opps[i], self.boot_uv[i]) {
+-                error!("cpufreq: {c:?}: {err}; staying at the current clocks");
+-                self.failed = true;
+-                return;
++            let cluster: Vec<f32> = util
++                .iter()
++                .enumerate()
++                .filter(|(cpu, _)| cluster_of(*cpu) == c)
++                .map(|(_, u)| *u)
++                .collect();
++            // The scheduler moves busy threads between CPUs, which spreads
++            // one busy thread over several CPUs: also count the cluster's
++            // total busy time, up to one CPU.
++            let busiest = cluster
++                .iter()
++                .copied()
++                .fold(0.0f32, f32::max)
++                .max(cluster.iter().sum::<f32>().min(1.0));
++            let opps = Self::opps(c);
++            let target = 1.25 * busiest * opps[0].mhz as f32;
++            // OPPs are fastest first: the last one still at or above target.
++            let want = opps.iter().rposition(|o| o.mhz as f32 >= target).unwrap_or(0);
++            let want = want.max(self.thermal_level).min(opps.len() - 1);
++            match self.cur[i] {
++                Some(cur) if want > cur => {
++                    self.slow_votes[i] += 1;
++                    if self.slow_votes[i] >= SLOWDOWN_SAMPLES {
++                        self.slow_votes[i] = 0;
++                        self.apply(i2c, c, want);
++                    }
++                }
++                Some(cur) if want == cur => self.slow_votes[i] = 0,
++                _ => {
++                    self.slow_votes[i] = 0;
++                    self.apply(i2c, c, want);
++                }
+             }
+         }
+-        self.level = Some(level);
++    }
++
++    fn apply(&mut self, i2c: &I2c, c: Cluster, level: usize) {
++        let i = match c {
++            Cluster::Little => 0,
++            Cluster::Big => 1,
++        };
++        let level = level.max(self.thermal_level).min(Self::opps(c).len() - 1);
++        if self.cur[i] == Some(level) || self.failed {
++            return;
++        }
++        let opp = Self::opp_at(c, level);
++        if let Err(err) = self.set(i2c, c, opp, self.boot_uv[i]) {
++            error!("cpufreq: {c:?}: {err}; staying at the current clocks");
++            self.failed = true;
++            return;
++        }
++        debug!("cpufreq: {c:?} at {} MHz", opp.mhz);
++        self.cur[i] = Some(level);
+     }
+ 
+     fn set(&self, i2c: &I2c, c: Cluster, opp: Opp, boot_uv: u32) -> Result<(), String> {
+diff --git a/drivers/power/rk3399-powerd/src/main.rs b/drivers/power/rk3399-powerd/src/main.rs
+index de7ea3a6bbf0bc37d991bf2f9c5d932f32846741..2133bf6393cb2565ed55c7e1408bf8a5801a8ca4 100644
+--- a/drivers/power/rk3399-powerd/src/main.rs
++++ b/drivers/power/rk3399-powerd/src/main.rs
+@@ -384,6 +384,7 @@ fn daemon_main(daemon: daemon::Daemon) -> ! {
+             if power.has_thermal() && ticks % thermal_ticks == 0 {
+                 power.thermal_check();
+             }
++            power.cpufreq_tick();
+             for ev in keys.poll() {
+                 match ev {
+                     keys::Event::LidClosed => power.set_lid(true),
+diff --git a/drivers/power/rk3399-powerd/src/scheme.rs b/drivers/power/rk3399-powerd/src/scheme.rs
+index 52fc74a45ba0883affe70c167263d56d3d715490..b0ef4e469a2072ae4c68fc36ca6073d3c256f85a 100644
+--- a/drivers/power/rk3399-powerd/src/scheme.rs
++++ b/drivers/power/rk3399-powerd/src/scheme.rs
+@@ -367,6 +367,13 @@ impl PowerScheme {
+         self.hw.thermal_check();
+     }
+ 
++    /// The CPU frequency governor (every tick).
++    pub fn cpufreq_tick(&mut self) {
++        if let (Some(cpufreq), Some(pmic)) = (self.hw.cpufreq.as_mut(), self.hw.pmic.as_ref()) {
++            cpufreq.govern(&pmic.i2c);
++        }
++    }
++
+     /// Record the lid state; closing it turns the backlight off, opening
+     /// it restores the previous brightness.
+     pub fn set_lid(&mut self, closed: bool) {

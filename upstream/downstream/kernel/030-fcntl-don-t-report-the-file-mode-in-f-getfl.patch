@@ -1,0 +1,16 @@
+diff --git a/src/syscall/fs.rs b/src/syscall/fs.rs
+index 4d84baed645cb0b9e860c9137934ce57eb48a14b..600d59a958d418b2d2fe4b73cdacae49b03a16c1 100644
+--- a/src/syscall/fs.rs
++++ b/src/syscall/fs.rs
+@@ -393,7 +393,10 @@ pub fn fcntl(fd: FileHandle, cmd: usize, arg: usize, token: &mut CleanLockToken)
+         let (files, mut token) = files.token_split();
+         match files.get_file_mut(fd) {
+             Some(ref mut file) => match cmd {
+-                F_GETFL => Ok(flags as usize),
++                // open() passes the file mode in the low 16 bits of the flags
++                // (every O_* flag is above them), and the description keeps
++                // that word. The mode is not a file status flag: hide it.
++                F_GETFL => Ok((flags & !0xFFFF) as usize),
+                 F_SETFL => {
+                     let new_flags = (flags & O_ACCMODE as u32) | (arg as u32 & !O_ACCMODE as u32);
+                     file.description.write(token.token()).flags = new_flags;

@@ -1,0 +1,36 @@
+diff --git a/redox-rt/src/signal.rs b/redox-rt/src/signal.rs
+index 65e78ee577cce5d24399d25f5b088a2d657fd33a..7f7ec52e45639fbc37fbc3cd74e2d5c711d43ef7 100644
+--- a/redox-rt/src/signal.rs
++++ b/redox-rt/src/signal.rs
+@@ -920,9 +920,15 @@ pub fn setup_sighandler(tcb: &RtTcb, first_thread: bool) {
+     // let a process signal land on a thread that should have had it
+     // blocked: uutils timeout lost the SIGCHLD it was about to sigwait for
+     // to its starting timer thread, and waited out its whole timeout.
+-    if !first_thread {
+-        let _ = set_sigmask(Some(!0), None);
+-    }
++    //
++    // The first thread of a new program blocks everything too, until
++    // platform::init applies the mask inherited across exec: a signal sent
++    // while the old program still had it blocked is pending, and allowing
++    // it here took the default action before the program could set
++    // SIG_IGN and discard it (CPython's resource tracker, started with
++    // SIGTERM blocked and then ignoring it, died of a SIGTERM sent at once:
++    // test_resource_tracker_sigterm).
++    let _ = set_sigmask(Some(!0), None);
+     if first_thread {
+         let _guard = SIGACTIONS_LOCK.lock();
+         for (sig_idx, action) in PROC_CONTROL_STRUCT.actions.iter().enumerate() {
+@@ -975,12 +981,6 @@ pub fn setup_sighandler(tcb: &RtTcb, first_thread: bool) {
+     fd.write(&data).expect("failed to write to sighandler fd");
+     this_thread_call(CallFlags::empty(), &[ThreadCall::SyncSigTctl as u64])
+         .expect("failed to sync signal tctl");
+-
+-    // TODO: Inherited set of ignored signals
+-    // TODO: handle error
+-    if first_thread {
+-        let _ = set_sigmask(Some(0), None);
+-    }
+ }
+ pub type RtSigarea = RtTcb; // TODO
+ pub fn current_setsighandler_struct() -> SetSighandlerData {

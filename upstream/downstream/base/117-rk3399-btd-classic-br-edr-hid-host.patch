@@ -1,0 +1,598 @@
+diff --git a/drivers/bluetooth/rk3399-btd/src/gatt.rs b/drivers/bluetooth/rk3399-btd/src/gatt.rs
+index fa77d34f87f4b3a3898d81db8fa383489a767be7..db04755e378b00c8be129dfe88c13acae1d18432 100644
+--- a/drivers/bluetooth/rk3399-btd/src/gatt.rs
++++ b/drivers/bluetooth/rk3399-btd/src/gatt.rs
+@@ -107,6 +107,41 @@ impl Drop for HidDevice {
+     }
+ }
+ 
++impl HidDevice {
++    /// Starts `usbhidd --stream` and sends it the report descriptor.
++    pub fn spawn(name: &str, map: &[u8], reports: Vec<(u16, u8)>, uses_ids: bool) -> Result<Self, String> {
++        let label = if name.is_empty() { "Bluetooth HID" } else { name };
++        let mut child = Command::new(USBHIDD)
++            .arg("--stream")
++            .arg(label)
++            .stdin(Stdio::piped())
++            .spawn()
++            .map_err(|err| format!("cannot start {USBHIDD}: {err}"))?;
++        let mut stdin = child.stdin.take().ok_or("no stdin pipe")?;
++        stdin
++            .write_all(&record(map))
++            .map_err(|err| format!("HID stream: {err}"))?;
++        Ok(HidDevice {
++            reports,
++            uses_ids,
++            child: Some(child),
++            stdin: Some(stdin),
++            report_count: 0,
++        })
++    }
++
++    /// Passes one input report (with its report ID, if any) to usbhidd.
++    pub fn feed(&mut self, addr: &[u8; 6], report: &[u8]) {
++        self.report_count += 1;
++        if let Some(stdin) = self.stdin.as_mut() {
++            if let Err(err) = stdin.write_all(&record(report)) {
++                warn!("HID stream of {} closed: {err}", fmt_addr(addr));
++                self.stdin = None;
++            }
++        }
++    }
++}
++
+ fn record(data: &[u8]) -> Vec<u8> {
+     let mut r = Vec::with_capacity(2 + data.len());
+     r.extend_from_slice(&(data.len() as u16).to_le_bytes());
+@@ -120,25 +155,19 @@ pub fn notify(c: &mut Conn, attr: u16, value: &[u8]) {
+         let Some(&(_, id)) = hid.reports.iter().find(|(h, _)| *h == attr) else {
+             continue;
+         };
+-        hid.report_count += 1;
+         let data = if hid.uses_ids {
+             [&[id][..], value].concat()
+         } else {
+             value.to_vec()
+         };
+-        if let Some(stdin) = hid.stdin.as_mut() {
+-            if let Err(err) = stdin.write_all(&record(&data)) {
+-                warn!("HID stream of {} closed: {err}", fmt_addr(&c.addr));
+-                hid.stdin = None;
+-            }
+-        }
++        hid.feed(&c.addr, &data);
+         return;
+     }
+     debug!("notification for unknown handle {attr:#06x}");
+ }
+ 
+ /// Whether a HID report descriptor uses report IDs (has a Report ID item).
+-fn uses_report_ids(map: &[u8]) -> bool {
++pub fn uses_report_ids(map: &[u8]) -> bool {
+     let mut i = 0;
+     while i < map.len() {
+         let prefix = map[i];
+@@ -424,24 +453,7 @@ impl Controller {
+             "HID service {start:#06x}: report map {} bytes, input reports {reports:?}, report IDs {uses_ids}",
+             map.len()
+         );
+-        let label = if name.is_empty() { "Bluetooth HID".to_string() } else { name.to_string() };
+-        let mut child = Command::new(USBHIDD)
+-            .arg("--stream")
+-            .arg(&label)
+-            .stdin(Stdio::piped())
+-            .spawn()
+-            .map_err(|err| format!("cannot start {USBHIDD}: {err}"))?;
+-        let mut stdin = child.stdin.take().ok_or("no stdin pipe")?;
+-        stdin
+-            .write_all(&record(&map))
+-            .map_err(|err| format!("HID stream: {err}"))?;
+-        Ok(HidDevice {
+-            reports,
+-            uses_ids,
+-            child: Some(child),
+-            stdin: Some(stdin),
+-            report_count: 0,
+-        })
++        HidDevice::spawn(name, &map, reports, uses_ids)
+     }
+ }
+ 
+diff --git a/drivers/bluetooth/rk3399-btd/src/hci.rs b/drivers/bluetooth/rk3399-btd/src/hci.rs
+index 8cc2678e68bb7b2a20d865a09c8ffc6cff4587c5..ba3ced607350a82c199610e591eb6ae1801b1a7a 100644
+--- a/drivers/bluetooth/rk3399-btd/src/hci.rs
++++ b/drivers/bluetooth/rk3399-btd/src/hci.rs
+@@ -100,6 +100,9 @@ pub struct Found {
+     pub class: Option<u32>,
+     pub name: Option<String>,
+     pub reports: u32,
++    /// BR/EDR: page scan repetition mode and clock offset (bit 15 set:
++    /// valid), for paging it.
++    pub page: Option<(u8, u16)>,
+ }
+ 
+ impl Found {
+@@ -424,6 +427,7 @@ impl Hci {
+                     class: None,
+                     name: None,
+                     reports: 0,
++                    page: None,
+                 });
+                 list.len() - 1
+             }
+@@ -455,6 +459,7 @@ impl Hci {
+                 for r in p[1..].chunks_exact(14).take(p[0] as usize) {
+                     let f = Self::found(list, r[0..6].try_into().unwrap(), false);
+                     f.class = Some(u32::from_le_bytes([r[9], r[10], r[11], 0]));
++                    f.page = Some((r[6], u16::from_le_bytes([r[12], r[13]]) | 0x8000));
+                 }
+             }
+             EVT_INQUIRY_RESULT_RSSI if !p.is_empty() => {
+@@ -462,12 +467,14 @@ impl Hci {
+                     let f = Self::found(list, r[0..6].try_into().unwrap(), false);
+                     f.class = Some(u32::from_le_bytes([r[8], r[9], r[10], 0]));
+                     f.rssi = Some(r[13] as i8);
++                    f.page = Some((r[6], u16::from_le_bytes([r[11], r[12]]) | 0x8000));
+                 }
+             }
+             EVT_EXTENDED_INQUIRY_RESULT if p.len() >= 15 => {
+                 let f = Self::found(list, p[1..7].try_into().unwrap(), false);
+                 f.class = Some(u32::from_le_bytes([p[9], p[10], p[11], 0]));
+                 f.rssi = Some(p[14] as i8);
++                f.page = Some((p[7], u16::from_le_bytes([p[12], p[13]]) | 0x8000));
+                 if let Some(name) = eir_name(&p[15..]) {
+                     f.name = Some(name);
+                 }
+@@ -536,7 +543,9 @@ impl Hci {
+                 continue;
+             }
+             let mut params = list[i].addr.to_vec();
+-            params.extend_from_slice(&[0x01, 0x00, 0x00, 0x00]); // R1, clock offset unknown
++            let (psrm, clock) = list[i].page.unwrap_or((0x01, 0));
++            params.extend_from_slice(&[psrm, 0x00]);
++            params.extend_from_slice(&clock.to_le_bytes());
+             if self.command(OP_REMOTE_NAME_REQUEST, &params).is_err() {
+                 continue;
+             }
+diff --git a/drivers/bluetooth/rk3399-btd/src/le.rs b/drivers/bluetooth/rk3399-btd/src/le.rs
+index 08597e4fa9845405d338b5bc9dc75fd932ef64ec..45e61bb70a009a810c08b5b879eca12c1a7b81a7 100644
+--- a/drivers/bluetooth/rk3399-btd/src/le.rs
++++ b/drivers/bluetooth/rk3399-btd/src/le.rs
+@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
+ 
+ use log::{debug, info, warn};
+ 
++use crate::bredr::BrLink;
+ use crate::gatt::{self, HidDevice, ATT_MTU};
+ use crate::hci::{fmt_addr, Packet, H4_ACL, OP_SET_EVENT_MASK};
+ use crate::Controller;
+@@ -44,9 +45,12 @@ const OP_LE_CONNECTION_UPDATE: u16 = 0x2013;
+ const OP_LE_ENABLE_ENCRYPTION: u16 = 0x2019;
+ 
+ /// The HCI event mask: everything in the default mask and below bit 45,
+-/// Extended Inquiry Result (46), Encryption Key Refresh Complete (47) and
+-/// LE Meta (61).
+-pub const EVENT_MASK: u64 = 0x1fff_ffff_ffff | (1 << 46) | (1 << 47) | (1 << 61);
++/// Extended Inquiry Result (46), Encryption Key Refresh Complete (47), the
++/// Secure Simple Pairing events (48-53: IO Capability Request/Response,
++/// User Confirmation/Passkey Request, Remote OOB, Simple Pairing
++/// Complete), User Passkey Notification (58) and LE Meta (61).
++pub const EVENT_MASK: u64 =
++    0x1fff_ffff_ffff | (1 << 46) | (1 << 47) | (0x3f << 48) | (1 << 58) | (1 << 61);
+ 
+ /// Frames kept per connection for waiters; older ones are dropped.
+ const MAX_QUEUED_FRAMES: usize = 64;
+@@ -70,6 +74,34 @@ pub struct Conn {
+     pub hid: Vec<HidDevice>,
+     rx: Vec<u8>,
+     frames: VecDeque<(u16, Vec<u8>)>,
++    /// A BR/EDR (classic) link rather than LE.
++    pub classic: bool,
++    pub br: BrLink,
++}
++
++impl Conn {
++    fn new(handle: u16, addr: [u8; 6], addr_type: u8, classic: bool) -> Self {
++        Self {
++            handle,
++            addr,
++            addr_type,
++            encrypted: false,
++            enc_status: None,
++            mtu: 23,
++            name: String::new(),
++            bonded: false,
++            battery: None,
++            hid: Vec::new(),
++            rx: Vec::new(),
++            frames: VecDeque::new(),
++            classic,
++            br: BrLink::default(),
++        }
++    }
++
++    pub fn classic(handle: u16, addr: [u8; 6]) -> Self {
++        Self::new(handle, addr, 0, true)
++    }
+ }
+ 
+ #[derive(Default)]
+@@ -143,7 +175,10 @@ impl Controller {
+             },
+         };
+         match pkt {
+-            Packet::Event { code, params } => self.event(code, &params),
++            Packet::Event { code, params } => {
++                log::trace!("HCI event {code:#04x} {params:02x?}");
++                self.event(code, &params)
++            }
+             Packet::Acl(data) => self.acl(&data),
+             _ => {}
+         }
+@@ -151,14 +186,20 @@ impl Controller {
+     }
+ 
+     fn event(&mut self, code: u8, p: &[u8]) {
++        if self.br_event(code, p) {
++            return;
++        }
+         match code {
+             EVT_NUM_COMPLETED_PACKETS if !p.is_empty() => {
+-                let done: usize = p[1..]
+-                    .chunks_exact(4)
+-                    .take(usize::from(p[0]))
+-                    .map(|c| usize::from(u16le(&c[2..4])))
+-                    .sum();
+-                self.le.inflight = self.le.inflight.saturating_sub(done);
++                for c in p[1..].chunks_exact(4).take(usize::from(p[0])) {
++                    let handle = u16le(&c[0..2]) & 0xfff;
++                    let done = usize::from(u16le(&c[2..4]));
++                    if self.conn(handle).is_some_and(|c| c.classic) {
++                        self.br.inflight = self.br.inflight.saturating_sub(done);
++                    } else {
++                        self.le.inflight = self.le.inflight.saturating_sub(done);
++                    }
++                }
+             }
+             EVT_DISCONNECTION_COMPLETE if p.len() >= 4 && p[0] == 0 => {
+                 let handle = u16le(&p[1..3]) & 0xfff;
+@@ -173,9 +214,12 @@ impl Controller {
+                 }
+                 // The controller drops packets queued for the link without
+                 // reporting them as completed.
+-                if self.le.conns.is_empty() {
++                if !self.le.conns.iter().any(|c| !c.classic) {
+                     self.le.inflight = 0;
+                 }
++                if !self.le.conns.iter().any(|c| c.classic) {
++                    self.br.inflight = 0;
++                }
+             }
+             EVT_ENCRYPTION_CHANGE if p.len() >= 4 => {
+                 let handle = u16le(&p[1..3]) & 0xfff;
+@@ -210,20 +254,7 @@ impl Controller {
+                             u32::from(u16le(&p[12..14])) * 1250,
+                             u32::from(u16le(&p[16..18])) * 10
+                         );
+-                        self.le.conns.push(Conn {
+-                            handle,
+-                            addr,
+-                            addr_type: p[5] & 1,
+-                            encrypted: false,
+-                            enc_status: None,
+-                            mtu: 23,
+-                            name: String::new(),
+-                            bonded: false,
+-                            battery: None,
+-                            hid: Vec::new(),
+-                            rx: Vec::new(),
+-                            frames: VecDeque::new(),
+-                        });
++                        self.le.conns.push(Conn::new(handle, addr, p[5] & 1, false));
+                     }
+                 }
+                 Some(&LE_CONNECTION_UPDATE_COMPLETE) if p.len() >= 10 => {
+@@ -265,15 +296,19 @@ impl Controller {
+         let cid = u16le(&c.rx[2..4]);
+         let payload = c.rx[4..4 + len].to_vec();
+         c.rx.clear();
++        if c.classic {
++            self.br_frame(handle, cid, payload);
++            return;
++        }
+         match cid {
+             CID_SIGNAL => self.signal(handle, &payload),
+             CID_ATT if !payload.is_empty() => self.att_incoming(handle, payload),
+-            CID_SMP if !payload.is_empty() => self.queue(handle, cid, payload),
++            CID_SMP if !payload.is_empty() => self.queue_frame(handle, cid, payload),
+             _ => debug!("ignoring L2CAP frame on channel {cid:#06x}"),
+         }
+     }
+ 
+-    fn queue(&mut self, handle: u16, cid: u16, frame: Vec<u8>) {
++    pub fn queue_frame(&mut self, handle: u16, cid: u16, frame: Vec<u8>) {
+         if let Some(c) = self.conn_mut(handle) {
+             if c.frames.len() >= MAX_QUEUED_FRAMES {
+                 c.frames.pop_front();
+@@ -351,12 +386,13 @@ impl Controller {
+                 let code = if matches!(op, 0x04 | 0x06 | 0x08 | 0x10) { 0x0a } else { 0x01 };
+                 let _ = self.send_l2cap(handle, CID_ATT, &[0x01, op, attr[0], attr[1], code]);
+             }
+-            _ => self.queue(handle, CID_ATT, p),
++            _ => self.queue_frame(handle, CID_ATT, p),
+         }
+     }
+ 
+-    /// Waits until the controller has a free ACL buffer.
+-    fn wait_credit(&mut self) {
++    /// Waits until the controller has a free ACL buffer in the LE or the
++    /// BR/EDR pool.
++    fn wait_credit(&mut self, classic: bool) {
+         // Credits that arrived while someone else waited.
+         let mut i = 0;
+         while i < self.hci.backlog.len() {
+@@ -369,11 +405,23 @@ impl Controller {
+             }
+         }
+         let deadline = Instant::now() + Duration::from_secs(2);
+-        while self.le.inflight >= self.le.acl_slots {
++        loop {
++            let (inflight, slots) = if classic {
++                (self.br.inflight, self.br.acl_slots)
++            } else {
++                (self.le.inflight, self.le.acl_slots)
++            };
++            if inflight < slots {
++                break;
++            }
+             let left = deadline.saturating_duration_since(Instant::now());
+             if left.is_zero() {
+                 warn!("no ACL buffer credits for 2 s; assuming they were lost");
+-                self.le.inflight = 0;
++                if classic {
++                    self.br.inflight = 0;
++                } else {
++                    self.le.inflight = 0;
++                }
+                 break;
+             }
+             match self.hci.recv(left) {
+@@ -393,8 +441,10 @@ impl Controller {
+         frame.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+         frame.extend_from_slice(&cid.to_le_bytes());
+         frame.extend_from_slice(payload);
+-        for (i, chunk) in frame.chunks(self.le.acl_len.max(27)).enumerate() {
+-            self.wait_credit();
++        let classic = self.conn(handle).is_some_and(|c| c.classic);
++        let acl_len = if classic { self.br.acl_len } else { self.le.acl_len };
++        for (i, chunk) in frame.chunks(acl_len.max(27)).enumerate() {
++            self.wait_credit(classic);
+             // Packet boundary: first non-flushable (00), then continuing (01).
+             let hf = handle | if i == 0 { 0 } else { 0x1000 };
+             let mut pkt = Vec::with_capacity(5 + chunk.len());
+@@ -403,7 +453,11 @@ impl Controller {
+             pkt.extend_from_slice(&(chunk.len() as u16).to_le_bytes());
+             pkt.extend_from_slice(chunk);
+             self.hci.send(&pkt)?;
+-            self.le.inflight += 1;
++            if classic {
++                self.br.inflight += 1;
++            } else {
++                self.le.inflight += 1;
++            }
+         }
+         Ok(())
+     }
+diff --git a/drivers/bluetooth/rk3399-btd/src/main.rs b/drivers/bluetooth/rk3399-btd/src/main.rs
+index 0d7f8fdea182cd3cf282a9181076f8db150f314e..024cdec2a102352e39dae998b91523d87e40750c 100644
+--- a/drivers/bluetooth/rk3399-btd/src/main.rs
++++ b/drivers/bluetooth/rk3399-btd/src/main.rs
+@@ -16,6 +16,7 @@
+ //! identity and runs a BR/EDR inquiry and an LE scan.
+ 
+ mod board;
++mod bredr;
+ mod gatt;
+ mod hci;
+ mod hw;
+@@ -48,6 +49,7 @@ pub struct Controller {
+     pub version: hci::LocalVersion,
+     pub firmware: Option<String>,
+     pub le: le::LeState,
++    pub br: bredr::BrState,
+ }
+ 
+ pub type Shared = Arc<Mutex<Option<Controller>>>;
+@@ -71,6 +73,7 @@ fn pump_thread(ctl: Shared) {
+                         }
+                         ticks = ticks.wrapping_add(1);
+                         c.auto_connect_tick(&bonds);
++                        c.br_tick();
+                     }
+                     // Drain what is there, then wait briefly for more.
+                     while c.pump(Duration::ZERO) {}
+@@ -196,10 +199,14 @@ pub fn bring_up(bt: &BtNode, use_irq: bool) -> Result<Controller, String> {
+         version,
+         firmware,
+         le: le::LeState::default(),
++        br: bredr::BrState::default(),
+     };
+     if let Err(err) = ctl.le_init() {
+         warn!("LE setup failed: {err}; no LE connections");
+     }
++    if let Err(err) = ctl.bredr_init() {
++        warn!("BR/EDR setup failed: {err}; no classic connections");
++    }
+     Ok(ctl)
+ }
+ 
+@@ -238,13 +245,13 @@ fn probe() -> Result<(), String> {
+ 
+ fn setup_logging() {
+     common::init();
+-    common::setup_logging(
+-        "bluetooth",
+-        "host",
+-        "rk3399-btd",
+-        common::output_level(),
+-        common::file_level(),
+-    );
++    // BT_LOG=debug or trace (every HCI event) for troubleshooting.
++    let level = match std::env::var("BT_LOG").as_deref() {
++        Ok("debug") => log::LevelFilter::Debug,
++        Ok("trace") => log::LevelFilter::Trace,
++        _ => common::output_level(),
++    };
++    common::setup_logging("bluetooth", "host", "rk3399-btd", level, level.max(common::file_level()));
+ }
+ 
+ fn exit_quietly(daemon: daemon::Daemon) -> ! {
+diff --git a/drivers/bluetooth/rk3399-btd/src/scheme.rs b/drivers/bluetooth/rk3399-btd/src/scheme.rs
+index 9b389cbcc2e442c9edee20aea6e63e8540435472..017e62499636fb94c1c4e25100f1edc871e48d4d 100644
+--- a/drivers/bluetooth/rk3399-btd/src/scheme.rs
++++ b/drivers/bluetooth/rk3399-btd/src/scheme.rs
+@@ -6,11 +6,15 @@
+ //! - `/scheme/bluetooth/devices`  the result of the last scan
+ //! - `/scheme/bluetooth/power`    `1` or `0`; root may write it to power the
+ //!   controller up or down
+-//! - `/scheme/bluetooth/connect`  root writes `AA:BB:CC:DD:EE:FF [public|random]`
+-//!   to connect to an LE HID device (keyboard, mouse...): pairs (Just Works)
+-//!   or uses the stored bond, then starts its input. Errors show in `info`.
++//! - `/scheme/bluetooth/connect`  root writes
++//!   `AA:BB:CC:DD:EE:FF [public|random|bredr]` to connect to a HID device
++//!   (keyboard, mouse...): pairs or uses the stored bond, then starts its
++//!   input. Devices the last scan found by inquiry, and classic bonds, use
++//!   BR/EDR; others LE. Errors show in `info`.
++//! - `/scheme/bluetooth/pairing`  the passkey to type on a classic keyboard
++//!   being paired, if any
+ //! - `/scheme/bluetooth/disconnect`  root writes an address
+-//! - `/scheme/bluetooth/connections` one line per LE connection
++//! - `/scheme/bluetooth/connections` one line per connection
+ //! - `/scheme/bluetooth/bonds`    paired devices (without keys)
+ //! - `/scheme/bluetooth/unpair`   root writes an address to forget its bond
+ 
+@@ -43,6 +47,7 @@ enum Kind {
+     Connections,
+     Bonds,
+     Unpair,
++    Pairing,
+ }
+ 
+ const FILES: &[(&str, Kind)] = &[
+@@ -55,6 +60,7 @@ const FILES: &[(&str, Kind)] = &[
+     ("connections", Kind::Connections),
+     ("bonds", Kind::Bonds),
+     ("unpair", Kind::Unpair),
++    ("pairing", Kind::Pairing),
+ ];
+ 
+ impl Kind {
+@@ -144,6 +150,7 @@ impl BtScheme {
+             for f in ctl.hci.inquiry(4)? {
+                 out.push_str(&f.describe());
+                 out.push('\n');
++                found.push(f);
+             }
+             for f in ctl.hci.le_scan(std::time::Duration::from_secs(5))? {
+                 out.push_str(&f.describe());
+@@ -205,8 +212,9 @@ impl BtScheme {
+         for c in &ctl.le.conns {
+             let reports: u64 = c.hid.iter().map(|h| h.report_count).sum();
+             s.push_str(&format!(
+-                "{} handle={} encrypted={} bonded={} hid={} reports={} battery={} name={}\n",
++                "{} link={} handle={} encrypted={} bonded={} hid={} reports={} battery={} name={}\n",
+                 fmt_addr(&c.addr),
++                if c.classic { "bredr" } else { "le" },
+                 c.handle,
+                 u8::from(c.encrypted),
+                 u8::from(c.bonded),
+@@ -220,17 +228,19 @@ impl BtScheme {
+     }
+ 
+     fn bonds_text() -> String {
+-        smp::load_bonds()
+-            .iter()
+-            .map(|b| {
+-                format!(
+-                    "{} {}{}\n",
+-                    fmt_addr(&b.addr),
+-                    if b.addr_type == 0 { "public" } else { "random" },
+-                    if b.name.is_empty() { String::new() } else { format!(" {}", b.name) }
+-                )
+-            })
+-            .collect()
++        let named = |name: &str| if name.is_empty() { String::new() } else { format!(" {name}") };
++        let le = smp::load_bonds().into_iter().map(|b| {
++            format!(
++                "{} {}{}\n",
++                fmt_addr(&b.addr),
++                if b.addr_type == 0 { "public" } else { "random" },
++                named(&b.name)
++            )
++        });
++        let br = crate::bredr::load_bonds()
++            .into_iter()
++            .map(|b| format!("{} bredr{}\n", fmt_addr(&b.addr), named(&b.name)));
++        le.chain(br).collect()
+     }
+ 
+     /// Runs an operation on the controller; failures are logged and kept
+@@ -264,7 +274,22 @@ impl BtScheme {
+     fn connect(&mut self, arg: &str) -> Result<()> {
+         let mut words = arg.split_whitespace();
+         let addr = words.next().and_then(parse_addr).ok_or(Error::new(EINVAL))?;
+-        let addr_type = match words.next() {
++        let word = words.next();
++        let classic = match word {
++            Some("bredr") => true,
++            Some(_) => false,
++            // Found by inquiry, or bonded over BR/EDR (and not over LE).
++            None => {
++                self.found.iter().any(|f| f.addr == addr && !f.le)
++                    || (crate::bredr::load_bonds().iter().any(|b| b.addr == addr)
++                        && !smp::load_bonds().iter().any(|b| b.addr == addr))
++            }
++        };
++        if classic {
++            let page = self.found.iter().find(|f| f.addr == addr && !f.le).and_then(|f| f.page);
++            return self.with_ctl("connect", |ctl| ctl.br_connect(addr, page));
++        }
++        let addr_type = match word {
+             Some("public") => 0,
+             Some("random") => 1,
+             Some(_) => return Err(Error::new(EINVAL)),
+@@ -302,10 +327,18 @@ impl BtScheme {
+             let mut bonds = smp::load_bonds();
+             let before = bonds.len();
+             bonds.retain(|b| b.addr != addr);
+-            if bonds.len() == before {
++            let mut br = crate::bredr::load_bonds();
++            let br_before = br.len();
++            br.retain(|b| b.addr != addr);
++            if bonds.len() == before && br.len() == br_before {
+                 return Err("no bond".into());
+             }
+-            smp::save_bonds(&bonds);
++            if bonds.len() != before {
++                smp::save_bonds(&bonds);
++            }
++            if br.len() != br_before {
++                crate::bredr::save_bonds(&br);
++            }
+             Ok(format!("forgot {}", fmt_addr(&addr)))
+         })
+     }
+@@ -319,6 +352,13 @@ impl BtScheme {
+             Kind::Power => format!("{}\n", u8::from(self.lock().is_some())).into_bytes(),
+             Kind::Connections => self.connections_text().into_bytes(),
+             Kind::Bonds => Self::bonds_text().into_bytes(),
++            Kind::Pairing => self
++                .lock()
++                .as_ref()
++                .and_then(|c| c.br.passkey.clone())
++                .map(|(addr, key)| format!("{addr} {key:06}\n"))
++                .unwrap_or_default()
++                .into_bytes(),
+         })
+     }
+ }

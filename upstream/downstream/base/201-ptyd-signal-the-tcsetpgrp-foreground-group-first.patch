@@ -1,0 +1,85 @@
+diff --git a/ptyd/src/pty.rs b/ptyd/src/pty.rs
+index 8e602a8aaec1f692206918b61b60778eb5b7fc22..6f2601615dac12daef93b1cd0d218542b1277fe3 100644
+--- a/ptyd/src/pty.rs
++++ b/ptyd/src/pty.rs
+@@ -157,55 +157,19 @@ impl Pty {
+ 
+             if isig {
+                 if is_cc(b, VINTR) && !is_vdisable(VINTR) {
+-                    if let Some(fd) = &self.pgrp_handle {
+-                        let _ = Pty::kill(
+-                            fd,
+-                            ProcKillTarget::ThisGroup,
+-                            libredox::flag::SIGINT as usize,
+-                        );
+-                    } else if self.pgrp != 0 {
+-                        // TODO remove fallback after cap-based migration complete
+-                        let _ = libredox::call::kill(
+-                            -(self.pgrp as isize) as usize,
+-                            libredox::flag::SIGINT as _,
+-                        );
+-                    }
++                    self.signal_pgrp(libredox::flag::SIGINT as usize);
+ 
+                     b = 0;
+                 }
+ 
+                 if is_cc(b, VQUIT) && !is_vdisable(VQUIT) {
+-                    if let Some(fd) = &self.pgrp_handle {
+-                        let _ = Pty::kill(
+-                            fd,
+-                            ProcKillTarget::ThisGroup,
+-                            libredox::flag::SIGQUIT as usize,
+-                        );
+-                    } else if self.pgrp != 0 {
+-                        // TODO remove fallback after cap-based migration complete
+-                        let _ = libredox::call::kill(
+-                            -(self.pgrp as isize) as usize,
+-                            libredox::flag::SIGQUIT as _,
+-                        );
+-                    }
++                    self.signal_pgrp(libredox::flag::SIGQUIT as usize);
+ 
+                     b = 0;
+                 }
+ 
+                 if is_cc(b, VSUSP) && !is_vdisable(VSUSP) {
+-                    if let Some(fd) = &self.pgrp_handle {
+-                        let _ = Pty::kill(
+-                            fd,
+-                            ProcKillTarget::ThisGroup,
+-                            libredox::flag::SIGTSTP as usize,
+-                        );
+-                    } else if self.pgrp != 0 {
+-                        // TODO remove fallback after cap-based migration complete
+-                        let _ = libredox::call::kill(
+-                            -(self.pgrp as isize) as usize,
+-                            libredox::flag::SIGTSTP as _,
+-                        );
+-                    }
++                    self.signal_pgrp(libredox::flag::SIGTSTP as usize);
+ 
+                     b = 0;
+                 }
+@@ -343,12 +307,17 @@ impl Pty {
+     }
+ 
+     /// Sends `sig` to the terminal's foreground process group, if it has one.
++    ///
++    /// The group set with tcsetpgrp (TIOCSPGRP) comes first: job control
++    /// shells move it to each foreground job. The process group object
++    /// sent at TIOCSCTTY only names the group that acquired the terminal
++    /// (relibc sends it from a short-lived helper process), so it is used
++    /// only while no foreground group was set.
+     pub fn signal_pgrp(&self, sig: usize) {
+-        if let Some(fd) = &self.pgrp_handle {
+-            let _ = Pty::kill(fd, ProcKillTarget::ThisGroup, sig);
+-        } else if self.pgrp != 0 {
+-            // TODO remove fallback after cap-based migration complete
++        if self.pgrp != 0 {
+             let _ = libredox::call::kill(-(self.pgrp as isize) as usize, sig as _);
++        } else if let Some(fd) = &self.pgrp_handle {
++            let _ = Pty::kill(fd, ProcKillTarget::ThisGroup, sig);
+         }
+     }
+ 

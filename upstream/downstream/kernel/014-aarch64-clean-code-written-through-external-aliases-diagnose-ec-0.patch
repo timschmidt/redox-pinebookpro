@@ -1,0 +1,147 @@
+diff --git a/rmm/src/page/mapper.rs b/rmm/src/page/mapper.rs
+index 26cd056424dd8ef20345279438da2b9bf9ca9365..5ea462d259efb03319dc6eb803257a093433bf29 100644
+--- a/rmm/src/page/mapper.rs
++++ b/rmm/src/page/mapper.rs
+@@ -95,7 +95,16 @@ impl<A: Arch, F> PageMapper<A, F> {
+                 let old_phys = old_entry.address().ok()?;
+                 let old_flags = old_entry.flags();
+                 let (new_phys, new_flags) = f(old_phys, old_flags)?;
+-                if new_phys != old_phys || !old_flags.has_execute() || !old_flags.has_user() {
++                // Sync when user code becomes executable, and when writable
++                // executable memory stops being writable (code written
++                // through an RWX mapping, then made read-only): any CPU may
++                // have prefetched the page's old contents while it was
++                // executable and writable.
++                if new_phys != old_phys
++                    || !old_flags.has_execute()
++                    || !old_flags.has_user()
++                    || (old_flags.has_write() && !new_flags.has_write())
++                {
+                     A::sync_icache(new_phys, new_flags.data(), A::PAGE_SIZE);
+                 }
+                 // TODO: Higher-level PageEntry::new interface?
+diff --git a/src/arch/aarch64/interrupt/exception.rs b/src/arch/aarch64/interrupt/exception.rs
+index a8379a0846b104b74ab43ff35e56f9c6f24abf00..70f0faaf1939dd9d82b8ab162818b5e0201cd875 100644
+--- a/src/arch/aarch64/interrupt/exception.rs
++++ b/src/arch/aarch64/interrupt/exception.rs
+@@ -210,6 +210,9 @@ exception_stack!(synchronous_exception_at_el0, |stack| {
+                     );
+                     let far_el1 = far_el1();
+                     println!("FAR_EL1: {:#0x}", far_el1);
++                    if ty == 0 {
++                        report_undefined_instruction(stack.iret.elr_el1);
++                    }
+                     //crate::debugger::debugger(None);
+                     stack.trace();
+                     excp_handler(Exception {
+@@ -240,3 +243,44 @@ impl ArchIntCtx for InterruptStack {
+         self.scratch.x0 = 1;
+     }
+ }
++
++/// For an undefined instruction at EL0, show what the data side sees at the
++/// faulting PC: a valid instruction there means instruction fetch saw stale
++/// data (I-cache or TLB), anything else means the frame itself changed.
++fn report_undefined_instruction(elr: usize) {
++    let par: u64;
++    unsafe {
++        core::arch::asm!(
++            "at s1e0r, {va}",
++            "isb",
++            "mrs {par}, par_el1",
++            va = in(reg) elr,
++            par = out(reg) par,
++        );
++    }
++    if par & 1 != 0 {
++        println!("ELR {:#x}: no EL0 read translation (PAR {:#x})", elr, par);
++        return;
++    }
++    let phys = (par as usize & 0x0000_ffff_ffff_f000) | (elr & 0xfff);
++    let virt = unsafe {
++        <crate::memory::RmmA as rmm::Arch>::phys_to_virt(rmm::PhysicalAddress::new(phys))
++    };
++    let word = unsafe { core::ptr::read_volatile(virt.data() as *const u32) };
++    let mut page_nonzero = 0;
++    for i in 0..1024 {
++        let w = unsafe {
++            core::ptr::read_volatile(((virt.data() & !0xfff) as *const u32).add(i))
++        };
++        if w != 0 {
++            page_nonzero += 1;
++        }
++    }
++    let frame = rmm::PhysicalAddress::new(phys & !0xfff);
++    let info = crate::memory::get_page_info(crate::memory::Frame::containing(frame))
++        .map(|i| i.refcount());
++    println!(
++        "ELR {:#x} -> phys {:#x}: data side reads {:#010x}; {} of 1024 words nonzero; frame refcount {:?}",
++        elr, phys, word, page_nonzero, info
++    );
++}
+diff --git a/src/context/memory.rs b/src/context/memory.rs
+index 698b37f0e915c13495419826971f027fac29d2b5..fa7999b40f89a2afc536c02ce83bc24ed5cd2573 100644
+--- a/src/context/memory.rs
++++ b/src/context/memory.rs
+@@ -2090,6 +2090,11 @@ impl Grant {
+                 TlbShootdownActions::FREE,
+             );
+         } else {
++            // Memory written through a borrowed alias of another address
++            // space may be code (exec loads programs this way); make it
++            // visible to instruction fetches on every CPU.
++            let sync_code = matches!(self.info.provider, Provider::External { .. })
++                && self.info.flags.has_write();
+             for page in self.span().pages() {
+                 // Lazy mappings do not need to be unmapped.
+                 let Some((phys, lvl, _, flush)) =
+@@ -2104,9 +2109,15 @@ impl Grant {
+                 unsafe {
+                     flush.ignore();
+                 }
++                if sync_code {
++                    clean_dcache_to_pou(phys, PAGE_SIZE);
++                }
+ 
+                 flusher.queue(Frame::containing(phys), None, TlbShootdownActions::FREE);
+             }
++            if sync_code {
++                invalidate_icache_all();
++            }
+         }
+ 
+         self.info.mapped = false;
+@@ -2522,6 +2533,33 @@ fn cow(
+     })
+ }
+ 
++/// Clean data cache lines of physical memory to the point of unification,
++/// so instruction fetches on any CPU see what was written (AArch64 only).
++#[allow(unused_variables)]
++fn clean_dcache_to_pou(phys: rmm::PhysicalAddress, size: usize) {
++    #[cfg(target_arch = "aarch64")]
++    unsafe {
++        let ctr: usize;
++        core::arch::asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack));
++        let line = 4usize << ((ctr >> 16) & 0xf);
++        let start = RmmA::phys_to_virt(phys).data();
++        let mut addr = start & !(line - 1);
++        while addr < start + size {
++            core::arch::asm!("dc cvau, {}", in(reg) addr, options(nostack));
++            addr += line;
++        }
++    }
++}
++
++/// Invalidate all instruction caches in the inner shareable domain after
++/// [`clean_dcache_to_pou`] (AArch64 only).
++fn invalidate_icache_all() {
++    #[cfg(target_arch = "aarch64")]
++    unsafe {
++        core::arch::asm!("dsb ish", "ic ialluis", "dsb ish", "isb", options(nostack));
++    }
++}
++
+ /// Frames are zeroed (or copied) through the kernel's write-back linear mapping. If the frame is
+ /// then mapped with a non-cacheable memory type (aarch64 drivers map DMA buffers uncached), dirty
+ /// lines of the linear alias may be evicted later and overwrite data written through the uncached

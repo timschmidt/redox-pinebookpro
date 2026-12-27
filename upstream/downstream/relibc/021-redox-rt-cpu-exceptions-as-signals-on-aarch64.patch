@@ -1,0 +1,315 @@
+diff --git a/redox-rt/src/arch/aarch64.rs b/redox-rt/src/arch/aarch64.rs
+index a40d146158a0f37d289080f65c8dfafbf4c2c250..b4ec8ec2a05b2e215e7e37b9429b5e870033beb5 100644
+--- a/redox-rt/src/arch/aarch64.rs
++++ b/redox-rt/src/arch/aarch64.rs
+@@ -1,11 +1,11 @@
+-use core::{cell::SyncUnsafeCell, mem::offset_of, ptr::NonNull};
++use core::{cell::SyncUnsafeCell, mem::offset_of, ptr::NonNull, sync::atomic::AtomicU32};
+ 
+ use syscall::{data::*, error::*};
+ 
+ use crate::{
+     Tcb,
+     proc::{FdGuard, FdGuardUpper, ForkArgs, fork_inner},
+-    signal::{PosixStackt, RtSigarea, SigStack, inner_c},
++    signal::{PosixStackt, RtSigarea, SigStack, inner_c, inner_excp_c},
+ };
+ use redox_protocols::protocol::{ProcCall, RtSigInfo};
+ 
+@@ -484,6 +484,168 @@ asmfunction!(__relibc_internal_sigentry: ["
+     FP_AREA = const 32 * 16 + 16, // q0-q31, fpcr, fpsr
+ ]);
+ 
++// The kernel enters here for a CPU exception in user code, with pc and x0
++// saved in the sigcontrol struct (like for signals), the exception in
++// saved_excp_code/addr, and signal delivery inhibited. The frame is the one
++// __relibc_internal_sigentry builds; inner_excp maps the exception to a
++// signal and runs its handler or ends the process.
++asmfunction!(__relibc_internal_excpentry: ["
++    clrex
++
++    mrs x0, tpidr_el0 // ABI ptr
++    ldr x0, [x0] // TCB ptr
++
++    stp x1, x2, [x0, #{tcb_sa_off} + {sa_tmp_x1_x2}]
++    stp x3, x4, [x0, #{tcb_sa_off} + {sa_tmp_x3_x4}]
++    stp x5, x6, [x0, #{tcb_sa_off} + {sa_tmp_x5_x6}]
++    stp x7, x8, [x0, #{tcb_sa_off} + {sa_tmp_x7_x8}]
++    mov x1, sp
++    str x1, [x0, #{tcb_sa_off} + {sa_tmp_sp}]
++
++    // Use the alternate stack, unless already on it, if a handler of an
++    // exception signal asked for it (SA_ONSTACK): a stack overflow cannot
++    // be handled on the overflowed stack. With no alternate stack, top is
++    // usize::MAX and bottom 0, so sp stays.
++    adrp x2, {bitset}
++    ldr w2, [x2, #:lo12:{bitset}]
++    cbz w2, 1f
++    ldr x3, [x0, #{tcb_sa_off} + {sa_altstack_top}]
++    ldr x4, [x0, #{tcb_sa_off} + {sa_altstack_bottom}]
++    cmp x1, x3
++    csel x1, x3, x1, hi
++    cmp x1, x4
++    csel x1, x3, x1, ls
++1:
++    sub x1, x1, {REDZONE_SIZE}
++    and x1, x1, -{STACK_ALIGN}
++    mov sp, x1
++
++    sub sp, sp, #{FP_AREA}
++    stp q0, q1, [sp, #0]
++    stp q2, q3, [sp, #32]
++    stp q4, q5, [sp, #64]
++    stp q6, q7, [sp, #96]
++    stp q8, q9, [sp, #128]
++    stp q10, q11, [sp, #160]
++    stp q12, q13, [sp, #192]
++    stp q14, q15, [sp, #224]
++    stp q16, q17, [sp, #256]
++    stp q18, q19, [sp, #288]
++    stp q20, q21, [sp, #320]
++    stp q22, q23, [sp, #352]
++    stp q24, q25, [sp, #384]
++    stp q26, q27, [sp, #416]
++    stp q28, q29, [sp, #448]
++    stp q30, q31, [sp, #480]
++    mrs x2, fpcr
++    mrs x3, fpsr
++    str x2, [sp, #512]
++    str x3, [sp, #520]
++
++    ldr x2, [x0, #{tcb_sc_off} + {sc_saved_pc}]
++    ldr x3, [x0, #{tcb_sc_off} + {sc_saved_x0}]
++    stp x2, x3, [sp, #-16]!
++
++    ldr x2, [x0, #{tcb_sa_off} + {sa_tmp_sp}]
++    mrs x3, nzcv
++    stp x2, x3, [sp, #-16]!
++
++    ldp x2, x3, [x0, #{tcb_sa_off} + {sa_tmp_x1_x2}]
++    stp x3, x2, [sp, #-16]!
++    ldp x3, x4, [x0, #{tcb_sa_off} + {sa_tmp_x3_x4}]
++    stp x4, x3, [sp, #-16]!
++    ldp x5, x6, [x0, #{tcb_sa_off} + {sa_tmp_x5_x6}]
++    stp x6, x5, [sp, #-16]!
++    ldp x7, x8, [x0, #{tcb_sa_off} + {sa_tmp_x7_x8}]
++    stp x8, x7, [sp, #-16]!
++
++    stp x10, x9, [sp, #-16]!
++    stp x12, x11, [sp, #-16]!
++    stp x14, x13, [sp, #-16]!
++    stp x16, x15, [sp, #-16]!
++    stp x18, x17, [sp, #-16]!
++    stp x20, x19, [sp, #-16]!
++    stp x22, x21, [sp, #-16]!
++    stp x24, x23, [sp, #-16]!
++    stp x26, x25, [sp, #-16]!
++    stp x28, x27, [sp, #-16]!
++    stp x30, x29, [sp, #-16]!
++
++    sub sp, sp, #64
++
++    mov x0, sp
++    bl {inner_excp}
++
++    add sp, sp, #64
++
++    ldp x30, x29, [sp], #16
++    ldp x28, x27, [sp], #16
++    ldp x26, x25, [sp], #16
++    ldp x24, x23, [sp], #16
++    ldp x22, x21, [sp], #16
++    ldp x20, x19, [sp], #16
++    ldp x18, x17, [sp], #16
++    ldp x16, x15, [sp], #16
++    ldp x14, x13, [sp], #16
++    ldp x12, x11, [sp], #16
++    ldp x10, x9, [sp], #16
++    ldp x8, x7, [sp], #16
++    ldp x6, x5, [sp], #16
++    ldp x4, x3, [sp], #16
++    ldp x2, x1, [sp], #16
++
++    ldr x0, [sp, #8]
++    msr nzcv, x0
++
++    mov x18, sp
++    ldp q0, q1, [x18, #32 + 0]
++    ldp q2, q3, [x18, #32 + 32]
++    ldp q4, q5, [x18, #32 + 64]
++    ldp q6, q7, [x18, #32 + 96]
++    ldp q8, q9, [x18, #32 + 128]
++    ldp q10, q11, [x18, #32 + 160]
++    ldp q12, q13, [x18, #32 + 192]
++    ldp q14, q15, [x18, #32 + 224]
++    ldp q16, q17, [x18, #32 + 256]
++    ldp q18, q19, [x18, #32 + 288]
++    ldp q20, q21, [x18, #32 + 320]
++    ldp q22, q23, [x18, #32 + 352]
++    ldp q24, q25, [x18, #32 + 384]
++    ldp q26, q27, [x18, #32 + 416]
++    ldp q28, q29, [x18, #32 + 448]
++    ldp q30, q31, [x18, #32 + 480]
++    ldr x0, [x18, #32 + 512]
++    msr fpcr, x0
++    ldr x0, [x18, #32 + 520]
++    msr fpsr, x0
++
++    ldr x0, [x18]
++    mov sp, x0
++    ldp x18, x0, [x18, #16]
++    br x18
++"] <= [
++    tcb_sc_off = const (offset_of!(crate::Tcb, os_specific) + offset_of!(RtSigarea, control)),
++    tcb_sa_off = const (offset_of!(crate::Tcb, os_specific) + offset_of!(RtSigarea, arch)),
++    sa_tmp_x1_x2 = const offset_of!(SigArea, tmp_x1_x2),
++    sa_tmp_x3_x4 = const offset_of!(SigArea, tmp_x3_x4),
++    sa_tmp_x5_x6 = const offset_of!(SigArea, tmp_x5_x6),
++    sa_tmp_x7_x8 = const offset_of!(SigArea, tmp_x7_x8),
++    sa_tmp_sp = const offset_of!(SigArea, tmp_sp),
++    sa_altstack_top = const offset_of!(SigArea, altstack_top),
++    sa_altstack_bottom = const offset_of!(SigArea, altstack_bottom),
++    sc_saved_pc = const offset_of!(Sigcontrol, saved_ip),
++    sc_saved_x0 = const offset_of!(Sigcontrol, saved_archdep_reg),
++    bitset = sym GLOBAL_EXCP_STACK_BITSET,
++    inner_excp = sym inner_excp_c,
++    STACK_ALIGN = const 16,
++    REDZONE_SIZE = const 128,
++    FP_AREA = const 32 * 16 + 16, // q0-q31, fpcr, fpsr
++]);
++
++/// Exception signals (bit = signal number) whose handler wants the
++/// alternate stack (SA_ONSTACK).
++pub(crate) static GLOBAL_EXCP_STACK_BITSET: AtomicU32 = AtomicU32::new(0);
++
+ asmfunction!(__relibc_internal_rlct_clone_ret: ["
+     # Load registers
+     ldp x8, x0, [sp], #16
+@@ -531,10 +693,20 @@ pub unsafe fn arch_pre(stack: &mut SigStack, os: &mut SigArea) -> PosixStackt {
+         flags: 0,                  // TODO
+     }
+ }
+-/// map to `si_signo` and `si_code`.
+-pub(crate) fn map_err_code(_excp: &syscall::Exception) -> (usize, usize) {
++/// map to `si_signo` and `si_code`, from the exception class (ESR_EL1.EC)
++pub(crate) fn map_err_code(excp: &syscall::Exception) -> (usize, usize) {
+     use redox_protocols::protocol::*;
+-    (SIGABRT, 0 /* todo */)
++    match excp.code {
++        0x00 | 0x0e => (SIGILL, 1 /* ILL_ILLOPC */),
++        0x22 | 0x26 => (SIGBUS, 1 /* BUS_ADRALN */),
++        0x2f => (SIGBUS, 3 /* BUS_OBJERR: SError */),
++        0x28 | 0x2c => (SIGFPE, 0),
++        0x30..=0x3c => (SIGTRAP, 1 /* TRAP_BRKPT */),
++        // Instruction and data aborts. The fault status is not passed on, so
++        // an access to a mapped page without permission is also MAPERR.
++        0x20 | 0x21 | 0x24 | 0x25 => (SIGSEGV, 1 /* SEGV_MAPERR */),
++        _ => (SIGSEGV, 0),
++    }
+ }
+ pub fn arch_ret_to_sig(stack: &mut SigStack, control: &Sigcontrol) {
+     let orig_pc = core::mem::replace(
+diff --git a/redox-rt/src/signal.rs b/redox-rt/src/signal.rs
+index 64497101241c1b9a7b641b6a9c3c55c0a968459a..056dd8d134b5c1fdc0cbc6721d0ca68b7cd61591 100644
+--- a/redox-rt/src/signal.rs
++++ b/redox-rt/src/signal.rs
+@@ -31,7 +31,7 @@ pub fn sighandler_function() -> usize {
+     __relibc_internal_sigentry as *const () as usize
+ }
+ 
+-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
++#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+ pub fn excp_handler_function() -> usize {
+     __relibc_internal_excpentry as *const () as usize
+ }
+@@ -331,7 +331,31 @@ unsafe fn inner_excp(stack: &mut SigStack) {
+         convert_old(&PROC_CONTROL_STRUCT.actions[si_signo - 1])
+     };
+ 
+-    if let SigactionKind::Handled { handler } = sigaction.kind {
++    // A fault while its signal is blocked (for instance inside its own
++    // handler) cannot be handled: take the default action, as Linux does.
++    let prev_sigallow = get_allowset_raw(&os.control.word);
++    let blocked = prev_sigallow & sig_bit(si_signo as u32) == 0;
++
++    if let (SigactionKind::Handled { handler }, false) = (sigaction.kind, blocked) {
++        // As for other signals: block sa_mask and (without SA_NODEFER) the
++        // signal itself while the handler runs, and allow delivery again
++        // before calling it, so that a handler leaving with siglongjmp (the
++        // usual way out of a fault) leaves no exception state behind; the
++        // next fault would otherwise count as a double fault.
++        let mut sigallow_inside = !sigaction.mask & prev_sigallow;
++        if !sigaction.flags.contains(SigactionFlags::NODEFER) {
++            sigallow_inside &= !sig_bit(si_signo as u32);
++        }
++        let _ = set_allowset_raw(&os.control.word, prev_sigallow, sigallow_inside);
++        stack.old_mask = prev_sigallow;
++        core::sync::atomic::compiler_fence(Ordering::Release);
++        control_flags.store(
++            control_flags.load(Ordering::Relaxed)
++                & !SigcontrolFlags::HANDLING_EXCEPTION.bits()
++                & !SigcontrolFlags::INHIBIT_DELIVERY.bits(),
++            Ordering::Relaxed,
++        );
++
+         if sigaction.flags.contains(SigactionFlags::SIGINFO) {
+             let mut info = SiginfoAbi {
+                 si_signo: si_signo_s,
+@@ -355,6 +379,16 @@ unsafe fn inner_excp(stack: &mut SigStack) {
+         } else if let Some(handler) = unsafe { handler.handler } {
+             handler(si_signo_s);
+         }
++
++        // Returned: restore the mask with delivery inhibited, then return
++        // to the faulting instruction.
++        control_flags.store(
++            control_flags.load(Ordering::Relaxed) | SigcontrolFlags::INHIBIT_DELIVERY.bits(),
++            Ordering::Release,
++        );
++        core::sync::atomic::compiler_fence(Ordering::Acquire);
++        let inside = get_allowset_raw(&os.control.word);
++        let _ = set_allowset_raw(&os.control.word, inside, stack.old_mask);
+     } else {
+         #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+         crash_dump(stack, excp.address, si_signo, si_code);
+@@ -660,17 +694,25 @@ fn sigaction_inner(
+     let new_first = (handler as u64) | (u64::from(flags.bits() & STORED_FLAGS) << 32);
+     action.first.store(new_first, Ordering::Relaxed);
+     action.user_data.store(mask, Ordering::Relaxed);
+-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
++    #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+     update_excp_stack_bitset(usize::from(signal), flags);
+     Ok(())
+ }
+ 
+-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
++#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+ fn update_excp_stack_bitset(sig_num: usize, flags: SigactionFlags) {
+     use redox_protocols::protocol::*;
+     let onstack = flags.contains(SigactionFlags::ONSTACK);
+ 
+-    // see map_err_code
++    // see map_err_code. On aarch64 the exception class does not fit in
++    // the bitset; it is indexed by signal number, and the entry switches
++    // stacks when any bit is set.
++    #[cfg(target_arch = "aarch64")]
++    let vectors: &[u32] = match sig_num {
++        SIGSEGV | SIGILL | SIGFPE | SIGTRAP | SIGBUS => &[sig_num as u32][..],
++        _ => &[][..],
++    };
++    #[cfg(not(target_arch = "aarch64"))]
+     let vectors: &[u32] = match sig_num {
+         SIGSEGV => &[14][..],
+         SIGILL => &[6][..],
+@@ -881,9 +923,9 @@ pub type RtSigarea = RtTcb; // TODO
+ pub fn current_setsighandler_struct() -> SetSighandlerData {
+     SetSighandlerData {
+         user_handler: sighandler_function(),
+-        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
++        #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+         excp_handler: excp_handler_function(),
+-        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
++        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
+         excp_handler: 0, // TODO
+         thread_control_addr: core::ptr::addr_of!(
+             unsafe { Tcb::current() }.unwrap().os_specific.control

@@ -1,0 +1,94 @@
+diff --git a/drivers/usb/xhcid/src/main.rs b/drivers/usb/xhcid/src/main.rs
+index 286d4536cc028f437675fee1e16affed4c8c3136..110ed6e09a697037b3def90cc21dabdfb401e143 100644
+--- a/drivers/usb/xhcid/src/main.rs
++++ b/drivers/usb/xhcid/src/main.rs
+@@ -103,6 +103,9 @@ fn daemon_with_context_size<const N: usize>(
+     run::<N>(daemon, name, address, interrupt_method, irq_file, Some(pcid_handle))
+ }
+ 
++/// Threads serving the scheme, i.e. transfers that can be pending at once.
++const SCHEME_THREADS: usize = 8;
++
+ fn run<const N: usize>(
+     daemon: daemon::Daemon,
+     name: String,
+@@ -112,8 +115,11 @@ fn run<const N: usize>(
+     pcid_handle: Option<PciFunctionHandle>,
+ ) -> ! {
+     let scheme_name = format!("usb.{}", name);
+-    let socket = Socket::create().expect("xhcid: failed to create usb scheme");
+-    let handler = Blocking::new(Box::new(socket), 16);
++    let socket = Arc::new(Socket::create().expect("xhcid: failed to create usb scheme"));
++    // One request per thread: a transfer can wait for the device for good
++    // (bulk and interrupt IN endpoints, e.g. a network adapter without a
++    // link), and the other threads keep serving everything else meanwhile.
++    let handler = Blocking::new(socket.clone(), 1);
+ 
+     let hci = Arc::new(
+         Xhci::<N>::new(scheme_name.clone(), address, interrupt_method, pcid_handle)
+@@ -129,6 +135,22 @@ fn run<const N: usize>(
+ 
+     hci.poll();
+ 
++    for i in 1..SCHEME_THREADS {
++        let socket = socket.clone();
++        let hci = hci.clone();
++        let spawned = std::thread::Builder::new()
++            .name(format!("scheme{i}"))
++            .spawn(move || {
++                Blocking::new(socket, 1)
++                    .process_requests_blocking(&*hci)
++                    .expect("xhcid: failed to process requests");
++            });
++        if let Err(err) = spawned {
++            log::warn!("xhcid: cannot start scheme thread {i}: {err}");
++            break;
++        }
++    }
++
+     handler
+         .process_requests_blocking(&*hci)
+         .expect("xhcid: failed to process requests");
+diff --git a/drivers/usb/xhcid/src/xhci/scheme.rs b/drivers/usb/xhcid/src/xhci/scheme.rs
+index 96b463120133a0414d150e005dfe137873a79413..5fa0f1063518ed993abe3fbe98cf7a9f02aef304 100644
+--- a/drivers/usb/xhcid/src/xhci/scheme.rs
++++ b/drivers/usb/xhcid/src/xhci/scheme.rs
+@@ -232,7 +232,8 @@ impl<const N: usize> Xhci<N> {
+                 .enumerate()
+                 .filter(|(_, port)| port.flags().contains(port::PortFlags::CCS))
+             {
+-                write!(contents, "port{}\n", index).unwrap();
++                // Port IDs count from 1 (PortId, the enumerator's log).
++                write!(contents, "port{}\n", index + 1).unwrap();
+             }
+ 
+             Ok(Handle::TopLevel(contents))
+@@ -569,7 +570,13 @@ impl<const N: usize> SchemeSync for &Xhci<N> {
+ 
+             &mut Handle::Endpoint(port_num, endp_num, ref mut st) => match st {
+                 EndpointHandleTy::Ctl => self.on_read_endp_ctl(port_num, endp_num, buf),
+-                EndpointHandleTy::Data => block_on(self.on_read_endp_data(port_num, endp_num, buf)),
++                EndpointHandleTy::Data => {
++                    // A transfer may wait for the device indefinitely (bulk
++                    // and interrupt IN): do not hold the handle table lock
++                    // meanwhile, other threads serve the other handles.
++                    drop(guard);
++                    block_on(self.on_read_endp_data(port_num, endp_num, buf))
++                }
+                 EndpointHandleTy::Root(_) => Err(Error::new(EBADF)),
+             },
+             &mut Handle::PortState(port_num) => {
+@@ -636,8 +643,12 @@ impl<const N: usize> SchemeSync for &Xhci<N> {
+                 Ok(buf.len())
+             }
+             &mut Handle::Endpoint(port_num, endp_num, ref ep_file_ty) => match ep_file_ty {
+-                EndpointHandleTy::Ctl => block_on(self.on_write_endp_ctl(port_num, endp_num, buf)),
++                EndpointHandleTy::Ctl => {
++                    drop(guard);
++                    block_on(self.on_write_endp_ctl(port_num, endp_num, buf))
++                }
+                 EndpointHandleTy::Data => {
++                    drop(guard);
+                     block_on(self.on_write_endp_data(port_num, endp_num, buf))
+                 }
+                 EndpointHandleTy::Root(_) => return Err(Error::new(EBADF)),

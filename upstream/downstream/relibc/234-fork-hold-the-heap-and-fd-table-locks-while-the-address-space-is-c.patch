@@ -1,0 +1,234 @@
+diff --git a/redox-rt/src/proc.rs b/redox-rt/src/proc.rs
+index b4fcc740b66f19598d3de60dd07710a63a04828a..c8e240175bc8886221774faedf11b88493113476 100644
+--- a/redox-rt/src/proc.rs
++++ b/redox-rt/src/proc.rs
+@@ -1129,7 +1129,11 @@ pub fn fork_inner(initial_rsp: *mut usize, args: &ForkArgs) -> Result<usize> {
+             let new_addr_space_sel_fd = new_thr_fd.dup_into_upper(b"current-addrspace")?;
+ 
+             let cur_addr_space_fd = cur_thr_fd.dup_into_upper(b"addrspace")?;
+-            let new_addr_space_fd = cur_addr_space_fd.dup_into_upper(b"exclusive")?;
++            let new_addr_space_fd = FdGuard::new(crate::sys::dup_into_upper_for_fork_copy(
++                cur_addr_space_fd.as_raw_fd(),
++                b"exclusive",
++            )?)
++            .to_upper()?;
+ 
+             let mut grant_desc_buf = [GrantDesc::default(); 16];
+             loop {
+diff --git a/redox-rt/src/sys.rs b/redox-rt/src/sys.rs
+index 032ab7c3b48977ab54fcd4ff75aabbb4d1de74a9..494efaf1aea16b7cb93af1018a4bde97da9ea4ea 100644
+--- a/redox-rt/src/sys.rs
++++ b/redox-rt/src/sys.rs
+@@ -1039,6 +1039,70 @@ pub fn dup_into_upper(fd: usize, buf: &[u8]) -> Result<usize> {
+     Ok(out)
+ }
+ 
++/// Locks taken by the C library around the fork-time copy of the address
++/// space (relibc's heap lock), after the fd table locks.
++pub struct ForkCopyLock {
++    pub lock: unsafe fn(),
++    pub unlock: unsafe fn(),
++}
++
++static FORK_COPY_LOCK: core::sync::atomic::AtomicPtr<ForkCopyLock> =
++    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
++
++/// Sets the lock held, besides the fd table, while fork() copies the
++/// address space.
++pub fn set_fork_copy_lock(lock: &'static ForkCopyLock) {
++    FORK_COPY_LOCK.store(core::ptr::from_ref(lock).cast_mut(), Ordering::Release);
++}
++
++/// `dup_into_upper` for the dup that copies the address space in fork().
++///
++/// A lock held by another thread at the moment of the copy stays held in
++/// the child, where that thread does not exist: the child hung at its next
++/// malloc() or close() (Go's forked children before exec). The fd table
++/// locks and the heap lock are so held across the copy, which allocates
++/// nothing; the table slot is taken before.
++pub fn dup_into_upper_for_fork_copy(fd: usize, buf: &[u8]) -> Result<usize> {
++    let _siglock = tmp_disable_signals();
++
++    let out_idx = {
++        let mut fdtbl_guard = current_filetable().inner.lock();
++        let fd_guard = current_filetable().fd.lock();
++        fdtbl_guard.insert_upper(0, fd_guard.as_ref())?
++    };
++    let out = out_idx | syscall::UPPER_FDTBL_TAG;
++
++    let res = {
++        let _fdtbl_guard = current_filetable().inner.lock();
++        let _fd_guard = current_filetable().fd.lock();
++        let extra = unsafe { FORK_COPY_LOCK.load(Ordering::Acquire).as_ref() };
++        if let Some(extra) = extra {
++            unsafe { (extra.lock)() };
++        }
++        let res = unsafe {
++            syscall::syscall4(
++                syscall::SYS_DUP_INTO,
++                fd,
++                buf.as_ptr() as usize,
++                buf.len(),
++                out,
++            )
++        };
++        if let Some(extra) = extra {
++            unsafe { (extra.unlock)() };
++        }
++        res
++    };
++
++    if res.is_err() {
++        let mut guard = current_filetable().inner.lock();
++        let _ = guard.remove(out);
++        return res;
++    }
++
++    Ok(out)
++}
++
+ pub fn dup_into_upper_raw(fd: usize, buf: &[u8]) -> Result<usize> {
+     let out_idx = {
+         let mut fdtbl_guard = current_filetable().inner.lock();
+diff --git a/src/platform/allocator/mod.rs b/src/platform/allocator/mod.rs
+index fc3f7d6535562372d3a4f49216a5ef591f88c8a3..101eefad28b835e163191029173d65287b68c233 100644
+--- a/src/platform/allocator/mod.rs
++++ b/src/platform/allocator/mod.rs
+@@ -31,6 +31,24 @@ impl Allocator {
+     }
+ }
+ 
++/// Takes the heap lock for fork(), so that the child does not get it held
++/// by a thread that it does not have.
++///
++/// # Safety
++/// Must be followed by [`unlock_for_fork`] in the parent and the child,
++/// with no allocation in between.
++pub unsafe fn lock_for_fork() {
++    unsafe { (*ALLOCATOR.get()).manual_lock() };
++}
++
++/// Releases the heap lock taken by [`lock_for_fork`].
++///
++/// # Safety
++/// Only after [`lock_for_fork`].
++pub unsafe fn unlock_for_fork() {
++    unsafe { (*ALLOCATOR.get()).manual_unlock() };
++}
++
+ unsafe impl GlobalAlloc for Allocator {
+     #[inline]
+     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+diff --git a/src/platform/redox/mod.rs b/src/platform/redox/mod.rs
+index fcb60f549da9c4a6bafc8ce0ecd31fb28e34cb7f..82f2afe22ba138419d78b749fd589b8de9a50b5d 100644
+--- a/src/platform/redox/mod.rs
++++ b/src/platform/redox/mod.rs
+@@ -646,6 +646,14 @@ impl Pal for Sys {
+         // TODO: Find way to avoid lock.
+         let _guard = CLONE_LOCK.write();
+ 
++        // The heap lock is held while the address space is copied (after
++        // the fd table locks, which are held while allocating).
++        static HEAP_LOCK: redox_rt::sys::ForkCopyLock = redox_rt::sys::ForkCopyLock {
++            lock: crate::platform::allocator::lock_for_fork,
++            unlock: crate::platform::allocator::unlock_for_fork,
++        };
++        redox_rt::sys::set_fork_copy_lock(&HEAP_LOCK);
++
+         let r = redox_rt::proc::fork_impl(&redox_rt::proc::ForkArgs::Managed);
+ 
+         #[cfg(not(feature = "no_trace"))]
+diff --git a/tests/Makefile.tests.mk b/tests/Makefile.tests.mk
+index 55a14e05128c34ce6d67fe6974eeaf4c06cfb7a7..74d10333e081c76418720a211baef79477cee461 100644
+--- a/tests/Makefile.tests.mk
++++ b/tests/Makefile.tests.mk
+@@ -297,6 +297,7 @@ VARIED_NAMES=\
+ 	signals/sigset-9 \
+ 	signals/stackoverflow \
+ 	signals/ucontext-pc \
++	unistd/fork-threads \
+ 	stdio/ctermid \
+ 	stdio/tempnam \
+ 	stdio/tmpnam \
+diff --git a/tests/unistd/fork-threads.c b/tests/unistd/fork-threads.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..b7727b1ab7b8721b342e4cef00d97ea1b8d1e8c3
+--- /dev/null
++++ b/tests/unistd/fork-threads.c
+@@ -0,0 +1,76 @@
++/* fork() while other threads malloc/free and open/close: the child must
++ * be able to malloc and close. Hung children are reported and killed. */
++#include <fcntl.h>
++#include <pthread.h>
++#include <signal.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/wait.h>
++#include <time.h>
++#include <unistd.h>
++
++static volatile int stop;
++
++static void *heap_worker(void *arg) {
++    (void)arg;
++    while (!stop) {
++        void *p[16];
++        for (int i = 0; i < 16; i++) { p[i] = malloc(16 + i * 97); memset(p[i], i, 16); }
++        for (int i = 0; i < 16; i++) free(p[i]);
++    }
++    return NULL;
++}
++
++static void *fd_worker(void *arg) {
++    (void)arg;
++    while (!stop) {
++        int fd = open("/dev/null", O_RDONLY);
++        if (fd >= 0) { int d = dup(fd); if (d >= 0) close(d); close(fd); }
++    }
++    return NULL;
++}
++
++int main(int argc, char **argv) {
++    int n = argc > 1 ? atoi(argv[1]) : 100;
++    pthread_t t[4];
++    pthread_create(&t[0], NULL, heap_worker, NULL);
++    pthread_create(&t[1], NULL, heap_worker, NULL);
++    pthread_create(&t[2], NULL, fd_worker, NULL);
++    pthread_create(&t[3], NULL, fd_worker, NULL);
++    int hung = 0, bad = 0;
++    for (int i = 0; i < n; i++) {
++        pid_t p = fork();
++        if (p == 0) {
++            char *s = malloc(4096);
++            if (!s) _exit(3);
++            snprintf(s, 4096, "child %d", i);
++            int fd = open("/dev/null", O_WRONLY);
++            if (fd < 0) _exit(4);
++            if (close(fd) != 0) _exit(5);
++            free(s);
++            _exit(0);
++        }
++        if (p < 0) { perror("fork"); bad++; continue; }
++        int st = 0, done = 0;
++        for (int w = 0; w < 500; w++) {          /* 5 s */
++            pid_t r = waitpid(p, &st, WNOHANG);
++            if (r == p) { done = 1; break; }
++            struct timespec ts = {0, 10000000};
++            nanosleep(&ts, NULL);
++        }
++        if (!done) {
++            printf("child %d (pid %d) hung\n", i, (int)p);
++            hung++;
++            if (p > 0) { kill(p, SIGKILL); waitpid(p, &st, 0); }
++        } else if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) {
++            printf("child %d status %#x\n", i, st);
++            bad++;
++        }
++    }
++    stop = 1;
++    for (int i = 0; i < 4; i++) pthread_join(t[i], NULL);
++    printf("%s fork-under-malloc %d forks hung=%d bad=%d\n",
++           hung || bad ? "FAIL" : "PASS", n, hung, bad);
++    return hung || bad;
++}

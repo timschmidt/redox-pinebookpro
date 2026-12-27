@@ -1,0 +1,426 @@
+diff --git a/src/header/stdio/printf.rs b/src/header/stdio/printf.rs
+index 418e5da3c3e2eefe1db644fa3b80cd34c9a2e248..683f2c78d39a5bb37ae1f7d16f34a569fe4f564f 100644
+--- a/src/header/stdio/printf.rs
++++ b/src/header/stdio/printf.rs
+@@ -56,6 +56,7 @@ pub(crate) enum FmtKind {
+     Scientific,
+     Decimal,
+     AnyNotation,
++    HexFloat,
+ 
+     String,
+     Char,
+@@ -153,10 +154,14 @@ impl VaArg {
+                 VaArg::ssize_t(unsafe { ap.next_arg::<ssize_t>() })
+             }
+ 
+-            (FmtKind::AnyNotation | FmtKind::Decimal | FmtKind::Scientific, IntKind::LongLong) => {
++            (FmtKind::AnyNotation | FmtKind::Decimal | FmtKind::Scientific | FmtKind::HexFloat,
++                IntKind::LongLong,) => {
+                 VaArg::c_longdouble(unsafe { VaArg::extract_longdouble(ap) })
+             }
+-            (FmtKind::AnyNotation | FmtKind::Decimal | FmtKind::Scientific, _) => {
++            (
++                FmtKind::AnyNotation | FmtKind::Decimal | FmtKind::Scientific | FmtKind::HexFloat,
++                _,
++            ) => {
+                 VaArg::c_double(unsafe { ap.next_arg::<c_double>() })
+             }
+ 
+@@ -318,10 +323,14 @@ impl VaArg {
+                 VaArg::ssize_t(unsafe { untyped.ssize_t })
+             }
+ 
+-            (FmtKind::AnyNotation | FmtKind::Decimal | FmtKind::Scientific, IntKind::LongLong) => {
++            (FmtKind::AnyNotation | FmtKind::Decimal | FmtKind::Scientific | FmtKind::HexFloat,
++                IntKind::LongLong,) => {
+                 VaArg::c_longdouble(unsafe { untyped.c_longdouble })
+             }
+-            (FmtKind::AnyNotation | FmtKind::Decimal | FmtKind::Scientific, _) => {
++            (
++                FmtKind::AnyNotation | FmtKind::Decimal | FmtKind::Scientific | FmtKind::HexFloat,
++                _,
++            ) => {
+                 VaArg::c_double(unsafe { untyped.c_double })
+             }
+ 
+@@ -457,7 +466,47 @@ fn pad<W: Write>(
+     Ok(())
+ }
+ 
+-fn float_string(float: c_double, precision: usize, trim: bool, alternate: bool) -> String {
++/// An integer conversion's (space, zero) padding widths: the 0 flag is
++/// ignored when a precision is given.
++fn int_widths(precision: Option<usize>, pad_space: usize, pad_zero: usize) -> (usize, usize) {
++    if precision.is_some() && pad_zero > 0 {
++        (pad_zero, 0)
++    } else {
++        (pad_space, pad_zero)
++    }
++}
++
++/// The sign a non-negative number gets: '+' for the + flag, ' ' for the
++/// space flag (they were ignored for floats: "%+e" of 1 gave "1e+00").
++fn sign_flag(sign_always: bool, sign_reserve: bool) -> Option<char> {
++    if sign_always {
++        Some('+')
++    } else if sign_reserve {
++        Some(' ')
++    } else {
++        None
++    }
++}
++
++/// Writes `string`'s sign, if any, and returns the rest: the sign goes
++/// before zero padding.
++fn write_sign<'a, W: Write>(w: &mut W, string: &'a str) -> io::Result<&'a [u8]> {
++    match string.as_bytes().first() {
++        Some(&sign @ (b'-' | b'+' | b' ')) => {
++            w.write_all(&[sign])?;
++            Ok(&string.as_bytes()[1..])
++        }
++        _ => Ok(string.as_bytes()),
++    }
++}
++
++fn float_string(
++    float: c_double,
++    precision: usize,
++    trim: bool,
++    alternate: bool,
++    sign: Option<char>,
++) -> String {
+     // The Rust format! macro doesn't keep the dot on precision = 0 and alternate = true,
+     // so we have to perform a fix-up
+     //
+@@ -484,6 +533,11 @@ fn float_string(float: c_double, precision: usize, trim: bool, alternate: bool)
+         };
+         string.truncate(truncate);
+     }
++    if let Some(sign) = sign
++        && !string.starts_with('-')
++    {
++        string.insert(0, sign);
++    }
+     string
+ }
+ 
+@@ -523,6 +577,7 @@ fn fmt_float_exp<W: Write>(
+     left: bool,
+     pad_space: usize,
+     pad_zero: usize,
++    sign: Option<char>,
+ ) -> io::Result<()> {
+     let mut exp2 = exp;
+     let mut exp_len = 1;
+@@ -531,16 +586,11 @@ fn fmt_float_exp<W: Write>(
+         exp_len += 1;
+     }
+ 
+-    let string = float_string(float, precision, trim, alternate);
++    let string = float_string(float, precision, trim, alternate, sign);
+     let len = string.len() + 2 + 2.max(exp_len);
+ 
+     pad(w, !left, b' ', len..pad_space)?;
+-    let bytes = if string.starts_with('-') {
+-        w.write_all(b"-")?;
+-        &string.as_bytes()[1..]
+-    } else {
+-        string.as_bytes()
+-    };
++    let bytes = write_sign(w, &string)?;
+     pad(w, !left, b'0', len..pad_zero)?;
+     w.write_all(bytes)?;
+     write!(w, "{}{:+03}", exp_fmt, exp)?;
+@@ -559,16 +609,12 @@ fn fmt_float_normal<W: Write>(
+     left: bool,
+     pad_space: usize,
+     pad_zero: usize,
++    sign: Option<char>,
+ ) -> io::Result<usize> {
+-    let string = float_string(float, precision, trim, alternate);
++    let string = float_string(float, precision, trim, alternate, sign);
+ 
+     pad(w, !left, b' ', string.len()..pad_space)?;
+-    let bytes = if string.starts_with('-') {
+-        w.write_all(b"-")?;
+-        &string.as_bytes()[1..]
+-    } else {
+-        string.as_bytes()
+-    };
++    let bytes = write_sign(w, &string)?;
+     pad(w, true, b'0', string.len()..pad_zero)?;
+     w.write_all(bytes)?;
+     pad(w, left, b' ', string.len()..pad_space)?;
+@@ -576,6 +622,56 @@ fn fmt_float_normal<W: Write>(
+     Ok(string.len())
+ }
+ 
++/// The digits of a finite `float` for %a, after "0x" ("1.8p+1" for 3):
++/// 13 hex digits of fraction, trailing zeros dropped, or `precision` of
++/// them rounded to nearest even. Subnormals keep a leading 0 and exponent
++/// -1022, as glibc prints them. %a was not supported: printf stopped.
++fn float_hex(float: c_double, precision: Option<usize>, alternate: bool) -> String {
++    let bits = float.abs().to_bits();
++    let exp_bits = (bits >> 52) as i64;
++    let frac = bits & ((1 << 52) - 1);
++    let (mut lead, exp) = match (exp_bits, frac) {
++        (0, 0) => (0u64, 0i64),
++        (0, _) => (0, -1022),
++        _ => (1, exp_bits - 1023),
++    };
++    let mut frac_digits = format!("{frac:013x}");
++    match precision {
++        Some(p) if p < 13 => {
++            let shift = (13 - p) * 4;
++            let value = (lead << 52) | frac;
++            let rem = value & ((1u64 << shift) - 1);
++            let half = 1u64 << (shift - 1);
++            let mut kept = value >> shift;
++            if rem > half || (rem == half && kept & 1 == 1) {
++                kept += 1;
++            }
++            lead = kept >> (p * 4);
++            frac_digits = if p == 0 {
++                String::new()
++            } else {
++                format!("{:0w$x}", kept & ((1u64 << (p * 4)) - 1), w = p)
++            };
++        }
++        Some(p) => {
++            while frac_digits.len() < p {
++                frac_digits.push('0');
++            }
++        }
++        None => {
++            let trimmed = frac_digits.trim_end_matches('0').len();
++            frac_digits.truncate(trimmed);
++        }
++    }
++    let mut out = format!("{lead:x}");
++    if !frac_digits.is_empty() || alternate {
++        out.push('.');
++    }
++    out.push_str(&frac_digits);
++    out.push_str(&format!("p{exp:+}"));
++    out
++}
++
+ /// Write ±infinity or ±NaN representation for any floating-point style
+ fn fmt_float_nonfinite<W: Write>(
+     w: &mut W,
+@@ -584,6 +680,7 @@ fn fmt_float_nonfinite<W: Write>(
+     left: bool,
+     pad_space: usize,
+     pad_zero: usize,
++    sign: Option<char>,
+ ) -> io::Result<()> {
+     let string = match float.classify() {
+         FpCategory::Infinite => match case {
+@@ -600,13 +697,15 @@ fn fmt_float_nonfinite<W: Write>(
+         }
+     };
+ 
++    let sign = if float.is_sign_negative() { Some('-') } else { sign };
++    let len = string.len() + usize::from(sign.is_some());
+     // Infinity is always padded with spaces, rather than zeroes
+-    pad(w, !left, b' ', string.len()..pad_space + pad_zero)?;
+-    if float.is_sign_negative() {
+-        w.write_all(b"-")?;
++    pad(w, !left, b' ', len..pad_space + pad_zero)?;
++    if let Some(sign) = sign {
++        w.write_all(&[sign as u8])?;
+     }
+     w.write_all(string.as_bytes())?;
+-    pad(w, left, b' ', string.len()..pad_space + pad_zero)?;
++    pad(w, left, b' ', len..pad_space + pad_zero)?;
+ 
+     Ok(())
+ }
+@@ -726,6 +825,7 @@ impl<'a, T: c_str::Kind> Iterator for PrintfIter<'a, T> {
+             'e' | 'E' => FmtKind::Scientific,
+             'f' | 'F' | 'L' => FmtKind::Decimal,
+             'g' | 'G' => FmtKind::AnyNotation,
++            'a' | 'A' => FmtKind::HexFloat,
+             's' => FmtKind::String,
+             'c' => FmtKind::Char,
+             'p' => FmtKind::Pointer,
+@@ -846,6 +946,7 @@ pub(crate) unsafe fn inner_printf<T: c_str::Kind>(
+         let mut left = arg.left;
+         let sign_reserve = arg.sign_reserve;
+         let sign_always = arg.sign_always;
++        let sign = sign_flag(sign_always, sign_reserve);
+         let min_width = unsafe { arg.min_width.resolve(&mut varargs, &mut ap) };
+         let precision = arg
+             .precision
+@@ -868,8 +969,8 @@ pub(crate) unsafe fn inner_printf<T: c_str::Kind>(
+         let fmtcase = match fmt {
+             'b' if T::IS_THIN_NOT_WIDE => Some(FmtCase::Lower),
+             'B' if T::IS_THIN_NOT_WIDE => Some(FmtCase::Upper),
+-            'x' | 'f' | 'e' | 'g' => Some(FmtCase::Lower),
+-            'X' | 'F' | 'E' | 'G' => Some(FmtCase::Upper),
++            'x' | 'f' | 'e' | 'g' | 'a' => Some(FmtCase::Lower),
++            'X' | 'F' | 'E' | 'G' | 'A' => Some(FmtCase::Upper),
+             _ => None,
+         };
+ 
+@@ -886,6 +987,9 @@ pub(crate) unsafe fn inner_printf<T: c_str::Kind>(
+         match fmtkind {
+             FmtKind::Percent => w.write_all(b"%")?,
+             FmtKind::Signed => {
++                // With a precision, the 0 flag is ignored: the width is
++                // padded with spaces ("%05.3d" of 4 is "  004").
++                let (pad_space, pad_zero) = int_widths(precision, pad_space, pad_zero);
+                 let string = match unsafe {
+                     varargs.get(index, &mut ap, Some((arg.fmtkind, arg.intkind)))
+                 } {
+@@ -902,41 +1006,35 @@ pub(crate) unsafe fn inner_printf<T: c_str::Kind>(
+                     VaArg::ssize_t(i) => i.to_string(),
+                     VaArg::wint_t(_) => unreachable!("this should not be possible"),
+                 };
+-                let positive = !string.starts_with('-');
+-                let zero = precision == Some(0) && string == "0";
+-
+-                let mut len = string.len();
+-                let mut final_len = string.len().max(precision.unwrap_or(0));
+-                if positive && (sign_reserve || sign_always) {
+-                    final_len += 1;
+-                }
+-                if zero {
+-                    len = 0;
+-                    final_len = 0;
+-                }
+-
+-                pad(w, !left, b' ', final_len..pad_space)?;
+-
+-                let bytes = if positive {
+-                    if sign_reserve {
+-                        w.write_all(b" ")?;
+-                    } else if sign_always {
+-                        w.write_all(b"+")?;
+-                    }
+-                    string.as_bytes()
+-                } else {
+-                    w.write_all(b"-")?;
+-                    &string.as_bytes()[1..]
++                // The precision is the least number of digits, the sign
++                // not counted: "%+.2d" of -1 is "-01" (it was "-1", which
++                // CPython's float repr writes exponents with: 1e-2).
++                let (sign, digits) = match string.strip_prefix('-') {
++                    Some(digits) => (Some('-'), digits),
++                    None => (sign, string.as_str()),
+                 };
+-                pad(w, true, b'0', len..precision.unwrap_or(pad_zero))?;
++                // Precision 0 prints no digits for 0.
++                let digits = if precision == Some(0) && digits == "0" { "" } else { digits };
++                let sign_len = usize::from(sign.is_some());
++                let digits_len = digits.len().max(precision.unwrap_or(0));
++                let final_len = sign_len + digits_len;
+ 
+-                if !zero {
+-                    w.write_all(bytes)?;
++                pad(w, !left, b' ', final_len..pad_space)?;
++                if let Some(sign) = sign {
++                    w.write_all(&[sign as u8])?;
+                 }
+-
++                // Zeros up to the precision, or with the 0 flag (and no
++                // precision) up to the width.
++                let zeros_to = match precision {
++                    Some(precision) => precision,
++                    None => pad_zero.saturating_sub(sign_len),
++                };
++                pad(w, true, b'0', digits.len()..zeros_to)?;
++                w.write_all(digits.as_bytes())?;
+                 pad(w, left, b' ', final_len..pad_space)?;
+             }
+             FmtKind::Unsigned => {
++                let (pad_space, pad_zero) = int_widths(precision, pad_space, pad_zero);
+                 let string = match unsafe {
+                     varargs.get(index, &mut ap, Some((arg.fmtkind, arg.intkind)))
+                 } {
+@@ -1012,9 +1110,12 @@ pub(crate) unsafe fn inner_printf<T: c_str::Kind>(
+ 
+                     fmt_float_exp(
+                         w, fmt, false, alternate, precision, float, exp, left, pad_space, pad_zero,
++                        sign,
+                     )?;
+                 } else {
+-                    fmt_float_nonfinite(w, float, fmtcase.unwrap(), left, pad_space, pad_zero)?;
++                    fmt_float_nonfinite(
++                        w, float, fmtcase.unwrap(), left, pad_space, pad_zero, sign,
++                    )?;
+                 }
+             }
+             FmtKind::Decimal => {
+@@ -1029,10 +1130,44 @@ pub(crate) unsafe fn inner_printf<T: c_str::Kind>(
+                     let precision = precision.unwrap_or(6);
+ 
+                     fmt_float_normal(
+-                        w, false, alternate, precision, float, left, pad_space, pad_zero,
++                        w, false, alternate, precision, float, left, pad_space, pad_zero, sign,
+                     )?;
+                 } else {
+-                    fmt_float_nonfinite(w, float, fmtcase.unwrap(), left, pad_space, pad_zero)?;
++                    fmt_float_nonfinite(
++                        w, float, fmtcase.unwrap(), left, pad_space, pad_zero, sign,
++                    )?;
++                }
++            }
++            FmtKind::HexFloat => {
++                let float = match unsafe {
++                    varargs.get(index, &mut ap, Some((arg.fmtkind, arg.intkind)))
++                } {
++                    VaArg::c_double(i) => i,
++                    VaArg::c_longdouble(i) => unsafe { relibc_ldtod(&raw const i) },
++                    _ => panic!("this should not be possible"),
++                };
++                if float.is_finite() {
++                    let digits = float_hex(float, precision, alternate);
++                    let sign = if float.is_sign_negative() { Some('-') } else { sign };
++                    let upper = fmt == 'A';
++                    let (prefix, digits) = if upper {
++                        ("0X", digits.to_ascii_uppercase())
++                    } else {
++                        ("0x", digits)
++                    };
++                    let len = usize::from(sign.is_some()) + prefix.len() + digits.len();
++                    pad(w, !left, b' ', len..pad_space)?;
++                    if let Some(sign) = sign {
++                        w.write_all(&[sign as u8])?;
++                    }
++                    w.write_all(prefix.as_bytes())?;
++                    pad(w, !left, b'0', len..pad_zero)?;
++                    w.write_all(digits.as_bytes())?;
++                    pad(w, left, b' ', len..pad_space)?;
++                } else {
++                    fmt_float_nonfinite(
++                        w, float, fmtcase.unwrap(), left, pad_space, pad_zero, sign,
++                    )?;
+                 }
+             }
+             FmtKind::AnyNotation => {
+@@ -1061,7 +1196,7 @@ pub(crate) unsafe fn inner_printf<T: c_str::Kind>(
+                         let precision = precision.saturating_sub(1);
+                         fmt_float_exp(
+                             w, exp_fmt, !alternate, alternate, precision, log, exp, left,
+-                            pad_space, pad_zero,
++                            pad_space, pad_zero, sign,
+                         )?;
+                     } else {
+                         // %f with precision P - 1 - X: digits after the
+@@ -1069,10 +1204,13 @@ pub(crate) unsafe fn inner_printf<T: c_str::Kind>(
+                         let precision = (precision as isize - 1 - exp).cast_unsigned();
+                         fmt_float_normal(
+                             w, !alternate, alternate, precision, float, left, pad_space, pad_zero,
++                            sign,
+                         )?;
+                     }
+                 } else {
+-                    fmt_float_nonfinite(w, float, fmtcase.unwrap(), left, pad_space, pad_zero)?;
++                    fmt_float_nonfinite(
++                        w, float, fmtcase.unwrap(), left, pad_space, pad_zero, sign,
++                    )?;
+                 }
+             }
+             FmtKind::String => {

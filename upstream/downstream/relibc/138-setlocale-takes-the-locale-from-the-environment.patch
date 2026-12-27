@@ -1,0 +1,98 @@
+diff --git a/src/header/locale/mod.rs b/src/header/locale/mod.rs
+index 0d310b860385ea0cccf88e0eb75f2e03a31bd49a..3c7261817da2036f1c2ae0a11033f17fe328089f 100644
+--- a/src/header/locale/mod.rs
++++ b/src/header/locale/mod.rs
+@@ -73,13 +73,30 @@ pub unsafe extern "C" fn setlocale(category: c_int, locale: *const c_char) -> *m
+         return name.as_ptr().cast_mut();
+     }
+ 
+-    let name = unsafe { CStr::from_ptr(locale).to_str().unwrap_or("C") };
++    let requested = unsafe { CStr::from_ptr(locale).to_str().unwrap_or("C") };
++    // "" names the locale the environment asks for. It was kept as "", so
++    // setlocale(LC_CTYPE, NULL) said "" and programs could not tell the C
++    // locale (CPython uses surrogateescape for stdio in it: test_sys
++    // test_c_locale_surrogateescape).
++    let from_env = requested.is_empty();
++    let env_name;
++    let name = if from_env {
++        env_name = env_locale_name(category);
++        env_name.as_str()
++    } else {
++        requested
++    };
+ 
+-    let locale_file = if name.is_empty() || name == "C" || name == "POSIX" {
+-        // TODO: name == "" should read from LANG env
++    let locale_file = if is_c_locale(name) {
+         Ok(LocaleData::posix())
+     } else {
+-        load_locale_file(name)
++        match load_locale_file(name) {
++            // A locale the environment names but that has no data here is
++            // used as C under its name (as musl does); failing made
++            // setlocale(LC_ALL, "") fail wherever LANG is set.
++            Err(_) if from_env => Ok(LocaleData::posix()),
++            other => other,
++        }
+     };
+ 
+     match locale_file {
+@@ -122,12 +139,17 @@ pub unsafe extern "C" fn newlocale(mask: c_int, locale: *const c_char, base: loc
+     let name = unsafe { CStr::from_ptr(locale) }
+         .to_string_lossy()
+         .into_owned();
++    // "" is the environment's locale, as for setlocale.
++    let from_env = name.is_empty();
++    let name = if from_env { env_locale_name(LC_ALL) } else { name };
+     let name = name.as_str();
+-    let mut new_locale = if name.is_empty() || name == "C" || name == "POSIX" {
+-        // TODO: name == "" should read from LANG env
++    let mut new_locale = if is_c_locale(name) {
+         Ok(LocaleData::posix())
+     } else {
+-        load_locale_file(name)
++        match load_locale_file(name) {
++            Err(_) if from_env => Ok(LocaleData::posix()),
++            other => other,
++        }
+     };
+     if base != LC_GLOBAL_LOCALE {
+         // borrowing here
+@@ -171,6 +193,37 @@ pub unsafe extern "C" fn duplocale(loc: locale_t) -> locale_t {
+     }
+ }
+ 
++/// The C locale, under its names (C.UTF-8 as glibc and musl have it built
++/// in: CPython coerces the C locale to it).
++fn is_c_locale(name: &str) -> bool {
++    matches!(name, "C" | "POSIX")
++        || name.eq_ignore_ascii_case("C.UTF-8")
++        || name.eq_ignore_ascii_case("C.utf8")
++}
++
++/// The locale the environment sets for `category`: LC_ALL, then the
++/// category's own variable, then LANG; C if none is set.
++fn env_locale_name(category: c_int) -> String {
++    let category_var = match category {
++        LC_COLLATE => Some(c"LC_COLLATE"),
++        LC_CTYPE => Some(c"LC_CTYPE"),
++        LC_MESSAGES => Some(c"LC_MESSAGES"),
++        LC_MONETARY => Some(c"LC_MONETARY"),
++        LC_NUMERIC => Some(c"LC_NUMERIC"),
++        LC_TIME => Some(c"LC_TIME"),
++        _ => None,
++    };
++    for var in [Some(c"LC_ALL"), category_var, Some(c"LANG")].into_iter().flatten() {
++        if let Some(value) = stdlib::getenv_cstr(var)
++            && let Ok(value) = value.to_str()
++            && !value.is_empty()
++        {
++            return value.into();
++        }
++    }
++    "C".into()
++}
++
+ pub(crate) fn load_locale_file(name: &str) -> Result<Box<LocaleData>, Errno> {
+     let path_env = stdlib::getenv_cstr(c"LOCPATH").unwrap_or(c"/usr/share/i18n/locales/".into());
+     if let Some(program_buf) = PathSearchIter::new(name.as_bytes(), &path_env).next() {

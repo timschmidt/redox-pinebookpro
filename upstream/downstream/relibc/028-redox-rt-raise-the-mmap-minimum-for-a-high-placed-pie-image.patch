@@ -1,0 +1,42 @@
+diff --git a/redox-rt/src/proc.rs b/redox-rt/src/proc.rs
+index 63b59259fd9449180c5af58b2b6bf2dd75683af0..e540e5bb619f92cbb291aa36320a7b17617d8b3e 100644
+--- a/redox-rt/src/proc.rs
++++ b/redox-rt/src/proc.rs
+@@ -158,6 +158,7 @@ pub fn fexec_impl(
+     let span = span.expect("ELF executables must contain at least one `PT_LOAD` segment");
+     let span_size = (span.end - span.start).next_multiple_of(PAGE_SIZE);
+ 
++    let mut placed_high = false;
+     let base_addr = if header.e_type == ET_DYN {
+         // PIE. A position-independent program without an interpreter (the
+         // dynamic linker run as a command, `ld.so.1 PROGRAM`, or a static
+@@ -182,11 +183,20 @@ pub fn fexec_impl(
+         };
+         #[cfg(not(target_pointer_width = "64"))]
+         let high = None;
++        placed_high = high.is_some();
+         let addr = match high {
+             Some(addr) => addr,
+             None => mmap_anon_remote(&grants_fd, 0, 0, span_size, MapFlags::PROT_NONE)?,
+         };
+         update_min_mmap_addr(addr, span_size);
++        if placed_high {
++            // Put the arguments and the program's own mappings (its heap)
++            // above it too, away from where executables load.
++            let mmap_min_fd = grants_fd.dup_into_upper(b"mmap-min-addr")?;
++            let _ = mmap_min_fd.write(&usize::to_ne_bytes(
++                (addr + span_size).next_multiple_of(PAGE_SIZE),
++            ));
++        }
+         addr
+     } else {
+         mmap_anon_remote(
+@@ -499,7 +509,7 @@ pub fn fexec_impl(
+         &[ProcCall::DisableSetpgid as u64],
+     );
+ 
+-    if interp_override.is_some() {
++    if interp_override.is_some() || placed_high {
+         let mmap_min_fd = grants_fd.dup_into_upper(b"mmap-min-addr")?;
+         let _ = mmap_min_fd.write(&usize::to_ne_bytes(min_mmap_addr));
+     }

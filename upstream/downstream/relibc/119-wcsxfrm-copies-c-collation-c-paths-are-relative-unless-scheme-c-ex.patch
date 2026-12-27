@@ -1,0 +1,127 @@
+diff --git a/src/header/wchar/mod.rs b/src/header/wchar/mod.rs
+index f6934d92b18d62c61f4bdda3fa01732d6d1b359d..2e49cc333f74a7e8fd8f30024a62befcf2e218b9 100644
+--- a/src/header/wchar/mod.rs
++++ b/src/header/wchar/mod.rs
+@@ -997,11 +997,17 @@ pub unsafe extern "C" fn wcswidth(pwcs: *const wchar_t, n: size_t) -> c_int {
+ }
+ 
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/wcsxfrm.html>.
+-#[unsafe(no_mangle)]
+-#[expect(unused_variables, reason = "function not yet implemented")]
+-pub extern "C" fn wcsxfrm(ws1: *mut wchar_t, ws2: *const wchar_t, n: size_t) -> size_t {
+-    todo_skip!(0, "wcsxfrm is not implemented");
+-    0
++///
++/// Collation is by code point (wcscoll is wcscmp), so the transformed string
++/// is a copy of the source. Python's locale.strxfrm returned '' for every
++/// string, so sorting by it compared everything equal.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn wcsxfrm(ws1: *mut wchar_t, ws2: *const wchar_t, n: size_t) -> size_t {
++    let len = unsafe { wcslen(ws2) };
++    if len < n {
++        unsafe { wcscpy(ws1, ws2) };
++    }
++    len
+ }
+ 
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/wctob.html>.
+diff --git a/src/platform/redox/mod.rs b/src/platform/redox/mod.rs
+index bc38fbab474ad5e3d8c60798ceb49a418a955a43..4e430f15417888c9b8719a9768bda96f569f8c34 100644
+--- a/src/platform/redox/mod.rs
++++ b/src/platform/redox/mod.rs
+@@ -14,7 +14,7 @@ use redox_rt::{
+     sys::{Resugid, WaitpidTarget},
+ };
+ use syscall::{
+-    self, ESRCH, EXDEV, Error, MODE_PERM, StdFsCallKind, StdFsCallMeta,
++    self, ENODEV, ESRCH, EXDEV, Error, MODE_PERM, StdFsCallKind, StdFsCallMeta,
+     data::{Map, TimeSpec as redox_timespec},
+     dirent::DirentHeader,
+ };
+@@ -217,9 +217,7 @@ impl Pal for Sys {
+     }
+ 
+     fn chdir(path: CStr) -> Result<()> {
+-        let path = RedoxStr::new_from_c(path.to_cstr()).ok_or(Errno(EINVAL))?;
+-        path::chdir(path)?;
+-        Ok(())
++        path::with_c_path(path.to_cstr(), |path| Ok(path::chdir(path)?))
+     }
+ 
+     fn chmod(path: CStr, mode: mode_t) -> Result<()> {
+@@ -1227,8 +1225,6 @@ impl Pal for Sys {
+             }
+             oflag |= fcntl::O_DIRECTORY;
+         }
+-        let path = RedoxStr::new_from_c(path.to_cstr()).ok_or(Errno(EINVAL))?;
+-
+         // POSIX states that umask should affect the following:
+         //
+         // open, openat, creat, mkdir, mkdirat,
+@@ -1238,7 +1234,9 @@ impl Pal for Sys {
+         // all of which (the ones that exist thus far) currently call this function.
+         let effective_mode = mode & !(redox_rt::sys::get_umask() as mode_t);
+ 
+-        let fd = libredox::openat(dirfd, path, oflag, effective_mode)? as c_int;
++        let fd = path::with_c_path(path.to_cstr(), |path| {
++            Ok(libredox::openat(dirfd, path, oflag, effective_mode)?)
++        })? as c_int;
+ 
+         // BSD O_SHLOCK/O_EXLOCK: take the flock() lock as part of the open
+         // (waiting for it unless O_NONBLOCK).
+@@ -2160,10 +2158,18 @@ impl Pal for Sys {
+         if (flags & !AT_REMOVEDIR) != 0 {
+             return Err(Errno(EINVAL));
+         }
+-        let target = RedoxStr::new_from_c(path.to_cstr()).ok_or(Errno(EINVAL))?;
+-        let target = openat2_path(fd, target, 0)?.to_standard();
++        let parsed = RedoxStr::new_from_c(path.to_cstr()).ok_or(Errno(EINVAL))?;
++        let legacy = matches!(parsed, RedoxStr::Absolute(path::RedoxPath::Legacy(..)));
++        let mut target = openat2_path(fd, parsed, 0)?.to_standard();
+         let flags = flags.try_into().map_err(|_| Errno(EINVAL))?;
+-        let r = redox_rt::sys::unlink(target.as_ref(), flags).map(|_| ());
++        let mut r = redox_rt::sys::unlink(target.as_ref(), flags).map(|_| ());
++        // See path::with_c_path: "C:" is a relative name unless scheme C exists.
++        if legacy && matches!(r, Err(Error { errno: ENODEV })) {
++            let s = path.to_cstr().to_str().map_err(|_| Errno(EINVAL))?;
++            let rel = RedoxStr::Relative(redox_path::RedoxReference::new(s).ok_or(Errno(EINVAL))?);
++            target = openat2_path(fd, rel, 0)?.to_standard();
++            r = redox_rt::sys::unlink(target.as_ref(), flags).map(|_| ());
++        }
+ 
+         if matches!(r, Err(Error { errno: EXDEV })) {
+             // slower path to make this work across scheme
+diff --git a/src/platform/redox/path.rs b/src/platform/redox/path.rs
+index 39cba5640ae89abaa9218e15dee26d36af028db3..4d808b48c86a59163b3a2f27989e0f6a6205801c 100644
+--- a/src/platform/redox/path.rs
++++ b/src/platform/redox/path.rs
+@@ -24,6 +24,29 @@ use crate::{
+ 
+ pub use redox_path::RedoxPath;
+ 
++/// Run `f` on the parsed C path `path`. A path like `name:rest` is the legacy
++/// scheme syntax, but when there is no scheme `name` (ENODEV) it is retried as
++/// the relative path it is everywhere else: mkdir("C:") failed with ENODEV
++/// (CPython's zipfile extracting "C:/..." members).
++pub fn with_c_path<T>(
++    path: &core::ffi::CStr,
++    mut f: impl FnMut(RedoxStr<'_>) -> core::result::Result<T, Errno>,
++) -> core::result::Result<T, Errno> {
++    let parsed = RedoxStr::new_from_c(path).ok_or(Errno(EINVAL))?;
++    if !matches!(parsed, RedoxStr::Absolute(RedoxPath::Legacy(..))) {
++        return f(parsed);
++    }
++    match f(parsed) {
++        Err(Errno(ENODEV)) => {
++            let s = path.to_str().map_err(|_| Errno(EINVAL))?;
++            f(RedoxStr::Relative(
++                RedoxReference::new(s).ok_or(Errno(EINVAL))?,
++            ))
++        }
++        res => res,
++    }
++}
++
+ // POSIX states chdir is both thread-safe and signal-safe. Thus we need to synchronize access to CWD, but at the
+ // same time forbid signal handlers from running in the meantime, to avoid reentrant deadlock.
+ pub fn chdir(path: RedoxStr<'_>) -> Result<()> {

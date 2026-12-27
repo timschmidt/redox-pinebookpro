@@ -1,0 +1,29 @@
+diff --git a/src/pthread/mod.rs b/src/pthread/mod.rs
+index 083c12a836c6a64813c0b7a71504597e4a2cd4f9..c8431842bb84e61602b9127af755ffc8f2f74a65 100644
+--- a/src/pthread/mod.rs
++++ b/src/pthread/mod.rs
+@@ -378,12 +378,22 @@ unsafe fn dealloc_thread(thread: &Pthread) {
+             // fork slower until the system crawled.
+             let tcb_ref: &Tcb = &*tcb;
+             drop(tcb_ref.os_specific.thr_fd.get().replace(None));
++            // Tcb::new maps [ABI page | TLS | TCB page] as one region: unmap
++            // all of it. Only the TCB page used to be unmapped, so every
++            // thread left its ABI page and TLS behind, and the growing
++            // number of mappings slowed every later mmap in the process.
++            let tls_len = tcb_ref.tls_len;
++            let start = tcb as usize - tls_len - syscall::PAGE_SIZE;
++            let len = tls_len + 2 * syscall::PAGE_SIZE;
+             loop {
+-                match syscall::funmap(tcb as usize, syscall::PAGE_SIZE) {
++                match syscall::funmap(start, len) {
+                     Ok(_) => break,
+                     // might be not guarded by tmp_disable_signals()
+                     Err(syscall::Error { errno: EINTR }) => continue,
+-                    Err(e) => log::warn!("Cannot dealloc_thread: {e:?}"),
++                    Err(e) => {
++                        log::warn!("Cannot dealloc_thread: {e:?}");
++                        break;
++                    }
+                 }
+             }
+         }

@@ -1,0 +1,59 @@
+diff --git a/src/context/switch.rs b/src/context/switch.rs
+index 6a160b7c1f4bc8c53b2152a7be1d12cea748e32e..7b0544b97d27d8fccf373d90124726bde4cb5e75 100644
+--- a/src/context/switch.rs
++++ b/src/context/switch.rs
+@@ -191,6 +191,8 @@ fn switch_inner(
+     schedule_time: u128,
+     token: &mut CleanLockToken,
+ ) -> SwitchResult {
++    register_current_context_timer(percpu, token);
++
+     if try_direct_switch_back(percpu, schedule_time, token) {
+         return SwitchResult::Switched;
+     }
+@@ -259,6 +261,28 @@ fn switch_inner(
+ 
+     SwitchResult::Switched
+ }
++/// `schedule` registers the wake-up timer of the *sched* context when it blocks. A context that
++/// was direct-switched to (e.g. a scheme daemon handling a call) runs on the caller's sched
++/// context; if it sleeps (nanosleep), its own timer must be registered here, or it never wakes.
++fn register_current_context_timer(percpu: &PercpuBlock, token: &mut CleanLockToken) {
++    let current = Arc::clone(&*percpu.switch_internals.current_context());
++    if Arc::ptr_eq(&current, &*percpu.switch_internals.sched_context()) {
++        return;
++    }
++    let wake = match current.try_read(token.token()) {
++        Some(guard) if guard.status.is_soft_blocked() => guard.wake,
++        _ => None,
++    };
++    if let Some(wake) = wake {
++        percpu
++            .switch_internals
++            .run_queue
++            .lock()
++            .timers
++            .insert((wake, WeakContextRef(Arc::downgrade(&current))));
++    }
++}
++
+ enum ScheduleResult {
+     Picked {
+         prev_sched_context: ArcContextLockWriteGuard,
+@@ -332,6 +356,16 @@ fn schedule(
+             }
+         });
+ 
++        // Timers whose context was locked elsewhere must be retried at the next schedule;
++        // `tmp_timers` is cleared then, which would lose the wakeup and leave the context
++        // sleeping forever.
++        if !timers.is_empty() {
++            let mut run_queue = percpu.switch_internals.run_queue.lock();
++            for timer in timers.drain(..) {
++                run_queue.timers.insert(timer);
++            }
++        }
++
+         // Drain from percpu
+         {
+             let mut local_wake = percpu.switch_internals.local_wakeup_list.borrow_mut();

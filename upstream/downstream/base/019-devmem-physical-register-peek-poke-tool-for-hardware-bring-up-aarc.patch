@@ -1,0 +1,127 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index f1852022df48e2b1bd7327f84a7a5d0bdeb9f725..1e0d31b946bdd8c0252e0078e7f87d0dce48298b 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -591,6 +591,13 @@ dependencies = [
+  "thiserror",
+ ]
+ 
++[[package]]
++name = "devmem"
++version = "0.1.0"
++dependencies = [
++ "common",
++]
++
+ [[package]]
+ name = "dhcpd"
+ version = "0.0.0"
+diff --git a/Cargo.toml b/Cargo.toml
+index 4c40bd28034da61cdd294f30c7608b8c5e7b9bef..693453ed6c9dc749aa993bb24532648e48ebc11c 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -1,6 +1,7 @@
+ [workspace]
+ resolver = "2"
+ members = [
++    "devmem",
+     "audiod",
+     "config",
+     "daemon",
+diff --git a/Makefile b/Makefile
+index 488a3baaa99b9d57d930dfa139c1ba99cc82019f..6db25674aa9b84b7c2f2b6b3889e677f32488e70 100644
+--- a/Makefile
++++ b/Makefile
+@@ -39,6 +39,7 @@ endif
+ 
+ ifeq ($(TARGET),aarch64-unknown-redox)
+ 	INITFS_BINS += bcm2835-sdhcid rk3399-mmcd
++	BASE_BINS += devmem
+ 	DRIVERS_BINS += rk3399-mmcd
+ # OHCI driver for device tree platforms. Installed in the rootfs (not the initfs) because
+ # it spawns the class drivers (usbhidd etc.) from /usr/lib/drivers; started by
+diff --git a/devmem/Cargo.toml b/devmem/Cargo.toml
+new file mode 100644
+index 0000000000000000000000000000000000000000..a69e5b4c7068c8f307af8030e32a25ee3c361782
+--- /dev/null
++++ b/devmem/Cargo.toml
+@@ -0,0 +1,11 @@
++[package]
++name = "devmem"
++description = "Read or write a 32-bit physical (MMIO) register, for driver bring-up"
++version = "0.1.0"
++edition = "2021"
++
++[dependencies]
++common = { path = "../drivers/common" }
++
++[lints]
++workspace = true
+diff --git a/devmem/src/main.rs b/devmem/src/main.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..c33c67f2aaf28f7e299e4a4238ea0511dff257f0
+--- /dev/null
++++ b/devmem/src/main.rs
+@@ -0,0 +1,62 @@
++//! `devmem ADDR [COUNT]` reads COUNT (default 1) 32-bit words at physical ADDR.
++//! `devmem -w ADDR VALUE` writes VALUE, then reads it back.
++//!
++//! Addresses and values are hexadecimal (an optional 0x prefix is accepted).
++//! Accessing a device whose clock or power is off can stall the CPU on the bus:
++//! this tool is meant for hardware bring-up only.
++
++use std::process::exit;
++
++fn hex(s: &str) -> usize {
++    let t = s.trim_start_matches("0x").trim_start_matches("0X");
++    usize::from_str_radix(t, 16).unwrap_or_else(|_| {
++        eprintln!("devmem: invalid hex number {s:?}");
++        exit(2)
++    })
++}
++
++fn map(addr: usize, words: usize) -> (*mut u32, usize) {
++    let page = addr & !0xfff;
++    let len = ((addr + words * 4 - page) + 0xfff) & !0xfff;
++    let base = unsafe {
++        common::physmap(page, len, common::Prot::RW, common::MemoryType::DeviceMemory)
++    }
++    .unwrap_or_else(|err| {
++        eprintln!("devmem: failed to map {page:#x}: {err}");
++        exit(1)
++    });
++    ((base as usize + (addr - page)) as *mut u32, len)
++}
++
++fn main() {
++    let args: Vec<String> = std::env::args().skip(1).collect();
++    match args.as_slice() {
++        [w, addr, value] if w == "-w" => {
++            let (addr, value) = (hex(addr), hex(value));
++            let (ptr, _) = map(addr, 1);
++            unsafe {
++                ptr.write_volatile(value as u32);
++                println!("{addr:#010x}: {:#010x}", ptr.read_volatile());
++            }
++        }
++        [addr] | [addr, _] => {
++            let addr = hex(addr);
++            let count = args.get(1).map_or(1, |c| hex(c)).max(1);
++            let (ptr, _) = map(addr, count);
++            for i in 0..count {
++                if i % 4 == 0 {
++                    if i != 0 {
++                        println!();
++                    }
++                    print!("{:#010x}:", addr + i * 4);
++                }
++                print!(" {:08x}", unsafe { ptr.add(i).read_volatile() });
++            }
++            println!();
++        }
++        _ => {
++            eprintln!("usage: devmem ADDR [COUNT_HEX] | devmem -w ADDR VALUE");
++            exit(2)
++        }
++    }
++}

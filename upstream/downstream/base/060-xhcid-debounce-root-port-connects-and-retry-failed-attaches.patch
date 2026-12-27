@@ -1,0 +1,176 @@
+diff --git a/drivers/usb/xhcid/src/xhci/device.rs b/drivers/usb/xhcid/src/xhci/device.rs
+index d18ebd61111edd04c8128d81981caa3fecfc0961..46a958f8e1036dced1efe5d7256c14047f8b64dc 100644
+--- a/drivers/usb/xhcid/src/xhci/device.rs
++++ b/drivers/usb/xhcid/src/xhci/device.rs
+@@ -139,6 +139,9 @@ impl<const N: usize> Xhci<N> {
+                 Ok(device_ring) => device_ring,
+                 Err(err) => {
+                     error!("Failed to address device for port {}: `{}`", port_id, err);
++                    if let Err(err) = self.disable_port_slot(slot).await {
++                        warn!("Failed to disable slot {} for port {}: {}", slot, port_id, err);
++                    }
+                     return Err(err);
+                 }
+             };
+@@ -226,6 +229,7 @@ impl<const N: usize> Xhci<N> {
+             }
+         } else {
+             warn!("Attempted to attach a device that didnt have CCS=1");
++            return Err(syscall::Error::new(syscall::ENODEV));
+         }
+ 
+         Ok(())
+diff --git a/drivers/usb/xhcid/src/xhci/device/enumerator.rs b/drivers/usb/xhcid/src/xhci/device/enumerator.rs
+index 36fa0085f4f91d8a39fbb5b34f2da573c776d7f0..0c5eb7c6cc636e2c8b795d1dd457e811ea3350d1 100644
+--- a/drivers/usb/xhcid/src/xhci/device/enumerator.rs
++++ b/drivers/usb/xhcid/src/xhci/device/enumerator.rs
+@@ -9,6 +9,10 @@ use syscall::EAGAIN;
+ use crate::xhci::port::PortFlags;
+ use crate::xhci::{PortId, Xhci};
+ 
++/// Attach debounce interval (USB 2.0 TATTDB) and pause between attempts.
++const ATTACH_DEBOUNCE: Duration = Duration::from_millis(100);
++const ATTACH_ATTEMPTS: u32 = 3;
++
+ pub struct DeviceEnumerationRequest {
+     pub port_id: PortId,
+ }
+@@ -24,6 +28,33 @@ impl<const N: usize> DeviceEnumerator<N> {
+         DeviceEnumerator { hci, request_queue }
+     }
+ 
++    /// Resets a root port and waits for it to be enabled.
++    fn reset(&self, port_id: PortId, port_array_index: usize) {
++        debug!("Resetting port {}", port_id);
++        //THIS LOCKS THE PORTS. DO NOT LOCK PORTS BEFORE THIS POINT
++        if let Err(err) = self.hci.reset_port(port_id) {
++            warn!("Port {} reset failed: {}", port_id, err);
++        }
++
++        let mut ports = self.hci.ports.lock().unwrap();
++        let port = &mut ports[port_array_index];
++        port.clear_prc();
++
++        std::thread::sleep(Duration::from_millis(16)); //Some controllers need some extra time to make the transition.
++
++        let flags = port.flags();
++        let enabled_state = flags.contains(PortFlags::PP)
++            && flags.contains(PortFlags::CCS)
++            && flags.contains(PortFlags::PED)
++            && !flags.contains(PortFlags::PR);
++        if !enabled_state {
++            warn!(
++                "Port {} isn't in the enabled state! Current flags: {:?}",
++                port_id, flags
++            );
++        }
++    }
++
+     pub fn run(&mut self) {
+         loop {
+             debug!("Start Device Enumerator Loop");
+@@ -55,70 +86,48 @@ impl<const N: usize> DeviceEnumerator<N> {
+                 (len, ports[port_array_index].flags())
+             };
+ 
++            // Attach debounce (USB 2.0 7.1.7.3, TATTDB): a device that is
++            // still being plugged in connects and disconnects for a while.
++            let flags = if flags.contains(PortFlags::CCS) {
++                std::thread::sleep(ATTACH_DEBOUNCE);
++                self.hci.ports.lock().unwrap()[port_array_index].flags()
++            } else {
++                flags
++            };
++
+             if flags.contains(PortFlags::CCS) {
+                 debug!(
+                     "Received Device Connect Port Status Change Event with port flags {:?}",
+                     flags
+                 );
+-                //If the port isn't enabled (i.e. it's a USB2 port), we need to reset it if it isn't resetting already
+-                //A USB3 port won't generate a Connect Status Change until it's already enabled, so this check
+-                //will always be skipped for USB3 ports
+-                if !flags.contains(PortFlags::PED) {
+-                    let disabled_state = flags.contains(PortFlags::PP)
+-                        && flags.contains(PortFlags::CCS)
+-                        && !flags.contains(PortFlags::PED)
+-                        && !flags.contains(PortFlags::PR);
+-
+-                    if !disabled_state {
+-                        panic!(
+-                            "Port {} isn't in the disabled state! Current flags: {:?}",
+-                            port_id, flags
+-                        );
+-                    } else {
+-                        debug!("Port {} has entered the disabled state.", port_id);
++                for attempt in 1..=ATTACH_ATTEMPTS {
++                    let flags = self.hci.ports.lock().unwrap()[port_array_index].flags();
++                    if !flags.contains(PortFlags::CCS) {
++                        info!("Device on port {} went away during enumeration", port_id);
++                        break;
+                     }
+-
+-                    //THIS LOCKS THE PORTS. DO NOT LOCK PORTS BEFORE THIS POINT
+-                    debug!("Received a device connect on port {}, but it's not enabled. Resetting the port.", port_id);
+-                    let _ = self.hci.reset_port(port_id);
+-
+-                    let mut ports = self.hci.ports.lock().unwrap();
+-                    let port = &mut ports[port_array_index];
+-
+-                    port.clear_prc();
+-
+-                    std::thread::sleep(Duration::from_millis(16)); //Some controllers need some extra time to make the transition.
+-
+-                    let flags = port.flags();
+-
+-                    let enabled_state = flags.contains(PortFlags::PP)
+-                        && flags.contains(PortFlags::CCS)
+-                        && flags.contains(PortFlags::PED)
+-                        && !flags.contains(PortFlags::PR);
+-
+-                    if !enabled_state {
+-                        warn!(
+-                            "Port {} isn't in the enabled state! Current flags: {:?}",
+-                            port_id, flags
+-                        );
+-                    } else {
+-                        debug!(
+-                            "Port {} is in the enabled state. Proceeding with enumeration",
+-                            port_id
+-                        );
++                    // A USB 2 port must be reset to be enabled. A USB 3 port
++                    // is enabled when it connects; it is reset only to retry.
++                    if !flags.contains(PortFlags::PED) || attempt > 1 {
++                        self.reset(port_id, port_array_index);
+                     }
+-                }
+ 
+-                let result = futures::executor::block_on(self.hci.attach_device(port_id));
+-                match result {
+-                    Ok(_) => {
+-                        info!("Device on port {} was attached", port_id);
+-                    }
+-                    Err(err) => {
+-                        if err.errno == EAGAIN {
+-                            debug!("Received a device connect notification for an already connected device. Ignoring...")
+-                        } else {
+-                            warn!("processing of device attach request failed! Error: {}", err);
++                    let result = futures::executor::block_on(self.hci.attach_device(port_id));
++                    match result {
++                        Ok(_) => {
++                            info!("Device on port {} was attached", port_id);
++                            break;
++                        }
++                        Err(err) if err.errno == EAGAIN => {
++                            debug!("Received a device connect notification for an already connected device. Ignoring...");
++                            break;
++                        }
++                        Err(err) => {
++                            warn!(
++                                "processing of device attach request failed (attempt {}/{}): {}",
++                                attempt, ATTACH_ATTEMPTS, err
++                            );
++                            std::thread::sleep(ATTACH_DEBOUNCE);
+                         }
+                     }
+                 }

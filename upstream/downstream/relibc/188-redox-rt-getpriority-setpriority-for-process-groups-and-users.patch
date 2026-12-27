@@ -1,0 +1,47 @@
+diff --git a/redox-rt/src/sys.rs b/redox-rt/src/sys.rs
+index a4408451ede256e949f3b3fcfdb8b025cb8e5b33..5e1c49128b4f955f0c3f86831aabbe7373fc837d 100644
+--- a/redox-rt/src/sys.rs
++++ b/redox-rt/src/sys.rs
+@@ -116,9 +116,11 @@ pub fn posix_getppid() -> u32 {
+ 
+ #[inline]
+ pub fn posix_setpriority(which: i32, who: u32, prio: u32) -> Result<(), syscall::Error> {
+-    if which != 0 {
+-        return Err(syscall::Error::new(syscall::EINVAL)); // TODO: Add support for PRIO_PGRP and PRIO_PROCESS
+-    }
++    // PRIO_PROCESS, PRIO_PGRP or PRIO_USER
++    let which = u64::try_from(which)
++        .ok()
++        .filter(|&which| which <= 2)
++        .ok_or(syscall::Error::new(syscall::EINVAL))?;
+ 
+     this_proc_call(
+         CallFlags::empty(),
+@@ -126,6 +128,7 @@ pub fn posix_setpriority(which: i32, who: u32, prio: u32) -> Result<(), syscall:
+             ProcCall::SetProcPriority as u64,
+             u64::from(who),
+             u64::from(prio),
++            which,
+         ],
+     )?;
+ 
+@@ -134,13 +137,15 @@ pub fn posix_setpriority(which: i32, who: u32, prio: u32) -> Result<(), syscall:
+ 
+ #[inline]
+ pub fn posix_getpriority(which: i32, who: u32) -> Result<u32, syscall::Error> {
+-    if which != 0 {
+-        return Err(syscall::Error::new(syscall::EINVAL));
+-    }
++    // PRIO_PROCESS, PRIO_PGRP or PRIO_USER
++    let which = u64::try_from(which)
++        .ok()
++        .filter(|&which| which <= 2)
++        .ok_or(syscall::Error::new(syscall::EINVAL))?;
+ 
+     let res = this_proc_call(
+         CallFlags::empty(),
+-        &[ProcCall::GetProcPriority as u64, u64::from(who)],
++        &[ProcCall::GetProcPriority as u64, u64::from(who), which],
+     )?;
+ 
+     Ok(res as u32)

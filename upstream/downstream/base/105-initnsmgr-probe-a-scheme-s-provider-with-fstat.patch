@@ -1,0 +1,21 @@
+diff --git a/bootstrap/src/initnsmgr.rs b/bootstrap/src/initnsmgr.rs
+index 7fe3181effc57b8dcd4aedce1dc7335e2a86729d..3d298deca5333a5ed6176fd5af8b747913a785d7 100644
+--- a/bootstrap/src/initnsmgr.rs
++++ b/bootstrap/src/initnsmgr.rs
+@@ -107,10 +107,12 @@ impl SchemeRegister {
+     fn register(&self, fd: FdGuard) -> Result<()> {
+         let mut ns = self.target_namespace.borrow_mut();
+         if let Some(existing) = ns.schemes.get(&self.scheme_name) {
+-            // The name of a scheme whose provider exited stays here (opening it fails with
+-            // ENODEV); let a restarted daemon take it over. A live provider answers the dup
+-            // (the new handle is closed right away) and keeps its name.
+-            match existing.dup(&[]) {
++            // The name of a scheme whose provider exited stays here (opening anything in it
++            // fails with ENODEV); let a restarted daemon take it over. Probe with fstat, which
++            // the provider has to answer (a dup without path is handled by the kernel alone);
++            // any answer, even an error, means it is alive and keeps its name.
++            let mut stat = Stat::default();
++            match existing.fstat(&mut stat) {
+                 Err(err) if err.errno == ENODEV => {
+                     warn!(
+                         "scheme {} was left by an exited provider, registering the new one",

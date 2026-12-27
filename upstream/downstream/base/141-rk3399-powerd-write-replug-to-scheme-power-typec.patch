@@ -1,0 +1,73 @@
+diff --git a/drivers/power/rk3399-powerd/src/scheme.rs b/drivers/power/rk3399-powerd/src/scheme.rs
+index 03afc04c7b8fe0486cd13b7c59cc2fb7933b8f68..01e7d54e83176548ace7d3303c40441c07ed93a8 100644
+--- a/drivers/power/rk3399-powerd/src/scheme.rs
++++ b/drivers/power/rk3399-powerd/src/scheme.rs
+@@ -597,7 +597,7 @@ impl SchemeSync for PowerScheme {
+                         return Err(Error::new(EACCES));
+                     }
+                 }
+-                Kind::Rtc | Kind::Backlight if accmode != O_RDONLY => {
++                Kind::Rtc | Kind::Backlight | Kind::Typec if accmode != O_RDONLY => {
+                     if ctx.uid != 0 {
+                         return Err(Error::new(EACCES));
+                     }
+@@ -663,7 +663,7 @@ impl SchemeSync for PowerScheme {
+         ctx: &CallerCtx,
+     ) -> Result<usize> {
+         let h = self.handles.get(id)?;
+-        if h.stat || !matches!(h.kind, Kind::Poweroff | Kind::Rtc | Kind::Backlight | Kind::Suspend) {
++        if h.stat || !matches!(h.kind, Kind::Poweroff | Kind::Rtc | Kind::Backlight | Kind::Suspend | Kind::Typec) {
+             return Err(Error::new(EBADF));
+         }
+         if ctx.uid != 0 {
+@@ -680,6 +680,17 @@ impl SchemeSync for PowerScheme {
+             backlight.set(percent);
+             return Ok(buf.len());
+         }
++        if h.kind == Kind::Typec {
++            if buf.trim_ascii() != b"replug" {
++                return Err(Error::new(EINVAL));
++            }
++            let typec = self.hw.typec.as_mut().ok_or(Error::new(ENODEV))?;
++            typec.replug().map_err(|err| {
++                warn!("USB-C: {err}");
++                Error::new(EIO)
++            })?;
++            return Ok(buf.len());
++        }
+         if h.kind == Kind::Suspend {
+             self.hw.suspend(buf.trim_ascii())?;
+             return Ok(buf.len());
+@@ -707,7 +718,7 @@ impl SchemeSync for PowerScheme {
+         match h.kind {
+             Kind::Root => stat.st_mode = MODE_DIR | 0o555,
+             Kind::Poweroff | Kind::Suspend => stat.st_mode = MODE_FILE | 0o200,
+-            Kind::Rtc | Kind::Backlight => stat.st_mode = MODE_FILE | 0o644,
++            Kind::Rtc | Kind::Backlight | Kind::Typec => stat.st_mode = MODE_FILE | 0o644,
+             _ => stat.st_mode = MODE_FILE | 0o444,
+         }
+         stat.st_size = h.data.len() as u64;
+diff --git a/drivers/power/rk3399-powerd/src/typec.rs b/drivers/power/rk3399-powerd/src/typec.rs
+index 7bd34fd77831d30c2c55a318531a21f8b540a81f..de88713a9ff18c9c414f2134e46adabca033d401 100644
+--- a/drivers/power/rk3399-powerd/src/typec.rs
++++ b/drivers/power/rk3399-powerd/src/typec.rs
+@@ -233,6 +233,19 @@ impl TypeC {
+         self.start_toggling()
+     }
+ 
++    /// Simulate unplugging and replugging: VBUS off and no CC pulls for a
++    /// second (the partner sees a detach, a bus-powered device resets),
++    /// then detection starts over.
++    pub fn replug(&mut self) -> Result<(), String> {
++        info!("USB-C: replug requested, port off for 1 s");
++        self.vbus(false);
++        self.w(CONTROL2, 0x00)?;
++        self.w(SWITCHES0, 0x00)?;
++        sleep(Duration::from_secs(1));
++        self.rejects = 0;
++        self.start_toggling()
++    }
++
+     /// Switch VBUS off (shutdown, suspend).
+     pub fn stop(&mut self) {
+         if self.vbus_on() {

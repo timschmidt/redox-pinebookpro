@@ -1,0 +1,44 @@
+diff --git a/ptyd/src/pty.rs b/ptyd/src/pty.rs
+index 638419ddb895cc201da55ce3e709b3c7b7977e15..8e602a8aaec1f692206918b61b60778eb5b7fc22 100644
+--- a/ptyd/src/pty.rs
++++ b/ptyd/src/pty.rs
+@@ -342,6 +342,16 @@ impl Pty {
+         }
+     }
+ 
++    /// Sends `sig` to the terminal's foreground process group, if it has one.
++    pub fn signal_pgrp(&self, sig: usize) {
++        if let Some(fd) = &self.pgrp_handle {
++            let _ = Pty::kill(fd, ProcKillTarget::ThisGroup, sig);
++        } else if self.pgrp != 0 {
++            // TODO remove fallback after cap-based migration complete
++            let _ = libredox::call::kill(-(self.pgrp as isize) as usize, sig as _);
++        }
++    }
++
+     fn kill(fd: &libredox::Fd, target: ProcKillTarget, sig: usize) -> Result<()> {
+         Ok(fd
+             .call_wo(
+diff --git a/ptyd/src/winsize.rs b/ptyd/src/winsize.rs
+index c71cfd7b61743a694344e6e51615090d2d8f9fc7..a1d9e9b1f77030208b7aea3f0e61a27967577624 100644
+--- a/ptyd/src/winsize.rs
++++ b/ptyd/src/winsize.rs
+@@ -57,11 +57,18 @@ impl Resource for PtyWinsize {
+             let mut pty = pty_lock.borrow_mut();
+             let winsize: &mut [u8] = &mut pty.winsize;
+ 
++            let mut changed = false;
+             let mut i = 0;
+             while i < buf.len() && i < winsize.len() {
++                changed |= winsize[i] != buf[i];
+                 winsize[i] = buf[i];
+                 i += 1;
+             }
++            // TIOCSWINSZ: like Linux, tell the foreground process group
++            // when the size changes, so full-screen programs redraw.
++            if changed {
++                pty.signal_pgrp(libredox::flag::SIGWINCH as usize);
++            }
+             Ok(i)
+         } else {
+             Err(Error::new(EPIPE))

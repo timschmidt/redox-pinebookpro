@@ -1,0 +1,57 @@
+diff --git a/drivers/hwd/src/backend/devicetree.rs b/drivers/hwd/src/backend/devicetree.rs
+index 51f1c346928964e224ff9111a2f7989f73d6f96c..0f9fabd56b389feaa77e89d93f49a0409f4ca2e5 100644
+--- a/drivers/hwd/src/backend/devicetree.rs
++++ b/drivers/hwd/src/backend/devicetree.rs
+@@ -47,6 +47,18 @@ impl Backend for DeviceTreeBackend {
+         Ok(Self { dtb })
+     }
+ 
++    fn has_pci(&self) -> bool {
++        // pcid only implements ECAM ("pci-host-ecam-generic") on DT systems.
++        Fdt::new_unaligned(&self.dtb)
++            .map(|dt| {
++                dt.all_nodes().any(|(_, node)| {
++                    node.property::<Compatible>()
++                        .is_some_and(|c| c.all().any(|id| id == "pci-host-ecam-generic"))
++                })
++            })
++            .unwrap_or(true)
++    }
++
+     fn probe(&mut self) -> Result<(), Box<dyn Error>> {
+         let dt =
+             Fdt::new_unaligned(&self.dtb).map_err(|err| format!("failed to parse dtb: {}", err))?;
+diff --git a/drivers/hwd/src/backend/mod.rs b/drivers/hwd/src/backend/mod.rs
+index e64091089988ae98e87fd7e8221771acf002c095..006c31be0726a94d1ae3267167abe58c019a57a4 100644
+--- a/drivers/hwd/src/backend/mod.rs
++++ b/drivers/hwd/src/backend/mod.rs
+@@ -12,5 +12,10 @@ pub trait Backend {
+     fn new() -> Result<Self, Box<dyn Error>>
+     where
+         Self: Sized;
++    /// Whether pcid can access a PCI configuration space on this system.
++    fn has_pci(&self) -> bool {
++        true
++    }
++
+     fn probe(&mut self) -> Result<(), Box<dyn Error>>;
+ }
+diff --git a/drivers/hwd/src/main.rs b/drivers/hwd/src/main.rs
+index 79360e34eea429d73a8fb7789dc917f2052240e9..da7f6ee71232c8905d70a0ec70232f482d9f6fe0 100644
+--- a/drivers/hwd/src/main.rs
++++ b/drivers/hwd/src/main.rs
+@@ -37,8 +37,12 @@ fn daemon(daemon: daemon::Daemon) -> ! {
+ 
+     //TODO: launch pcid based on backend information?
+     // Must launch after acpid but before probe calls /scheme/acpi/symbols
+-    #[allow(deprecated, reason = "we can't yet move this to init")]
+-    daemon::Daemon::spawn(process::Command::new("pcid"));
++    if backend.has_pci() {
++        #[allow(deprecated, reason = "we can't yet move this to init")]
++        daemon::Daemon::spawn(process::Command::new("pcid"));
++    } else {
++        log::info!("no supported PCI host controller, not starting pcid");
++    }
+ 
+     daemon.ready();
+ 

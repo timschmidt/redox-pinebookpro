@@ -1,0 +1,65 @@
+diff --git a/src/header/time/redox.rs b/src/header/time/redox.rs
+index b19d228a7b2c20ac98baaca8c8accafb3d92e41d..ca2041d114fb07a85deb5d03f810f59f63204896 100644
+--- a/src/header/time/redox.rs
++++ b/src/header/time/redox.rs
+@@ -2,3 +2,4 @@ use crate::platform::types::c_int;
+ 
+ pub const CLOCK_REALTIME: c_int = 1;
+ pub const CLOCK_MONOTONIC: c_int = 4;
++pub const CLOCK_THREAD_CPUTIME_ID: c_int = 3;
+diff --git a/src/platform/redox/mod.rs b/src/platform/redox/mod.rs
+index e7a6e45c8a4b33e00f7d6ab260c4dba0bd220963..8bac1b355c6950b818376899d77f27cbde0ae9c6 100644
+--- a/src/platform/redox/mod.rs
++++ b/src/platform/redox/mod.rs
+@@ -45,14 +45,20 @@ use crate::{
+         sys_file,
+         sys_mman::{MAP_ANONYMOUS, PROT_READ, PROT_WRITE},
+         sys_random,
+-        sys_resource::{PRIO_PROCESS, RLIMIT_NLIMITS, rlimit, rusage, setpriority},
++        sys_resource::{
++            PRIO_PROCESS, RLIMIT_NLIMITS, RUSAGE_CHILDREN, RUSAGE_SELF, RUSAGE_THREAD, rlimit,
++            rusage, setpriority,
++        },
+         sys_select::timeval,
+         sys_stat::{S_ISGID, S_ISUID, S_ISVTX, stat},
+         sys_statvfs::statvfs,
+         sys_time::timezone,
+         sys_uio::{gather, iovec, scatter},
+         sys_utsname::{UTSLENGTH, utsname},
+-        time::{CLOCK_MONOTONIC, CLOCK_REALTIME, TIMER_ABSTIME, itimerspec, timespec},
++        time::{
++            CLOCK_MONOTONIC, CLOCK_PROCESS_CPUTIME_ID, CLOCK_REALTIME, CLOCK_THREAD_CPUTIME_ID,
++            TIMER_ABSTIME, itimerspec, timespec,
++        },
+         unistd::{F_OK, R_OK, SEEK_CUR, SEEK_SET, W_OK, X_OK},
+     },
+     io::{self, BufReader, prelude::*},
+@@ -789,8 +795,26 @@ impl Pal for Sys {
+         }
+     }
+ 
+-    fn getrusage(who: c_int, r_usage: Out<rusage>) -> Result<()> {
+-        todo_skip!(0, "getrusage({}, {:p}): not implemented", who, r_usage);
++    fn getrusage(who: c_int, mut r_usage: Out<rusage>) -> Result<()> {
++        // The kernel accounts CPU time per context, without splitting user
++        // and system time, and does not keep the time of reaped children.
++        let clock = match who {
++            RUSAGE_SELF => Some(CLOCK_PROCESS_CPUTIME_ID),
++            RUSAGE_THREAD => Some(CLOCK_THREAD_CPUTIME_ID),
++            RUSAGE_CHILDREN => None,
++            _ => return Err(Errno(EINVAL)),
++        };
++        // SAFETY: rusage is plain data; all zeroes is a valid value.
++        let mut usage: rusage = unsafe { mem::zeroed() };
++        if let Some(clock) = clock {
++            let mut ts = timespec::default();
++            Self::clock_gettime(clock, Out::from_mut(&mut ts))?;
++            usage.ru_utime = timeval {
++                tv_sec: ts.tv_sec,
++                tv_usec: (ts.tv_nsec / 1000) as _,
++            };
++        }
++        r_usage.write(usage);
+         Ok(())
+     }
+ 

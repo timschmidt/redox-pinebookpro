@@ -1,0 +1,45 @@
+diff --git a/redox-rt/src/proc.rs b/redox-rt/src/proc.rs
+index c8e240175bc8886221774faedf11b88493113476..a5ab66326563ff7540fa1a6f8710d8ff9c19ece3 100644
+--- a/redox-rt/src/proc.rs
++++ b/redox-rt/src/proc.rs
+@@ -1059,6 +1059,7 @@ pub fn fork_impl(args: &ForkArgs<'_>) -> Result<usize> {
+     };
+ 
+     if pid == 0 {
++        crate::sys::release_fork_copy_locks_in_child();
+         crate::sys::close_clofork_fds();
+         unsafe { crate::signal::reset_signals_in_fork_child(depth) };
+         crate::signal::set_sigmask(Some(old_mask), None)?;
+diff --git a/redox-rt/src/sys.rs b/redox-rt/src/sys.rs
+index 494efaf1aea16b7cb93af1018a4bde97da9ea4ea..950809f16657d7c4f5875d5f7f3b5e00dfc7a1d5 100644
+--- a/redox-rt/src/sys.rs
++++ b/redox-rt/src/sys.rs
+@@ -1061,7 +1061,9 @@ pub fn set_fork_copy_lock(lock: &'static ForkCopyLock) {
+ /// the child, where that thread does not exist: the child hung at its next
+ /// malloc() or close() (Go's forked children before exec). The fd table
+ /// locks and the heap lock are so held across the copy, which allocates
+-/// nothing; the table slot is taken before.
++/// nothing; the table slot is taken before. The child does not return
++/// through here but starts at the fork return point with them held:
++/// [`release_fork_copy_locks_in_child`] releases them there.
+ pub fn dup_into_upper_for_fork_copy(fd: usize, buf: &[u8]) -> Result<usize> {
+     let _siglock = tmp_disable_signals();
+ 
+@@ -1103,6 +1105,17 @@ pub fn dup_into_upper_for_fork_copy(fd: usize, buf: &[u8]) -> Result<usize> {
+     Ok(out)
+ }
+ 
++/// In a forked child, first thing: releases the locks that
++/// [`dup_into_upper_for_fork_copy`] held while the address space was copied.
++pub fn release_fork_copy_locks_in_child() {
++    let fdtbl = current_filetable();
++    fdtbl.fd.lockword.store(crate::sync::Mutex::<()>::UNLOCKED, Ordering::Release);
++    fdtbl.inner.lockword.store(crate::sync::Mutex::<()>::UNLOCKED, Ordering::Release);
++    if let Some(extra) = unsafe { FORK_COPY_LOCK.load(Ordering::Acquire).as_ref() } {
++        unsafe { (extra.unlock)() };
++    }
++}
++
+ pub fn dup_into_upper_raw(fd: usize, buf: &[u8]) -> Result<usize> {
+     let out_idx = {
+         let mut fdtbl_guard = current_filetable().inner.lock();

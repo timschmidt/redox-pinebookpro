@@ -1,0 +1,163 @@
+diff --git a/Makefile b/Makefile
+index d7eb6b9e1208b47fc17b87853dc3f5760d4d7858..a3b3d920b5ee774863ab4cf67269a3a9992773d1 100644
+--- a/Makefile
++++ b/Makefile
+@@ -140,6 +140,7 @@ base:
+ 		$(INITFS_CARGO_ARGS) $(INITFS_DRIVERS_CARGO_ARGS)
+ # Build crates outside the workspace
+ 	@for bin in $(STANDALONE_BINS); do \
++		RUSTFLAGS="$${RUSTFLAGS:-} --cfg getrandom_backend=\"custom\"" \
+ 		CARGO_PROFILE_RELEASE_OPT_LEVEL=s CARGO_PROFILE_RELEASE_PANIC=abort \
+ 		$(CARGO) build $(BUILD_FLAGS) \
+ 		--manifest-path "$(SRC_DIR)/$$bin/Cargo.toml" || exit 1; \
+diff --git a/redox-slot/Cargo.lock b/redox-slot/Cargo.lock
+index 307561133b218512c2e68c677d367b75b736d327..0a1c208738b75def58fd643ab316f3e3b4d862b2 100644
+--- a/redox-slot/Cargo.lock
++++ b/redox-slot/Cargo.lock
+@@ -388,6 +388,7 @@ name = "redox-slot"
+ version = "0.1.0"
+ dependencies = [
+  "fatfs",
++ "getrandom",
+  "pollster",
+  "redox_syscall 0.9.5",
+  "redoxfs",
+diff --git a/redox-slot/Cargo.toml b/redox-slot/Cargo.toml
+index cf0630dfb3328a82ee1aa43d7843d11de1b2bd20..958d6be8de84666bf595069d41fee16e7cacbd34 100644
+--- a/redox-slot/Cargo.toml
++++ b/redox-slot/Cargo.toml
+@@ -6,6 +6,8 @@ edition = "2024"
+ license = "MIT"
+ 
+ [dependencies]
++# Random bytes from /scheme/rand (see main.rs): the initfs has no /dev/urandom.
++getrandom = "0.4"
+ fatfs = { path = "../fsd/fatfs", default-features = false, features = ["std", "alloc"] }
+ pollster = "1"
+ # Same revision as the system's redoxfs (recipes/core/redoxfs), so the
+diff --git a/redox-slot/src/main.rs b/redox-slot/src/main.rs
+index ed1a209ad92015e9d8057ae58eea98d316506f60..ea813277364e26a7cd7506103237a48a6320b432 100644
+--- a/redox-slot/src/main.rs
++++ b/redox-slot/src/main.rs
+@@ -65,6 +65,20 @@ const KEEP: &[&str] = &[
+ 
+ type Result<T> = std::result::Result<T, String>;
+ 
++/// getrandom's custom backend (selected with `--cfg
++/// getrandom_backend="custom"`, see the Makefile): its default on Redox
++/// reads /dev/urandom, which the initfs does not have, and redoxfs needs
++/// random bytes for new file systems (UUID).
++#[cfg(target_os = "redox")]
++#[unsafe(no_mangle)]
++unsafe extern "Rust" fn __getrandom_v03_custom(dest: *mut u8, len: usize) -> std::result::Result<(), getrandom::Error> {
++    use std::io::Read;
++    let buf = unsafe { std::slice::from_raw_parts_mut(dest, len) };
++    fs::File::open("/scheme/rand")
++        .and_then(|mut f| f.read_exact(buf))
++        .map_err(|_| getrandom::Error::UNSUPPORTED)
++}
++
+ fn main() {
+     let mut args: Vec<String> = std::env::args().skip(1).collect();
+     let mut disk = None;
+diff --git a/redox-slot/src/part.rs b/redox-slot/src/part.rs
+index 1bbbd892a4db2dfab54cfd1126929aa768ca08b0..ce6e8d84ef433d9cb8a70f8b80d391afe401c4c2 100644
+--- a/redox-slot/src/part.rs
++++ b/redox-slot/src/part.rs
+@@ -7,6 +7,9 @@ use std::os::unix::fs::FileExt;
+ use std::path::Path;
+ use std::sync::Arc;
+ 
++/// Disk sector size assumed for aligning accesses.
++const SECTOR: u64 = 512;
++
+ /// Partitions of one disk share its file: a disk driver lets the whole
+ /// disk be opened only once.
+ pub struct Part {
+@@ -69,14 +72,41 @@ impl Part {
+         Ok(())
+     }
+ 
++    /// The whole sectors around `len` bytes at absolute `pos`.
++    fn sectors(pos: u64, len: usize) -> (u64, usize) {
++        let first = pos / SECTOR * SECTOR;
++        let end = (pos + len as u64).div_ceil(SECTOR) * SECTOR;
++        (first, (end - first) as usize)
++    }
++
++    // Disk drivers only take whole sectors: unaligned accesses (the FAT
++    // driver's) go through a sector buffer.
+     pub fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()> {
+         self.check(offset, buf.len())?;
+-        self.file.read_exact_at(buf, self.start + offset)
++        let pos = self.start + offset;
++        let (first, len) = Self::sectors(pos, buf.len());
++        if first == pos && len == buf.len() {
++            return self.file.read_exact_at(buf, pos);
++        }
++        let mut tmp = vec![0; len];
++        self.file.read_exact_at(&mut tmp, first)?;
++        let skip = (pos - first) as usize;
++        buf.copy_from_slice(&tmp[skip..skip + buf.len()]);
++        Ok(())
+     }
+ 
+     pub fn write_all_at(&self, buf: &[u8], offset: u64) -> io::Result<()> {
+         self.check(offset, buf.len())?;
+-        self.file.write_all_at(buf, self.start + offset)
++        let pos = self.start + offset;
++        let (first, len) = Self::sectors(pos, buf.len());
++        if first == pos && len == buf.len() {
++            return self.file.write_all_at(buf, pos);
++        }
++        let mut tmp = vec![0; len];
++        self.file.read_exact_at(&mut tmp, first)?;
++        let skip = (pos - first) as usize;
++        tmp[skip..skip + buf.len()].copy_from_slice(buf);
++        self.file.write_all_at(&tmp, first)
+     }
+ 
+     pub fn sync(&self) -> io::Result<()> {
+@@ -87,7 +117,7 @@ impl Part {
+ impl Read for Part {
+     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+         let n = buf.len().min(self.len.saturating_sub(self.pos) as usize);
+-        let n = self.file.read_at(&mut buf[..n], self.start + self.pos)?;
++        self.read_exact_at(&mut buf[..n], self.pos)?;
+         self.pos += n as u64;
+         Ok(n)
+     }
+@@ -99,7 +129,7 @@ impl Write for Part {
+         if n == 0 && !buf.is_empty() {
+             return Err(io::Error::new(io::ErrorKind::WriteZero, "partition full"));
+         }
+-        let n = self.file.write_at(&buf[..n], self.start + self.pos)?;
++        self.write_all_at(&buf[..n], self.pos)?;
+         self.pos += n as u64;
+         Ok(n)
+     }
+@@ -148,3 +178,24 @@ impl redoxfs::Disk for Part {
+         Ok(self.len)
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn unaligned_access() {
++        let path = std::env::temp_dir().join(format!("redox-slot-part-{}", std::process::id()));
++        std::fs::write(&path, vec![7u8; 4096]).unwrap();
++        let part = Part::open(&path, 1024, Some(2048), true).unwrap();
++        part.write_all_at(b"hello", 510).unwrap();
++        let mut buf = [0u8; 9];
++        part.read_exact_at(&mut buf, 508).unwrap();
++        assert_eq!(&buf, b"\x07\x07hello\x07\x07");
++        assert!(part.write_all_at(b"x", 2048).is_err());
++        let data = std::fs::read(&path).unwrap();
++        assert_eq!(&data[1534..1539], b"hello");
++        assert_eq!(data.iter().filter(|&&b| b != 7).count(), 5);
++        std::fs::remove_file(&path).unwrap();
++    }
++}

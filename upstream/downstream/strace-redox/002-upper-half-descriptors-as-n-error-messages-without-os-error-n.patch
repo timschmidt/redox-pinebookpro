@@ -1,0 +1,52 @@
+diff --git a/src/main.rs b/src/main.rs
+index b2779b6b858b9eafb2e9ccc019ae48657b7dedd5..1cf35d56a4431c6a3b1e2d723aa100c218c72e79 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -102,18 +102,33 @@ fn is_fd_syscall(nr: usize) -> bool {
+     nr & SYS_CLASS_FILE == SYS_CLASS_FILE
+ }
+ 
++/// Descriptors in the upper half of the file table (bit 62) are redox-rt's
++/// own (its process and thread handles, the cached event queue): `^N`.
++const UPPER_FD: usize = 1 << 62;
++
++fn format_fd(fd: usize) -> String {
++    if fd & UPPER_FD != 0 && fd < UPPER_FD << 1 {
++        format!("^{}", fd & !UPPER_FD)
++    } else {
++        format!("{fd}")
++    }
++}
++
+ /// The result as strace shows it: errors as -1 ENAME (message).
+ fn format_result(nr: usize, ret: usize, pid: usize) -> String {
+     let as_signed = ret as isize;
+     if (-4095..0).contains(&as_signed) {
+         let errno = -as_signed as i32;
+-        let err = io::Error::from_raw_os_error(errno);
+-        return format!("-1 {} ({})", errno_name(errno), err);
++        let err = io::Error::from_raw_os_error(errno).to_string();
++        // std appends " (os error N)": the name already says which.
++        let message = err.split(" (os error").next().unwrap_or(&err);
++        return format!("-1 {} ({})", errno_name(errno), message);
+     }
+     if matches!(nr, SYS_OPENAT_INTO | SYS_OPENAT_INTO2 | SYS_DUP_INTO) {
+         if let Some(path) = fd_path(pid, ret) {
+-            return format!("{ret} <{path}>");
++            return format!("{} <{path}>", format_fd(ret));
+         }
++        return format_fd(ret);
+     }
+     if matches!(nr, SYS_FMAP | SYS_MREMAP) {
+         return format!("{ret:#x}");
+@@ -236,7 +251,9 @@ fn trace_loop(trace: &mut File, pid: usize, opts: &mut Options) -> io::Result<()
+                         .iter()
+                         .enumerate()
+                         .map(|(i, &arg)| {
+-                            if i == 0 && is_fd_syscall(event.a) || arg < 0x10000 {
++                            if i == 0 && (is_fd_syscall(event.a) || event.a == SYS_OPENAT_INTO2) {
++                                format_fd(arg)
++                            } else if arg < 0x10000 {
+                                 format!("{arg}")
+                             } else {
+                                 format!("{arg:#x}")

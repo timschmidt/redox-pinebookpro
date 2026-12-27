@@ -1,0 +1,28 @@
+diff --git a/src/header/ftw/mod.rs b/src/header/ftw/mod.rs
+index fce63e62c256877764bb9ab3e82bb279b453ba89..b53433d5dd9993d39fadbc34ecc7a25059e972d9 100644
+--- a/src/header/ftw/mod.rs
++++ b/src/header/ftw/mod.rs
+@@ -293,7 +293,9 @@ fn start(path: *const c_char, callback: Callback, flags: c_int) -> c_int {
+ #[unsafe(no_mangle)]
+ pub unsafe extern "C" fn nftw(
+     path: *const c_char,
+-    func: Option<NftwFn>,
++    func: Option<
++        unsafe extern "C" fn(*const c_char, *const stat, c_int, *mut FTW) -> c_int,
++    >,
+     _fd_limit: c_int,
+     flags: c_int,
+ ) -> c_int {
+@@ -307,7 +309,11 @@ pub unsafe extern "C" fn nftw(
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/ftw.html>.
+ #[deprecated]
+ #[unsafe(no_mangle)]
+-pub unsafe extern "C" fn ftw(path: *const c_char, func: Option<FtwFn>, _ndirs: c_int) -> c_int {
++pub unsafe extern "C" fn ftw(
++    path: *const c_char,
++    func: Option<unsafe extern "C" fn(*const c_char, *const stat, c_int) -> c_int>,
++    _ndirs: c_int,
++) -> c_int {
+     let Some(func) = func else {
+         platform::ERRNO.set(EINVAL);
+         return -1;

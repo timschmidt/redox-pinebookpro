@@ -1,0 +1,12 @@
+diff --git a/src/header/signal/redox.rs b/src/header/signal/redox.rs
+index 8d35359a746fc3fa9c92f7f11d1e8c513d4379c6..43312b4760bb464d8013b5fa9a5b14d77a2954a9 100644
+--- a/src/header/signal/redox.rs
++++ b/src/header/signal/redox.rs
+@@ -1,6 +1,6 @@
+ use redox_rt::signal::SiginfoAbi;
+ 
+-#[cfg(any(target_arch = "x86", target_arch = "aarch64", target_arch = "riscv64"))]
++#[cfg(any(target_arch = "x86", target_arch = "riscv64"))]
+ use crate::platform::types::c_uchar;
+ use crate::platform::types::{c_uint, c_ulong};
+ 

@@ -1,0 +1,13 @@
+diff --git a/redox-rt/src/signal.rs b/redox-rt/src/signal.rs
+index 718d37542f24e4ec9c66b059889b008fc91421b4..cee3b772bb0c391ee617a301b9a06d29c5fb0e3e 100644
+--- a/redox-rt/src/signal.rs
++++ b/redox-rt/src/signal.rs
+@@ -185,7 +185,7 @@ unsafe fn inner(stack: &mut SigStack) {
+         // }
+         SigactionKind::Default if si_signo == SIGCONT => SignalHandler { handler: None },
+         SigactionKind::Default => {
+-            #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
++            #[cfg(any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64"))]
+             {
+                 use redox_protocols::protocol::*;
+                 if matches!(

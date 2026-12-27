@@ -1,0 +1,206 @@
+diff --git a/drivers/storage/nvmed/src/nvme/identify.rs b/drivers/storage/nvmed/src/nvme/identify.rs
+index dd5d2508071b934872c2e616781dcceab2cdb4e1..bf0eb36a06aff3660e2260547f42736efd12ed5c 100644
+--- a/drivers/storage/nvmed/src/nvme/identify.rs
++++ b/drivers/storage/nvmed/src/nvme/identify.rs
+@@ -12,14 +12,18 @@ pub struct IdentifyControllerData {
+     pub ssvid: u16,
+     /// ASCII
+     pub serial_no: [u8; 20],
+-    /// ASCII
+-    pub model_no: [u8; 48],
++    /// ASCII (bytes 24..64; this was 48 bytes long, which shifted the
++    /// firmware revision onto RAB/IEEE/CMIC/MDTS and made the struct 4104
++    /// bytes)
++    pub model_no: [u8; 40],
+     /// ASCII
+     pub firmware_rev: [u8; 8],
+     // TODO: Lots of fields
+     pub _4k_pad: [u8; 4096 - 72],
+ }
+ 
++const _: () = assert!(core::mem::size_of::<IdentifyControllerData>() == 4096);
++
+ /// See NVME spec section 5.15.2.1.
+ #[derive(Clone, Copy)]
+ #[repr(C, packed)]
+@@ -165,6 +169,10 @@ impl Nvme {
+ 
+         // println!("  - Dumping identify controller");
+ 
++        // MDTS is byte 77 of the structure (after rab at 72, ieee at 73..76
++        // and cmic at 76).
++        self.set_max_transfer(data._4k_pad[77 - 72]);
++
+         let model_cow = String::from_utf8_lossy(&data.model_no);
+         let serial_cow = String::from_utf8_lossy(&data.serial_no);
+         let fw_cow = String::from_utf8_lossy(&data.firmware_rev);
+diff --git a/drivers/storage/nvmed/src/nvme/mod.rs b/drivers/storage/nvmed/src/nvme/mod.rs
+index d52748758c4c873a4f6b51ba3129ec55c8e0543a..1ac8ede212e5b150408909fd9e06ea483321eb13 100644
+--- a/drivers/storage/nvmed/src/nvme/mod.rs
++++ b/drivers/storage/nvmed/src/nvme/mod.rs
+@@ -2,7 +2,7 @@ use std::cell::RefCell;
+ use std::collections::{BTreeMap, HashMap};
+ use std::convert::TryFrom;
+ use std::iter;
+-use std::sync::atomic::AtomicU16;
++use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
+ use std::sync::Arc;
+ 
+ use common::dma::Dma;
+@@ -85,8 +85,19 @@ impl Caps {
+         let max = self.max_queue_entries().min(wanted);
+         1 << (usize::BITS - 1 - max.leading_zeros())
+     }
++    /// Smallest memory page size the controller supports (CAP.MPSMIN), in
++    /// bytes: the unit of MDTS.
++    fn min_page_size(&self) -> usize {
++        4096 << ((self.0 >> 48) & 0b1111)
++    }
+ }
+ 
++/// Bytes one I/O command may move: the 2 MiB bounce buffer, which is also
++/// what one page of PRP entries describes.
++const MAX_TRANSFER_CAP: usize = 512 * 4096;
++/// Until the controller is identified, stay with what two PRP entries hold.
++const MAX_TRANSFER_DEFAULT: usize = 8192;
++
+ pub struct Nvme {
+     interrupt_vector: Mutex<InterruptVector>,
+     pcid_interface: Mutex<PciFunctionHandle>,
+@@ -102,6 +113,13 @@ pub struct Nvme {
+     next_cqid: AtomicCqId,
+ 
+     caps: Caps,
++
++    /// Largest transfer per I/O command, from MDTS (see identify_controller).
++    max_transfer: AtomicUsize,
++    /// Spare PRP list pages for zero-copy commands. Several of those can be
++    /// in flight at once (each ring request is its own task), so each
++    /// command takes its own page.
++    prp_pool: Mutex<Vec<Dma<[u64; 512]>>>,
+ }
+ 
+ pub struct ThreadCtxt {
+@@ -197,6 +215,9 @@ impl Nvme {
+             next_cqid: AtomicCqId::new(2),
+ 
+             caps,
++
++            max_transfer: AtomicUsize::new(MAX_TRANSFER_DEFAULT),
++            prp_pool: Mutex::new(Vec::new()),
+         })
+     }
+     /// # Locking
+@@ -522,6 +543,26 @@ impl Nvme {
+         }
+     }
+ 
++    /// Largest whole number of blocks per I/O command, in bytes.
++    fn max_transfer_bytes(&self, block_size: usize) -> usize {
++        let max = self.max_transfer.load(Ordering::Relaxed);
++        (max / block_size).max(1) * block_size
++    }
++
++    pub(crate) fn set_max_transfer(&self, mdts: u8) {
++        let max = if mdts == 0 {
++            MAX_TRANSFER_CAP
++        } else {
++            self.caps
++                .min_page_size()
++                .checked_shl(u32::from(mdts))
++                .unwrap_or(MAX_TRANSFER_CAP)
++                .min(MAX_TRANSFER_CAP)
++        };
++        self.max_transfer.store(max, Ordering::Relaxed);
++        log::info!("  - Max transfer per command: {} KiB (MDTS {})", max / 1024, mdts);
++    }
++
+     pub async fn namespace_read(
+         &self,
+         namespace: &NvmeNamespace,
+@@ -533,7 +574,7 @@ impl Nvme {
+ 
+         let block_size = namespace.block_size as usize;
+ 
+-        for chunk in buf.chunks_mut(/* TODO: buf len */ 8192) {
++        for chunk in buf.chunks_mut(self.max_transfer_bytes(block_size)) {
+             let blocks = (chunk.len() + block_size - 1) / block_size;
+ 
+             assert!(blocks > 0);
+@@ -561,7 +602,7 @@ impl Nvme {
+ 
+         let block_size = namespace.block_size as usize;
+ 
+-        for chunk in buf.chunks(/* TODO: buf len */ 8192) {
++        for chunk in buf.chunks(self.max_transfer_bytes(block_size)) {
+             let blocks = (chunk.len() + block_size - 1) / block_size;
+ 
+             assert!(blocks > 0);
+@@ -589,12 +630,31 @@ impl Nvme {
+         let block_size = namespace.block_size;
+ 
+         let bytes = (u64::from(blocks_1) + 1) * block_size;
+-        let (ptr0, ptr1) = if bytes <= 4096 {
++        // PRP1 covers up to the end of the first page; the following pages
++        // are page-aligned and go either in PRP2 or in a PRP list.
++        let page_offset = phys_addr % 4096;
++        let first = 4096 - page_offset;
++        let mut list_page = None;
++        let (ptr0, ptr1) = if bytes <= first {
+             (phys_addr, 0)
+-        } else if bytes <= 8192 {
+-            (phys_addr, phys_addr + 4096)
++        } else if bytes <= first + 4096 {
++            (phys_addr, phys_addr - page_offset + 4096)
+         } else {
+-            return Err(Error::new(syscall::EINVAL));
++            let pages = (bytes - first).div_ceil(4096) as usize;
++            if pages > 512 {
++                return Err(Error::new(syscall::EINVAL));
++            }
++            let pooled = self.prp_pool.lock().pop();
++            let mut list = match pooled {
++                Some(list) => list,
++                None => unsafe { Dma::<[u64; 512]>::zeroed()?.assume_init() },
++            };
++            for (i, entry) in list.iter_mut().take(pages).enumerate() {
++                *entry = phys_addr - page_offset + 4096 * (i as u64 + 1);
++            }
++            let list_phys = list.physical() as u64;
++            list_page = Some(list);
++            (phys_addr, list_phys)
+         };
+ 
+         let mut cmd = NvmeCmd::default();
+@@ -608,6 +668,9 @@ impl Nvme {
+                 cmd.clone()
+             })
+             .await;
++        if let Some(list) = list_page {
++            self.prp_pool.lock().push(list);
++        }
+ 
+         let status = comp.status >> 1;
+         if status == 0 {
+@@ -627,8 +690,8 @@ impl Nvme {
+     ) -> Result<()> {
+         let end_lba = start_lba + num_sectors;
+ 
+-        // TODO: PRP
+-        let max_blocks = 8192 / namespace.block_size;
++        let max_blocks = (self.max_transfer_bytes(namespace.block_size as usize)
++            / namespace.block_size as usize) as u64;
+ 
+         let mut lba = start_lba;
+         while lba < end_lba {
+@@ -652,8 +715,8 @@ impl Nvme {
+         num_sectors: u64,
+     ) -> Result<()> {
+         let end_lba = start_lba + num_sectors;
+-        // TODO: PRP
+-        let max_blocks = 8192 / namespace.block_size;
++        let max_blocks = (self.max_transfer_bytes(namespace.block_size as usize)
++            / namespace.block_size as usize) as u64;
+ 
+         let mut lba = start_lba;
+         while lba < end_lba {

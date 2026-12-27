@@ -1,0 +1,683 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 2f07637f1cd07f32d8e4cf800ebb66fffbea5452..2c8c1cdff447f34cf308b920fe5ec77688c3b66c 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -2216,10 +2216,12 @@ dependencies = [
+  "common",
+  "daemon",
+  "fdt",
++ "inputd",
+  "libredox 0.2.0",
+  "log",
+  "nanoaudio-core",
+  "nanoaudio-sbc",
++ "orbclient",
+  "redox-scheme",
+  "redox_event",
+  "redox_syscall 0.9.5",
+diff --git a/drivers/bluetooth/rk3399-btd/Cargo.toml b/drivers/bluetooth/rk3399-btd/Cargo.toml
+index b752e71e3a1be20541e6eb78dd9d8325e8ad342a..d7a156211a542f46ebc321a8f89320e5496e08f2 100644
+--- a/drivers/bluetooth/rk3399-btd/Cargo.toml
++++ b/drivers/bluetooth/rk3399-btd/Cargo.toml
+@@ -10,6 +10,8 @@ nanoaudio-sbc = "0.1.1"
+ common = { path = "../../common" }
+ daemon = { path = "../../../daemon" }
+ fdt.workspace = true
++inputd = { path = "../../inputd" }
++orbclient.workspace = true
+ libredox.workspace = true
+ log.workspace = true
+ redox_event.workspace = true
+diff --git a/drivers/bluetooth/rk3399-btd/src/avrcp.rs b/drivers/bluetooth/rk3399-btd/src/avrcp.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..1ad3d8b69f7ee803009b8d71dab39bd7630117b0
+--- /dev/null
++++ b/drivers/bluetooth/rk3399-btd/src/avrcp.rs
+@@ -0,0 +1,205 @@
++//! AVRCP target: media keys on Bluetooth headphones and speakers.
++//!
++//! The peer (the controller) opens AVCTP (PSM 0x17) and sends AV/C
++//! PASS THROUGH commands for its buttons; we accept them and turn them into
++//! Orbital key events, so volume keys change `/scheme/audio/volume` through
++//! Orbital as the keyboard's do, and play/pause, stop, next and previous
++//! reach the focused application. UNIT INFO and SUBUNIT INFO are answered;
++//! other commands (AVRCP 1.3+ vendor-dependent PDUs among them) get NOT
++//! IMPLEMENTED, as our SDP record advertises AVRCP 1.0.
++//!
++//! References: AVCTP 1.4 (packet header), AVRCP 1.6 (PASS THROUGH, UNIT
++//! INFO, SUBUNIT INFO), AV/C Panel Subunit 1.23 (operation IDs).
++
++use log::{debug, info, warn};
++
++use crate::hci::fmt_addr;
++use crate::Controller;
++
++pub const PSM_AVCTP: u16 = 0x0017;
++/// AVCTP profile identifier of AVRCP: the A/V Remote Control UUID.
++const PID_AVRCP: u16 = 0x110e;
++
++const CTYPE_CONTROL: u8 = 0x0;
++const CTYPE_STATUS: u8 = 0x1;
++const RSP_NOT_IMPLEMENTED: u8 = 0x8;
++const RSP_ACCEPTED: u8 = 0x9;
++const RSP_REJECTED: u8 = 0xa;
++const RSP_STABLE: u8 = 0xc;
++
++const OP_UNIT_INFO: u8 = 0x30;
++const OP_SUBUNIT_INFO: u8 = 0x31;
++const OP_PASS_THROUGH: u8 = 0x7c;
++
++/// Subunit type 9 (panel), ID 0.
++const SUBUNIT_PANEL: u8 = 0x09 << 3;
++
++/// The AVRCP session with one device.
++pub struct Avrcp {
++    pub handle: u16,
++    pub addr: [u8; 6],
++    cid: u16,
++    input: Option<inputd::ProducerHandle>,
++    /// PASS THROUGH commands accepted.
++    pub commands: u64,
++    /// The last button pressed.
++    pub last: Option<&'static str>,
++}
++
++/// Panel operation IDs we act on: name and Orbital scancode.
++fn operation(id: u8) -> Option<(&'static str, u8)> {
++    Some(match id {
++        0x41 => ("volume up", orbclient::K_VOLUME_UP),
++        0x42 => ("volume down", orbclient::K_VOLUME_DOWN),
++        0x43 => ("mute", orbclient::K_VOLUME_TOGGLE),
++        // Orbital has one play/pause key.
++        0x44 => ("play", orbclient::K_MEDIA_PLAY_PAUSE),
++        0x46 => ("pause", orbclient::K_MEDIA_PLAY_PAUSE),
++        0x45 => ("stop", orbclient::K_MEDIA_STOP),
++        0x48 => ("rewind", orbclient::K_MEDIA_REWIND),
++        0x49 => ("fast forward", orbclient::K_MEDIA_FAST_FORWARD),
++        0x4b => ("forward", orbclient::K_MEDIA_FAST_FORWARD),
++        0x4c => ("backward", orbclient::K_MEDIA_REWIND),
++        _ => return None,
++    })
++}
++
++/// The AV/C response to one command frame (without the AVCTP header), and
++/// the button it pressed or released (name, scancode, pressed).
++fn respond(frame: &[u8]) -> (Vec<u8>, Option<(&'static str, u8, bool)>) {
++    let (ctype, subunit, opcode) = (frame[0] & 0x0f, frame[1], frame[2]);
++    let operands = &frame[3..];
++    let mut rsp = frame.to_vec();
++    let mut key = None;
++    rsp[0] = match (ctype, opcode) {
++        (CTYPE_STATUS, OP_UNIT_INFO) => {
++            // Unit type panel, any company ID.
++            rsp.truncate(3);
++            rsp[1] = 0xff;
++            rsp.extend_from_slice(&[0x07, SUBUNIT_PANEL, 0xff, 0xff, 0xff]);
++            RSP_STABLE
++        }
++        (CTYPE_STATUS, OP_SUBUNIT_INFO) => {
++            // Page 0: one panel subunit.
++            rsp.truncate(3);
++            rsp[1] = 0xff;
++            rsp.extend_from_slice(&[0x07, SUBUNIT_PANEL, 0xff, 0xff, 0xff]);
++            RSP_STABLE
++        }
++        (CTYPE_CONTROL, OP_PASS_THROUGH) if subunit == SUBUNIT_PANEL && operands.len() >= 2 => {
++            let (released, id) = (operands[0] & 0x80 != 0, operands[0] & 0x7f);
++            match operation(id) {
++                Some((name, scancode)) => {
++                    key = Some((name, scancode, !released));
++                    RSP_ACCEPTED
++                }
++                None => RSP_NOT_IMPLEMENTED,
++            }
++        }
++        (CTYPE_CONTROL, OP_PASS_THROUGH) => RSP_REJECTED,
++        _ => RSP_NOT_IMPLEMENTED,
++    };
++    (rsp, key)
++}
++
++impl Controller {
++    fn avrcp_for(&mut self, handle: u16) -> Option<&mut Avrcp> {
++        self.avrcp.as_mut().filter(|a| a.handle == handle)
++    }
++
++    /// The peer opened an AVCTP channel to us.
++    pub fn avrcp_incoming_channel(&mut self, handle: u16, local: u16) {
++        let Some(addr) = self.conn(handle).map(|c| c.addr) else { return };
++        if self.avrcp.as_ref().is_some_and(|a| a.handle != handle) {
++            warn!("AVRCP already in use; ignoring {}", fmt_addr(&addr));
++            return;
++        }
++        info!("AVRCP control channel from {}", fmt_addr(&addr));
++        self.avrcp = Some(Avrcp { handle, addr, cid: local, input: None, commands: 0, last: None });
++    }
++
++    pub fn avrcp_chan_closed(&mut self, handle: u16, local: u16) {
++        if self.avrcp_for(handle).is_some_and(|a| a.cid == local) {
++            self.avrcp_disconnected(handle);
++        }
++    }
++
++    pub fn avrcp_disconnected(&mut self, handle: u16) {
++        if let Some(a) = self.avrcp.take_if(|a| a.handle == handle) {
++            info!("AVRCP with {} closed after {} commands", fmt_addr(&a.addr), a.commands);
++        }
++    }
++
++    /// An L2CAP frame on a classic link: true if it was AVRCP's.
++    pub fn avrcp_frame(&mut self, handle: u16, cid: u16, p: &[u8]) -> bool {
++        let Some(a) = self.avrcp_for(handle).filter(|a| a.cid == cid) else { return false };
++        // AVCTP header: label, packet type, C/R, IPID; then the PID.
++        if p.len() < 3 {
++            return true;
++        }
++        let (label, packet_type, response) = (p[0] >> 4, (p[0] >> 2) & 3, p[0] & 0x02 != 0);
++        if packet_type != 0 || response {
++            debug!("ignoring AVCTP packet {:#04x}", p[0]);
++            return true;
++        }
++        let pid = u16::from_be_bytes([p[1], p[2]]);
++        let mut out = vec![(label << 4) | 0x02, p[1], p[2]];
++        if pid != PID_AVRCP {
++            out[0] |= 0x01; // invalid profile identifier
++        } else if p.len() >= 6 {
++            let (rsp, key) = respond(&p[3..]);
++            out.extend_from_slice(&rsp);
++            if let Some((name, scancode, pressed)) = key {
++                if pressed {
++                    a.commands += 1;
++                    a.last = Some(name);
++                    info!("{}: {name}", fmt_addr(&a.addr));
++                }
++                if a.input.is_none() {
++                    a.input = inputd::ProducerHandle::new()
++                        .inspect_err(|err| warn!("AVRCP: no input socket: {err}"))
++                        .ok();
++                }
++                if let Some(input) = a.input.as_mut() {
++                    let event = orbclient::KeyEvent { character: '\0', scancode, pressed }.to_event();
++                    if let Err(err) = input.write_event(event) {
++                        warn!("AVRCP: cannot send the key event: {err}");
++                    }
++                }
++            }
++        } else {
++            return true;
++        }
++        let _ = self.send_l2cap(handle, cid, &out);
++        true
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn pass_through_play_is_accepted() {
++        let (rsp, key) = respond(&[CTYPE_CONTROL, SUBUNIT_PANEL, OP_PASS_THROUGH, 0x44, 0x00]);
++        assert_eq!(rsp, [RSP_ACCEPTED, SUBUNIT_PANEL, OP_PASS_THROUGH, 0x44, 0x00]);
++        assert_eq!(key, Some(("play", orbclient::K_MEDIA_PLAY_PAUSE, true)));
++        let (_, key) = respond(&[CTYPE_CONTROL, SUBUNIT_PANEL, OP_PASS_THROUGH, 0xc1, 0x00]);
++        assert_eq!(key, Some(("volume up", orbclient::K_VOLUME_UP, false)));
++    }
++
++    #[test]
++    fn unknown_and_vendor_commands() {
++        let (rsp, key) = respond(&[CTYPE_CONTROL, SUBUNIT_PANEL, OP_PASS_THROUGH, 0x7e, 0x00]);
++        assert_eq!(rsp[0], RSP_NOT_IMPLEMENTED);
++        assert!(key.is_none());
++        let (rsp, _) = respond(&[CTYPE_STATUS, SUBUNIT_PANEL, 0x00, 0x00, 0x19, 0x58, 0x10, 0x00, 0x00, 0x01, 0x03]);
++        assert_eq!(rsp[0], RSP_NOT_IMPLEMENTED);
++    }
++
++    #[test]
++    fn unit_info() {
++        let (rsp, _) = respond(&[CTYPE_STATUS, 0xff, OP_UNIT_INFO, 0xff, 0xff, 0xff, 0xff, 0xff]);
++        assert_eq!(rsp, [RSP_STABLE, 0xff, OP_UNIT_INFO, 0x07, SUBUNIT_PANEL, 0xff, 0xff, 0xff]);
++    }
++}
+diff --git a/drivers/bluetooth/rk3399-btd/src/bredr.rs b/drivers/bluetooth/rk3399-btd/src/bredr.rs
+index bcdee99b65ddd11c25b823ecfb133a00a0a97abf..7814dade2f4bd2f981918ff875860f952da6305b 100644
+--- a/drivers/bluetooth/rk3399-btd/src/bredr.rs
++++ b/drivers/bluetooth/rk3399-btd/src/bredr.rs
+@@ -57,6 +57,8 @@ const OP_USER_PASSKEY_NEG_REPLY: u16 = 0x042f;
+ const OP_WRITE_LOCAL_NAME: u16 = 0x0c13;
+ const OP_WRITE_PAGE_TIMEOUT: u16 = 0x0c18;
+ const OP_WRITE_SCAN_ENABLE: u16 = 0x0c1a;
++const OP_WRITE_INQUIRY_SCAN_ACTIVITY: u16 = 0x0c1e;
++const OP_WRITE_INQUIRY_SCAN_TYPE: u16 = 0x0c43;
+ const OP_WRITE_CLASS_OF_DEVICE: u16 = 0x0c24;
+ const OP_WRITE_SIMPLE_PAIRING_MODE: u16 = 0x0c56;
+ const OP_READ_BUFFER_SIZE: u16 = 0x1005;
+@@ -253,8 +255,14 @@ pub struct BrState {
+     incoming_new: Vec<u16>,
+     /// The passkey to type on the keyboard being paired.
+     pub passkey: Option<(String, u32)>,
++    /// Until when we answer inquiries and accept connections from devices
++    /// we have no bond with, so they can pair with us.
++    pub discoverable_until: Option<Instant>,
+ }
+ 
++/// Longest discoverable window.
++pub const MAX_DISCOVERABLE_SECS: u64 = 3600;
++
+ /// Command Reject reasons.
+ const REJECT_NOT_UNDERSTOOD: u16 = 0x0000;
+ 
+@@ -315,8 +323,13 @@ impl Controller {
+             EVT_CONNECTION_REQUEST if p.len() >= 10 => {
+                 let addr: [u8; 6] = p[0..6].try_into().unwrap();
+                 let bond = load_bonds().into_iter().find(|b| b.addr == addr);
+-                if p[9] == 1 && bond.is_some() {
+-                    info!("accepting a connection from bonded {}", fmt_addr(&addr));
++                let pairable = self.br.discoverable_until.is_some();
++                if p[9] == 1 && (bond.is_some() || pairable) {
++                    if bond.is_some() {
++                        info!("accepting a connection from bonded {}", fmt_addr(&addr));
++                    } else {
++                        info!("accepting a connection from {} (discoverable)", fmt_addr(&addr));
++                    }
+                     let mut cmd = addr.to_vec();
+                     // Become central for HID devices (a HID host usually is);
+                     // stay peripheral for audio devices and computers, which
+@@ -447,7 +460,7 @@ impl Controller {
+                 return;
+             }
+         }
+-        if self.a2dp_frame(handle, cid, &payload) {
++        if self.a2dp_frame(handle, cid, &payload) || self.avrcp_frame(handle, cid, &payload) {
+             return;
+         }
+         let Some(c) = self.conn_mut(handle) else { return };
+@@ -492,7 +505,8 @@ impl Controller {
+                 let is_control = bond.as_ref().is_some_and(|b| psm == PSM_HID_CONTROL || psm == b.control_psm);
+                 let is_interrupt = bond.as_ref().is_some_and(|b| psm == PSM_HID_INTERRUPT || psm == b.interrupt_psm);
+                 let is_avdtp = psm == crate::a2dp::PSM_AVDTP && bond.is_some();
+-                let allowed = psm == PSM_SDP || is_control || is_interrupt || is_avdtp;
++                let is_avctp = psm == crate::avrcp::PSM_AVCTP && bond.is_some();
++                let allowed = psm == PSM_SDP || is_control || is_interrupt || is_avdtp || is_avctp;
+                 let Some(c) = self.conn_mut(handle) else { return };
+                 if !allowed {
+                     debug!("refusing L2CAP PSM {psm:#06x} from {}", fmt_addr(&addr));
+@@ -526,6 +540,8 @@ impl Controller {
+                 self.send_config_request(handle, local);
+                 if is_avdtp {
+                     self.a2dp_incoming_channel(handle, local);
++                } else if is_avctp {
++                    self.avrcp_incoming_channel(handle, local);
+                 }
+             }
+             // Connection Response
+@@ -660,6 +676,7 @@ impl Controller {
+ 
+     fn br_drop_chan(&mut self, handle: u16, local: u16) {
+         self.a2dp_chan_closed(handle, local);
++        self.avrcp_chan_closed(handle, local);
+         let Some(c) = self.conn_mut(handle) else { return };
+         c.br.chans.retain(|ch| ch.local != local);
+         if c.br.interrupt_cid == Some(local) {
+@@ -970,8 +987,45 @@ impl Controller {
+         Ok(format!("{} {name:?}: HID started", fmt_addr(&addr)))
+     }
+ 
++    /// Answers inquiries (and accepts connections from unknown devices)
++    /// for `secs` seconds; 0 turns that off. Page scan stays on.
++    pub fn set_discoverable(&mut self, secs: u64) -> Result<(), String> {
++        let secs = secs.min(MAX_DISCOVERABLE_SECS);
++        if secs > 0 {
++            // Scan 22.5 ms every 640 ms, interlaced (both train halves),
++            // in place of 11.25 ms every 1.28 s: the radio shares its time
++            // with Wi-Fi, and inquiries from other devices last only a few
++            // seconds.
++            let mut activity = 0x0400u16.to_le_bytes().to_vec();
++            activity.extend_from_slice(&0x0024u16.to_le_bytes());
++            self.hci.command(OP_WRITE_INQUIRY_SCAN_ACTIVITY, &activity)?;
++            self.hci.command(OP_WRITE_INQUIRY_SCAN_TYPE, &[0x01])?;
++        }
++        self.hci.command(OP_WRITE_SCAN_ENABLE, &[if secs > 0 { 0x03 } else { 0x02 }])?;
++        self.br.discoverable_until =
++            (secs > 0).then(|| Instant::now() + Duration::from_secs(secs));
++        if secs > 0 {
++            info!("discoverable for {secs} s");
++        } else {
++            info!("no longer discoverable");
++        }
++        Ok(())
++    }
++
++    /// Seconds left in the discoverable window.
++    pub fn discoverable_secs(&self) -> u64 {
++        self.br
++            .discoverable_until
++            .map_or(0, |t| t.saturating_duration_since(Instant::now()).as_secs())
++    }
++
+     /// Secures connections bonded devices opened (from the pump thread).
+     pub fn br_tick(&mut self) {
++        if self.br.discoverable_until.is_some_and(|t| Instant::now() >= t) {
++            if let Err(err) = self.set_discoverable(0) {
++                warn!("ending the discoverable window: {err}");
++            }
++        }
+         for handle in std::mem::take(&mut self.br.incoming_new) {
+             if self.conn(handle).is_none() {
+                 continue;
+diff --git a/drivers/bluetooth/rk3399-btd/src/le.rs b/drivers/bluetooth/rk3399-btd/src/le.rs
+index 9f1f1c4c0dc6b9b2b64d297eae3bc23f809d3be0..59d3a09b294e870821c4b25bb321c52e7536bc93 100644
+--- a/drivers/bluetooth/rk3399-btd/src/le.rs
++++ b/drivers/bluetooth/rk3399-btd/src/le.rs
+@@ -204,6 +204,7 @@ impl Controller {
+             EVT_DISCONNECTION_COMPLETE if p.len() >= 4 && p[0] == 0 => {
+                 let handle = u16le(&p[1..3]) & 0xfff;
+                 self.a2dp_disconnected(handle);
++                self.avrcp_disconnected(handle);
+                 if let Some(i) = self.le.conns.iter().position(|c| c.handle == handle) {
+                     // Dropping the connection closes its HID streams.
+                     let c = self.le.conns.remove(i);
+diff --git a/drivers/bluetooth/rk3399-btd/src/main.rs b/drivers/bluetooth/rk3399-btd/src/main.rs
+index fdff280e1d93028ffbe04395e7cdcc93633bb338..468911cce6a9045b8d00a99de8d348f1e4c105f5 100644
+--- a/drivers/bluetooth/rk3399-btd/src/main.rs
++++ b/drivers/bluetooth/rk3399-btd/src/main.rs
+@@ -16,6 +16,7 @@
+ //! identity and runs a BR/EDR inquiry and an LE scan.
+ 
+ mod a2dp;
++mod avrcp;
+ mod board;
+ mod bredr;
+ mod gatt;
+@@ -53,6 +54,7 @@ pub struct Controller {
+     pub le: le::LeState,
+     pub br: bredr::BrState,
+     pub a2dp: Option<a2dp::A2dp>,
++    pub avrcp: Option<avrcp::Avrcp>,
+ }
+ 
+ pub type Shared = Arc<Mutex<Option<Controller>>>;
+@@ -241,6 +243,7 @@ pub fn bring_up(bt: &BtNode, use_irq: bool) -> Result<Controller, String> {
+         le: le::LeState::default(),
+         br: bredr::BrState::default(),
+         a2dp: None,
++        avrcp: None,
+     };
+     if let Err(err) = ctl.le_init() {
+         warn!("LE setup failed: {err}; no LE connections");
+diff --git a/drivers/bluetooth/rk3399-btd/src/scheme.rs b/drivers/bluetooth/rk3399-btd/src/scheme.rs
+index 2f37d31e4a8b08a028a4556737154735d1495453..49d69f75265a2fb7b534b884ec0eec1403caccbe 100644
+--- a/drivers/bluetooth/rk3399-btd/src/scheme.rs
++++ b/drivers/bluetooth/rk3399-btd/src/scheme.rs
+@@ -17,6 +17,9 @@
+ //! - `/scheme/bluetooth/connections` one line per connection
+ //! - `/scheme/bluetooth/bonds`    paired devices (without keys)
+ //! - `/scheme/bluetooth/unpair`   root writes an address to forget its bond
++//! - `/scheme/bluetooth/discoverable`  seconds left in which other devices
++//!   (headphones, phones) can find us and pair; root writes a number of
++//!   seconds (`on`: 120, `0`/`off`: stop)
+ //! - `/scheme/bluetooth/audio`    16-bit stereo 44.1 kHz PCM for the A2DP
+ //!   stream; opening it fails with ENODEV unless headphones are streaming
+ 
+@@ -51,6 +54,7 @@ enum Kind {
+     Unpair,
+     Pairing,
+     Audio,
++    Discoverable,
+ }
+ 
+ const FILES: &[(&str, Kind)] = &[
+@@ -65,11 +69,12 @@ const FILES: &[(&str, Kind)] = &[
+     ("unpair", Kind::Unpair),
+     ("pairing", Kind::Pairing),
+     ("audio", Kind::Audio),
++    ("discoverable", Kind::Discoverable),
+ ];
+ 
+ impl Kind {
+     fn writable(self) -> bool {
+-        matches!(self, Kind::Power | Kind::Connect | Kind::Disconnect | Kind::Unpair | Kind::Audio)
++        matches!(self, Kind::Power | Kind::Connect | Kind::Disconnect | Kind::Unpair | Kind::Audio | Kind::Discoverable)
+     }
+ }
+ 
+@@ -230,6 +235,9 @@ impl BtScheme {
+             if let Some(a) = ctl.a2dp.as_ref().filter(|a| a.handle == c.handle) {
+                 s.push_str(&format!("  a2dp: {} packets={}\n", a.describe(), a.packets));
+             }
++            if let Some(a) = ctl.avrcp.as_ref().filter(|a| a.handle == c.handle) {
++                s.push_str(&format!("  avrcp: commands={} last={}\n", a.commands, a.last.unwrap_or("-")));
++            }
+         }
+         s
+     }
+@@ -357,6 +365,7 @@ impl BtScheme {
+             Kind::Scan => self.scan()?.into_bytes(),
+             Kind::Devices => self.devices.clone().into_bytes(),
+             Kind::Power => format!("{}\n", u8::from(self.lock().is_some())).into_bytes(),
++            Kind::Discoverable => format!("{}\n", self.lock().as_ref().map_or(0, |c| c.discoverable_secs())).into_bytes(),
+             Kind::Connections => self.connections_text().into_bytes(),
+             Kind::Bonds => Self::bonds_text().into_bytes(),
+             Kind::Pairing => self
+@@ -493,6 +502,19 @@ impl SchemeSync for BtScheme {
+                 };
+                 self.set_power(on)?;
+             }
++            Kind::Discoverable => {
++                let secs = match text {
++                    "on" => 120,
++                    "off" => 0,
++                    n => n.parse::<u64>().map_err(|_| Error::new(EINVAL))?,
++                };
++                let mut guard = self.lock();
++                let ctl = guard.as_mut().ok_or(Error::new(ENODEV))?;
++                ctl.set_discoverable(secs).map_err(|err| {
++                    log::warn!("discoverable: {err}");
++                    Error::new(EIO)
++                })?;
++            }
+             Kind::Connect => self.connect(text)?,
+             Kind::Disconnect => self.disconnect(text)?,
+             Kind::Unpair => self.unpair(text)?,
+@@ -509,7 +531,7 @@ impl SchemeSync for BtScheme {
+         let h = self.handles.get(id)?;
+         stat.st_mode = match h.kind {
+             Kind::Root => MODE_DIR | 0o555,
+-            Kind::Power => MODE_FILE | 0o644,
++            Kind::Power | Kind::Discoverable => MODE_FILE | 0o644,
+             Kind::Connect | Kind::Disconnect | Kind::Unpair | Kind::Audio => MODE_FILE | 0o200,
+             _ => MODE_FILE | 0o444,
+         };
+diff --git a/drivers/bluetooth/rk3399-btd/src/sdpd.rs b/drivers/bluetooth/rk3399-btd/src/sdpd.rs
+index ea2b5e95be6872412d56c492ee47b25a0379b080..3bd6a2633d81eb2ba7170b324fa09969cb922c81 100644
+--- a/drivers/bluetooth/rk3399-btd/src/sdpd.rs
++++ b/drivers/bluetooth/rk3399-btd/src/sdpd.rs
+@@ -1,22 +1,37 @@
+-//! Our SDP server: one record, the A2DP audio source.
++//! Our SDP server: two records, the A2DP audio source and the AVRCP
++//! target.
+ //!
+ //! Peers (BlueZ in particular) look for it before they keep an AVDTP
+ //! session with us. Handles ServiceSearch, ServiceAttribute and
+ //! ServiceSearchAttribute, with continuation for small byte limits
+ //! (Core 5.3 Vol 3 Part B).
+ 
+-const RECORD_HANDLE: u32 = 0x0001_0000;
++struct Record {
++    handle: u32,
++    /// UUIDs anywhere in the record (what a search pattern may name).
++    uuids: &'static [u32],
++    /// Attribute IDs and encoded values, in ascending ID order.
++    attributes: fn() -> Vec<(u16, Vec<u8>)>,
++}
++
++const RECORDS: [Record; 2] = [
++    Record { handle: 0x0001_0000, uuids: &[0x110a, 0x0100, 0x0019, 0x1002, 0x110d], attributes: a2dp_source },
++    Record { handle: 0x0001_0001, uuids: &[0x110c, 0x0100, 0x0017, 0x1002, 0x110e], attributes: avrcp_target },
++];
++
++fn text(s: &[u8]) -> Vec<u8> {
++    let mut elem = vec![0x25, s.len() as u8];
++    elem.extend_from_slice(s);
++    elem
++}
+ 
+-/// UUIDs anywhere in the record (what a search pattern may name).
+-const RECORD_UUIDS: [u32; 5] = [0x110a, 0x0100, 0x0019, 0x1002, 0x110d];
++fn handle_elem(handle: u32) -> Vec<u8> {
++    [&[0x0a][..], &handle.to_be_bytes()].concat()
++}
+ 
+-/// Attribute IDs and encoded values, in ascending ID order.
+-fn record() -> Vec<(u16, Vec<u8>)> {
+-    let name = b"Audio Source";
+-    let mut name_elem = vec![0x25, name.len() as u8];
+-    name_elem.extend_from_slice(name);
++fn a2dp_source() -> Vec<(u16, Vec<u8>)> {
+     vec![
+-        (0x0000, [&[0x0a][..], &RECORD_HANDLE.to_be_bytes()].concat()),
++        (0x0000, handle_elem(RECORDS[0].handle)),
+         // Service class: Audio Source.
+         (0x0001, vec![0x35, 0x03, 0x19, 0x11, 0x0a]),
+         // L2CAP PSM 0x0019, AVDTP 1.3.
+@@ -30,12 +45,32 @@ fn record() -> Vec<(u16, Vec<u8>)> {
+         (0x0006, vec![0x35, 0x09, 0x09, 0x65, 0x6e, 0x09, 0x00, 0x6a, 0x09, 0x01, 0x00]),
+         // Advanced Audio Distribution 1.3.
+         (0x0009, vec![0x35, 0x08, 0x35, 0x06, 0x19, 0x11, 0x0d, 0x09, 0x01, 0x03]),
+-        (0x0100, name_elem),
++        (0x0100, text(b"Audio Source")),
+         // Supported features: player.
+         (0x0311, vec![0x09, 0x00, 0x01]),
+     ]
+ }
+ 
++fn avrcp_target() -> Vec<(u16, Vec<u8>)> {
++    vec![
++        (0x0000, handle_elem(RECORDS[1].handle)),
++        // Service class: A/V Remote Control Target.
++        (0x0001, vec![0x35, 0x03, 0x19, 0x11, 0x0c]),
++        // L2CAP PSM 0x0017, AVCTP 1.4.
++        (
++            0x0004,
++            vec![0x35, 0x10, 0x35, 0x06, 0x19, 0x01, 0x00, 0x09, 0x00, 0x17, 0x35, 0x06, 0x19, 0x00, 0x17, 0x09, 0x01, 0x04],
++        ),
++        (0x0005, vec![0x35, 0x03, 0x19, 0x10, 0x02]),
++        (0x0006, vec![0x35, 0x09, 0x09, 0x65, 0x6e, 0x09, 0x00, 0x6a, 0x09, 0x01, 0x00]),
++        // A/V Remote Control 1.0: PASS THROUGH only.
++        (0x0009, vec![0x35, 0x08, 0x35, 0x06, 0x19, 0x11, 0x0e, 0x09, 0x01, 0x00]),
++        (0x0100, text(b"AVRCP Target")),
++        // Supported features: category 1 (player).
++        (0x0311, vec![0x09, 0x00, 0x01]),
++    ]
++}
++
+ fn be(b: &[u8]) -> u32 {
+     b.iter().fold(0, |a, x| (a << 8) | u32::from(*x))
+ }
+@@ -61,8 +96,8 @@ fn seq_header(len: usize) -> Vec<u8> {
+     }
+ }
+ 
+-/// A search pattern matches if the record holds every UUID in it.
+-fn matches(pattern: &[u8]) -> Option<bool> {
++/// A search pattern matches a record if it holds every UUID in it.
++fn matches(record: &Record, pattern: &[u8]) -> Option<bool> {
+     let mut rest = pattern;
+     let mut all = true;
+     let mut count = 0;
+@@ -78,7 +113,7 @@ fn matches(pattern: &[u8]) -> Option<bool> {
+             }
+             _ => return None,
+         };
+-        all &= RECORD_UUIDS.contains(&uuid);
++        all &= record.uuids.contains(&uuid);
+         count += 1;
+         rest = &rest[used..];
+     }
+@@ -86,7 +121,7 @@ fn matches(pattern: &[u8]) -> Option<bool> {
+ }
+ 
+ /// The requested attributes as an attribute-list sequence.
+-fn attributes(ids: &[u8]) -> Option<Vec<u8>> {
++fn attributes(record: &Record, ids: &[u8]) -> Option<Vec<u8>> {
+     let mut wanted: Vec<(u16, u16)> = Vec::new();
+     let mut rest = ids;
+     while !rest.is_empty() {
+@@ -105,7 +140,7 @@ fn attributes(ids: &[u8]) -> Option<Vec<u8>> {
+         }
+     }
+     let mut body = Vec::new();
+-    for (id, value) in record() {
++    for (id, value) in (record.attributes)() {
+         if wanted.iter().any(|&(lo, hi)| (lo..=hi).contains(&id)) {
+             body.push(0x09);
+             body.extend_from_slice(&id.to_be_bytes());
+@@ -138,29 +173,41 @@ fn respond_inner(req: &[u8]) -> Option<Vec<u8>> {
+         0x02 => {
+             let (pattern, used) = seq(params)?;
+             let max = be(params.get(used..used + 2)?);
+-            let n: u16 = if matches(pattern)? && max > 0 { 1 } else { 0 };
++            let mut handles = Vec::new();
++            for r in &RECORDS {
++                if matches(r, pattern)? && handles.len() < max as usize {
++                    handles.push(r.handle);
++                }
++            }
++            let n = handles.len() as u16;
+             rsp = vec![0x03, tid[0], tid[1], 0, 0];
+             rsp.extend_from_slice(&n.to_be_bytes());
+             rsp.extend_from_slice(&n.to_be_bytes());
+-            if n == 1 {
+-                rsp.extend_from_slice(&RECORD_HANDLE.to_be_bytes());
++            for h in handles {
++                rsp.extend_from_slice(&h.to_be_bytes());
+             }
+             rsp.push(0); // no continuation
+         }
+         // ServiceAttribute and ServiceSearchAttribute
+         0x04 | 0x06 => {
+             let (lists, rest) = if pdu == 0x04 {
+-                if be(params.get(0..4)?) != RECORD_HANDLE {
++                let handle = be(params.get(0..4)?);
++                let Some(record) = RECORDS.iter().find(|r| r.handle == handle) else {
+                     return Some(error(tid, 0x0002)); // invalid record handle
+-                }
++                };
+                 let max = be(params.get(4..6)?) as usize;
+                 let (ids, used) = seq(params.get(6..)?)?;
+-                (attributes(ids)?, (max, params.get(6 + used..)?))
++                (attributes(record, ids)?, (max, params.get(6 + used..)?))
+             } else {
+                 let (pattern, used) = seq(params)?;
+                 let max = be(params.get(used..used + 2)?) as usize;
+                 let (ids, used2) = seq(params.get(used + 2..)?)?;
+-                let body = if matches(pattern)? { attributes(ids)? } else { Vec::new() };
++                let mut body = Vec::new();
++                for r in &RECORDS {
++                    if matches(r, pattern)? {
++                        body.extend_from_slice(&attributes(r, ids)?);
++                    }
++                }
+                 let mut all = seq_header(body.len());
+                 all.extend_from_slice(&body);
+                 (all, (max, params.get(used + 2 + used2..)?))
+@@ -210,6 +257,19 @@ mod tests {
+         assert_eq!(respond(&req)[5..], [0, 2, 0x35, 0, 0]);
+     }
+ 
++    #[test]
++    fn avrcp_target_record() {
++        // ServiceSearch for A/V Remote Control Target: the second record.
++        let r = respond(&[0x02, 0, 2, 0, 0, 0x35, 0x03, 0x19, 0x11, 0x0c, 0x00, 0x05, 0]);
++        assert_eq!(r[5..], [0, 1, 0, 1, 0, 1, 0, 1, 0]);
++        // The browse group lists both.
++        let r = respond(&[0x02, 0, 2, 0, 0, 0x35, 0x03, 0x19, 0x10, 0x02, 0x00, 0x05, 0]);
++        assert_eq!(r[5..9], [0, 2, 0, 2]);
++        // Its profile descriptor by handle.
++        let r = respond(&[0x04, 0, 3, 0, 0, 0, 1, 0, 1, 0xff, 0xff, 0x35, 0x03, 0x09, 0x00, 0x09, 0]);
++        assert_eq!(r[7..r.len() - 1], [0x35, 13, 0x09, 0, 9, 0x35, 0x08, 0x35, 0x06, 0x19, 0x11, 0x0e, 0x09, 0x01, 0x00]);
++    }
++
+     #[test]
+     fn continuation_reassembles() {
+         let mut whole = Vec::new();

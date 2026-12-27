@@ -1,0 +1,120 @@
+diff --git a/src/scheme/pipe.rs b/src/scheme/pipe.rs
+index b1fd6cda4c24644c9f7ef0c87c1d32e4143378e4..6106e44132e52c1d8a402c85f981f56c7adf88e8 100644
+--- a/src/scheme/pipe.rs
++++ b/src/scheme/pipe.rs
+@@ -39,6 +39,8 @@ static PIPES: RwLock<L1, HashMap<usize, Handle>> =
+     RwLock::new(HashMap::with_hasher(DefaultHashBuilder::new()));
+ 
+ const MAX_QUEUE_SIZE: usize = 65536;
++/// Writes of at most this many bytes go into a pipe whole (relibc's PIPE_BUF).
++const PIPE_BUF: usize = 4096;
+ 
+ // Handle ids are keys (multiples of 4) plus the kind of end in the low
+ // bits: read end (0), write end (1), or both (2, a FIFO opened O_RDWR).
+@@ -501,29 +503,49 @@ impl KernelScheme for PipeScheme {
+             return Err(Error::new(EBADF));
+         }
+         let pipe = Self::get_pipe(key, token)?;
++        let nonblock = fcntl_flags & O_NONBLOCK as u32 != 0;
++        // A blocking write waits until all of it is in the pipe (POSIX). It
++        // returned once the first part fit, so a 4 MiB write to a pipe
++        // nobody read returned 64 KiB at once, and a signal never got to
++        // interrupt it (CPython test_io test_interrupted_write_*). After a
++        // signal or once the readers are gone, what was written so far is
++        // returned. A write of at most PIPE_BUF bytes goes in whole.
++        let mut user_buf = user_buf;
++        let mut total = 0;
++        let partial = |total: usize, error: i32| {
++            if total > 0 {
++                Ok(total)
++            } else {
++                Err(Error::new(error))
++            }
++        };
+ 
+         loop {
+             let vec = pipe.queue.lock(token.token());
+             let (mut vec, mut token) = vec.into_split();
+ 
+             if pipe.readers_gone() {
+-                return Err(Error::new(EPIPE));
++                return partial(total, EPIPE);
+             }
+             if pipe.readers.load(Ordering::SeqCst) == 0 && !user_buf.is_empty() {
+                 // A FIFO no reader has opened yet: wait for one.
+-                if fcntl_flags & O_NONBLOCK as u32 != 0 {
+-                    return Err(Error::new(EAGAIN));
++                if nonblock {
++                    return partial(total, EAGAIN);
+                 } else if !pipe
+                     .write_condition
+                     .wait(vec, "PipeWrite::reader", &mut token)
+                 {
+-                    return Err(Error::new(EINTR));
++                    return partial(total, EINTR);
+                 }
+                 continue;
+             }
+ 
+             let bytes_left = MAX_QUEUE_SIZE.saturating_sub(vec.len());
+-            let bytes_to_write = core::cmp::min(bytes_left, user_buf.len());
++            let bytes_to_write = if user_buf.len() <= PIPE_BUF && bytes_left < user_buf.len() {
++                0
++            } else {
++                core::cmp::min(bytes_left, user_buf.len())
++            };
+             let src_buf = user_buf
+                 .limit(bytes_to_write)
+                 .expect("bytes_to_write <= user_buf.len()");
+@@ -532,13 +554,17 @@ impl KernelScheme for PipeScheme {
+             let mut tmp_buf = [0_u8; TMPBUF_SIZE];
+ 
+             let mut bytes_written = 0;
++            let mut fault = false;
+ 
+             // TODO: Modify VecDeque so that the unwritten portions can be accessed directly?
+             for (idx, chunk) in src_buf.in_variable_chunks(TMPBUF_SIZE).enumerate() {
+                 let chunk_byte_count = match chunk.copy_common_bytes_to_slice(&mut tmp_buf) {
+                     Ok(c) => c,
+-                    Err(_) if idx > 0 => break,
+-                    Err(error) => return Err(error),
++                    Err(error) if idx == 0 && total == 0 => return Err(error),
++                    Err(_) => {
++                        fault = true;
++                        break;
++                    }
+                 };
+                 vec.extend(&tmp_buf[..chunk_byte_count]);
+                 bytes_written += chunk_byte_count;
+@@ -555,18 +581,26 @@ impl KernelScheme for PipeScheme {
+                 }
+                 pipe.read_condition.notify_locked(token.token());
+ 
+-                return Ok(bytes_written);
+-            } else if user_buf.is_empty() {
+-                return Ok(0);
++                total += bytes_written;
++                user_buf = user_buf
++                    .advance(bytes_written)
++                    .expect("bytes_written <= user_buf.len()");
++            }
++            if user_buf.is_empty() || fault || (nonblock && total > 0) {
++                return Ok(total);
++            }
++            if bytes_written > 0 {
++                // Wait for room for the rest.
++                continue;
+             }
+ 
+-            if fcntl_flags & O_NONBLOCK as u32 != 0 {
++            if nonblock {
+                 return Err(Error::new(EAGAIN));
+             } else if !pipe
+                 .write_condition
+                 .wait(vec, "PipeWrite::write", &mut token)
+             {
+-                return Err(Error::new(EINTR));
++                return partial(total, EINTR);
+             }
+         }
+     }

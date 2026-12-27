@@ -1,0 +1,247 @@
+diff --git a/Makefile b/Makefile
+index ff85d66f08d4b5fe16b83c5d7c01aa38cab9bc6d..cb4afcc1c591dfedf45283f2d45c11daecbadfb5 100644
+--- a/Makefile
++++ b/Makefile
+@@ -26,6 +26,14 @@ export CFLAGS=-I$(TARGET_HEADERS)
+ 
+ PROFILE?=release
+ 
++# On Redox, exec maps the dynamic linker (libc.so itself) at the lowest free
++# address of a new address space: relocate libc.so's relative relocations for
++# it at build time, so that ld.so need not write them in every process (see
++# prelink-relr.py; loaded elsewhere, ld.so applies the difference).
++ifneq ($(findstring redox,$(TARGET)),)
++PRELINK_BASE?=0x1000
++endif
++
+ HEADERS_UNPARSED=$(shell find src/header -mindepth 1 -maxdepth 1 -type d -not -name "_*" $(EXCEPT_MATH) -printf "%f\n")
+ HEADERS_DEPS=$(shell find src/header -type f \( -name "cbindgen.toml" -o -name "*.rs" \))
+ #HEADERS=$(patsubst %,%.h,$(subst _,/,$(HEADERS_UNPARSED)))
+@@ -150,6 +158,7 @@ $(BUILD)/$(PROFILE)/libc.so: $(BUILD)/$(PROFILE)/ld_so.o $(BUILD)/$(PROFILE)/lib
+ 		-Wl,-soname,libc.so.6 \
+ 		$(LINKFLAGS) \
+ 		-o $@
++	$(if $(PRELINK_BASE),python3 prelink-relr.py $@ $(PRELINK_BASE))
+ 
+ $(BUILD)/$(PROFILE)/libc.a: $(BUILD)/$(PROFILE)/librelibc.a $(BUILD)/openlibm/libopenlibm.a
+ 	echo "create $@" > "$@.mri"
+diff --git a/prelink-relr.py b/prelink-relr.py
+new file mode 100755
+index 0000000000000000000000000000000000000000..5b8bc5931e19c42ce2a1d8f77a3fd94517bce563
+--- /dev/null
++++ b/prelink-relr.py
+@@ -0,0 +1,126 @@
++#!/usr/bin/env python3
++"""Prelink libc.so's DT_RELR relative relocations for one load address.
++
++Usage: prelink-relr.py LIBC_SO BASE
++
++exec loads the dynamic linker, which is libc.so itself, at a fixed address
++(redox-rt: the lowest free address of the new address space, 0x1000). Adding
++BASE to every DT_RELR target in the file then leaves ld.so nothing to write
++at startup when it was loaded there: it reads BASE back from the
++.relibc_prelink section and applies only the difference (all of it, when
++loaded elsewhere, e.g. run as a command). Unrelocated, libc's 1 MB of
++pointer-bearing read-only data was copied page by page by copy-on-write
++faults in every process.
++
++ELF64 little-endian only (others are left alone). Refuses a file that is
++already prelinked.
++"""
++import struct
++import sys
++
++PT_LOAD = 1
++PT_DYNAMIC = 2
++DT_NULL = 0
++DT_RELRSZ = 35
++DT_RELR = 36
++MASK64 = (1 << 64) - 1
++
++
++def main():
++    if len(sys.argv) != 3:
++        sys.exit(__doc__.strip().splitlines()[2])
++    path, base = sys.argv[1], int(sys.argv[2], 0)
++    with open(path, "rb") as f:
++        data = bytearray(f.read())
++    if data[:4] != b"\x7fELF":
++        sys.exit(f"{path}: not an ELF file")
++    if data[4] != 2 or data[5] != 1:
++        print(f"{path}: not ELF64 little-endian, left unprelinked")
++        return
++
++    e_phoff, e_shoff = struct.unpack_from("<QQ", data, 0x20)
++    e_phentsize, e_phnum, e_shentsize, e_shnum, e_shstrndx = struct.unpack_from(
++        "<HHHHH", data, 0x36
++    )
++
++    loads = []
++    dynamic = None
++    for i in range(e_phnum):
++        p_type, _flags, p_offset, p_vaddr, _paddr, p_filesz, _memsz, _align = (
++            struct.unpack_from("<IIQQQQQQ", data, e_phoff + i * e_phentsize)
++        )
++        if p_type == PT_LOAD:
++            loads.append((p_vaddr, p_offset, p_filesz))
++        elif p_type == PT_DYNAMIC:
++            dynamic = (p_offset, p_filesz)
++
++    def file_offset(vaddr):
++        for seg_vaddr, seg_offset, seg_filesz in loads:
++            if seg_vaddr <= vaddr < seg_vaddr + seg_filesz:
++                return seg_offset + vaddr - seg_vaddr
++        sys.exit(f"{path}: address {vaddr:#x} is not backed by the file")
++
++    # The word ld.so reads the prelink base from.
++    shstrtab = struct.unpack_from(
++        "<Q", data, e_shoff + e_shstrndx * e_shentsize + 0x18
++    )[0]
++    marker = None
++    for i in range(e_shnum):
++        header = e_shoff + i * e_shentsize
++        name_offset = shstrtab + struct.unpack_from("<I", data, header)[0]
++        name = data[name_offset : data.index(b"\0", name_offset)]
++        if name == b".relibc_prelink":
++            marker = struct.unpack_from("<Q", data, header + 0x18)[0]
++    if marker is None:
++        sys.exit(f"{path}: no .relibc_prelink section (ld.so without prelink support)")
++    if struct.unpack_from("<Q", data, marker)[0] != 0:
++        sys.exit(f"{path}: already prelinked")
++
++    relr = relrsz = None
++    if dynamic is not None:
++        offset, size = dynamic
++        for at in range(offset, offset + size, 16):
++            tag, value = struct.unpack_from("<qQ", data, at)
++            if tag == DT_NULL:
++                break
++            if tag == DT_RELR:
++                relr = value
++            elif tag == DT_RELRSZ:
++                relrsz = value
++
++    count = 0
++
++    def relocate(vaddr):
++        nonlocal count
++        at = file_offset(vaddr)
++        (word,) = struct.unpack_from("<Q", data, at)
++        struct.pack_into("<Q", data, at, (word + base) & MASK64)
++        count += 1
++
++    if relr is not None and relrsz:
++        entries = struct.unpack_from(f"<{relrsz // 8}Q", data, file_offset(relr))
++        where = None
++        for entry in entries:
++            if entry & 1 == 0:
++                # An address: relocate it, then bitmaps cover the words after it.
++                relocate(entry)
++                where = entry + 8
++            else:
++                # A bitmap of the next 63 words.
++                bits = entry >> 1
++                i = 0
++                while bits:
++                    if bits & 1:
++                        relocate(where + i * 8)
++                    bits >>= 1
++                    i += 1
++                where += 63 * 8
++
++    struct.pack_into("<Q", data, marker, base)
++    with open(path, "wb") as f:
++        f.write(data)
++    print(f"{path}: prelinked {count} relative relocations for {base:#x}")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/src/ld_so/dso.rs b/src/ld_so/dso.rs
+index 7744c3c986de83ffb7a3922dad11537f69f4a7b3..3d38a092207ddda79a9fc63439ff7478fcde6cff 100644
+--- a/src/ld_so/dso.rs
++++ b/src/ld_so/dso.rs
+@@ -1789,13 +1789,20 @@ __tlsdesc_dynamic:
+ 
+ /// Applies [`DT_RELR`] relative relocations.
+ pub unsafe fn apply_relr(base: *const u8, relr: &[Relr]) {
++    unsafe { apply_relr_delta(base, base as usize, relr) }
++}
++
++/// Applies [`DT_RELR`] relative relocations of an object loaded at `base`, adding `delta` to
++/// each location: `base` itself normally, or the distance from the base the file was prelinked
++/// for (see `prelink-relr.py`).
++pub unsafe fn apply_relr_delta(base: *const u8, delta: usize, relr: &[Relr]) {
+     let mut addr = ptr::null_mut();
+     for &entry in relr {
+         if entry & 1 == 0 {
+             // An even entry sets up `addr` for subsequent odd entries.
+             unsafe {
+                 addr = base.add(entry) as *mut usize;
+-                *addr += base as usize;
++                *addr = (*addr).wrapping_add(delta);
+                 addr = addr.add(1);
+             }
+         } else {
+@@ -1807,7 +1814,7 @@ pub unsafe fn apply_relr(base: *const u8, relr: &[Relr]) {
+             while entry != 0 {
+                 if entry & 1 != 0 {
+                     unsafe {
+-                        *addr.add(i) += base as usize;
++                        *addr.add(i) = (*addr.add(i)).wrapping_add(delta);
+                     }
+                 }
+                 entry >>= 1;
+diff --git a/src/ld_so/start.rs b/src/ld_so/start.rs
+index 729ef9c6902b0f421b7067f12bae6cb182a94917..37370909daecfac747b0a4af24a55fb8adf20dd1 100644
+--- a/src/ld_so/start.rs
++++ b/src/ld_so/start.rs
+@@ -1,6 +1,6 @@
+ // Start code adapted from https://gitlab.redox-os.org/redox-os/relibc/blob/master/src/start.rs
+ 
+-use core::slice;
++use core::{ptr, slice};
+ 
+ use alloc::{borrow::ToOwned, boxed::Box, collections::BTreeMap, format, string::String, vec::Vec};
+ use object::{
+@@ -17,7 +17,7 @@ use crate::{
+     ld_so::{
+         dso::{
+             DT_RELR, DT_RELRENT, DT_RELRSZ, Dyn, FileHeader, ProgramHeader, Rel, Rela, Relocation,
+-            RelocationKind, Relr, apply_relr,
++            RelocationKind, Relr, apply_relr_delta,
+         },
+         file::resolve_path_name,
+         linker::{DebugFlags, Me},
+@@ -113,6 +113,14 @@ unsafe fn adjust_stack(sp: &mut Stack) {
+     sp.set_argc(sp.argc() - 1);
+ }
+ 
++/// The address `prelink-relr.py` relocated this file's [`DT_RELR`] targets
++/// for, written into the file by that script (0: not prelinked). Read before
++/// relocation, through its PC-relative address, with a volatile load (the
++/// compiler must not assume the 0 written here).
++#[used]
++#[unsafe(link_section = ".relibc_prelink")]
++static PRELINK_BASE: usize = 0;
++
+ /*
+ use core::fmt::Write;
+ struct RawStderr;
+@@ -316,7 +324,15 @@ pub unsafe extern "C" fn relibc_ld_so_start(
+ 
+     unsafe {
+         let relr = get_array(relr_ptr, relr_len, self_base);
+-        apply_relr(self_base as *const u8, relr);
++        // A libc.so prelinked for the address exec loads it at needs no
++        // writes here: its relocated data then stays shared with the file
++        // system's cache instead of being copied page by page (1 MB, ~270
++        // copy-on-write faults) in every process.
++        let prelinked = ptr::read_volatile(&raw const PRELINK_BASE);
++        let delta = self_base.wrapping_sub(prelinked);
++        if delta != 0 {
++            apply_relr_delta(self_base as *const u8, delta, relr);
++        }
+ 
+         #[cfg(target_arch = "x86")]
+         set_mprotect(my_phdrs, self_base, false);

@@ -1,0 +1,105 @@
+--- a/src/node.rs
++++ b/src/node.rs
+@@ -225,6 +225,7 @@
+     pub const MODE_DIR: u16 = 0x4000;
+     pub const MODE_SYMLINK: u16 = 0xA000;
+     pub const MODE_SOCK: u16 = 0xC000;
++    pub const MODE_FIFO: u16 = 0x1000;
+ 
+     /// Mask for node permission bits
+     pub const MODE_PERM: u16 = 0x0FFF;
+@@ -416,6 +417,10 @@
+         self.mode() & Self::MODE_TYPE == Self::MODE_SYMLINK
+     }
+ 
++    pub fn is_fifo(&self) -> bool {
++        self.mode() & Self::MODE_TYPE == Self::MODE_FIFO
++    }
++
+     pub fn is_sock(&self) -> bool {
+         self.mode() & Self::MODE_SOCK == Self::MODE_SOCK
+     }
+--- a/src/mount/redox/scheme.rs
++++ b/src/mount/redox/scheme.rs
+@@ -19,12 +19,12 @@
+ use syscall::data::{Stat, StatVfs, StdFsCallMeta, TimeSpec};
+ use syscall::dirent::DirentBuf;
+ use syscall::error::{
+-    EACCES, EBADF, EBUSY, EEXIST, EINVAL, EIO, EISDIR, ELOOP, ENOENT, ENOTDIR, ENOTEMPTY,
++    EACCES, EBADF, EBUSY, EEXIST, EINVAL, EIO, EISDIR, ELOOP, ENOENT, ENOTDIR, ENOTEMPTY, ENXIO,
+     EOPNOTSUPP, EPERM, EXDEV, Error, Result,
+ };
+ use syscall::flag::{
+-    EventFlags, MapFlags, O_ACCMODE, O_CREAT, O_DIRECTORY, O_EXCL, O_NOFOLLOW, O_RDONLY, O_RDWR,
+-    O_STAT, O_SYMLINK, O_TRUNC, O_WRONLY, StdFsCallKind,
++    EventFlags, MapFlags, O_ACCMODE, O_CREAT, O_DIRECTORY, O_EXCL, O_NOFOLLOW, O_NONBLOCK,
++    O_RDONLY, O_RDWR, O_STAT, O_SYMLINK, O_TRUNC, O_WRONLY, StdFsCallKind,
+ };
+ use syscall::schemev2::NewFdFlags;
+ 
+@@ -97,6 +97,10 @@
+ 
+     // Map of file id to other scheme's file descriptor.
+     other_scheme_fd_map: BTreeMap<u32, Fd>,
++    /// A pipe scheme root of our own, for FIFO nodes: opens of one become
++    /// opens of the kernel FIFO named by its node id. Opened before the
++    /// daemon enters the null namespace; None with kernels without FIFOs.
++    fifo_root: Option<Fd>,
+ 
+     proc_creds_capability: Fd,
+ }
+@@ -118,6 +122,12 @@
+             handles: BTreeMap::new(),
+             fmap: BTreeMap::new(),
+             other_scheme_fd_map: BTreeMap::new(),
++            fifo_root: libredox::Fd::open(
++                "/scheme/pipe/scheme-root",
++                libredox::flag::O_RDONLY | libredox::flag::O_CLOEXEC,
++                0,
++            )
++            .ok(),
+             proc_creds_capability: {
+                 libredox::Fd::open(
+                     "/scheme/proc/proc-creds-capability",
+@@ -344,6 +354,11 @@
+                         return Err(Error::new(EACCES));
+                     }
+ 
++                    if node.data().is_fifo() && flags & O_STAT != O_STAT {
++                        // O_TRUNC is ignored for FIFOs (POSIX).
++                        return self.open_fifo(node.id(), flags);
++                    }
++
+                     if flags & O_TRUNC == O_TRUNC {
+                         if !node.data().permission(uid, gid, Node::MODE_WRITE) {
+                             // println!("file not writable {:o}", node.data().mode);
+@@ -395,6 +410,9 @@
+                     Node::MODE_DIR
+                 } else if flags & O_SYMLINK == O_SYMLINK {
+                     Node::MODE_SYMLINK
++                } else if flags as u16 & Node::MODE_TYPE == Node::MODE_FIFO {
++                    // mknod/mkfifo: the type comes with the mode bits.
++                    Node::MODE_FIFO
+                 } else {
+                     Node::MODE_FILE
+                 };
+@@ -455,6 +473,19 @@
+         })
+     }
+ 
++    /// Opens the kernel FIFO of node `node_id` for the caller. The kernel
++    /// keeps the data and counts the ends; the open itself never blocks
++    /// (the first read waits for a writer, the first write for a reader).
++    fn open_fifo(&mut self, node_id: u32, flags: usize) -> Result<OpenResult> {
++        let root = self.fifo_root.as_ref().ok_or(Error::new(ENXIO))?;
++        let fd = root.openat(
++            &format!("fifo/{node_id}"),
++            (flags & (O_ACCMODE | O_NONBLOCK)) as i32,
++            0,
++        )?;
++        Ok(OpenResult::OtherScheme { fd: fd.into_raw() })
++    }
++
+     fn open_external(&mut self, redox_path: RedoxPath<'_>, flags: usize) -> Result<OpenResult> {
+         if flags & syscall::O_SYMLINK == 0 || flags & syscall::O_CREAT != 0 {
+             // Handle::ResourceExternal is relibc internal behavior which relibc should resolve

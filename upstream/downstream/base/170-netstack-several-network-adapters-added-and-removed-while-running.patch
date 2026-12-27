@@ -1,0 +1,959 @@
+diff --git a/netstack/src/link/mod.rs b/netstack/src/link/mod.rs
+index e36e331ffd4865c89807a06496a5ac444e1972a1..f8366f749155c264a9757c0e1219c9d4edf48d47 100644
+--- a/netstack/src/link/mod.rs
++++ b/netstack/src/link/mod.rs
+@@ -55,6 +55,15 @@ impl DeviceList {
+             .map(|device| device.as_mut())
+     }
+ 
++    /// Removes the device, returning it (its file closes when dropped).
++    pub fn remove(&mut self, device_name: &str) -> Option<Box<dyn LinkDevice>> {
++        let pos = self
++            .inner
++            .iter()
++            .position(|dev| dev.name().as_ref() == device_name)?;
++        Some(self.inner.remove(pos))
++    }
++
+     pub fn iter(&self) -> impl Iterator<Item = &(dyn LinkDevice + 'static)> {
+         self.inner.iter().map(|b| b.as_ref())
+     }
+diff --git a/netstack/src/logger.rs b/netstack/src/logger.rs
+index 6b887c0750052e741ea5243ff9c01234b5c326b8..cf8de4de338f232509616b8911c4e45cfeca90f9 100644
+--- a/netstack/src/logger.rs
++++ b/netstack/src/logger.rs
+@@ -1,7 +1,7 @@
+ use redox_log::{OutputBuilder, RedoxLogger};
+ 
+ pub fn init_logger(process_name: &str) {
+-    if RedoxLogger::new()
++    let mut logger = RedoxLogger::new()
+         .with_output(
+             OutputBuilder::stdout()
+                 .with_ansi_escape_codes()
+@@ -9,10 +9,24 @@ pub fn init_logger(process_name: &str) {
+                 .with_filter(log::LevelFilter::Warn)
+                 .build(),
+         )
+-        .with_process_name(process_name.into())
+-        .enable()
+-        .is_err()
+-    {
++        .with_process_name(process_name.into());
++
++    // Also keep info messages (adapters coming and going) in
++    // /scheme/logging/net/stack/netstack.log, opened before netstack
++    // moves to its null namespace.
++    #[cfg(target_os = "redox")]
++    match OutputBuilder::in_redox_logging_scheme("net", "stack", "netstack.log") {
++        Ok(b) => {
++            logger = logger.with_output(
++                b.with_filter(log::LevelFilter::Info)
++                    .flush_on_newline(true)
++                    .build(),
++            )
++        }
++        Err(error) => eprintln!("{process_name}: cannot create netstack.log: {error}"),
++    }
++
++    if logger.enable().is_err() {
+         eprintln!("{process_name}: Failed to init logger")
+     }
+ }
+diff --git a/netstack/src/main.rs b/netstack/src/main.rs
+index 86498410aa44b51205bb9d981344f71b60128be8..c86dd3d766011cbc599c2037463eec73773ee903 100644
+--- a/netstack/src/main.rs
++++ b/netstack/src/main.rs
+@@ -2,12 +2,11 @@
+ extern crate log;
+ use std::process;
+ 
+-use anyhow::{anyhow, bail, Context, Result};
++use anyhow::{anyhow, Context, Result};
+ use event::{EventFlags, EventQueue};
+-use libredox::flag::{O_NONBLOCK, O_RDWR};
++use libredox::flag::O_RDWR;
+ use libredox::Fd;
+ use redox_scheme::Socket;
+-use smoltcp::wire::EthernetAddress;
+ 
+ use crate::scheme::Smolnetd;
+ 
+@@ -18,48 +17,28 @@ mod port_set;
+ mod router;
+ mod scheme;
+ 
+-fn get_network_adapter() -> Result<String> {
+-    use std::fs;
+-
+-    let mut adapters = vec![];
+-
+-    for entry_res in fs::read_dir("/scheme")? {
+-        let Ok(entry) = entry_res else {
+-            continue;
+-        };
+-
+-        let Ok(scheme) = entry.file_name().into_string() else {
+-            continue;
+-        };
+-
+-        if !scheme.starts_with("network") {
+-            continue;
+-        }
+-
+-        adapters.push(scheme);
+-    }
+-
+-    if adapters.is_empty() {
+-        bail!("no network adapter found");
+-    } else {
+-        let adapter = adapters.remove(0);
+-        if !adapters.is_empty() {
+-            // FIXME allow using multiple network adapters at the same time
+-            warn!("Multiple network adapters found. Only {adapter} will be used");
+-        }
+-        Ok(adapter)
+-    }
++/// A second handle on this process's namespace, allowed only to list and
++/// open schemes. netstack moves to a null namespace once set up; this
++/// handle lets it open network adapters that appear later (USB).
++fn adapter_namespace() -> Option<Fd> {
++    use libredox::protocol::{NsDup, NsPermissions};
++
++    let namespace = libredox::call::getns()
++        .map_err(|e| warn!("no namespace handle ({e}); adapters added later will not be seen"))
++        .ok()?;
++    let mut request = Vec::from((NsDup::ShrinkPermissions as usize).to_ne_bytes());
++    request.extend_from_slice(&NsPermissions::LIST.bits().to_ne_bytes());
++    libredox::call::dup(namespace, &request)
++        .map(Fd::new)
++        .map_err(|e| warn!("cannot keep a namespace handle ({e}); adapters added later will not be seen"))
++        .ok()
+ }
+ 
+ fn run(daemon: daemon::Daemon) -> Result<()> {
+-    let adapter = get_network_adapter()?;
+-    trace!("opening {adapter}:");
+-    let network_fd = Fd::open(&format!("/scheme/{adapter}"), O_RDWR | O_NONBLOCK, 0)
+-        .map_err(|e| anyhow!("failed to open {adapter}: {e}"))?;
+-
+-    let hardware_addr = std::fs::read(format!("/scheme/{adapter}/mac"))
+-        .map(|mac_address| EthernetAddress::from_bytes(&mac_address))
+-        .context("failed to get mac address from network adapter")?;
++    let namespace = adapter_namespace();
++    if namespace.is_some() {
++        info!("kept a namespace handle to find adapters added later");
++    }
+ 
+     trace!("opening ip scheme socket");
+     let ip_fd = Socket::nonblock()
+@@ -101,10 +80,6 @@ fn run(daemon: daemon::Daemon) -> Result<()> {
+ 
+     daemon.ready();
+ 
+-    event_queue
+-        .subscribe(network_fd.raw(), EventSource::Network, EventFlags::READ)
+-        .map_err(|e| anyhow!("failed to listen to network events: {:?}", e))?;
+-
+     event_queue
+         .subscribe(time_fd.raw(), EventSource::Time, EventFlags::READ)
+         .map_err(|e| anyhow!("failed to listen to timer events: {:?}", e))?;
+@@ -146,8 +121,7 @@ fn run(daemon: daemon::Daemon) -> Result<()> {
+         .context("failed to listen to netcfg scheme events")?;
+ 
+     let mut smolnetd = Smolnetd::new(
+-        network_fd,
+-        hardware_addr,
++        namespace,
+         ip_fd,
+         udp_fd,
+         tcp_fd,
+@@ -157,6 +131,16 @@ fn run(daemon: daemon::Daemon) -> Result<()> {
+     )
+     .context("smolnetd: failed to initialize smolnetd")?;
+ 
++    // Every adapter wakes the same handler: a poll reads all of them.
++    let watch_new_adapters = |smolnetd: &mut Smolnetd| {
++        for fd in smolnetd.take_new_adapter_fds() {
++            if let Err(e) = event_queue.subscribe(fd, EventSource::Network, EventFlags::READ) {
++                error!("failed to listen to network events: {:?}", e);
++            }
++        }
++    };
++    watch_new_adapters(&mut smolnetd);
++
+     libredox::call::setrens(0, 0).context("smolnetd: failed to enter null namespace")?;
+ 
+     let all = {
+@@ -166,11 +150,15 @@ fn run(daemon: daemon::Daemon) -> Result<()> {
+ 
+     for event_res in all
+         .into_iter()
+-        .chain(event_queue.map(|r| r.map(|e| e.user_data)))
++        .chain(event_queue.iter().map(|r| r.map(|e| e.user_data)))
+     {
+         let _ = match event_res.map_err(|e| anyhow!("event result is error: {:?}", e))? {
+             EventSource::Network => smolnetd.on_network_scheme_event(),
+-            EventSource::Time => smolnetd.on_time_event(),
++            EventSource::Time => {
++                let res = smolnetd.on_time_event();
++                watch_new_adapters(&mut smolnetd);
++                res
++            }
+             EventSource::IpScheme => smolnetd.on_ip_scheme_event(),
+             EventSource::UdpScheme => smolnetd.on_udp_scheme_event(),
+             EventSource::TcpScheme => smolnetd.on_tcp_scheme_event(),
+diff --git a/netstack/src/router/mod.rs b/netstack/src/router/mod.rs
+index 3cfd0a2fea072d547628886116d46f20686d5ed9..3d9c27c925264b63276b3cb2399a77f60acaaf08 100644
+--- a/netstack/src/router/mod.rs
++++ b/netstack/src/router/mod.rs
+@@ -4,7 +4,7 @@ use std::rc::Rc;
+ use smoltcp::phy::{Device, DeviceCapabilities, Medium};
+ use smoltcp::storage::PacketMetadata;
+ use smoltcp::time::Instant;
+-use smoltcp::wire::IpAddress;
++use smoltcp::wire::{IpAddress, IpProtocol, Ipv4Address, Ipv4Packet, UdpPacket};
+ 
+ use self::route_table::RouteTable;
+ use crate::link::DeviceList;
+@@ -14,15 +14,40 @@ pub mod route_table;
+ 
+ pub type PacketBuffer = smoltcp::storage::PacketBuffer<'static, ()>;
+ 
++/// The device a DHCP client is configuring, if one is running. All
++/// adapters share one IP interface, so without this a DHCP request for one
++/// adapter would go out of every adapter and the reply from another
++/// network could configure the wrong one. Set through netcfg
++/// (`ifaces/<name>/dhcp`).
++pub type DhcpDevice = Rc<RefCell<Option<Rc<str>>>>;
++
++const DHCP_SERVER_PORT: u16 = 67;
++const DHCP_CLIENT_PORT: u16 = 68;
++
++/// The UDP (source, destination) ports of an IPv4 packet.
++fn udp_ports(packet: &[u8]) -> Option<(u16, u16)> {
++    let packet = Ipv4Packet::new_checked(packet).ok()?;
++    if packet.next_header() != IpProtocol::Udp {
++        return None;
++    }
++    let udp = UdpPacket::new_checked(packet.payload()).ok()?;
++    Some((udp.src_port(), udp.dst_port()))
++}
++
+ pub struct Router {
+     rx_buffer: PacketBuffer,
+     tx_buffer: PacketBuffer,
+     devices: Rc<RefCell<DeviceList>>,
+     route_table: Rc<RefCell<RouteTable>>,
++    dhcp_device: DhcpDevice,
+ }
+ 
+ impl Router {
+-    pub fn new(devices: Rc<RefCell<DeviceList>>, route_table: Rc<RefCell<RouteTable>>) -> Self {
++    pub fn new(
++        devices: Rc<RefCell<DeviceList>>,
++        route_table: Rc<RefCell<RouteTable>>,
++        dhcp_device: DhcpDevice,
++    ) -> Self {
+         let rx_buffer = PacketBuffer::new(
+             vec![PacketMetadata::EMPTY; Smolnetd::SOCKET_BUFFER_SIZE],
+             vec![0u8; Router::MTU * Smolnetd::SOCKET_BUFFER_SIZE],
+@@ -36,6 +61,7 @@ impl Router {
+             tx_buffer,
+             devices,
+             route_table,
++            dhcp_device,
+         }
+     }
+ 
+@@ -50,10 +76,13 @@ impl Router {
+     }
+ 
+     pub fn poll(&mut self, now: Instant) {
++        let dhcp_device = self.dhcp_device.borrow().clone();
+         for dev in self.devices.borrow_mut().iter_mut() {
+             if self.rx_buffer.is_full() {
+                 break;
+             }
++            // DHCP replies are only wanted from the network being configured.
++            let drop_dhcp_replies = dhcp_device.as_ref().is_some_and(|d| d != dev.name());
+ 
+             loop {
+                 if self.rx_buffer.is_full() {
+@@ -64,6 +93,12 @@ impl Router {
+                     break;
+                 };
+ 
++                if drop_dhcp_replies
++                    && udp_ports(buf) == Some((DHCP_SERVER_PORT, DHCP_CLIENT_PORT))
++                {
++                    continue;
++                }
++
+                 self.rx_buffer
+                     .enqueue(buf.len(), ())
+                     .expect("We checked if it was full")
+@@ -76,7 +111,27 @@ impl Router {
+         while let Ok(((), packet)) = self.tx_buffer.dequeue() {
+             if let Ok(mut packet) = smoltcp::wire::Ipv4Packet::new_checked(packet) {
+                 let dst_addr = IpAddress::Ipv4(packet.dst_addr());
+-                if packet.dst_addr().is_broadcast() {
++                let dhcp_device = self.dhcp_device.borrow().clone();
++                let dhcp_request =
++                    udp_ports(packet.as_ref()) == Some((DHCP_CLIENT_PORT, DHCP_SERVER_PORT));
++                if let (true, true, Some(dev_name)) =
++                    (packet.dst_addr().is_broadcast(), dhcp_request, dhcp_device)
++                {
++                    // Only out of the adapter being configured, and from
++                    // 0.0.0.0 (RFC 2131: a client without a lease). The
++                    // socket may have picked another adapter's address.
++                    if !packet.src_addr().is_unspecified() {
++                        packet.set_src_addr(Ipv4Address::UNSPECIFIED);
++                        // The UDP checksum covers the source address;
++                        // zero means "none" for UDP over IPv4.
++                        UdpPacket::new_unchecked(packet.payload_mut()).set_checksum(0);
++                        packet.fill_checksum();
++                    }
++                    let buf = packet.into_inner();
++                    if let Some(dev) = self.devices.borrow_mut().get_mut(&dev_name) {
++                        dev.send(dst_addr, buf, now);
++                    }
++                } else if packet.dst_addr().is_broadcast() {
+                     let buf = packet.into_inner();
+                     for dev in self.devices.borrow_mut().iter_mut() {
+                         dev.send(dst_addr, buf, now)
+diff --git a/netstack/src/router/route_table.rs b/netstack/src/router/route_table.rs
+index 8c4cb2e6012594739eece92b39d7cd8e767ffa8b..9e2a2204cef2737cfa68ce2a1f7a51426a247d5c 100644
+--- a/netstack/src/router/route_table.rs
++++ b/netstack/src/router/route_table.rs
+@@ -58,17 +58,34 @@ impl RouteTable {
+         Some(self.lookup_rule(dst)?.src)
+     }
+ 
++    /// Rules are kept sorted by prefix length and looked up from the end,
++    /// so the longest prefix wins. Among rules with the same prefix (two
++    /// default routes, one per adapter) the newest wins: it goes after the
++    /// others. A rule for the same destination on the same device replaces
++    /// the old one.
+     pub fn insert_rule(&mut self, new_rule: Rule) {
+-        let i = match self
++        self.rules
++            .retain(|rule| !(rule.filter == new_rule.filter && rule.dev == new_rule.dev));
++        let prefix_len = new_rule.filter.prefix_len();
++        let i = self
+             .rules
+-            .binary_search_by_key(&new_rule.filter.prefix_len(), |rule| {
+-                rule.filter.prefix_len()
+-            }) {
+-            Ok(i) | Err(i) => i,
+-        };
++            .partition_point(|rule| rule.filter.prefix_len() <= prefix_len);
+         self.rules.insert(i, new_rule);
+     }
+ 
++    /// Removes every rule going through the device.
++    pub fn remove_dev(&mut self, dev: &str) {
++        self.rules.retain(|rule| rule.dev.as_ref() != dev);
++    }
++
++    /// The default route in use, if any.
++    pub fn default_rule(&self) -> Option<&Rule> {
++        self.rules
++            .iter()
++            .rev()
++            .find(|rule| rule.filter.prefix_len() == 0)
++    }
++
+     pub fn remove_rule(&mut self, filter: IpCidr) {
+         self.rules.retain(|rule| rule.filter != filter);
+     }
+diff --git a/netstack/src/scheme/mod.rs b/netstack/src/scheme/mod.rs
+index b54f3367a0ff753fe3225c5ab190935237df42ad..0dc2207d1b28f89ad61fc27005c2920ffc82f903 100644
+--- a/netstack/src/scheme/mod.rs
++++ b/netstack/src/scheme/mod.rs
+@@ -30,7 +30,7 @@ use crate::link::ethernet::EthernetLink;
+ use crate::link::loopback::LoopbackDevice;
+ use crate::link::{DeviceList, LinkDevice};
+ use crate::router::route_table::{RouteTable, Rule};
+-use crate::router::Router;
++use crate::router::{DhcpDevice, Router};
+ use crate::scheme::smoltcp::iface::SocketSet as SmoltcpSocketSet;
+ use crate::scheme::socket::{Handle, SchemeSocket, SocketScheme};
+ 
+@@ -54,11 +54,81 @@ fn getcfg(key: &str) -> Result<String> {
+     Ok(value.trim().to_string())
+ }
+ 
++/// Link names, in the order adapters are found. netcfg has a node for each.
++const LINK_NAMES: [&str; 4] = ["eth0", "eth1", "eth2", "eth3"];
++/// How often to look for adapters that came or went (USB).
++const ADAPTER_SCAN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
++
++/// A network adapter (a `network.*` scheme) in use.
++struct Adapter {
++    scheme: String,
++    link: &'static str,
++}
++
++/// Lists the `network.*` schemes in the namespace.
++fn list_network_schemes(namespace: &Fd) -> libredox::error::Result<Vec<String>> {
++    let root = namespace.openat("/scheme", flag::O_DIRECTORY | flag::O_CLOEXEC, 0)?;
++    let dir = root.openat("", flag::O_DIRECTORY | flag::O_RDONLY | flag::O_CLOEXEC, 0)?;
++    let mut names = Vec::new();
++    let mut buf = [0u8; 4096];
++    let mut opaque = 0;
++    loop {
++        let len = libredox::call::getdents(dir.raw(), &mut buf, opaque)?;
++        if len == 0 {
++            break;
++        }
++        for entry in syscall::dirent::DirentIter::new(&buf[..len]) {
++            let Ok((header, name)) = entry else { break };
++            opaque = header.next_opaque_id;
++            // Records are padded: the name ends at the first NUL.
++            let name = name.split(|&b| b == 0).next().unwrap_or_default();
++            if let Ok(name) = std::str::from_utf8(name) {
++                if name.starts_with("network") {
++                    names.push(name.to_string());
++                }
++            }
++        }
++    }
++    Ok(names)
++}
++
++/// Opens an adapter through the namespace and reads its MAC address.
++fn open_adapter(namespace: &Fd, scheme: &str) -> libredox::error::Result<(Fd, EthernetAddress)> {
++    let root = namespace.openat(
++        &format!("/scheme/{scheme}"),
++        flag::O_DIRECTORY | flag::O_CLOEXEC,
++        0,
++    )?;
++    let network = root.openat("", flag::O_RDWR | flag::O_NONBLOCK | flag::O_CLOEXEC, 0)?;
++    let mac_file = root.openat("mac", flag::O_RDONLY | flag::O_CLOEXEC, 0)?;
++    let mut mac = [0u8; 6];
++    if mac_file.read(&mut mac)? != mac.len() {
++        return Err(libredox::error::Error::new(syscall::EINVAL)); // short MAC address
++    }
++    Ok((network, EthernetAddress::from_bytes(&mac)))
++}
++
+ pub struct Smolnetd {
+     router_device: Tracer<Router>,
+     iface: Interface,
+     time_file: File,
+ 
++    devices: Rc<RefCell<DeviceList>>,
++    route_table: Rc<RefCell<RouteTable>>,
++    dhcp_device: DhcpDevice,
++    /// A handle on the namespace netstack started in, kept to find adapters
++    /// that appear later (USB): netstack itself moves to a null namespace.
++    namespace: Option<Fd>,
++    adapters: Vec<Adapter>,
++    /// Link names given out so far: an adapter that comes back keeps its name.
++    link_names: Vec<(String, &'static str)>,
++    /// Adapters opened since the caller last asked (to watch their events).
++    new_adapter_fds: Vec<usize>,
++    /// Adapters that failed to open, so the failure is reported once.
++    failed_adapters: Vec<String>,
++    listing_failed: bool,
++    last_adapter_scan: std::time::Instant,
++
+     socket_set: Rc<RefCell<SocketSet>>,
+     timer: ::std::time::Instant,
+ 
+@@ -76,8 +146,7 @@ impl Smolnetd {
+ 
+     #[expect(clippy::too_many_arguments, reason = "all needed")]
+     pub fn new(
+-        network_file: Fd,
+-        hardware_addr: EthernetAddress,
++        namespace: Option<Fd>,
+         ip_file: Socket,
+         udp_file: Socket,
+         tcp_file: Socket,
+@@ -96,8 +165,13 @@ impl Smolnetd {
+ 
+         let devices = Rc::new(RefCell::new(DeviceList::default()));
+         let route_table = Rc::new(RefCell::new(RouteTable::default()));
++        let dhcp_device = DhcpDevice::default();
+         let mut network_device = Tracer::new(
+-            Router::new(Rc::clone(&devices), Rc::clone(&route_table)),
++            Router::new(
++                Rc::clone(&devices),
++                Rc::clone(&route_table),
++                Rc::clone(&dhcp_device),
++            ),
+             |_timestamp, printer| trace!("{}", printer),
+         );
+ 
+@@ -121,20 +195,24 @@ impl Smolnetd {
+             "127.0.0.1".parse().unwrap(),
+         ));
+ 
+-        let mut eth0 = EthernetLink::new("eth0", unsafe {
+-            File::from_raw_fd(network_file.into_raw() as RawFd)
+-        });
+-        eth0.set_mac_address(hardware_addr);
+-
+         devices.borrow_mut().push(loopback);
+-        devices.borrow_mut().push(eth0);
+ 
+-        Ok(Smolnetd {
++        let mut smolnetd = Smolnetd {
+             iface: Rc::clone(&iface),
+             router_device: network_device,
+             socket_set: Rc::clone(&socket_set),
+             timer: ::std::time::Instant::now(),
+             time_file: unsafe { File::from_raw_fd(time_file.into_raw() as RawFd) },
++            devices: Rc::clone(&devices),
++            route_table: Rc::clone(&route_table),
++            dhcp_device: Rc::clone(&dhcp_device),
++            namespace,
++            adapters: Vec::new(),
++            link_names: Vec::new(),
++            new_adapter_fds: Vec::new(),
++            failed_adapters: Vec::new(),
++            listing_failed: false,
++            last_adapter_scan: std::time::Instant::now(),
+             ip_scheme: IpScheme::new(
+                 "ip",
+                 Rc::clone(&iface),
+@@ -168,8 +246,106 @@ impl Smolnetd {
+                 netcfg_file,
+                 Rc::clone(&route_table),
+                 Rc::clone(&devices),
++                dhcp_device,
+             )?,
+-        })
++        };
++        smolnetd.scan_adapters();
++        if smolnetd.adapters.is_empty() {
++            warn!("no network adapter yet; will keep looking");
++        }
++        Ok(smolnetd)
++    }
++
++    /// Adapters opened since the last call: the caller watches their events.
++    pub fn take_new_adapter_fds(&mut self) -> Vec<usize> {
++        std::mem::take(&mut self.new_adapter_fds)
++    }
++
++    /// Picks up adapters that appeared and drops those that went away.
++    fn scan_adapters(&mut self) {
++        self.last_adapter_scan = std::time::Instant::now();
++        let Some(namespace) = self.namespace.as_ref() else {
++            return;
++        };
++        let present = match list_network_schemes(namespace) {
++            Ok(present) => present,
++            Err(err) => {
++                if !self.listing_failed {
++                    warn!("cannot list network adapters: {err}");
++                    self.listing_failed = true;
++                }
++                return;
++            }
++        };
++        self.listing_failed = false;
++
++        let gone: Vec<usize> = (0..self.adapters.len())
++            .filter(|&i| !present.contains(&self.adapters[i].scheme))
++            .collect();
++        for i in gone.into_iter().rev() {
++            self.remove_adapter(i);
++        }
++
++        for scheme in present {
++            if self.adapters.iter().any(|a| a.scheme == scheme) {
++                continue;
++            }
++            let link = match self.link_names.iter().find(|(s, _)| *s == scheme) {
++                Some(&(_, link)) => link,
++                None => {
++                    let Some(&link) = LINK_NAMES
++                        .iter()
++                        .find(|name| !self.link_names.iter().any(|(_, l)| l == *name))
++                    else {
++                        continue; // no names left
++                    };
++                    self.link_names.push((scheme.clone(), link));
++                    link
++                }
++            };
++            let namespace = self.namespace.as_ref().expect("checked above");
++            match open_adapter(namespace, &scheme) {
++                Ok((network, mac)) => {
++                    info!("adapter {scheme} is {link} ({mac})");
++                    self.failed_adapters.retain(|s| *s != scheme);
++                    self.new_adapter_fds.push(network.raw());
++                    let mut dev = EthernetLink::new(link, unsafe {
++                        File::from_raw_fd(network.into_raw() as RawFd)
++                    });
++                    dev.set_mac_address(mac);
++                    self.devices.borrow_mut().push(dev);
++                    self.adapters.push(Adapter { scheme, link });
++                }
++                // Perhaps still starting: retried at the next scan.
++                Err(err) => {
++                    if !self.failed_adapters.contains(&scheme) {
++                        warn!("cannot open {scheme}: {err}; will retry");
++                        self.failed_adapters.push(scheme);
++                    }
++                }
++            }
++        }
++    }
++
++    fn remove_adapter(&mut self, index: usize) {
++        let adapter = self.adapters.remove(index);
++        info!("adapter {} ({}) went away", adapter.scheme, adapter.link);
++        if let Some(dev) = self.devices.borrow_mut().remove(adapter.link) {
++            if let Some(addr) = dev.ip_address() {
++                self.iface
++                    .borrow_mut()
++                    .update_ip_addrs(|addrs| addrs.retain(|a| *a != addr));
++            }
++        }
++        let mut route_table = self.route_table.borrow_mut();
++        route_table.remove_dev(adapter.link);
++        if let Some(default) = route_table.default_rule() {
++            netcfg::prefer_src_addr(&self.iface, default.src);
++        }
++        let mut dhcp_device = self.dhcp_device.borrow_mut();
++        if dhcp_device.as_deref() == Some(adapter.link) {
++            *dhcp_device = None;
++        }
+     }
+ 
+     pub fn on_network_scheme_event(&mut self) -> Result<()> {
+@@ -202,6 +378,9 @@ impl Smolnetd {
+     }
+ 
+     pub fn on_time_event(&mut self) -> Result<()> {
++        if self.last_adapter_scan.elapsed() >= ADAPTER_SCAN_INTERVAL {
++            self.scan_adapters();
++        }
+         let timeout = self.poll()?;
+         self.schedule_time_event(timeout)?;
+         //TODO: Fix network scheme to ensure events are not missed
+diff --git a/netstack/src/scheme/netcfg/mod.rs b/netstack/src/scheme/netcfg/mod.rs
+index 2a31cc7d5c36d1ebe017aa5c46d97d49417ec1b8..f27313bdb89b6bc9aa23095935efd32d59a4e551 100644
+--- a/netstack/src/scheme/netcfg/mod.rs
++++ b/netstack/src/scheme/netcfg/mod.rs
+@@ -26,6 +26,7 @@ use super::{post_fevent, Interface};
+ use crate::error::{Error, Result};
+ use crate::link::DeviceList;
+ use crate::router::route_table::{RouteTable, Rule};
++use crate::router::DhcpDevice;
+ 
+ const WRITE_BUFFER_MAX_SIZE: usize = 0xffff;
+ 
+@@ -64,12 +65,23 @@ fn parse_route(value: &str, route_table: &RouteTable) -> SyscallResult<Rule> {
+     Ok(Rule::new(cidr, Some(via), rule.dev.clone(), rule.src))
+ }
+ 
++/// Moves `src` to the front of the interface's addresses.
++pub(crate) fn prefer_src_addr(iface: &Interface, src: IpAddress) {
++    iface.borrow_mut().update_ip_addrs(|addrs| {
++        if let Some(pos) = addrs.iter().position(|cidr| cidr.address() == src) {
++            let cidr = addrs.remove(pos);
++            let _ = addrs.insert(0, cidr);
++        }
++    });
++}
++
+ fn mk_root_node(
+     iface: Interface,
+     notifier: NotifierRef,
+     dns_config: DNSConfigRef,
+     route_table: Rc<RefCell<RouteTable>>,
+     devices: Rc<RefCell<DeviceList>>,
++    dhcp_device: DhcpDevice,
+ ) -> CfgNodeRef {
+     cfg_node! {
+         "resolv" => {
+@@ -119,6 +131,12 @@ fn mk_root_node(
+                 }
+                 |cur_value| {
+                     if let Some(route) = cur_value.take() {
++                        if route.filter.prefix_len() == 0 {
++                            // smoltcp gives a socket with no route-chosen
++                            // source the first address: make that the
++                            // address of the new default route's adapter.
++                            prefer_src_addr(&iface, route.src);
++                        }
+                         route_table.borrow_mut().insert_rule(route);
+                         notifier.borrow_mut().schedule_notify("route/list");
+                         Ok(())
+@@ -154,110 +172,161 @@ fn mk_root_node(
+             },
+         },
+         "ifaces" => {
+-            "eth0" => {
+-                "mac" => {
+-                    rw [iface, notifier, devices] (Option<EthernetAddress>, None)
+-                    || {
+-                        match devices.borrow().get("eth0") {
+-                            Some(dev) => {
+-                                match dev.mac_address() {
+-                                    Some(addr) => format!("{addr}\n"),
+-                                    None => "Not configured\n".into(),
+-                                }
+-                            }
+-                            None => "Device not found\n".into(),
++            // Adapters are named in the order netstack finds them: eth0 is
++            // the one present at boot (Wi-Fi on the Pinebook Pro), later
++            // ones (USB) follow.
++            "eth0" => { val mk_iface_node("eth0", iface.clone(), notifier.clone(), route_table.clone(), devices.clone(), dhcp_device.clone()) },
++            "eth1" => { val mk_iface_node("eth1", iface.clone(), notifier.clone(), route_table.clone(), devices.clone(), dhcp_device.clone()) },
++            "eth2" => { val mk_iface_node("eth2", iface.clone(), notifier.clone(), route_table.clone(), devices.clone(), dhcp_device.clone()) },
++            "eth3" => { val mk_iface_node("eth3", iface.clone(), notifier.clone(), route_table.clone(), devices.clone(), dhcp_device.clone()) }
++        }
++    }
++}
++
++/// The netcfg tree of one interface (`ifaces/<name>`). The node exists
++/// whether or not the adapter is present; `mac` then reads
++/// "Device not found".
++fn mk_iface_node(
++    name: &'static str,
++    iface: Interface,
++    notifier: NotifierRef,
++    route_table: Rc<RefCell<RouteTable>>,
++    devices: Rc<RefCell<DeviceList>>,
++    dhcp_device: DhcpDevice,
++) -> CfgNodeRef {
++    cfg_node! {
++        "dhcp" => {
++            // "1" while a DHCP client configures this interface, "0" when
++            // it is done: see router::DhcpDevice.
++            rw [dhcp_device] (Option<bool>, None)
++            || {
++                let claimed = dhcp_device.borrow().as_deref() == Some(name);
++                format!("{}\n", u8::from(claimed))
++            }
++            |cur_value, line| {
++                *cur_value = Some(match line.trim() {
++                    "1" => true,
++                    "0" => false,
++                    _ => return Err(SyscallError::new(syscall::EINVAL)),
++                });
++                Ok(())
++            }
++            |cur_value| {
++                let mut dhcp_device = dhcp_device.borrow_mut();
++                match *cur_value {
++                    Some(true) => *dhcp_device = Some(name.into()),
++                    Some(false) if dhcp_device.as_deref() == Some(name) => *dhcp_device = None,
++                    _ => {}
++                }
++                Ok(())
++            }
++        },
++        "mac" => {
++            rw [iface, notifier, devices] (Option<EthernetAddress>, None)
++            || {
++                match devices.borrow().get(name) {
++                    Some(dev) => {
++                        match dev.mac_address() {
++                            Some(addr) => format!("{addr}\n"),
++                            None => "Not configured\n".into(),
+                         }
+                     }
+-                    |cur_value, line| {
+-                        if cur_value.is_none() {
+-                            let mac = EthernetAddress::from_str(line).
+-                                map_err(|_| SyscallError::new(syscall::EINVAL))?;
+-                            if !mac.is_unicast() {
+-                                return Err(SyscallError::new(syscall::EINVAL));
+-                            }
+-                            *cur_value = Some(mac);
+-                            Ok(())
+-                        } else {
+-                            Err(SyscallError::new(syscall::EINVAL))
+-                        }
++                    None => "Device not found\n".into(),
++                }
++            }
++            |cur_value, line| {
++                if cur_value.is_none() {
++                    let mac = EthernetAddress::from_str(line).
++                        map_err(|_| SyscallError::new(syscall::EINVAL))?;
++                    if !mac.is_unicast() {
++                        return Err(SyscallError::new(syscall::EINVAL));
+                     }
+-                    |cur_value| {
+-                        if let Some(mac) = *cur_value {
+-                            if let Some(dev) = devices.borrow_mut().get_mut("eth0") {
+-                                dev.set_mac_address(mac);
+-                                notifier.borrow_mut().schedule_notify("ifaces/eth0/mac");
++                    *cur_value = Some(mac);
++                    Ok(())
++                } else {
++                    Err(SyscallError::new(syscall::EINVAL))
++                }
++            }
++            |cur_value| {
++                if let Some(mac) = *cur_value {
++                    if let Some(dev) = devices.borrow_mut().get_mut(name) {
++                        dev.set_mac_address(mac);
++                        notifier.borrow_mut().schedule_notify(&format!("ifaces/{name}/mac"));
++                    }
++                }
++                Ok(())
++            }
++        },
++        "addr" => {
++            "list" => {
++                ro [devices]
++                || {
++                    let res = match devices.borrow().get(name) {
++                        Some(dev) => {
++                            match dev.ip_address() {
++                                Some(addr) => format!("{addr}\n"),
++                                None => "Not configured\n".into(),
+                             }
+                         }
++                        None => "Device not found\n".into(),
++                    };
++                    res
++                }
++            },
++            "set" => {
++                wo [iface, notifier, devices, route_table] (Option<IpCidr>, None)
++                |cur_value, line| {
++                    if cur_value.is_none() {
++                        let cidr = IpCidr::from_str(line)
++                            .map_err(|_| SyscallError::new(syscall::EINVAL))?;
++                        if !cidr.address().is_unicast() {
++                            return Err(SyscallError::new(syscall::EINVAL));
++                        }
++                        *cur_value = Some(cidr);
+                         Ok(())
++                    } else {
++                        Err(SyscallError::new(syscall::EINVAL))
+                     }
+-                },
+-                "addr" => {
+-                    "list" => {
+-                        ro [devices]
+-                        || {
+-                            let res = match devices.borrow().get("eth0") {
+-                                Some(dev) => {
+-                                    match dev.ip_address() {
+-                                        Some(addr) => format!("{addr}\n"),
+-                                        None => "Not configured\n".into(),
+-                                    }
+-                                }
+-                                None => "Device not found\n".into(),
+-                            };
+-                            res
+-                        }
+-                    },
+-                    "set" => {
+-                        wo [iface, notifier, devices, route_table] (Option<IpCidr>, None)
+-                        |cur_value, line| {
+-                            if cur_value.is_none() {
+-                                let cidr = IpCidr::from_str(line)
+-                                    .map_err(|_| SyscallError::new(syscall::EINVAL))?;
+-                                if !cidr.address().is_unicast() {
+-                                    return Err(SyscallError::new(syscall::EINVAL));
+-                                }
+-                                *cur_value = Some(cidr);
+-                                Ok(())
+-                            } else {
+-                                Err(SyscallError::new(syscall::EINVAL))
++                }
++                |cur_value| {
++                    // TODO: Multiple IPs
++                    if let Some(cidr) = cur_value.take() {
++                        if let Some(dev) = devices.borrow_mut().get_mut(name) {
++
++                            let mut route_table = route_table.borrow_mut();
++                            if let Some(old_addr) = dev.ip_address() {
++                                let IpCidr::Ipv4(old_v4_cidr) = old_addr;
++                                let old_network = IpCidr::Ipv4(old_v4_cidr.network());
++
++                                route_table.remove_rule(old_network);
++                                route_table.change_src(old_addr.address(), cidr.address());
++                                iface.borrow_mut().update_ip_addrs(|addrs| addrs.retain(|addr| *addr != old_addr))
+                             }
+-                        }
+-                        |cur_value| {
+-                            // TODO: Multiple IPs
+-                            if let Some(cidr) = cur_value.take() {
+-                                if let Some(dev) = devices.borrow_mut().get_mut("eth0") {
+-
+-                                    let mut route_table = route_table.borrow_mut();
+-                                    if let Some(old_addr) = dev.ip_address() {
+-                                        let IpCidr::Ipv4(old_v4_cidr) = old_addr;
+-                                        let old_network = IpCidr::Ipv4(old_v4_cidr.network());
+-
+-                                        route_table.remove_rule(old_network);
+-                                        route_table.change_src(old_addr.address(), cidr.address());
+-                                        iface.borrow_mut().update_ip_addrs(|addrs| addrs.retain(|addr| *addr != old_addr))
+-                                    }
+-
+-                                    dev.set_ip_address(cidr);
+-                                    // FIXME: Here, the insert 0 is a workaround to let UDP sockets
+-                                    // work with this interface only.
+-                                    // Smoltcp takes the first ip address when looking for a source
+-                                    // ip address when sending UDP packets.
+-                                    // This behavior will have to be fixed as it's our route table
+-                                    // job to find give this source.
+-                                    iface.borrow_mut().update_ip_addrs(|addrs| addrs.insert(0, cidr).unwrap());
+-
+-                                    let IpCidr::Ipv4(v4_cidr) = cidr;
+-                                    let network_cidr = IpCidr::Ipv4(v4_cidr.network());
+-                                    route_table.insert_rule(Rule::new(network_cidr, None, dev.name().clone(), cidr.address()))
+-                                }
+-                                notifier.borrow_mut().schedule_notify("ifaces/eth0/addr/list");
+-                                notifier.borrow_mut().schedule_notify("route/list");
++
++                            dev.set_ip_address(cidr);
++                            // FIXME: Here, the insert 0 is a workaround to let UDP sockets
++                            // work with this interface only.
++                            // Smoltcp takes the first ip address when looking for a source
++                            // ip address when sending UDP packets.
++                            // This behavior will have to be fixed as it's our route table
++                            // job to find give this source.
++                            iface.borrow_mut().update_ip_addrs(|addrs| addrs.insert(0, cidr).unwrap());
++
++                            let IpCidr::Ipv4(v4_cidr) = cidr;
++                            let network_cidr = IpCidr::Ipv4(v4_cidr.network());
++                            route_table.insert_rule(Rule::new(network_cidr, None, dev.name().clone(), cidr.address()));
++                            // With several adapters, keep the default
++                            // route's address first (see route/add).
++                            if let Some(default) = route_table.default_rule() {
++                                prefer_src_addr(&iface, default.src);
+                             }
+-                            Ok(())
+                         }
+-                    },
++                        notifier.borrow_mut().schedule_notify(&format!("ifaces/{name}/addr/list"));
++                        notifier.borrow_mut().schedule_notify("route/list");
++                    }
++                    Ok(())
+                 }
+-            }
++            },
+         }
+     }
+ }
+@@ -336,6 +405,7 @@ impl NetCfgScheme {
+         scheme_file: Socket,
+         route_table: Rc<RefCell<RouteTable>>,
+         devices: Rc<RefCell<DeviceList>>,
++        dhcp_device: DhcpDevice,
+     ) -> Result<NetCfgScheme> {
+         let notifier = Notifier::new_ref();
+         let dns_config = Rc::new(RefCell::new(DNSConfig {
+@@ -349,6 +419,7 @@ impl NetCfgScheme {
+                 dns_config,
+                 route_table,
+                 devices,
++                dhcp_device,
+             ),
+             notifier,
+         };

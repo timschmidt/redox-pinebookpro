@@ -1,0 +1,184 @@
+diff --git a/src/bin/login.rs b/src/bin/login.rs
+index 0c0018d21540e3721736d21e83ca35817f629c0f..deaedcd79329b3c5ccb6e7d2a5efc5dd7c7adefb 100644
+--- a/src/bin/login.rs
++++ b/src/bin/login.rs
+@@ -9,7 +9,7 @@ use std::str;
+ use extra::option::OptionalExt;
+ use redox_users::{All, AllUsers, Config, User};
+ use termion::input::TermRead;
+-use userutils::spawn_shell;
++use userutils::spawn_login_shell;
+ 
+ const _MAN_PAGE: &'static str = /* @MANSTART{login} */
+     r#"
+@@ -168,7 +168,7 @@ pub fn main() {
+                             libredox::flag::F_SETFD as usize,
+                             libredox::flag::O_CLOEXEC as usize,
+                         );
+-                        spawn_shell(user).unwrap_or_exit(1);
++                        spawn_login_shell(user).unwrap_or_exit(1);
+                         let _ = libredox::call::fcntl(
+                             before_ns_fd.raw(),
+                             libredox::flag::F_SETFD as usize,
+@@ -194,7 +194,7 @@ pub fn main() {
+                                 stdout.flush().r#try(&mut stderr);
+                             }
+ 
+-                            spawn_shell(user).unwrap_or_exit(1);
++                            spawn_login_shell(user).unwrap_or_exit(1);
+                             break;
+                         }
+                     }
+diff --git a/src/lib.rs b/src/lib.rs
+index c49b6e5895a932ad8ab89051615c62056403e796..4fe6938b202a75cfc58974e3d92fd60fec420450 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -22,6 +22,8 @@ use libredox::error::Result as SysResult;
+ use libredox::flag::{O_CLOEXEC, O_CREAT, O_DIRECTORY};
+ use redox_users::{All, AllGroups, Error, Result, User, auth};
+ 
++pub mod utmp;
++
+ const DEFAULT_MODE: u16 = 0o700;
+ 
+ // Not the prettiest thing in the world, but some functionality here makes
+@@ -80,6 +82,19 @@ pub fn spawn_shell<T: Default>(user: &User<T>) -> IoResult<i32> {
+     }
+ }
+ 
++/// Spawns the user's shell for a login session and waits for it, with
++/// login records (utmpx) for its start and end.
++pub fn spawn_login_shell<T: Default>(user: &User<T>) -> IoResult<i32> {
++    let mut command = user.shell_cmd();
++
++    let mut child = command.spawn()?;
++    let line = utmp::terminal_line().unwrap_or_default();
++    utmp::login(&line, &user.user, child.id());
++    let code = child.wait()?.code();
++    utmp::logout(&line, child.id(), code);
++    Ok(code.unwrap_or(1))
++}
++
+ /// Creates a directory with 700 user:user permissions
+ pub fn create_user_dir<T>(user: &User<auth::Full>, dir: T) -> SysResult<()>
+ where
+diff --git a/src/utmp.rs b/src/utmp.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..ab204ca1be26035ed4560071283a3a9e9ca82d44
+--- /dev/null
++++ b/src/utmp.rs
+@@ -0,0 +1,114 @@
++//! Login records (utmpx): who is logged in (/var/run/utmp) and the history
++//! (/var/log/wtmp), through relibc's utmpx functions, for who, w and last.
++
++use std::ffi::{c_char, c_int, c_long, c_short};
++use std::time::{SystemTime, UNIX_EPOCH};
++
++const USER_PROCESS: c_short = 7;
++const DEAD_PROCESS: c_short = 8;
++const WTMP: &std::ffi::CStr = c"/var/log/wtmp";
++
++#[repr(C)]
++struct ExitStatus {
++    e_termination: c_short,
++    e_exit: c_short,
++}
++
++#[repr(C)]
++struct TimeVal {
++    tv_sec: i64,
++    tv_usec: c_long,
++}
++
++/// relibc's struct utmpx.
++#[repr(C)]
++struct Utmpx {
++    ut_type: c_short,
++    ut_pid: c_int,
++    ut_line: [c_char; 32],
++    ut_id: [c_char; 4],
++    ut_user: [c_char; 32],
++    ut_host: [c_char; 256],
++    ut_exit: ExitStatus,
++    ut_session: c_long,
++    ut_tv: TimeVal,
++    ut_addr_v6: [c_int; 4],
++    unused: [c_char; 20],
++}
++
++unsafe extern "C" {
++    fn setutxent();
++    fn endutxent();
++    fn pututxline(ut: *const Utmpx) -> *mut Utmpx;
++    fn updwtmpx(file: *const c_char, ut: *const Utmpx);
++}
++
++fn fill(dst: &mut [c_char], src: &str) {
++    for (d, s) in dst.iter_mut().zip(src.bytes()) {
++        *d = s as c_char;
++    }
++}
++
++/// The terminal of standard input as a utmp line: its path without
++/// "/scheme/" (debug/no-preserve, fbcon/2, pty/3).
++pub fn terminal_line() -> Option<String> {
++    let mut buf = [0u8; 256];
++    let len = libredox::call::fpath(0, &mut buf).ok()?;
++    let path = std::str::from_utf8(&buf[..len]).ok()?;
++    let line = path
++        .strip_prefix("/scheme/")
++        .or_else(|| path.strip_prefix("/dev/"))
++        .unwrap_or(path);
++    Some(line.to_string())
++}
++
++fn record(ut_type: c_short, pid: u32, line: &str, user: &str, exit: Option<i32>) -> Utmpx {
++    let mut ut = Utmpx {
++        ut_type,
++        ut_pid: pid as c_int,
++        ut_line: [0; 32],
++        ut_id: [0; 4],
++        ut_user: [0; 32],
++        ut_host: [0; 256],
++        ut_exit: ExitStatus {
++            e_termination: 0,
++            e_exit: exit.unwrap_or(0) as c_short,
++        },
++        ut_session: pid as c_long,
++        ut_tv: TimeVal {
++            tv_sec: 0,
++            tv_usec: 0,
++        },
++        ut_addr_v6: [0; 4],
++        unused: [0; 20],
++    };
++    fill(&mut ut.ut_line, line);
++    // The id is the end of the line (as getty does on Linux).
++    let id_start = line.len().saturating_sub(4);
++    fill(&mut ut.ut_id, line.get(id_start..).unwrap_or(line));
++    fill(&mut ut.ut_user, user);
++    if let Ok(now) = SystemTime::now().duration_since(UNIX_EPOCH) {
++        ut.ut_tv.tv_sec = now.as_secs() as i64;
++        ut.ut_tv.tv_usec = now.subsec_micros() as c_long;
++    }
++    ut
++}
++
++fn write(ut: &Utmpx) {
++    unsafe {
++        setutxent();
++        pututxline(ut);
++        endutxent();
++        updwtmpx(WTMP.as_ptr(), ut);
++    }
++}
++
++/// Records that `user` logged in on `line` with session process `pid`.
++pub fn login(line: &str, user: &str, pid: u32) {
++    write(&record(USER_PROCESS, pid, line, user, None));
++}
++
++/// Records the end of the session on `line`.
++pub fn logout(line: &str, pid: u32, exit: Option<i32>) {
++    write(&record(DEAD_PROCESS, pid, line, "", exit));
++}

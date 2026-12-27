@@ -1,0 +1,103 @@
+diff --git a/src/cxa.rs b/src/cxa.rs
+index 525e29c7f51c9a1c013e6fa6e82b3a934e38fa37..4b60d636c0221792418ff99c2cda4da5df6a7a8c 100644
+--- a/src/cxa.rs
++++ b/src/cxa.rs
+@@ -74,6 +74,28 @@ pub unsafe extern "C" fn __cxa_finalize(dso: *mut c_void) {
+     }
+ }
+ 
++/// Runs and forgets the `__cxa_atexit` handlers registered by, or living in,
++/// the library mapped at `range`, which `dlclose` is about to unmap.
++pub(crate) unsafe fn finalize_range(range: core::ops::Range<usize>) {
++    let run: Vec<CxaAtExitFunc> = {
++        let mut funcs = CXA_ATEXIT_FUNCS.lock();
++        let run = funcs
++            .iter_mut()
++            .rev()
++            .filter(|slot| {
++                slot.is_some_and(|e| range.contains(&e.dso) || range.contains(&(e.func as usize)))
++            })
++            .filter_map(Option::take)
++            .collect();
++        funcs.retain(Option::is_some);
++        run
++    };
++    // Handlers may register others: never hold the lock while running one.
++    for entry in run {
++        (entry.func)(entry.arg as *mut c_void);
++    }
++}
++
+ #[unsafe(no_mangle)]
+ pub unsafe extern "C" fn __cxa_thread_atexit_impl(
+     func: extern "C" fn(*mut c_void),
+diff --git a/src/header/stdlib/mod.rs b/src/header/stdlib/mod.rs
+index 08bbc007bb03f701b66af08d7a0a2a9c54b5630d..e49a982ff80298a6f88d716c04e6e51075494987 100644
+--- a/src/header/stdlib/mod.rs
++++ b/src/header/stdlib/mod.rs
+@@ -179,6 +179,27 @@ pub unsafe extern "C" fn atexit(func: Option<extern "C" fn()>) -> c_int {
+     1
+ }
+ 
++/// Runs and forgets the `atexit` handlers whose code lies in `range`, and
++/// forgets the `at_quick_exit` ones there: the library holding them is about
++/// to be unloaded by `dlclose`, and calling them at exit would jump into
++/// unmapped memory. glibc runs a library's handlers at `dlclose` too.
++pub(crate) unsafe fn forget_exit_handlers_in(range: core::ops::Range<usize>) {
++    for i in (0..unsafe { ATEXIT_FUNCS.unsafe_ref().len() }).rev() {
++        let slot = unsafe { &mut ATEXIT_FUNCS.unsafe_mut()[i] };
++        if let Some(func) = *slot
++            && range.contains(&(func as usize))
++        {
++            *slot = None;
++            func();
++        }
++    }
++    for slot in unsafe { AT_QUICK_EXIT_FUNCS.unsafe_mut() }.iter_mut() {
++        if slot.is_some_and(|func| range.contains(&(func as usize))) {
++            *slot = None;
++        }
++    }
++}
++
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/atof.html>.
+ #[unsafe(no_mangle)]
+ pub unsafe extern "C" fn atof(s: *const c_char) -> c_double {
+diff --git a/src/ld_so/dso.rs b/src/ld_so/dso.rs
+index 67cf1f90e82452d708752842d73135d7d33db4b0..7744c3c986de83ffb7a3922dad11537f69f4a7b3 100644
+--- a/src/ld_so/dso.rs
++++ b/src/ld_so/dso.rs
+@@ -670,6 +670,13 @@ impl DSO {
+         }
+     }
+ 
++    /// The addresses the object is mapped at.
++    pub fn mapped_range(&self) -> Option<core::ops::Range<usize>> {
++        let mmap = self.mmap.as_ref()?;
++        let start = mmap.as_ptr() as usize;
++        Some(start..start + mmap.size())
++    }
++
+     pub fn is_in_range(&self, addr: usize) -> bool {
+         let Some(mmap) = &self.mmap else {
+             // TODO: is this reachable?
+diff --git a/src/ld_so/linker.rs b/src/ld_so/linker.rs
+index 17d45b53c898b9b6758476478a71db3a2ddc0303..be0c90e759bbca5f535c298e66db755d412fb6d8 100644
+--- a/src/ld_so/linker.rs
++++ b/src/ld_so/linker.rs
+@@ -533,6 +533,15 @@ impl Linker {
+         // One for the reference we have and the other for the one in the
+         // objects map.
+         if Arc::strong_count(&obj) == 2 {
++            // Exit handlers the object registered (C++ destructors, atexit)
++            // must run now: at exit its code is gone.
++            if let Some(range) = obj.mapped_range() {
++                unsafe {
++                    crate::cxa::finalize_range(range.clone());
++                    crate::header::stdlib::forget_exit_handlers_in(range);
++                }
++            }
++
+             // Remove from the global scope.
+             match *GLOBAL_SCOPE.write() {
+                 Scope::Global { ref mut objs } => {

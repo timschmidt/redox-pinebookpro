@@ -1,0 +1,173 @@
+diff --git a/src/arch/aarch64/device/irqchip/gicv3.rs b/src/arch/aarch64/device/irqchip/gicv3.rs
+index 620427181755a547112303227f2513fff4940845..ad38ee6065209aec53c301338f577f35a7e4d22c 100644
+--- a/src/arch/aarch64/device/irqchip/gicv3.rs
++++ b/src/arch/aarch64/device/irqchip/gicv3.rs
+@@ -332,6 +332,14 @@ impl InterruptController for GicV3 {
+         gicv3_cpu::end(irq);
+     }
+ 
++    fn irq_priority_drop(&mut self, irq: u32) {
++        gicv3_cpu::priority_drop(irq);
++    }
++
++    fn irq_user_ack(&mut self, irq: u32) {
++        gicv3_cpu::deactivate(irq);
++    }
++
+     fn irq_enable(&mut self, irq: u32) {
+         self.registers()
+             .set_enabled(irq, true)
+diff --git a/src/arch/aarch64/device/irqchip/gicv3_cpu.rs b/src/arch/aarch64/device/irqchip/gicv3_cpu.rs
+index 6b432e3c31c2f3cc643343cf5c29048f4fb9bf39..53ce97ab1c71522fa5c9c375a66af9037788f343 100644
+--- a/src/arch/aarch64/device/irqchip/gicv3_cpu.rs
++++ b/src/arch/aarch64/device/irqchip/gicv3_cpu.rs
+@@ -33,10 +33,16 @@ pub(crate) unsafe fn init() {
+                 options(nostack, preserves_flags)
+             );
+         }
+-        // EOImode=0: EOIR both drops priority and deactivates the interrupt.
+-        asm!("msr icc_ctlr_el1, xzr", "msr icc_bpr1_el1, xzr", "msr icc_pmr_el1, {}",
++        // EOImode=1: EOIR only drops the running priority and DIR
++        // deactivates. Interrupts handed to userspace drop priority at once
++        // and stay active (not redelivered) until the driver acknowledges
++        // them; with EOImode=0 a pending driver would block every interrupt
++        // of equal or lower priority, timer ticks and IPIs included, on
++        // the CPU that took it.
++        asm!("msr icc_ctlr_el1, {}", "msr icc_bpr1_el1, xzr", "msr icc_pmr_el1, {}",
+             "isb", "msr icc_igrpen1_el1, {}", "isb",
+-            in(reg) 0xffu64, in(reg) 1u64, options(nostack, preserves_flags));
++            in(reg) ICC_CTLR_EOIMODE, in(reg) 0xffu64, in(reg) 1u64,
++            options(nostack, preserves_flags));
+     }
+ }
+ 
+@@ -49,12 +55,36 @@ pub(crate) fn acknowledge() -> u32 {
+     (iar & 0x00ff_ffff) as u32
+ }
+ 
++const ICC_CTLR_EOIMODE: u64 = 1 << 1;
++
++/// Complete an interrupt handled in the kernel: drop priority, deactivate.
+ pub(crate) fn end(irq: u32) {
+     if irq >= 1020 {
+         return;
+     }
+     unsafe {
+-        asm!("dsb sy", "msr icc_eoir1_el1, {}", "isb", in(reg) u64::from(irq), options(nostack, preserves_flags));
++        asm!("dsb sy", "msr icc_eoir1_el1, {0}", "isb", "msr icc_dir_el1, {0}", "isb",
++            in(reg) u64::from(irq), options(nostack, preserves_flags));
++    }
++}
++
++/// Drop the running priority only; the interrupt stays active.
++pub(crate) fn priority_drop(irq: u32) {
++    if irq >= 1020 {
++        return;
++    }
++    unsafe {
++        asm!("msr icc_eoir1_el1, {}", "isb", in(reg) u64::from(irq), options(nostack, preserves_flags));
++    }
++}
++
++/// Deactivate an interrupt whose priority was already dropped.
++pub(crate) fn deactivate(irq: u32) {
++    if irq >= 1020 {
++        return;
++    }
++    unsafe {
++        asm!("dsb sy", "msr icc_dir_el1, {}", "isb", in(reg) u64::from(irq), options(nostack, preserves_flags));
+     }
+ }
+ 
+diff --git a/src/dtb/irqchip.rs b/src/dtb/irqchip.rs
+index 201f467cb51fdc378a2a7d11fd269943fe6f7f34..da6f2e97fc38cc635f4e0e50f284e01a42740a81 100644
+--- a/src/dtb/irqchip.rs
++++ b/src/dtb/irqchip.rs
+@@ -34,6 +34,15 @@ pub trait InterruptController: InterruptHandler {
+     }
+     fn irq_xlate(&self, irq_data: IrqCell) -> Result<usize>;
+     fn irq_to_virq(&self, hwirq: u32) -> Option<usize>;
++    /// Called when an interrupt is handed to userspace, before the event is
++    /// delivered. Controllers that split priority drop from deactivation
++    /// (GICv3 with EOImode=1) drop the running priority here so that the
++    /// CPU keeps taking other interrupts while the driver runs.
++    fn irq_priority_drop(&mut self, _irq_num: u32) {}
++    /// Complete an interrupt that userspace has handled.
++    fn irq_user_ack(&mut self, irq_num: u32) {
++        self.irq_eoi(irq_num)
++    }
+ }
+ 
+ pub struct IrqConnection {
+@@ -58,7 +67,10 @@ pub struct IrqDescItem {
+     pub ic_idx: usize,               //ic idx in irq chip list
+     pub child_ic_idx: Option<usize>, //ic idx in irq chip list
+     pub ic_irq: u32,                 //hwirq in ic
++    /// Set by the interrupt controller driver for descriptors it owns.
+     pub used: bool,
++    /// Held by a userspace handle of the IRQ scheme.
++    pub reserved: bool,
+ }
+ 
+ pub struct IrqDesc {
+@@ -236,6 +248,14 @@ impl IrqChipCore {
+         self.irq_chip_list.chips[ic_idx].ic.irq_eoi(hwirq)
+     }
+ 
++    pub fn irq_user_ack(&mut self, virq: u32) {
++        let irq_desc = &self.irq_desc[virq as usize];
++        let ic_idx = irq_desc.basic.ic_idx;
++        let hwirq = irq_desc.basic.ic_irq;
++
++        self.irq_chip_list.chips[ic_idx].ic.irq_user_ack(hwirq)
++    }
++
+     pub fn irq_enable(&mut self, virq: u32) {
+         let irq_desc = &self.irq_desc[virq as usize];
+         let ic_idx = irq_desc.basic.ic_idx;
+@@ -275,6 +295,9 @@ impl IrqChipCore {
+                     if let Some(ic_idx) = desc.basic.child_ic_idx {
+                         self.irq_chip_list.chips[ic_idx].ic.irq_handler(virq, token);
+                     } else {
++                        let ic_idx = desc.basic.ic_idx;
++                        let hwirq = desc.basic.ic_irq;
++                        self.irq_chip_list.chips[ic_idx].ic.irq_priority_drop(hwirq);
+                         irq_trigger(virq as u8, token);
+                     }
+                 }
+@@ -312,9 +335,10 @@ impl IrqChipCore {
+     }
+ }
+ 
++/// Userspace has handled the interrupt.
+ pub unsafe fn acknowledge(irq: usize) {
+     unsafe {
+-        IRQ_CHIP.irq_eoi(irq as u32);
++        IRQ_CHIP.irq_user_ack(irq as u32);
+     }
+ }
+ 
+@@ -326,6 +350,7 @@ const INIT_IRQ_DESC: IrqDesc = IrqDesc {
+         ic_irq: 0,
+         child_ic_idx: None,
+         used: false,
++        reserved: false,
+     },
+     handler: INIT_HANDLER,
+ };
+@@ -359,13 +384,13 @@ pub fn register_irq(virq: u32, handler: Box<dyn InterruptHandler>) {
+ 
+ #[inline]
+ pub fn is_reserved(_cpu_id: LogicalCpuId, index: u8) -> bool {
+-    unsafe { IRQ_CHIP.irq_desc[index as usize].basic.used }
++    unsafe { IRQ_CHIP.irq_desc[index as usize].basic.reserved }
+ }
+ 
+ #[inline]
+ pub fn set_reserved(_cpu_id: LogicalCpuId, index: u8, reserved: bool) {
+     unsafe {
+-        IRQ_CHIP.irq_desc[index as usize].basic.used = reserved;
++        IRQ_CHIP.irq_desc[index as usize].basic.reserved = reserved;
+         if reserved {
+             IRQ_CHIP.irq_enable(index as u32);
+         } else {

@@ -1,0 +1,81 @@
+diff --git a/src/platform/redox/mod.rs b/src/platform/redox/mod.rs
+index be2db9e307ab31954b5b44211753b6bc121f5c50..a66e4ccf8716ab974496e79a210935c4228f44db 100644
+--- a/src/platform/redox/mod.rs
++++ b/src/platform/redox/mod.rs
+@@ -23,7 +23,7 @@ use self::{
+     exec::Executable,
+     path::{FileLock, openat2, openat2_path},
+ };
+-use super::{Pal, Read, types::*};
++use super::{Pal, PalSignal, Read, types::*};
+ use crate::{
+     c_str::CStr,
+     error::{Errno, Result},
+@@ -32,7 +32,7 @@ use crate::{
+         bits_sigset_t::sigset_t,
+         errno::{
+             EACCES, EBADF, EBADFD, EFAULT, EFBIG, EINTR, EINVAL, EIO, EMFILE, ENAMETOOLONG,
+-            ENOENT, ENOEXEC, ENOMEM, ENOSYS, EOPNOTSUPP,
++            ENOENT, ENOEXEC, ENOMEM, ENOSYS, EOPNOTSUPP, EPIPE,
+         },
+         fcntl::{
+             self, AT_EACCESS, AT_EMPTY_PATH, AT_FDCWD, AT_REMOVEDIR, AT_SYMLINK_FOLLOW, F_GETLK,
+@@ -40,7 +40,7 @@ use crate::{
+         },
+         limits::{self},
+         poll::pollfd,
+-        signal::{NSIG, SIGEV_NONE, SIGEV_SIGNAL, SIGEV_THREAD, SIGRTMIN, sigevent},
++        signal::{NSIG, SIGEV_NONE, SIGEV_SIGNAL, SIGEV_THREAD, SIGPIPE, SIGRTMIN, sigevent},
+         stdio::RENAME_NOREPLACE,
+         sys_file,
+         sys_mman::{MAP_ANONYMOUS, PROT_READ, PROT_WRITE},
+@@ -117,6 +117,13 @@ static CACHED_RANDOM_FD: Cell<Option<[usize; 2]>> = Cell::new(None);
+ /// Redox syscall implementation of [`Pal`].
+ pub struct Sys;
+ 
++/// write(2) without the SIGPIPE that `Sys::write` raises on `EPIPE`, for
++/// callers that decide on the signal themselves (`MSG_NOSIGNAL`).
++pub(crate) fn write_no_sigpipe(fd: c_int, buf: &[u8]) -> Result<usize> {
++    let fd = usize::try_from(fd).map_err(|_| Errno(EBADFD))?;
++    Ok(redox_rt::sys::posix_write(fd, buf)?)
++}
++
+ impl Pal for Sys {
+     fn faccessat(fd: c_int, path: CStr, mode: c_int, flags: c_int) -> Result<()> {
+         let fd = FdGuard::new(Sys::openat(fd, path, fcntl::O_PATH | fcntl::O_CLOEXEC, 0)? as usize);
+@@ -2043,8 +2050,14 @@ impl Pal for Sys {
+     }
+ 
+     fn write(fd: c_int, buf: &[u8]) -> Result<usize> {
+-        let fd = usize::try_from(fd).map_err(|_| Errno(EBADFD))?;
+-        Ok(redox_rt::sys::posix_write(fd, buf)?)
++        let result = write_no_sigpipe(fd, buf);
++        if matches!(result, Err(Errno(EPIPE))) {
++            // POSIX: a write to a pipe or FIFO without a reader, or to a
++            // stream socket no longer connected, also sends SIGPIPE to the
++            // thread (by default, ending the process: `yes | head -1`).
++            let _ = <Self as PalSignal>::raise(SIGPIPE as c_int);
++        }
++        result
+     }
+     fn pwrite(fd: c_int, buf: &[u8], offset: off_t) -> Result<usize> {
+         unsafe {
+diff --git a/src/platform/redox/socket.rs b/src/platform/redox/socket.rs
+index d9f61b18a3c475876fe8cee3d2b5222979e2a4b4..d8b09874e4327165664c04631b3f24de5df9fc5e 100644
+--- a/src/platform/redox/socket.rs
++++ b/src/platform/redox/socket.rs
+@@ -1007,12 +1007,12 @@ impl PalSocket for Sys {
+             match bind_or_connect(SocketCall::Connect, socket, dest) {
+                 Ok(fd) => {
+                     let fd = FdGuard::new(fd);
+-                    Self::write(fd.as_c_fd().unwrap(), buf)
++                    super::write_no_sigpipe(fd.as_c_fd().unwrap(), buf)
+                 }
+                 Err(error) => Err(error),
+             }
+         } else {
+-            Self::write(socket, buf)
++            super::write_no_sigpipe(socket, buf)
+         };
+ 
+         match result {

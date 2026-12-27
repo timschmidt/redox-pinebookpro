@@ -1,0 +1,30 @@
+{
+  "base": null,
+  "tree": "b388fdbbd42732644c4d85a9aa5fab6e8f86720b",
+  "patches": [
+    {
+      "file": "001-strace-for-the-kernel-s-trace-sessions-aarch64-and-others.patch",
+      "source": [
+        "700496010f70850bca96f668bc31e47fe6ab7ff7"
+      ]
+    },
+    {
+      "file": "002-upper-half-descriptors-as-n-error-messages-without-os-error-n.patch",
+      "source": [
+        "ef97524574789cd4d69de4ab5ca7a0bac25eb9ad"
+      ]
+    },
+    {
+      "file": "003-show-paths-of-openat-data-of-read-and-write-procmgr-mem-pid.patch",
+      "source": [
+        "7a08a7ba97929e4edf42ec053eae3da9644fda58"
+      ]
+    },
+    {
+      "file": "004-read-arguments-through-the-trace-handle-which-follows-exec.patch",
+      "source": [
+        "90cb25c74f6a5f56af7957b42f8f999df880623e"
+      ]
+    }
+  ]
+}

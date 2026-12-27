@@ -1,0 +1,29 @@
+diff --git a/src/header/regex/mod.rs b/src/header/regex/mod.rs
+index 6af550823f3f1bc43ae1ba065b912307b85ad2cd..fb21ff383d6a41880e27476d13ebc20a3dc1a62c 100644
+--- a/src/header/regex/mod.rs
++++ b/src/header/regex/mod.rs
+@@ -91,6 +91,14 @@ pub unsafe extern "C" fn regcomp(out: *mut regex_t, pat: *const c_char, cflags:
+             0
+         }
+         Err(e) => {
++            // Leave nothing for a stray regfree() to free.
++            unsafe {
++                *out = regex_t {
++                    ptr: ptr::null_mut(),
++                    cflags,
++                    re_nsub: 0,
++                }
++            };
+             use engine::Error::*;
+             match e {
+                 Collate => REG_ECOLLATE,
+@@ -131,6 +139,9 @@ pub unsafe extern "C" fn regexec(
+     eflags: c_int,
+ ) -> c_int {
+     let regex = unsafe { &*regex };
++    if regex.ptr.is_null() {
++        return REG_BADPAT;
++    }
+     let re = unsafe { &*regex.ptr.cast::<engine::Regex>() };
+     let input = unsafe { CStr::from_ptr(input) }.to_bytes();
+ 

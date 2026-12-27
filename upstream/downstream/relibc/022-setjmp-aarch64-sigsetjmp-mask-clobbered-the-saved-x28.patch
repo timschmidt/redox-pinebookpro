@@ -1,0 +1,32 @@
+diff --git a/include/setjmp.h b/include/setjmp.h
+index 8b3878d460248b589a3bbc6a459bb9f6cb3b127e..01257864ec549b5b7e58943a7bfcad52a75eaea1 100644
+--- a/include/setjmp.h
++++ b/include/setjmp.h
+@@ -2,7 +2,9 @@
+ #define _SETJMP_H
+ 
+ #ifdef __aarch64__
+-typedef unsigned long long jmp_buf[22];
++/* 22 registers, then for sigsetjmp: the return address (176), the saved
++   signal mask (184) and x19 (192). */
++typedef unsigned long long jmp_buf[25];
+ #endif
+ 
+ #ifdef __i386__
+diff --git a/src/header/signal/mod.rs b/src/header/signal/mod.rs
+index 0bd19d32bdab8188ff145e9f4ed6dc08ce964551..d190c34d6e3419f755a3a79f5745627f7742e3e5 100644
+--- a/src/header/signal/mod.rs
++++ b/src/header/signal/mod.rs
+@@ -238,6 +238,12 @@ pub type stack_t = sigaltstack;
+ //     https://git.musl-libc.org/cgit/musl/commit/?id=583e55122e767b1586286a0d9c35e2a4027998ab
+ #[unsafe(no_mangle)]
+ unsafe extern "C" fn __sigsetjmp_tail(jb: *mut c_ulonglong, ret: c_int) -> c_int {
++    // The signal mask's slot, after what setjmp and sigsetjmp save (see
++    // impl/*/sigsetjmp.s). On aarch64, word 9 is setjmp's x28: keeping the
++    // mask there handed every siglongjmp caller its signal mask in x28.
++    #[cfg(target_arch = "aarch64")]
++    let set = jb.wrapping_add(23);
++    #[cfg(not(target_arch = "aarch64"))]
+     let set = jb.wrapping_add(9);
+     if ret > 0 {
+         unsafe { sigprocmask(SIG_SETMASK, set, ptr::null_mut()) };

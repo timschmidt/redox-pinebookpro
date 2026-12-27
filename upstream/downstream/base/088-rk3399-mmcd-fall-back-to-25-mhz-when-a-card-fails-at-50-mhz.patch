@@ -1,0 +1,54 @@
+diff --git a/drivers/storage/rk3399-mmcd/src/dwmmc.rs b/drivers/storage/rk3399-mmcd/src/dwmmc.rs
+index 5f4605d4f9b1450567d8ced13a746c5b7eea3796..5e28490621120271aa8976b1dc9bdff847b2307e 100644
+--- a/drivers/storage/rk3399-mmcd/src/dwmmc.rs
++++ b/drivers/storage/rk3399-mmcd/src/dwmmc.rs
+@@ -782,7 +782,6 @@ impl DwMmc {
+         self.idmac.is_some()
+     }
+ 
+-
+     /// Stop and reset the IDMAC and return the FIFO to the CPU (Linux
+     /// dw_mci_idmac_stop_dma).
+     fn idmac_stop(&self) {
+@@ -1097,16 +1096,33 @@ impl DwMmc {
+         if let Some(max) = opts.max_hz {
+             target = target.min(max);
+         }
+-        self.set_clock(target)
+-            .map_err(|e| format!("setting transfer clock failed: {e:?}"))?;
+-
+-        // Sanity check: read block 0.
++        // Sanity check: read block 0. Some cards (seen with a 1 TB SanDisk
++        // SDXC) give data CRC errors at 50 MHz with the fixed clock phases;
++        // they work at the default-speed clock, which is valid in either
++        // timing mode, so step down before giving up.
+         let mut blk = [0u8; BLOCK_SIZE];
+-        self.read_blocks(0, &mut blk)
+-            .map_err(|e| format!("test read of block 0 failed: {e:?}"))?;
++        loop {
++            self.set_clock(target)
++                .map_err(|e| format!("setting transfer clock failed: {e:?}"))?;
++            match self.read_blocks(0, &mut blk) {
++                Ok(()) => break,
++                Err(e) if target > DS_CLOCK_HZ => {
++                    warn!(
++                        "{name}: test read at {} MHz failed ({e:?}); retrying at {} MHz",
++                        target / 1_000_000,
++                        DS_CLOCK_HZ / 1_000_000
++                    );
++                    self.recover();
++                    target = DS_CLOCK_HZ;
++                }
++                Err(e) => return Err(format!("test read of block 0 failed: {e:?}")),
++            }
++        }
+         info!(
+-            "{name}: block 0 read OK (signature {:02x}{:02x})",
+-            blk[510], blk[511]
++            "{name}: block 0 read OK at {} MHz (signature {:02x}{:02x})",
++            target / 1_000_000,
++            blk[510],
++            blk[511]
+         );
+         Ok(())
+     }

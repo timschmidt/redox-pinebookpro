@@ -1,0 +1,64 @@
+diff --git a/bootstrap/src/procmgr.rs b/bootstrap/src/procmgr.rs
+index 73e3fc5b87e919381aecdd8aa61f692380712337..d708a185a384d79bbe0bcc5ebb5d7040a640fa7f 100644
+--- a/bootstrap/src/procmgr.rs
++++ b/bootstrap/src/procmgr.rs
+@@ -2084,13 +2084,16 @@ impl<'a> ProcScheme<'a> {
+                     if let Some(parent_rc) = self.processes.get(&ppid) {
+                         // When a process exits, the parent is sent SIGCHLD. The process has no threads
+                         // at this point.
+-                        if let Err(err) = self.on_send_sig(
++                        // The child need not be allowed to signal its parent
++                        // (a root shell running a user's program).
++                        if let Err(err) = self.send_sig_inner(
+                             current_pid,
+                             KillTarget::Proc(ppid),
+                             SIGCHLD as u8,
+                             &mut false,
+                             KillMode::Idempotent,
+                             false, // stop_or_continue
++                            true,  // privileged
+                             awoken,
+                         ) {
+                             log::error!("failed to send SIGCHLD to parent PID {ppid:?}: {err}");
+@@ -2373,6 +2376,31 @@ impl<'a> ProcScheme<'a> {
+         mode: KillMode,
+         stop_or_continue: bool,
+         awoken: &mut VecDeque<VirtualId>,
++    ) -> Result<()> {
++        self.send_sig_inner(
++            caller_pid,
++            target,
++            signal,
++            killed_self,
++            mode,
++            stop_or_continue,
++            false,
++            awoken,
++        )
++    }
++    /// Like on_send_sig. A privileged signal is sent by the system on the
++    /// caller's behalf (SIGCHLD to the parent of an exiting process) and
++    /// skips the uid permission check, as the kernel does elsewhere.
++    fn send_sig_inner(
++        &self,
++        caller_pid: ProcessId,
++        target: KillTarget,
++        signal: u8,
++        killed_self: &mut bool,
++        mode: KillMode,
++        stop_or_continue: bool,
++        privileged: bool,
++        awoken: &mut VecDeque<VirtualId>,
+     ) -> Result<()> {
+         log::trace!("SEND_SIG(from {caller_pid:?}) TARGET {target:?} {signal} {mode:?}");
+         let sig = usize::from(signal);
+@@ -2434,7 +2462,8 @@ impl<'a> ProcScheme<'a> {
+             let mut target_proc_guard = target_proc_rc.borrow_mut();
+             let mut target_proc = &mut *target_proc_guard;
+ 
+-            if caller_euid != 0
++            if !privileged
++                && caller_euid != 0
+                 && caller_euid != target_proc.ruid
+                 && caller_ruid != target_proc.ruid
+             {

@@ -1,0 +1,37 @@
+diff --git a/netstack/src/router/route_table.rs b/netstack/src/router/route_table.rs
+index d0ab0f6e28bd35b18cafb31519aa69f76783bfab..b88a74f724b9a11a2923ea431099e763aefa0ba3 100644
+--- a/netstack/src/router/route_table.rs
++++ b/netstack/src/router/route_table.rs
+@@ -59,13 +59,29 @@ impl RouteTable {
+     }
+ 
+     /// Whether a socket may bind to `addr`: the unspecified address, a
+-    /// loopback or multicast address, or an address of an interface (the
+-    /// source of some route).
++    /// loopback or multicast address, an address of an interface (the
++    /// source of some route), or the broadcast address of an interface's
++    /// subnet (as on Linux).
+     pub fn is_bindable(&self, addr: &IpAddress) -> bool {
+         addr.is_unspecified()
+             || matches!(addr, IpAddress::Ipv4(v4) if v4.is_loopback())
+             || addr.is_multicast()
+-            || self.rules.iter().any(|rule| rule.src == *addr)
++            || self.rules.iter().any(|rule| {
++                rule.src == *addr
++                    || match (rule.filter, addr) {
++                        (IpCidr::Ipv4(net), IpAddress::Ipv4(v4)) => {
++                            net.prefix_len() > 0
++                                && net.contains_addr(&match rule.src {
++                                    IpAddress::Ipv4(src) => src,
++                                    #[allow(unreachable_patterns)]
++                                    _ => return false,
++                                })
++                                && net.broadcast() == Some(*v4)
++                        }
++                        #[allow(unreachable_patterns)]
++                        _ => false,
++                    }
++            })
+     }
+ 
+     /// Rules are kept sorted by prefix length and looked up from the end,

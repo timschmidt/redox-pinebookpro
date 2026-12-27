@@ -1,0 +1,667 @@
+diff --git a/src/arch/aarch64/hwdebug.rs b/src/arch/aarch64/hwdebug.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..b5b3f535920d1e263aac49531b58d5aa38eca12d
+--- /dev/null
++++ b/src/arch/aarch64/hwdebug.rs
+@@ -0,0 +1,189 @@
++//! Hardware breakpoints, watchpoints and single-step for debuggers.
++//!
++//! A traced thread can have its own breakpoint and watchpoint registers
++//! (proc `debug-regs`) and be single-stepped (PTRACE_STOP_SINGLESTEP). The
++//! state lives in the thread's arch context and is loaded into the CPU when
++//! the thread is switched to; the CPU's registers are cleared again when a
++//! thread without it follows. Everything matches EL0 only (MDSCR_EL1.KDE
++//! stays clear), so the kernel itself never takes debug exceptions.
++
++use core::arch::asm;
++
++use ::syscall::DebugRegisters;
++
++use crate::{
++    arch::interrupt::InterruptStack,
++    syscall::error::*,
++};
++
++/// MDSCR_EL1 bits
++const MDSCR_SS: u64 = 1 << 0;
++const MDSCR_MDE: u64 = 1 << 15;
++/// SPSR_EL1.SS: step one instruction after the exception return.
++const SPSR_SS: usize = 1 << 21;
++
++#[derive(Clone, Debug, Default)]
++pub struct HwDebug {
++    pub regs: DebugRegisters,
++    pub step: bool,
++}
++
++impl HwDebug {
++    fn any_enabled(&self) -> bool {
++        self.regs.bcr.iter().chain(self.regs.wcr.iter()).any(|c| c & 1 != 0)
++    }
++    pub fn is_empty(&self) -> bool {
++        !self.step && !self.any_enabled()
++    }
++}
++
++/// How many breakpoint and watchpoint register pairs the CPU has.
++pub fn counts() -> (usize, usize) {
++    let dfr0: u64;
++    unsafe { asm!("mrs {}, id_aa64dfr0_el1", out(reg) dfr0, options(nomem, nostack, preserves_flags)) };
++    let brps = ((dfr0 >> 12) & 0xf) as usize + 1;
++    let wrps = ((dfr0 >> 20) & 0xf) as usize + 1;
++    (brps.min(16), wrps.min(16))
++}
++
++/// Keeps what a debugger may set, matching EL0 only: enabled breakpoints
++/// are unlinked address matches (BAS kept), enabled watchpoints keep their
++/// load/store and byte-select bits.
++pub fn sanitize(regs: &DebugRegisters) -> Result<DebugRegisters> {
++    let (brps, wrps) = counts();
++    let mut out = DebugRegisters {
++        breakpoints: brps,
++        watchpoints: wrps,
++        ..Default::default()
++    };
++    for i in 0..16 {
++        let bcr = regs.bcr[i];
++        if bcr & 1 == 0 {
++            continue;
++        }
++        let addr = regs.bvr[i];
++        if i >= brps || addr % 4 != 0 || addr >= crate::USER_END_OFFSET {
++            return Err(Error::new(EINVAL));
++        }
++        out.bvr[i] = addr;
++        // E | PMC = EL0 | BAS
++        out.bcr[i] = 1 | (0b10 << 1) | (bcr & (0xf << 5));
++    }
++    for i in 0..16 {
++        let wcr = regs.wcr[i];
++        if wcr & 1 == 0 {
++            continue;
++        }
++        let addr = regs.wvr[i];
++        let lsc = wcr & (0b11 << 3);
++        let bas = wcr & (0xff << 5);
++        if i >= wrps || addr % 8 != 0 || addr >= crate::USER_END_OFFSET || lsc == 0 || bas == 0 {
++            return Err(Error::new(EINVAL));
++        }
++        out.wvr[i] = addr;
++        // E | PAC = EL0 | LSC | BAS
++        out.wcr[i] = 1 | (0b10 << 1) | lsc | bas;
++    }
++    Ok(out)
++}
++
++unsafe fn write_breakpoint(i: usize, value: usize, control: usize) {
++    unsafe {
++        match i {
++            0 => asm!("msr dbgbvr0_el1, {0}", "msr dbgbcr0_el1, {1}", in(reg) value, in(reg) control, options(nostack, preserves_flags)),
++            1 => asm!("msr dbgbvr1_el1, {0}", "msr dbgbcr1_el1, {1}", in(reg) value, in(reg) control, options(nostack, preserves_flags)),
++            2 => asm!("msr dbgbvr2_el1, {0}", "msr dbgbcr2_el1, {1}", in(reg) value, in(reg) control, options(nostack, preserves_flags)),
++            3 => asm!("msr dbgbvr3_el1, {0}", "msr dbgbcr3_el1, {1}", in(reg) value, in(reg) control, options(nostack, preserves_flags)),
++            4 => asm!("msr dbgbvr4_el1, {0}", "msr dbgbcr4_el1, {1}", in(reg) value, in(reg) control, options(nostack, preserves_flags)),
++            5 => asm!("msr dbgbvr5_el1, {0}", "msr dbgbcr5_el1, {1}", in(reg) value, in(reg) control, options(nostack, preserves_flags)),
++            6 => asm!("msr dbgbvr6_el1, {0}", "msr dbgbcr6_el1, {1}", in(reg) value, in(reg) control, options(nostack, preserves_flags)),
++            7 => asm!("msr dbgbvr7_el1, {0}", "msr dbgbcr7_el1, {1}", in(reg) value, in(reg) control, options(nostack, preserves_flags)),
++            8 => asm!("msr dbgbvr8_el1, {0}", "msr dbgbcr8_el1, {1}", in(reg) value, in(reg) control, options(nostack, preserves_flags)),
++            9 => asm!("msr dbgbvr9_el1, {0}", "msr dbgbcr9_el1, {1}", in(reg) value, in(reg) control, options(nostack, preserves_flags)),
++            10 => asm!("msr dbgbvr10_el1, {0}", "msr dbgbcr10_el1, {1}", in(reg) value, in(reg) control, options(nostack, preserves_flags)),
++            11 => asm!("msr dbgbvr11_el1, {0}", "msr dbgbcr11_el1, {1}", in(reg) value, in(reg) control, options(nostack, preserves_flags)),
++            12 => asm!("msr dbgbvr12_el1, {0}", "msr dbgbcr12_el1, {1}", in(reg) value, in(reg) control, options(nostack, preserves_flags)),
++            13 => asm!("msr dbgbvr13_el1, {0}", "msr dbgbcr13_el1, {1}", in(reg) value, in(reg) control, options(nostack, preserves_flags)),
++            14 => asm!("msr dbgbvr14_el1, {0}", "msr dbgbcr14_el1, {1}", in(reg) value, in(reg) control, options(nostack, preserves_flags)),
++            15 => asm!("msr dbgbvr15_el1, {0}", "msr dbgbcr15_el1, {1}", in(reg) value, in(reg) control, options(nostack, preserves_flags)),
++            _ => {}
++        }
++    }
++}
++
++unsafe fn write_watchpoint(i: usize, value: usize, control: usize) {
++    unsafe {
++        match i {
++            0 => asm!("msr dbgwvr0_el1, {0}", "msr dbgwcr0_el1, {1}", in(reg) value, in(reg) control, options(nostack, preserves_flags)),
++            1 => asm!("msr dbgwvr1_el1, {0}", "msr dbgwcr1_el1, {1}", in(reg) value, in(reg) control, options(nostack, preserves_flags)),
++            2 => asm!("msr dbgwvr2_el1, {0}", "msr dbgwcr2_el1, {1}", in(reg) value, in(reg) control, options(nostack, preserves_flags)),
++            3 => asm!("msr dbgwvr3_el1, {0}", "msr dbgwcr3_el1, {1}", in(reg) value, in(reg) control, options(nostack, preserves_flags)),
++            4 => asm!("msr dbgwvr4_el1, {0}", "msr dbgwcr4_el1, {1}", in(reg) value, in(reg) control, options(nostack, preserves_flags)),
++            5 => asm!("msr dbgwvr5_el1, {0}", "msr dbgwcr5_el1, {1}", in(reg) value, in(reg) control, options(nostack, preserves_flags)),
++            6 => asm!("msr dbgwvr6_el1, {0}", "msr dbgwcr6_el1, {1}", in(reg) value, in(reg) control, options(nostack, preserves_flags)),
++            7 => asm!("msr dbgwvr7_el1, {0}", "msr dbgwcr7_el1, {1}", in(reg) value, in(reg) control, options(nostack, preserves_flags)),
++            8 => asm!("msr dbgwvr8_el1, {0}", "msr dbgwcr8_el1, {1}", in(reg) value, in(reg) control, options(nostack, preserves_flags)),
++            9 => asm!("msr dbgwvr9_el1, {0}", "msr dbgwcr9_el1, {1}", in(reg) value, in(reg) control, options(nostack, preserves_flags)),
++            10 => asm!("msr dbgwvr10_el1, {0}", "msr dbgwcr10_el1, {1}", in(reg) value, in(reg) control, options(nostack, preserves_flags)),
++            11 => asm!("msr dbgwvr11_el1, {0}", "msr dbgwcr11_el1, {1}", in(reg) value, in(reg) control, options(nostack, preserves_flags)),
++            12 => asm!("msr dbgwvr12_el1, {0}", "msr dbgwcr12_el1, {1}", in(reg) value, in(reg) control, options(nostack, preserves_flags)),
++            13 => asm!("msr dbgwvr13_el1, {0}", "msr dbgwcr13_el1, {1}", in(reg) value, in(reg) control, options(nostack, preserves_flags)),
++            14 => asm!("msr dbgwvr14_el1, {0}", "msr dbgwcr14_el1, {1}", in(reg) value, in(reg) control, options(nostack, preserves_flags)),
++            15 => asm!("msr dbgwvr15_el1, {0}", "msr dbgwcr15_el1, {1}", in(reg) value, in(reg) control, options(nostack, preserves_flags)),
++            _ => {}
++        }
++    }
++}
++
++fn mdscr() -> u64 {
++    let value: u64;
++    unsafe { asm!("mrs {}, mdscr_el1", out(reg) value, options(nomem, nostack, preserves_flags)) };
++    value
++}
++
++fn set_mdscr(value: u64) {
++    unsafe { asm!("msr mdscr_el1, {}", "isb", in(reg) value, options(nostack, preserves_flags)) };
++}
++
++/// Loads a thread's debug state into this CPU (`None`: all disabled).
++pub fn load(state: Option<&HwDebug>) {
++    let (brps, wrps) = counts();
++    let empty = DebugRegisters::default();
++    let regs = state.map_or(&empty, |s| &s.regs);
++    unsafe {
++        for i in 0..brps {
++            write_breakpoint(i, regs.bvr[i], regs.bcr[i]);
++        }
++        for i in 0..wrps {
++            write_watchpoint(i, regs.wvr[i], regs.wcr[i]);
++        }
++    }
++    let mut value = mdscr() & !(MDSCR_SS | MDSCR_MDE);
++    if state.is_some_and(HwDebug::any_enabled) {
++        value |= MDSCR_MDE;
++    }
++    if state.is_some_and(|s| s.step) {
++        value |= MDSCR_SS;
++    }
++    set_mdscr(value);
++}
++
++/// Steps the current thread by one instruction when it returns to user
++/// mode (`stack` is its exception frame).
++pub fn arm_step(state: &mut Option<alloc::boxed::Box<HwDebug>>, stack: &mut InterruptStack) {
++    state.get_or_insert_default().step = true;
++    stack.iret.spsr_el1 |= SPSR_SS;
++    set_mdscr(mdscr() | MDSCR_SS);
++}
++
++/// The step has happened (or is no longer wanted).
++pub fn disarm_step(state: &mut Option<alloc::boxed::Box<HwDebug>>, stack: &mut InterruptStack) {
++    if let Some(debug) = state {
++        debug.step = false;
++        if debug.is_empty() {
++            *state = None;
++        }
++    }
++    stack.iret.spsr_el1 &= !SPSR_SS;
++    set_mdscr(mdscr() & !MDSCR_SS);
++}
+diff --git a/src/arch/aarch64/interrupt/exception.rs b/src/arch/aarch64/interrupt/exception.rs
+index 377db8cb9ce26ff9aedc3a195e55c31a007e10c6..83426e35f0e96397077a1bf7ee19d50c5ee1e7e6 100644
+--- a/src/arch/aarch64/interrupt/exception.rs
++++ b/src/arch/aarch64/interrupt/exception.rs
+@@ -240,6 +240,19 @@ unsafe fn sigreturn(stack: &mut InterruptStack) -> ::syscall::Result<()> {
+     Ok(())
+ }
+ 
++/// The tracer resumed the current thread: step one instruction if it asked.
++fn resume_traced(
++    stack: &mut InterruptStack,
++    flags: ::syscall::flag::PtraceFlags,
++    token: &mut CleanLockToken,
++) {
++    if flags.contains(::syscall::flag::PTRACE_STOP_SINGLESTEP) {
++        let context = crate::context::current();
++        let mut context = context.write(token.token());
++        crate::arch::hwdebug::arm_step(&mut context.arch.hw_debug, stack);
++    }
++}
++
+ unsafe fn pf_inner(stack: &mut InterruptStack, ty: u8, from: &str) -> bool {
+     unsafe {
+         match ty {
+@@ -280,7 +293,7 @@ exception_stack!(synchronous_exception_at_el0, |stack| {
+                     [scratch.x0, scratch.x1, scratch.x2, scratch.x3, scratch.x4, scratch.x5],
+                 );
+                 // Syscall stops for a tracer (proc scheme `trace` handle).
+-                crate::ptrace::syscall_stop(
++                let mut resumed = crate::ptrace::syscall_stop(
+                     ::syscall::data::PtraceEvent {
+                         cause: ::syscall::flag::PTRACE_STOP_PRE_SYSCALL,
+                         a: nr,
+@@ -296,7 +309,7 @@ exception_stack!(synchronous_exception_at_el0, |stack| {
+                     nr, args[0], args[1], args[2], args[3], args[4], args[5], &mut token,
+                 );
+                 stack.scratch.x0 = ret;
+-                crate::ptrace::syscall_stop(
++                if let Some(flags) = crate::ptrace::syscall_stop(
+                     ::syscall::data::PtraceEvent {
+                         cause: ::syscall::flag::PTRACE_STOP_POST_SYSCALL,
+                         a: nr,
+@@ -304,13 +317,54 @@ exception_stack!(synchronous_exception_at_el0, |stack| {
+                         ..Default::default()
+                     },
+                     &mut token,
+-                );
++                ) {
++                    resumed = Some(flags);
++                }
++                if let Some(flags) = resumed {
++                    resume_traced(stack, flags, &mut token);
++                }
+                 // Signal delivery saves x0 for the userspace trampoline.
+                 // It must see the completed syscall result, including when
+                 // SYS_YIELD is used to notice pending/spurious signals.
+                 crate::context::signal::signal_handler(&mut token);
+             }
+ 
++            // Hardware breakpoint, software step and watchpoint (from EL0).
++            // (A BRK instruction is a fault like others: excp_handler.)
++            0b110000 | 0b110010 | 0b110100 => {
++                let mut token = CleanLockToken::new();
++                if code == 0b110010 {
++                    let context = crate::context::current();
++                    let mut context = context.write(token.token());
++                    crate::arch::hwdebug::disarm_step(&mut context.arch.hw_debug, stack);
++                }
++                let cause = if code == 0b110010 {
++                    ::syscall::flag::PTRACE_STOP_SINGLESTEP
++                } else {
++                    ::syscall::flag::PTRACE_STOP_BREAKPOINT
++                };
++                let event = ::syscall::data::PtraceEvent {
++                    cause,
++                    a: usize::from(code),
++                    b: stack.iret.esr_el1,
++                    c: far_el1(),
++                    d: stack.iret.elr_el1,
++                    ..Default::default()
++                };
++                match crate::ptrace::stop(event, &mut token) {
++                    Some(flags) => resume_traced(stack, flags, &mut token),
++                    // A debug event nobody traces any more (the tracer
++                    // left): disable the thread's debug registers.
++                    None => {
++                        let context = crate::context::current();
++                        let mut context = context.write(token.token());
++                        context.arch.hw_debug = None;
++                        crate::arch::hwdebug::load(None);
++                    }
++                }
++                crate::context::signal::signal_handler(&mut token);
++            }
++
+             ty => {
+                 if !pf_inner(stack, ty as u8, "sync_exc_el0") {
+                     error!(
+diff --git a/src/arch/aarch64/interrupt/handler.rs b/src/arch/aarch64/interrupt/handler.rs
+index 641babbfb7fb3746d981935a684b9f251fbfe1de..f51593082912aa08162d0ce515ecce853d8ae398 100644
+--- a/src/arch/aarch64/interrupt/handler.rs
++++ b/src/arch/aarch64/interrupt/handler.rs
+@@ -153,13 +153,9 @@ impl InterruptStack {
+     /// Saves all registers to a struct used by the proc:
+     /// scheme to read/write registers.
+     pub fn save(&self, all: &mut IntRegisters) {
+-        /*TODO: aarch64 registers
+-        all.elr_el1 = self.iret.elr_el1;
+-        all.spsr_el1 = self.iret.spsr_el1;
+-        all.esr_el1 = self.iret.esr_el1;
+-        all.sp_el0 = self.iret.sp_el0;
+-        all.padding = 0;
+-        */
++        all.sp = self.iret.sp_el0;
++        all.pc = self.iret.elr_el1;
++        all.pstate = self.iret.spsr_el1;
+         all.x30 = self.preserved.x30;
+         all.x29 = self.preserved.x29;
+         all.x28 = self.preserved.x28;
+@@ -196,12 +192,12 @@ impl InterruptStack {
+     /// Loads all registers from a struct used by the proc:
+     /// scheme to read/write registers.
+     pub fn load(&mut self, all: &IntRegisters) {
+-        /*TODO: aarch64 registers
+-        self.iret.elr_el1 = all.elr_el1;
+-        self.iret.spsr_el1 = all.spsr_el1;
+-        self.iret.esr_el1 = all.esr_el1;
+-        self.iret.sp_el0 = all.sp_el0;
+-        */
++        self.iret.sp_el0 = all.sp;
++        self.iret.elr_el1 = all.pc;
++        // Only the condition flags: the rest (EL, masks, step) is the
++        // kernel's.
++        const NZCV: usize = 0xF000_0000;
++        self.iret.spsr_el1 = (self.iret.spsr_el1 & !NZCV) | (all.pstate & NZCV);
+         self.preserved.x30 = all.x30;
+         self.preserved.x29 = all.x29;
+         self.preserved.x28 = all.x28;
+diff --git a/src/arch/aarch64/mod.rs b/src/arch/aarch64/mod.rs
+index ad67449536ef59d6d1cd1eb1d14db2ca87c023bf..d8b77b33701df4a645b885004ff91532a2b31fa6 100644
+--- a/src/arch/aarch64/mod.rs
++++ b/src/arch/aarch64/mod.rs
+@@ -4,6 +4,9 @@ pub mod consts;
+ /// Debugging support
+ pub mod debug;
+ 
++/// Hardware breakpoints, watchpoints and single-step
++pub mod hwdebug;
++
+ /// Devices
+ pub mod device;
+ 
+diff --git a/src/context/arch/aarch64.rs b/src/context/arch/aarch64.rs
+index b6d6294e8eaf090053dc83a50493947ab5be9d36..97a56efa180621a3c243b9ecf0e6ef930ac024ae 100644
+--- a/src/context/arch/aarch64.rs
++++ b/src/context/arch/aarch64.rs
+@@ -33,6 +33,8 @@ pub struct Context {
+     x21: usize, /* Callee saved Register                                */
+     x20: usize, /* Callee saved Register                                */
+     x19: usize, /* Callee saved Register                                */
++    /// Hardware breakpoints/watchpoints/single-step of a traced thread
++    pub(crate) hw_debug: Option<alloc::boxed::Box<crate::arch::hwdebug::HwDebug>>,
+ }
+ 
+ impl Context {
+@@ -64,6 +66,7 @@ impl Context {
+             x21: 0,
+             x20: 0,
+             x19: 0,
++            hw_debug: None,
+         }
+     }
+ 
+@@ -287,6 +290,11 @@ pub unsafe fn switch_to(prev: &mut super::Context, next: &mut super::Context) {
+             .new_addrsp_tmp
+             .set(next.addr_space.clone());
+ 
++        // Debug registers follow the thread that owns them.
++        if prev.arch.hw_debug.is_some() || next.arch.hw_debug.is_some() {
++            crate::arch::hwdebug::load(next.arch.hw_debug.as_deref());
++        }
++
+         switch_to_inner(&mut prev.arch, &mut next.arch)
+     }
+ }
+diff --git a/src/context/signal.rs b/src/context/signal.rs
+index 5ec2647059b0b73b52578c322e0a0e8a938470f7..ddb14f0217c637f68d0783f294aaa02fcb0d0434 100644
+--- a/src/context/signal.rs
++++ b/src/context/signal.rs
+@@ -83,6 +83,32 @@ pub fn signal_handler(token: &mut CleanLockToken) {
+ pub fn excp_handler(excp: syscall::Exception) {
+     let mut token = unsafe { CleanLockToken::new() };
+ 
++    // A tracer sees the fault first (a PTRACE_STOP_SIGNAL stop: `a` is the
++    // exception code, `b` the faulting address) and may drop it.
++    if let Some(flags) = crate::ptrace::stop(
++        syscall::data::PtraceEvent {
++            cause: syscall::flag::PTRACE_STOP_SIGNAL,
++            a: excp.code,
++            b: excp.address,
++            ..Default::default()
++        },
++        &mut token,
++    ) && flags.contains(syscall::flag::PTRACE_FLAG_IGNORE)
++    {
++        #[cfg(target_arch = "aarch64")]
++        if flags.contains(syscall::flag::PTRACE_STOP_SINGLESTEP) {
++            let current = context::current();
++            let mut context = current.write(token.token());
++            let context = &mut *context;
++            if let Some(regs) = context.regs_mut().map(|r| r as *mut _) {
++                // SAFETY: the exception frame on this thread's kernel stack.
++                let regs = unsafe { &mut *regs };
++                crate::arch::hwdebug::arm_step(&mut context.arch.hw_debug, regs);
++            }
++        }
++        return;
++    }
++
+     let current = context::current();
+ 
+     let mut context = current.write(token.token());
+diff --git a/src/ptrace.rs b/src/ptrace.rs
+index 5211e294ced57111d076252d6b8a60049fe90b8a..08ba64d3bfbe7e0461fd0464fe0e277006cc4d42 100644
+--- a/src/ptrace.rs
++++ b/src/ptrace.rs
+@@ -141,7 +141,7 @@ fn proc_trigger_event(file_id: usize, flags: EventFlags, token: &mut CleanLockTo
+ /// the tracer to wake up and poll for events. Returns Some(()) if an
+ /// event was sent.
+ pub fn send_event(event: PtraceEvent, token: &mut CleanLockToken) -> Option<()> {
+-    let session = Session::current()?;
++    let session = current_session(token)?;
+     let mut data = session.data.lock();
+     let breakpoint = data.breakpoint.as_ref()?;
+ 
+@@ -228,23 +228,33 @@ pub fn wait(session: Arc<Session>, token: &mut CleanLockToken) -> Result<()> {
+ /// tracer resumes the thread (by writing new flags to its trace handle) or
+ /// closes the session. A signal ends the stop as well, so that a killed
+ /// thread still exits.
+-pub fn syscall_stop(event: PtraceEvent, token: &mut CleanLockToken) {
++pub fn syscall_stop(event: PtraceEvent, token: &mut CleanLockToken) -> Option<PtraceFlags> {
++    stop(event, token)
++}
++
++/// The trace session of the current thread, if it has one.
++fn current_session(token: &mut CleanLockToken) -> Option<Arc<Session>> {
+     if SESSIONS.load(Ordering::Relaxed) == 0 {
+-        return;
++        return None;
+     }
+-    let session = {
+-        let context = crate::context::current();
+-        let context = context.read(token.token());
+-        match context.ptrace {
+-            Some(ref session) => Arc::clone(session),
+-            None => return,
+-        }
+-    };
++    let context = crate::context::current();
++    let context = context.read(token.token());
++    context.ptrace.as_ref().map(Arc::clone)
++}
++
++/// A stop of the current thread (the kind in `event.cause`): when its
++/// tracer asked for this kind, queue the event, sleep until the tracer
++/// resumes the thread, and return the flags it resumed with
++/// (PTRACE_STOP_SINGLESTEP: step one instruction; PTRACE_FLAG_IGNORE: drop
++/// the fault or signal that stopped it). An empty set when the tracer went
++/// away or a signal ended the stop; `None` when there was no stop.
++pub fn stop(event: PtraceEvent, token: &mut CleanLockToken) -> Option<PtraceFlags> {
++    let session = current_session(token)?;
+     {
+         let mut data = session.data.lock();
+         match data.breakpoint.as_mut() {
+             Some(bp) if bp.flags.contains(event.cause & PTRACE_STOP_MASK) => bp.reached = true,
+-            _ => return,
++            _ => return None,
+         }
+         data.add_event(event, token);
+     }
+@@ -252,11 +262,11 @@ pub fn syscall_stop(event: PtraceEvent, token: &mut CleanLockToken) {
+     loop {
+         let data = session.data.lock();
+         if !data.is_reached() {
+-            return;
++            return Some(data.breakpoint.map_or(PtraceFlags::empty(), |bp| bp.flags));
+         }
+         let mut token = token.downgrade();
+-        if !session.tracee.wait(data, "ptrace::syscall_stop", &mut token) {
+-            return;
++        if !session.tracee.wait(data, "ptrace::stop", &mut token) {
++            return Some(PtraceFlags::empty());
+         }
+     }
+ }
+diff --git a/src/scheme/proc.rs b/src/scheme/proc.rs
+index fa99340e1c44ad387364a3a7085842d60a69cd8e..c2f02b9cffa63d7d505a3981cff95bf35d82447c 100644
+--- a/src/scheme/proc.rs
++++ b/src/scheme/proc.rs
+@@ -122,6 +122,9 @@ enum ContextHandle {
+     }, // can write ContextVerb
+ 
+     Regs(RegsKind),
++    /// Hardware breakpoints and watchpoints (aarch64)
++    #[cfg(target_arch = "aarch64")]
++    DebugRegs,
+     Sighandler,
+     Start,
+     NewFiletable {
+@@ -251,6 +254,8 @@ impl ProcScheme {
+             "regs/float" => (ContextHandle::Regs(RegsKind::Float), false),
+             "regs/int" => (ContextHandle::Regs(RegsKind::Int), false),
+             "regs/env" => (ContextHandle::Regs(RegsKind::Env), false),
++            #[cfg(target_arch = "aarch64")]
++            "debug-regs" => (ContextHandle::DebugRegs, false),
+             "sighandler" => (ContextHandle::Sighandler, false),
+             "start" => (ContextHandle::Start, false),
+             "open_via_dup" => (ContextHandle::OpenViaDup, false),
+@@ -473,6 +478,9 @@ impl KernelScheme for ProcScheme {
+                         arg1,
+                     },
+             } => {
++                // Exec switches its own thread; fork and new threads switch
++                // the new one (that is not an exec of the tracee).
++                let own = context::is_current(&context);
+                 let old_ctx = try_stop_context(context, token, |context, token| {
+                     let regs = context.regs_mut().ok_or(Error::new(EBADFD))?;
+                     regs.set_instr_pointer(new_ip);
+@@ -491,10 +499,12 @@ impl KernelScheme for ProcScheme {
+                 {
+                     addrspace.into_drop(token);
+                 }
+-                let _ = ptrace::send_event(
+-                    crate::syscall::ptrace_event!(PTRACE_EVENT_ADDRSPACE_SWITCH, 0),
+-                    token,
+-                );
++                if own {
++                    let _ = ptrace::send_event(
++                        crate::syscall::ptrace_event!(PTRACE_EVENT_ADDRSPACE_SWITCH, 0),
++                        token,
++                    );
++                }
+             }
+             Handle {
+                 kind: ContextHandle::AddrSpace { addrspace } | ContextHandle::MmapMinAddr(addrspace),
+@@ -523,6 +533,13 @@ impl KernelScheme for ProcScheme {
+                         .is_some_and(|s| Arc::ptr_eq(s, &session))
+                     {
+                         context.ptrace = None;
++                        // The tracer's breakpoints and steps go with it (a
++                        // thread running elsewhere drops them at its next
++                        // debug event).
++                        #[cfg(target_arch = "aarch64")]
++                        {
++                            context.arch.hw_debug = None;
++                        }
+                     }
+                 }
+                 session.data.lock().set_breakpoint(None);
+@@ -1053,6 +1070,24 @@ impl ContextHandle {
+         token: &mut CleanLockToken,
+     ) -> Result<usize> {
+         match self {
++            #[cfg(target_arch = "aarch64")]
++            ContextHandle::DebugRegs => {
++                let regs = unsafe { buf.read_exact::<::syscall::DebugRegisters>()? };
++                let regs = crate::arch::hwdebug::sanitize(&regs)?;
++                let current = context::is_current(&context);
++                try_stop_context(context, token, |context, _| {
++                    let mut debug = context.arch.hw_debug.take().unwrap_or_default();
++                    debug.regs = regs;
++                    if !debug.is_empty() {
++                        context.arch.hw_debug = Some(debug);
++                    }
++                    if current {
++                        crate::arch::hwdebug::load(context.arch.hw_debug.as_deref());
++                    }
++                    Ok(())
++                })?;
++                Ok(size_of::<::syscall::DebugRegisters>())
++            }
+             ContextHandle::Trace(session) => {
+                 let flags = PtraceFlags::from_bits_truncate(unsafe { buf.read_exact::<u64>()? });
+                 session.data.lock().set_breakpoint(Some(flags));
+@@ -1519,6 +1554,24 @@ impl ContextHandle {
+         token: &mut CleanLockToken,
+     ) -> Result<usize> {
+         match self {
++            #[cfg(target_arch = "aarch64")]
++            ContextHandle::DebugRegs => {
++                let (breakpoints, watchpoints) = crate::arch::hwdebug::counts();
++                let regs = {
++                    let context = context.read(token.token());
++                    context
++                        .arch
++                        .hw_debug
++                        .as_ref()
++                        .map_or_else(Default::default, |d| d.regs)
++                };
++                let regs = ::syscall::DebugRegisters {
++                    breakpoints,
++                    watchpoints,
++                    ..regs
++                };
++                buf.copy_common_bytes_from_slice(&regs)
++            }
+             ContextHandle::Trace(session) => {
+                 ptrace::wait_event(session, token)?;
+                 let mut events = [PtraceEvent::default(); 16];
+diff --git a/syscall/src/arch/aarch64.rs b/syscall/src/arch/aarch64.rs
+index 4f84fca1acf01e612dfd48f4b7a409f019559ff6..68859c9ac52678e21301d9b9dd59fbf6cc4e8631 100644
+--- a/syscall/src/arch/aarch64.rs
++++ b/syscall/src/arch/aarch64.rs
+@@ -93,6 +93,12 @@ pub struct IntRegisters {
+     pub x2: usize,
+     pub x1: usize,
+     pub x0: usize,
++    /// SP_EL0
++    pub sp: usize,
++    /// The address user code resumes at (ELR_EL1)
++    pub pc: usize,
++    /// SPSR_EL1; writes change only the condition flags (NZCV)
++    pub pstate: usize,
+ }
+ 
+ impl Deref for IntRegisters {
+@@ -149,6 +155,45 @@ impl DerefMut for FloatRegisters {
+     }
+ }
+ 
++/// Hardware breakpoints and watchpoints of a thread (proc `debug-regs`),
++/// for debuggers: DBGBVR/DBGBCR and DBGWVR/DBGWCR as the architecture
++/// defines them. The kernel keeps only the enable, byte-select and
++/// load/store bits and makes every one match EL0 only. Reads also return
++/// how many of each the CPU has.
++#[derive(Copy, Clone, Debug, Default)]
++#[repr(C)]
++pub struct DebugRegisters {
++    pub bvr: [usize; 16],
++    pub bcr: [usize; 16],
++    pub wvr: [usize; 16],
++    pub wcr: [usize; 16],
++    pub breakpoints: usize,
++    pub watchpoints: usize,
++}
++
++impl Deref for DebugRegisters {
++    type Target = [u8];
++    fn deref(&self) -> &[u8] {
++        unsafe {
++            slice::from_raw_parts(
++                self as *const DebugRegisters as *const u8,
++                mem::size_of::<DebugRegisters>(),
++            )
++        }
++    }
++}
++
++impl DerefMut for DebugRegisters {
++    fn deref_mut(&mut self) -> &mut [u8] {
++        unsafe {
++            slice::from_raw_parts_mut(
++                self as *mut DebugRegisters as *mut u8,
++                mem::size_of::<DebugRegisters>(),
++            )
++        }
++    }
++}
++
+ #[derive(Clone, Copy, Debug, Default)]
+ #[repr(C, packed)]
+ pub struct EnvRegisters {

@@ -1,0 +1,116 @@
+diff --git a/src/header/stdlib/mod.rs b/src/header/stdlib/mod.rs
+index de9d5321f0d31f7412e301222dc8afe00f8246c3..3dc070e71bd6e056927ed9428e56108dbe73f12d 100644
+--- a/src/header/stdlib/mod.rs
++++ b/src/header/stdlib/mod.rs
+@@ -1021,6 +1021,12 @@ pub unsafe extern "C" fn posix_memalign(
+ pub unsafe extern "C" fn posix_openpt(flags: c_int) -> c_int {
+     #[cfg(target_os = "redox")]
+     let r = unsafe { open(c"/scheme/pty/ptmx".as_ptr(), flags) };
++    // ptyd starts masters in packet mode for Redox's own terminals; POSIX
++    // programs expect plain data.
++    #[cfg(target_os = "redox")]
++    if r >= 0 {
++        let _ = crate::header::sys_ioctl::redox::set_packet_mode(r, false);
++    }
+     #[cfg(target_os = "linux")]
+     let r = unsafe { open(c"/dev/ptmx".as_ptr(), flags) };
+ 
+diff --git a/src/header/sys_ioctl/constants.rs b/src/header/sys_ioctl/constants.rs
+index fd684665c48fa50d2b4a7bb341eaa1ea9d7c84ef..43b1919444460e5eb3d575ac81bfdce7ddf40eec 100644
+--- a/src/header/sys_ioctl/constants.rs
++++ b/src/header/sys_ioctl/constants.rs
+@@ -37,6 +37,19 @@ pub const TIOCGWINSZ: c_ulong = 0x5413;
+ /// Set window size.
+ pub const TIOCSWINSZ: c_ulong = 0x5414;
+ 
++/// Non-POSIX, see <https://www.man7.org/linux/man-pages/man2/TIOCPKT.2const.html>.
++/// Turn packet mode on (`*argp != 0`) or off on a pseudoterminal master: in
++/// packet mode each read starts with a status byte (`TIOCPKT_DATA` for data).
++pub const TIOCPKT: c_ulong = 0x5420;
++pub const TIOCPKT_DATA: c_ulong = 0;
++pub const TIOCPKT_FLUSHREAD: c_ulong = 1;
++pub const TIOCPKT_FLUSHWRITE: c_ulong = 2;
++pub const TIOCPKT_STOP: c_ulong = 4;
++pub const TIOCPKT_START: c_ulong = 8;
++pub const TIOCPKT_NOSTOP: c_ulong = 16;
++pub const TIOCPKT_DOSTOP: c_ulong = 32;
++pub const TIOCPKT_IOCTL: c_ulong = 64;
++
+ /// If the given terminal was the controlling terminal of the calling process,
+ /// give up this controlling terminal.
+ pub const TIOCNOTTY: c_ulong = 0x5422;
+diff --git a/src/header/sys_ioctl/linux.rs b/src/header/sys_ioctl/linux.rs
+index a3736ce805c31ba0495d65976f6b66de3842a8f1..ec9ead577d4a0f8a31a76205a6b3fe7cf01774d7 100644
+--- a/src/header/sys_ioctl/linux.rs
++++ b/src/header/sys_ioctl/linux.rs
+@@ -19,7 +19,6 @@ pub const TIOCLINUX: c_ulong = 0x541C;
+ pub const TIOCCONS: c_ulong = 0x541D;
+ pub const TIOCGSERIAL: c_ulong = 0x541E;
+ pub const TIOCSSERIAL: c_ulong = 0x541F;
+-pub const TIOCPKT: c_ulong = 0x5420;
+ pub const TIOCSETD: c_ulong = 0x5423;
+ pub const TIOCGETD: c_ulong = 0x5424;
+ pub const TCSBRKP: c_ulong = 0x5425;
+@@ -54,15 +53,6 @@ pub const TIOCMIWAIT: c_ulong = 0x545C;
+ pub const TIOCGICOUNT: c_ulong = 0x545D;
+ pub const FIOQSIZE: c_ulong = 0x5460;
+ 
+-pub const TIOCPKT_DATA: c_ulong = 0;
+-pub const TIOCPKT_FLUSHREAD: c_ulong = 1;
+-pub const TIOCPKT_FLUSHWRITE: c_ulong = 2;
+-pub const TIOCPKT_STOP: c_ulong = 4;
+-pub const TIOCPKT_START: c_ulong = 8;
+-pub const TIOCPKT_NOSTOP: c_ulong = 16;
+-pub const TIOCPKT_DOSTOP: c_ulong = 32;
+-pub const TIOCPKT_IOCTL: c_ulong = 64;
+-
+ pub const TIOCSER_TEMT: c_ulong = 0x01;
+ 
+ pub const TIOCM_LE: c_ulong = 0x001;
+diff --git a/src/header/sys_ioctl/redox/mod.rs b/src/header/sys_ioctl/redox/mod.rs
+index 1c71db8e50236c0a21bf9207b20b9c8f11cb5265..8b4bd8a437a970feaca09110db90a2920eb72583 100644
+--- a/src/header/sys_ioctl/redox/mod.rs
++++ b/src/header/sys_ioctl/redox/mod.rs
+@@ -11,7 +11,7 @@ use crate::{
+         sys_ioctl::constants::{
+             FIONBIO, SIOCATMARK, TCFLSH, TCGETS, TCSBRK, TCSETS, TCSETSF, TCSETSW, TCXONC,
+             TIOCGPGRP, TIOCGPTLCK, TIOCGPTN, TIOCGSID, TIOCGWINSZ, TIOCSCTTY, TIOCSPGRP,
+-            TIOCSPTLCK, TIOCSWINSZ,
++            TIOCPKT, TIOCSPTLCK, TIOCSWINSZ,
+         },
+         sys_wait, termios, unistd,
+     },
+@@ -25,6 +25,22 @@ use crate::{
+ const REQ_READ: u64 = 0;
+ const REQ_WRITE: u64 = 1;
+ 
++/// ptyd's call verb for packet mode, after `TtyCall::Winsize` (7); libredox's
++/// `TtyCall` does not have it yet.
++const TTY_CALL_PACKET: u64 = 8;
++
++/// Turn packet mode (`TIOCPKT`) on or off on a pseudoterminal master.
++pub(crate) fn set_packet_mode(fd: c_int, on: bool) -> Result<()> {
++    let value = u32::from(on).to_ne_bytes();
++    redox_rt::sys::sys_call_wo(
++        fd as usize,
++        &value,
++        CallFlags::WRITE,
++        &[TTY_CALL_PACKET, REQ_WRITE],
++    )?;
++    Ok(())
++}
++
+ mod drm;
+ 
+ // TODO: some of the structs passed as T have padding bytes, so casting to a byte slice is UB
+@@ -256,6 +272,10 @@ pub unsafe fn ioctl_inner(fd: c_int, request: c_ulong, out: *mut c_void) -> Resu
+             let lock = unsafe { *(out as *const c_int) };
+             sys_call_write(fd, TtyCall::PtLock, &lock)?;
+         }
++        TIOCPKT => {
++            let on = unsafe { *(out as *const c_int) } != 0;
++            set_packet_mode(fd, on)?;
++        }
+         TIOCGPTN => {
+             let name = unsafe { &mut *out.cast::<c_int>() };
+             sys_call_read(fd, TtyCall::PtsName, name)?;

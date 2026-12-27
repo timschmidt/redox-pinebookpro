@@ -1,0 +1,66 @@
+diff --git a/src/header/time/mod.rs b/src/header/time/mod.rs
+index 09cad58723e63985dd55b31735a3f2bf774ce7c1..a3735eeaa94e9d8745caa5c1f4ac39493b35e5ad 100755
+--- a/src/header/time/mod.rs
++++ b/src/header/time/mod.rs
+@@ -6,7 +6,7 @@ use crate::{
+     c_str::{CStr, CString},
+     error::{Errno, ResultExt},
+     header::{
+-        errno::{EINVAL, ENOMEM, EOVERFLOW, ETIMEDOUT},
++        errno::{EINVAL, ENOMEM, EOVERFLOW, EPERM, ESRCH, ETIMEDOUT},
+         signal::sigevent,
+         stdlib,
+         time::posix_tz::PosixTz,
+@@ -14,7 +14,7 @@ use crate::{
+     },
+     out::Out,
+     platform::{
+-        self, Pal, Sys,
++        self, Pal, PalSignal, Sys,
+         types::{
+             c_char, c_double, c_int, c_long, clock_t, clockid_t, pid_t, size_t, time_t, timer_t,
+         },
+@@ -234,10 +234,19 @@ pub extern "C" fn clock() -> clock_t {
+ }
+ 
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/clock_getcpuclockid.html>.
+-// #[unsafe(no_mangle)]
+-#[expect(unused_variables, reason = "function not yet implemented")]
+-pub extern "C" fn clock_getcpuclockid(pid: pid_t, clock_id: *mut clockid_t) -> c_int {
+-    unimplemented!();
++///
++/// Only the calling process's own CPU-time clock can be read, so another
++/// existing process gives `EPERM`.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn clock_getcpuclockid(pid: pid_t, clock_id: *mut clockid_t) -> c_int {
++    if pid != 0 && pid != Sys::getpid() {
++        return match Sys::kill(pid, 0) {
++            Err(Errno(ESRCH)) => ESRCH,
++            _ => EPERM,
++        };
++    }
++    unsafe { clock_id.write(CLOCK_PROCESS_CPUTIME_ID) };
++    0
+ }
+ 
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/clock_getres.html>.
+diff --git a/src/pthread/mod.rs b/src/pthread/mod.rs
+index c8431842bb84e61602b9127af755ffc8f2f74a65..515a2ffea5e188494faa4fe9c7e8a76b56902303 100644
+--- a/src/pthread/mod.rs
++++ b/src/pthread/mod.rs
+@@ -482,10 +482,12 @@ pub fn set_cancel_type(ty: c_int) -> Result<c_int, Errno> {
+         false => header::PTHREAD_CANCEL_DEFERRED,
+     })
+ }
+-#[expect(unused_variables, reason = "function not yet fully implemented")]
+ pub fn get_cpu_clkid(thread: &Pthread) -> Result<clockid_t, Errno> {
+-    // TODO
+-    Err(Errno(ENOENT))
++    // The kernel only has a CPU-time clock for the calling thread.
++    match current_thread() {
++        Some(cur) if ptr::eq(cur, thread) => Ok(crate::header::time::CLOCK_THREAD_CPUTIME_ID),
++        _ => Err(Errno(ENOENT)),
++    }
+ }
+ #[expect(unused_variables, reason = "function not yet fully implemented")]
+ pub fn get_sched_param(thread: &Pthread) -> Result<(clockid_t, sched_param), Errno> {

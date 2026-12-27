@@ -1,0 +1,13 @@
+diff --git a/src/header/utmpx/cbindgen.toml b/src/header/utmpx/cbindgen.toml
+index 7d8d56465bd6e65d2bdb201620b918059b92aacf..1d05852e0e540006e6cd269facbd2738a66b1399 100644
+--- a/src/header/utmpx/cbindgen.toml
++++ b/src/header/utmpx/cbindgen.toml
+@@ -13,6 +13,8 @@ after_includes = """
+ #define WTMPX_FILE _PATH_WTMPX
+ #define ut_name ut_user
+ #define ut_xtime ut_tv.tv_sec
++// As glibc: the IPv4 address is the first word of ut_addr_v6.
++#define ut_addr ut_addr_v6[0]
+ """
+ include_guard = "_RELIBC_UTMPX_H"
+ language = "C"

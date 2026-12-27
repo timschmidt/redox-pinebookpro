@@ -1,0 +1,45 @@
+diff --git a/bootstrap/src/procmgr.rs b/bootstrap/src/procmgr.rs
+index 7c895bbfd80f8410e821c7d52e8ccd22c2bd0831..e383a90f08ab2108ab8889f6ade3afd4646d512a 100644
+--- a/bootstrap/src/procmgr.rs
++++ b/bootstrap/src/procmgr.rs
+@@ -284,6 +284,40 @@ fn handle_scheme<'a>(
+                         Response::ready_err(ENOSYS, req)
+                     }
+                 }
++                // The kernel sends fstat and fsync as std fs calls, not as
++                // Op::Fstat/Op::Fsync. Without this, fstat on ps and
++                // fds/PID failed with ENOSYS, and cat and gawk refused to
++                // read them.
++                Op::StdFsCall(mut op) => {
++                    let fd = op.fd();
++                    let kind = syscall::flag::StdFsCallKind::try_from_raw(op.metadata()[0] as u8);
++                    let Handle::Ps(b) = &scheme.handles[fd] else {
++                        return Response::ready_err(ENOSYS, op);
++                    };
++                    let len = b.len();
++                    match kind {
++                        Some(syscall::flag::StdFsCallKind::Fstat) => {
++                            let payload = op.payload();
++                            if payload.len() != core::mem::size_of::<syscall::Stat>() {
++                                return Response::ready_err(EINVAL, op);
++                            }
++                            let mut stat = syscall::Stat::default();
++                            stat.st_size = len as _;
++                            stat.st_mode = syscall::MODE_FILE | 0o444;
++                            // SAFETY: Stat is plain old data of this size.
++                            let bytes = unsafe {
++                                core::slice::from_raw_parts(
++                                    &stat as *const syscall::Stat as *const u8,
++                                    core::mem::size_of::<syscall::Stat>(),
++                                )
++                            };
++                            payload.copy_from_slice(bytes);
++                            Response::ready_ok(0, op)
++                        }
++                        Some(syscall::flag::StdFsCallKind::Fsync) => Response::ready_ok(0, op),
++                        _ => Response::ready_err(ENOSYS, op),
++                    }
++                }
+                 Op::Fsize { req, fd } => {
+                     if let Handle::Ps(b) = &scheme.handles[fd] {
+                         Response::ready_ok(b.len(), req)

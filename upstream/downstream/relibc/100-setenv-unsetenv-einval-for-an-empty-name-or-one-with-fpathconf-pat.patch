@@ -1,0 +1,106 @@
+diff --git a/src/header/stdlib/mod.rs b/src/header/stdlib/mod.rs
+index b730652db77c14b3e7860916d1b17484ca65961c..38d0579083db70f62093af0f0679cdd441efb471 100644
+--- a/src/header/stdlib/mod.rs
++++ b/src/header/stdlib/mod.rs
+@@ -1407,6 +1407,16 @@ unsafe fn copy_kv(
+     unsafe { core::ptr::write(existing.add(key_len + 1 + value_len), 0) };
+ }
+ 
++/// A name setenv() and unsetenv() accept: not null, not empty, no '='
++/// (EINVAL otherwise, as POSIX says).
++unsafe fn valid_env_name(key: *const c_char) -> bool {
++    if key.is_null() {
++        return false;
++    }
++    let name = unsafe { CStr::from_ptr(key) }.to_bytes();
++    !name.is_empty() && !name.contains(&b'=')
++}
++
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/setenv.html>.
+ #[unsafe(no_mangle)]
+ pub unsafe extern "C" fn setenv(
+@@ -1414,6 +1424,10 @@ pub unsafe extern "C" fn setenv(
+     value: *const c_char,
+     overwrite: c_int,
+ ) -> c_int {
++    if unsafe { !valid_env_name(key) } {
++        platform::ERRNO.set(EINVAL);
++        return -1;
++    }
+     let key_len = unsafe { strlen(key) };
+     let value_len = unsafe { strlen(value) };
+ 
+@@ -1818,6 +1832,10 @@ pub unsafe extern "C" fn unlockpt(fildes: c_int) -> c_int {
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/unsetenv.html>.
+ #[unsafe(no_mangle)]
+ pub unsafe extern "C" fn unsetenv(key: *const c_char) -> c_int {
++    if unsafe { !valid_env_name(key) } {
++        platform::ERRNO.set(EINVAL);
++        return -1;
++    }
+     if let Some((i, _)) = unsafe { find_env(key) } {
+         if unsafe { platform::environ }
+             == unsafe { platform::OUR_ENVIRON.unsafe_mut().as_mut_ptr() }
+diff --git a/src/header/unistd/pathconf.rs b/src/header/unistd/pathconf.rs
+index 742f1439a21b46dbaae975792050f4f2237e0fe3..bcffa52d09663e0c6b9ec4b17057a924a0b30eb3 100644
+--- a/src/header/unistd/pathconf.rs
++++ b/src/header/unistd/pathconf.rs
+@@ -1,14 +1,18 @@
+ use crate::{
++    c_str::CStr,
++    error::Errno,
+     header::{
+         errno,
+         limits::{
+             FILESIZEBITS, LINK_MAX, MAX_CANON, MAX_INPUT, NAME_MAX, PATH_MAX, PIPE_BUF,
+             POSIX_ALLOC_SIZE_MIN, SYMLINK_MAX,
+         },
+-        unistd::_POSIX_VDISABLE,
++        sys_stat::stat,
++        unistd::{F_OK, _POSIX_VDISABLE},
+     },
++    out::Out,
+     platform::{
+-        self,
++        self, Pal, Sys,
+         types::{c_char, c_int, c_long},
+     },
+ };
+@@ -99,9 +103,15 @@ fn pc(name: c_int) -> c_long {
+ /// `name` is invalid, returns `-1` and sets errno to indicate the error.
+ ///
+ /// # Implementation
+-/// `_fildes` is ignored.
++/// The values do not depend on the file; `fildes` is only checked to be
++/// open (EBADF otherwise).
+ #[unsafe(no_mangle)]
+-pub extern "C" fn fpathconf(_fildes: c_int, name: c_int) -> c_long {
++pub extern "C" fn fpathconf(fildes: c_int, name: c_int) -> c_long {
++    let mut st = stat::default();
++    if let Err(Errno(err)) = Sys::fstat(fildes, Out::from_mut(&mut st)) {
++        platform::ERRNO.set(err);
++        return -1;
++    }
+     pc(name)
+ }
+ 
+@@ -114,8 +124,17 @@ pub extern "C" fn fpathconf(_fildes: c_int, name: c_int) -> c_long {
+ /// `name` is invalid, returns `-1` and sets errno to indicate the error.
+ ///
+ /// # Implementation
+-/// `_path` is ignored.
++/// The values do not depend on the file; `path` is only checked to exist
++/// (ENOENT and the like otherwise).
+ #[unsafe(no_mangle)]
+-pub extern "C" fn pathconf(_path: *const c_char, name: c_int) -> c_long {
++pub unsafe extern "C" fn pathconf(path: *const c_char, name: c_int) -> c_long {
++    let Some(path) = (unsafe { CStr::from_nullable_ptr(path) }) else {
++        platform::ERRNO.set(errno::EFAULT);
++        return -1;
++    };
++    if let Err(Errno(err)) = Sys::access(path, F_OK) {
++        platform::ERRNO.set(err);
++        return -1;
++    }
+     pc(name)
+ }

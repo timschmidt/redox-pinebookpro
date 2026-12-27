@@ -1,0 +1,328 @@
+diff --git a/drivers/usb/xhcid/src/xhci/device.rs b/drivers/usb/xhcid/src/xhci/device.rs
+index c8b366c4281c5b4ab9be77d26f3dba80e1691c8a..71a39a8872f6d5f111bfacfc86b258e567856568 100644
+--- a/drivers/usb/xhcid/src/xhci/device.rs
++++ b/drivers/usb/xhcid/src/xhci/device.rs
+@@ -56,7 +56,7 @@ impl<const N: usize> Xhci<N> {
+                 _ => {
+                     //Either something is connected, or nothing is connected and a port status change was asserted.
+                     self.device_enumerator_sender
+-                        .send(DeviceEnumerationRequest { port_id })
++                        .send(DeviceEnumerationRequest { port_id, connect_change: false })
+                         .expect("Failed to generate the port enumeration request!");
+                 }
+             }
+@@ -199,12 +199,8 @@ impl<const N: usize> Xhci<N> {
+             // Ensure correct packet size is used
+             let dev_desc_8_byte = self.fetch_dev_desc_8_byte(port_id, slot).await?;
+             {
+-                let mut port_state = self.port_states.get_mut(&port_id).unwrap();
+-
+-                let mut input = port_state.input_context.lock().unwrap();
+-
+                 match self
+-                    .update_max_packet_size(&mut *input, slot, dev_desc_8_byte)
++                    .update_max_packet_size(port_id, slot, dev_desc_8_byte)
+                     .await
+                 {
+                     Ok(()) => {}
+@@ -236,16 +232,7 @@ impl<const N: usize> Xhci<N> {
+             self.port_states.get_mut(&port_id).unwrap().dev_desc = Some(dev_desc);
+ 
+             debug!("Got the port states again!");
+-            {
+-                let mut port_state = self.port_states.get_mut(&port_id).unwrap();
+-
+-                let mut input = port_state.input_context.lock().unwrap();
+-                debug!("Got the input context!");
+-                let dev_desc = port_state.dev_desc.as_ref().unwrap();
+-
+-                self.update_default_control_pipe(&mut *input, slot, dev_desc)
+-                    .await?;
+-            }
++            self.update_default_control_pipe(port_id, slot).await?;
+ 
+             debug!("Updated the default control pipe");
+ 
+diff --git a/drivers/usb/xhcid/src/xhci/device/configuration.rs b/drivers/usb/xhcid/src/xhci/device/configuration.rs
+index 6331c1be47da281a09b916ffa490814fdf9bc196..265933926d29a4cdaf202fa79e84dc08b62bf0cb 100644
+--- a/drivers/usb/xhcid/src/xhci/device/configuration.rs
++++ b/drivers/usb/xhcid/src/xhci/device/configuration.rs
+@@ -362,9 +362,12 @@ impl<const N: usize> Xhci<N> {
+         }
+ 
+         {
+-            let port_state = self.port_states.get(&port).ok_or(Error::new(EBADFD))?;
+-            let slot = port_state.slot;
+-            let input_context_physical = port_state.input_context.lock().unwrap().physical();
++            let (slot, input_context_physical) = {
++                let port_state = self.port_states.get(&port).ok_or(Error::new(EBADFD))?;
++                let slot = port_state.slot;
++                let physical = port_state.input_context.lock().unwrap().physical();
++                (slot, physical)
++            };
+ 
+             let (event_trb, command_trb) = self
+                 .execute_command(|trb, cycle| {
+diff --git a/drivers/usb/xhcid/src/xhci/device/descriptors.rs b/drivers/usb/xhcid/src/xhci/device/descriptors.rs
+index 85a618caa6f94afb44ccd96a81882f5f587e1596..1c84110018dec8bfe1ee234a157cf11ba05904d9 100644
+--- a/drivers/usb/xhcid/src/xhci/device/descriptors.rs
++++ b/drivers/usb/xhcid/src/xhci/device/descriptors.rs
+@@ -294,12 +294,16 @@ impl<const N: usize> Xhci<N> {
+     }
+ 
+     pub async fn get_desc(&self, port_id: PortId, slot: u8) -> Result<DevDesc> {
+-        let ports = self.ports.lock().unwrap();
+-        let port = ports
+-            .get(port_id.root_hub_port_index())
+-            .ok_or(Error::new(ENOENT))?;
+-        if !port.flags().contains(port::PortFlags::CCS) {
+-            return Err(Error::new(ENOENT));
++        {
++            // Not held while fetching: the IRQ reactor takes the port lock
++            // for port status change events.
++            let ports = self.ports.lock().unwrap();
++            let port = ports
++                .get(port_id.root_hub_port_index())
++                .ok_or(Error::new(ENOENT))?;
++            if !port.flags().contains(port::PortFlags::CCS) {
++                return Err(Error::new(ENOENT));
++            }
+         }
+ 
+         let raw_dd = self.fetch_dev_desc(port_id, slot).await?;
+diff --git a/drivers/usb/xhcid/src/xhci/device/enumerator.rs b/drivers/usb/xhcid/src/xhci/device/enumerator.rs
+index f62702476bf5c2a4f7ecaf899ede2fcb92e9974a..d1487f00c1e3ff98cc7efbe842f19fc9d90a9d29 100644
+--- a/drivers/usb/xhcid/src/xhci/device/enumerator.rs
++++ b/drivers/usb/xhcid/src/xhci/device/enumerator.rs
+@@ -23,6 +23,9 @@ const CONNECTED_RETRIES: u32 = 3;
+ 
+ pub struct DeviceEnumerationRequest {
+     pub port_id: PortId,
++    /// The port reported a connect status change (CSC): a device that is
++    /// connected now may have replaced the one we know.
++    pub connect_change: bool,
+ }
+ 
+ pub struct DeviceEnumerator<const N: usize> {
+@@ -130,6 +133,40 @@ impl<const N: usize> DeviceEnumerator<N> {
+         true
+     }
+ 
++    /// A connect change on a port that still has a device: it was unplugged
++    /// and something was plugged in (or the same device came back, e.g.
++    /// after losing power) before we got to look. Forget the old device so
++    /// the new one is enumerated.
++    fn replaced(&self, port_id: PortId) {
++        let connected = self.hci.ports.lock().unwrap()[port_id.root_hub_port_index()]
++            .flags()
++            .contains(PortFlags::CCS);
++        if !connected || !self.hci.port_states.contains_key(&port_id) {
++            return;
++        }
++        info!("Port {}: connection changed, detaching the previous device", port_id);
++        if let Err(err) = futures::executor::block_on(self.hci.detach_device(port_id)) {
++            warn!("Port {}: detaching the previous device failed: {}", port_id, err);
++        }
++    }
++
++    /// A connect change still pending with no event for it: the controller
++    /// reports a port only when a change bit goes from 0 to 1, so one that
++    /// was never acknowledged silences the port for good (seen when a
++    /// SuperSpeed device lost power and came back). Acknowledge it here.
++    fn missed_change(&self, port_id: PortId) -> bool {
++        let mut ports = self.hci.ports.lock().unwrap();
++        let Some(port) = ports.get_mut(port_id.root_hub_port_index()) else {
++            return false;
++        };
++        if !port.flags().contains(PortFlags::CSC) {
++            return false;
++        }
++        port.clear_changes(crate::xhci::port::Port::EVENT_CHANGES);
++        info!("Port {}: connect change without an event", port_id);
++        true
++    }
++
+     pub fn run(&mut self) {
+         loop {
+             debug!("Start Device Enumerator Loop");
+@@ -142,7 +179,10 @@ impl<const N: usize> DeviceEnumerator<N> {
+                             root_hub_port_num: index as u8 + 1,
+                             route_string: 0,
+                         };
+-                        if self.recover_superspeed(port_id) || self.missed_connect(port_id) {
++                        if self.missed_change(port_id) {
++                            self.replaced(port_id);
++                            self.handle(port_id);
++                        } else if self.recover_superspeed(port_id) || self.missed_connect(port_id) {
+                             self.handle(port_id);
+                         }
+                     }
+@@ -153,6 +193,9 @@ impl<const N: usize> DeviceEnumerator<N> {
+                 }
+             };
+             self.recover_superspeed(request.port_id);
++            if request.connect_change {
++                self.replaced(request.port_id);
++            }
+             self.handle(request.port_id);
+         }
+     }
+diff --git a/drivers/usb/xhcid/src/xhci/device/slot.rs b/drivers/usb/xhcid/src/xhci/device/slot.rs
+index 72d86de3457d2fb7aa80261f3d86a0ae7613b753..9d664e9c9c6aee59808fa58d9ed7cc47479f86c1 100644
+--- a/drivers/usb/xhcid/src/xhci/device/slot.rs
++++ b/drivers/usb/xhcid/src/xhci/device/slot.rs
+@@ -1,7 +1,7 @@
+ use common::dma::Dma;
+ use common::io::Io;
+ use log::{debug, error, info, trace, warn};
+-use syscall::error::{Error, Result, EIO};
++use syscall::error::{Error, Result, EBADFD, EIO};
+ 
+ use crate::driver_interface::DevDesc;
+ use crate::xhci::context::{InputContext, SLOT_CONTEXT_STATE_MASK, SLOT_CONTEXT_STATE_SHIFT};
+@@ -45,9 +45,12 @@ impl<const N: usize> Xhci<N> {
+         ((self.dev_ctx.contexts[slot].slot.d.read() & SLOT_CONTEXT_STATE_MASK)
+             >> SLOT_CONTEXT_STATE_SHIFT) as u8
+     }
++    /// The port's input context is updated under the port state lock, which
++    /// is released before the command runs: the IRQ reactor needs it to
++    /// complete transfers still pending on the port.
+     pub async fn update_max_packet_size(
+         &self,
+-        input_context: &mut Dma<InputContext<N>>,
++        port_id: PortId,
+         slot_id: u8,
+         dev_desc: usb::DeviceDescriptor8Byte,
+     ) -> Result<()> {
+@@ -62,14 +65,19 @@ impl<const N: usize> Xhci<N> {
+             "Setting new packet size of slot {} to {}",
+             slot_id, new_max_packet_size
+         );
+-        let mut b = input_context.device.endpoints[0].b.read();
+-        b &= 0x0000_FFFF;
+-        b |= (new_max_packet_size) << 16;
+-        input_context.device.endpoints[0].b.write(b);
++        let input_physical = {
++            let port_state = self.port_states.get(&port_id).ok_or(Error::new(EBADFD))?;
++            let mut input_context = port_state.input_context.lock().unwrap();
++            let mut b = input_context.device.endpoints[0].b.read();
++            b &= 0x0000_FFFF;
++            b |= (new_max_packet_size) << 16;
++            input_context.device.endpoints[0].b.write(b);
++            input_context.physical()
++        };
+ 
+         let (event_trb, command_trb) = self
+             .execute_command(|trb, cycle| {
+-                trb.evaluate_context(slot_id, input_context.physical(), false, cycle)
++                trb.evaluate_context(slot_id, input_physical, false, cycle)
+             })
+             .await;
+ 
+@@ -79,31 +87,33 @@ impl<const N: usize> Xhci<N> {
+         Ok(())
+     }
+ 
+-    pub async fn update_default_control_pipe(
+-        &self,
+-        input_context: &mut Dma<InputContext<N>>,
+-        slot_id: u8,
+-        dev_desc: &DevDesc,
+-    ) -> Result<()> {
++    /// Like `update_max_packet_size`, from the full device descriptor.
++    pub async fn update_default_control_pipe(&self, port_id: PortId, slot_id: u8) -> Result<()> {
+         debug!("Updating default control pipe!");
+-        input_context.add_context.write(1 << 1);
+-        input_context.drop_context.write(0);
+-
+-        let new_max_packet_size = if dev_desc.major_version() <= 2 {
+-            // For USB 2.0 and below, packet_size is in bytes
+-            u32::from(dev_desc.packet_size)
+-        } else {
+-            // For later USB versions, packet_size is the shift
+-            1u32 << dev_desc.packet_size
++        let input_physical = {
++            let port_state = self.port_states.get(&port_id).ok_or(Error::new(EBADFD))?;
++            let dev_desc = port_state.dev_desc.as_ref().ok_or(Error::new(EBADFD))?;
++            let mut input_context = port_state.input_context.lock().unwrap();
++            input_context.add_context.write(1 << 1);
++            input_context.drop_context.write(0);
++
++            let new_max_packet_size = if dev_desc.major_version() <= 2 {
++                // For USB 2.0 and below, packet_size is in bytes
++                u32::from(dev_desc.packet_size)
++            } else {
++                // For later USB versions, packet_size is the shift
++                1u32 << dev_desc.packet_size
++            };
++            let mut b = input_context.device.endpoints[0].b.read();
++            b &= 0x0000_FFFF;
++            b |= (new_max_packet_size) << 16;
++            input_context.device.endpoints[0].b.write(b);
++            input_context.physical()
+         };
+-        let mut b = input_context.device.endpoints[0].b.read();
+-        b &= 0x0000_FFFF;
+-        b |= (new_max_packet_size) << 16;
+-        input_context.device.endpoints[0].b.write(b);
+ 
+         let (event_trb, command_trb) = self
+             .execute_command(|trb, cycle| {
+-                trb.evaluate_context(slot_id, input_context.physical(), false, cycle)
++                trb.evaluate_context(slot_id, input_physical, false, cycle)
+             })
+             .await;
+         debug!("Completed the command to update the default control pipe");
+diff --git a/drivers/usb/xhcid/src/xhci/scheme/endpoint.rs b/drivers/usb/xhcid/src/xhci/scheme/endpoint.rs
+index 5701d82e2a2833bf9a0cfb9fae08c8b4f03b0853..7d8818b6964f60c7dcff503b53f8035117792c57 100644
+--- a/drivers/usb/xhcid/src/xhci/scheme/endpoint.rs
++++ b/drivers/usb/xhcid/src/xhci/scheme/endpoint.rs
+@@ -50,18 +50,15 @@ pub enum PortTransferState {
+ 
+ impl<const N: usize> Xhci<N> {
+     async fn reset_endpoint(&self, port_num: PortId, endp_num: EndpNum, tsp: bool) -> Result<()> {
+-        let port_state = self.port_states.get(&port_num).ok_or(Error::new(EBADFD))?;
+-
+-        let endp_desc = port_state
+-            .get_endp_desc(endp_num)
+-            .ok_or(Error::new(EBADFD))?;
+-        let endp_xhci_dci = endp_desc.xhci_dci();
+-
+-        let slot = self
+-            .port_states
+-            .get(&port_num)
+-            .ok_or(Error::new(EBADF))?
+-            .slot;
++        // Not held across the command: the IRQ reactor needs the port state
++        // to complete transfers pending on the port.
++        let (endp_xhci_dci, slot) = {
++            let port_state = self.port_states.get(&port_num).ok_or(Error::new(EBADFD))?;
++            let endp_desc = port_state
++                .get_endp_desc(endp_num)
++                .ok_or(Error::new(EBADFD))?;
++            (endp_desc.xhci_dci(), port_state.slot)
++        };
+ 
+         let (event_trb, command_trb) = self
+             .execute_command(|trb, cycle| {
+diff --git a/drivers/usb/xhcid/src/xhci/transfer/irq_reactor.rs b/drivers/usb/xhcid/src/xhci/transfer/irq_reactor.rs
+index bb66f65d7de6872cdee9f5f2f6a88d692e07289b..2e7488467d4be8e99663ae5ab2e2adb5f49b0a10 100644
+--- a/drivers/usb/xhcid/src/xhci/transfer/irq_reactor.rs
++++ b/drivers/usb/xhcid/src/xhci/transfer/irq_reactor.rs
+@@ -434,8 +434,15 @@ impl<const N: usize> IrqReactor<N> {
+                 route_string: 0,
+             };
+             trace!("Received Port Status Change Request on port {}", port_id);
++            let connect_change = self
++                .hci
++                .ports
++                .lock()
++                .unwrap()
++                .get(port_id.root_hub_port_index())
++                .is_some_and(|port| port.flags().contains(crate::xhci::port::PortFlags::CSC));
+             self.device_enumerator_sender
+-                .send(DeviceEnumerationRequest { port_id })
++                .send(DeviceEnumerationRequest { port_id, connect_change })
+                 .unwrap_or_else(|_| {
+                     panic!(
+                         "Failed to transmit device numeration request on port {}",

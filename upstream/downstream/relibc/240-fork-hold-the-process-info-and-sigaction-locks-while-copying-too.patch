@@ -1,0 +1,249 @@
+diff --git a/redox-rt/src/signal.rs b/redox-rt/src/signal.rs
+index f063d3c3d76f3e89dd07a8d8d29bbb71cbbca131..b76bb8f558cf4b532feec169ad6d66f856b5d784 100644
+--- a/redox-rt/src/signal.rs
++++ b/redox-rt/src/signal.rs
+@@ -908,6 +908,15 @@ pub union SignalHandler {
+ 
+ static SIGACTIONS_LOCK: Mutex<()> = Mutex::new(());
+ 
++/// fork(): the sigaction table lock, held while the address space is
++/// copied (see `sys::dup_into_upper_for_fork_copy`). Every signal delivered
++/// takes it, on the receiving thread, while that thread may hold the fd
++/// table or heap locks: so it is taken after those. Its holders take no
++/// other lock.
++pub(crate) fn sigactions_lock_for_fork() -> &'static Mutex<()> {
++    &SIGACTIONS_LOCK
++}
++
+ pub(crate) static PROC_CONTROL_STRUCT: SigProcControl = SigProcControl {
+     pending: AtomicU64::new(0),
+     actions: [const {
+diff --git a/redox-rt/src/sys.rs b/redox-rt/src/sys.rs
+index 46a990580df490174e9dcf604bfbab14f7389df6..c020f66ffced85019383b91c2bf08f60c98f147e 100644
+--- a/redox-rt/src/sys.rs
++++ b/redox-rt/src/sys.rs
+@@ -1064,6 +1064,15 @@ pub fn set_fork_copy_lock(lock: &'static ForkCopyLock) {
+ /// nothing; the table slot is taken before. The child does not return
+ /// through here but starts at the fork return point with them held:
+ /// [`release_fork_copy_locks_in_child`] releases them there.
++///
++/// So are the process info lock (every open() takes it, to find the
++/// namespace: the child's open() and execve() spun for good) and the
++/// sigaction table lock (every signal delivered takes it: the child's
++/// sigaction() and execve() spun, Go's children reset their signal
++/// handlers while its preemption signals are flying). The order: the
++/// process info lock first (setns() holds it while adding to the fd
++/// table), the sigaction lock last (a thread holding any other one of them
++/// may get a signal).
+ pub fn dup_into_upper_for_fork_copy(fd: usize, buf: &[u8]) -> Result<usize> {
+     let _siglock = tmp_disable_signals();
+ 
+@@ -1075,12 +1084,14 @@ pub fn dup_into_upper_for_fork_copy(fd: usize, buf: &[u8]) -> Result<usize> {
+     let out = out_idx | syscall::UPPER_FDTBL_TAG;
+ 
+     let res = {
++        let _proc_info_guard = DYNAMIC_PROC_INFO.lock();
+         let _fdtbl_guard = current_filetable().inner.lock();
+         let _fd_guard = current_filetable().fd.lock();
+         let extra = unsafe { FORK_COPY_LOCK.load(Ordering::Acquire).as_ref() };
+         if let Some(extra) = extra {
+             unsafe { (extra.lock)() };
+         }
++        let sigactions_guard = crate::signal::sigactions_lock_for_fork().lock();
+         let res = unsafe {
+             syscall::syscall4(
+                 syscall::SYS_DUP_INTO,
+@@ -1090,6 +1101,7 @@ pub fn dup_into_upper_for_fork_copy(fd: usize, buf: &[u8]) -> Result<usize> {
+                 out,
+             )
+         };
++        drop(sigactions_guard);
+         if let Some(extra) = extra {
+             unsafe { (extra.unlock)() };
+         }
+@@ -1110,12 +1122,17 @@ pub fn dup_into_upper_for_fork_copy(fd: usize, buf: &[u8]) -> Result<usize> {
+ /// the locks that [`dup_into_upper_for_fork_copy`] held while the address
+ /// space was copied.
+ pub fn release_fork_copy_locks_in_child() {
+-    let fdtbl = current_filetable();
+-    fdtbl.fd.lockword.store(crate::sync::Mutex::<()>::UNLOCKED, Ordering::Release);
+-    fdtbl.inner.lockword.store(crate::sync::Mutex::<()>::UNLOCKED, Ordering::Release);
++    const UNLOCKED: u32 = crate::sync::Mutex::<()>::UNLOCKED;
++    crate::signal::sigactions_lock_for_fork()
++        .lockword
++        .store(UNLOCKED, Ordering::Release);
+     if let Some(extra) = unsafe { FORK_COPY_LOCK.load(Ordering::Acquire).as_ref() } {
+         unsafe { (extra.unlock)() };
+     }
++    let fdtbl = current_filetable();
++    fdtbl.fd.lockword.store(UNLOCKED, Ordering::Release);
++    fdtbl.inner.lockword.store(UNLOCKED, Ordering::Release);
++    DYNAMIC_PROC_INFO.lockword.store(UNLOCKED, Ordering::Release);
+ }
+ 
+ pub fn dup_into_upper_raw(fd: usize, buf: &[u8]) -> Result<usize> {
+diff --git a/tests/Makefile.tests.mk b/tests/Makefile.tests.mk
+index 74d10333e081c76418720a211baef79477cee461..f04fc16d7533ccb26546100c27317211c787b0f3 100644
+--- a/tests/Makefile.tests.mk
++++ b/tests/Makefile.tests.mk
+@@ -298,6 +298,7 @@ VARIED_NAMES=\
+ 	signals/stackoverflow \
+ 	signals/ucontext-pc \
+ 	unistd/fork-threads \
++	unistd/fork-atfork-threads \
+ 	stdio/ctermid \
+ 	stdio/tempnam \
+ 	stdio/tmpnam \
+diff --git a/tests/unistd/fork-atfork-threads.c b/tests/unistd/fork-atfork-threads.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..1f7da68fcb013610dd459b01b2e657b5dbb6c4e3
+--- /dev/null
++++ b/tests/unistd/fork-atfork-threads.c
+@@ -0,0 +1,147 @@
++/* fork() from a thread other than the one that registered the atfork
++ * handlers, while other threads hold the C library's locks the child needs
++ * before exec:
++ * - pthread_atfork() handlers registered by another thread must run;
++ * - the epoll level-trigger table (first used by another thread, kept busy
++ *   by epoll_wait() on an always-ready level-triggered fd and epoll_ctl()):
++ *   the child's dup2() and close() take its lock (Go's forked children);
++ * - the working directory (another thread opens relative paths): the
++ *   child's chdir();
++ * - signals delivered to other threads (sigaction table): the child's
++ *   sigaction().
++ * Hung children are reported and killed. */
++#include <fcntl.h>
++#include <pthread.h>
++#include <sched.h>
++#include <signal.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <sys/epoll.h>
++#include <sys/wait.h>
++#include <time.h>
++#include <unistd.h>
++
++static volatile int stop;
++static volatile int prepared, in_parent, in_child;
++static int pipefd[2];
++static int epfd;
++static pthread_t signalled;
++
++static void prepare(void) { prepared++; }
++static void parent(void) { in_parent++; }
++static void child(void) { in_child++; }
++
++static void *register_worker(void *arg) {
++    (void)arg;
++    pthread_atfork(prepare, parent, child);
++    return NULL;
++}
++
++static void *epoll_worker(void *arg) {
++    (void)arg;
++    struct epoll_event ev = {.events = EPOLLOUT};
++    ev.data.fd = pipefd[1];
++    /* The first epoll_ctl() of the process: on this thread. */
++    if (epoll_ctl(epfd, EPOLL_CTL_ADD, pipefd[1], &ev) != 0) {
++        perror("epoll_ctl");
++        exit(2);
++    }
++    while (!stop) {
++        struct epoll_event out[4];
++        epoll_wait(epfd, out, 4, 0);
++        epoll_ctl(epfd, EPOLL_CTL_MOD, pipefd[1], &ev);
++    }
++    return NULL;
++}
++
++static void *open_worker(void *arg) {
++    (void)arg;
++    while (!stop) {
++        int fd = open(".", O_RDONLY);
++        if (fd >= 0) close(fd);
++    }
++    return NULL;
++}
++
++static void on_usr1(int sig) { (void)sig; }
++
++static void *signalled_worker(void *arg) {
++    (void)arg;
++    while (!stop) {
++        struct timespec ts = {0, 100000};
++        nanosleep(&ts, NULL);
++    }
++    return NULL;
++}
++
++static void *signal_worker(void *arg) {
++    (void)arg;
++    while (!stop) {
++        pthread_kill(signalled, SIGUSR1);
++        sched_yield();
++    }
++    return NULL;
++}
++
++int main(int argc, char **argv) {
++    int n = argc > 1 ? atoi(argv[1]) : 100;
++    if (pipe(pipefd) != 0) { perror("pipe"); return 1; }
++    epfd = epoll_create1(EPOLL_CLOEXEC);
++    if (epfd < 0) { perror("epoll_create1"); return 1; }
++    struct sigaction sa = {0};
++    sa.sa_handler = on_usr1;
++    sigaction(SIGUSR1, &sa, NULL);
++
++    pthread_t reg;
++    pthread_create(&reg, NULL, register_worker, NULL);
++    pthread_join(reg, NULL);
++
++    pthread_t t[4];
++    pthread_create(&t[0], NULL, epoll_worker, NULL);
++    pthread_create(&t[1], NULL, open_worker, NULL);
++    pthread_create(&signalled, NULL, signalled_worker, NULL);
++    t[2] = signalled;
++    pthread_create(&t[3], NULL, signal_worker, NULL);
++
++    int hung = 0, bad = 0;
++    for (int i = 0; i < n; i++) {
++        int before = prepared;
++        pid_t p = fork();
++        if (p == 0) {
++            if (in_child != 1) _exit(3);
++            if (dup2(pipefd[0], 10) != 10) _exit(4);
++            if (close(10) != 0) _exit(5);
++            if (chdir("/") != 0) _exit(6);
++            struct sigaction dfl = {0};
++            dfl.sa_handler = SIG_DFL;
++            if (sigaction(SIGUSR1, &dfl, NULL) != 0) _exit(7);
++            _exit(0);
++        }
++        if (p < 0) { perror("fork"); bad++; continue; }
++        if (prepared != before + 1 || in_parent != i + 1) {
++            printf("fork %d: prepare or parent handler did not run\n", i);
++            bad++;
++        }
++        int st = 0, done = 0;
++        for (int w = 0; w < 500; w++) {          /* 5 s */
++            pid_t r = waitpid(p, &st, WNOHANG);
++            if (r == p) { done = 1; break; }
++            struct timespec ts = {0, 10000000};
++            nanosleep(&ts, NULL);
++        }
++        if (!done) {
++            printf("child %d (pid %d) hung\n", i, (int)p);
++            hung++;
++            kill(p, SIGKILL);
++            waitpid(p, &st, 0);
++        } else if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) {
++            printf("child %d status %#x\n", i, st);
++            bad++;
++        }
++    }
++    stop = 1;
++    for (int i = 0; i < 4; i++) pthread_join(t[i], NULL);
++    printf("%s fork-atfork-threads %d forks hung=%d bad=%d\n",
++           hung || bad ? "FAIL" : "PASS", n, hung, bad);
++    return hung || bad;
++}

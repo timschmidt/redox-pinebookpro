@@ -1,0 +1,676 @@
+diff --git a/drivers/bluetooth/rk3399-btd/src/hci.rs b/drivers/bluetooth/rk3399-btd/src/hci.rs
+index 91da3d455c8fa83f3a06d13be5d62c5c1617f50d..8cc2678e68bb7b2a20d865a09c8ffc6cff4587c5 100644
+--- a/drivers/bluetooth/rk3399-btd/src/hci.rs
++++ b/drivers/bluetooth/rk3399-btd/src/hci.rs
+@@ -406,8 +406,7 @@ impl Hci {
+     /// Enables the events discovery needs: inquiry results with RSSI and
+     /// extended inquiry results, and LE meta events.
+     pub fn setup_discovery(&mut self) -> Result<(), String> {
+-        let mask: u64 = 0x1fff_ffff_ffff | (1 << 46) | (1 << 61);
+-        self.command(OP_SET_EVENT_MASK, &mask.to_le_bytes())?;
++        self.command(OP_SET_EVENT_MASK, &crate::le::EVENT_MASK.to_le_bytes())?;
+         // Inquiry result format: 2 = with RSSI or extended (EIR).
+         self.command(OP_WRITE_INQUIRY_MODE, &[2])?;
+         Ok(())
+@@ -434,6 +433,19 @@ impl Hci {
+         f
+     }
+ 
++    /// Whether an event carries discovery results (other packets go back
++    /// to the backlog for the LE host).
++    fn is_discovery_event(code: u8, p: &[u8]) -> bool {
++        matches!(
++            code,
++            EVT_INQUIRY_COMPLETE
++                | EVT_INQUIRY_RESULT
++                | EVT_REMOTE_NAME
++                | EVT_INQUIRY_RESULT_RSSI
++                | EVT_EXTENDED_INQUIRY_RESULT
++        ) || (code == EVT_LE_META && p.first() == Some(&LE_ADVERTISING_REPORT))
++    }
++
+     /// Records discovery results from an event; returns true for Inquiry
+     /// Complete.
+     fn discovery_event(list: &mut Vec<Found>, code: u8, p: &[u8]) -> bool {
+@@ -507,12 +519,12 @@ impl Hci {
+         loop {
+             let left = deadline.saturating_duration_since(Instant::now());
+             match self.recv(left) {
+-                Some(Packet::Event { code, params }) => {
++                Some(Packet::Event { code, params }) if Self::is_discovery_event(code, &params) => {
+                     if Self::discovery_event(&mut list, code, &params) {
+                         break;
+                     }
+                 }
+-                Some(_) => {}
++                Some(other) => self.backlog.push_back(other),
+                 None => {
+                     warn!("inquiry did not complete");
+                     break;
+@@ -530,12 +542,14 @@ impl Hci {
+             }
+             let deadline = Instant::now() + Duration::from_secs(6);
+             while let Some(pkt) = self.recv(deadline.saturating_duration_since(Instant::now())) {
+-                if let Packet::Event { code, params } = pkt {
+-                    let done = code == EVT_REMOTE_NAME;
+-                    Self::discovery_event(&mut list, code, &params);
+-                    if done {
+-                        break;
++                match pkt {
++                    Packet::Event { code, params } if Self::is_discovery_event(code, &params) => {
++                        Self::discovery_event(&mut list, code, &params);
++                        if code == EVT_REMOTE_NAME {
++                            break;
++                        }
+                     }
++                    other => self.backlog.push_back(other),
+                 }
+             }
+         }
+@@ -558,15 +572,22 @@ impl Hci {
+             if left.is_zero() {
+                 break;
+             }
+-            if let Some(Packet::Event { code, params }) = self.recv(left) {
+-                Self::discovery_event(&mut list, code, &params);
++            match self.recv(left) {
++                Some(Packet::Event { code, params }) if Self::is_discovery_event(code, &params) => {
++                    Self::discovery_event(&mut list, code, &params);
++                }
++                Some(other) => self.backlog.push_back(other),
++                None => {}
+             }
+         }
+         self.command(OP_LE_SET_SCAN_ENABLE, &[0x00, 0x00])?;
+         // Reports that arrived before the disable completed.
+-        while let Some(pkt) = self.backlog.pop_front() {
+-            if let Packet::Event { code, params } = pkt {
+-                Self::discovery_event(&mut list, code, &params);
++        for pkt in std::mem::take(&mut self.backlog) {
++            match pkt {
++                Packet::Event { code, params } if Self::is_discovery_event(code, &params) => {
++                    Self::discovery_event(&mut list, code, &params);
++                }
++                other => self.backlog.push_back(other),
+             }
+         }
+         Ok(list)
+diff --git a/drivers/bluetooth/rk3399-btd/src/hw.rs b/drivers/bluetooth/rk3399-btd/src/hw.rs
+index a3c40c9081b404c7cbf77b77097c2674c05e63ae..55d15e2b273bf6bb8a744c55c8225394d26c6838 100644
+--- a/drivers/bluetooth/rk3399-btd/src/hw.rs
++++ b/drivers/bluetooth/rk3399-btd/src/hw.rs
+@@ -15,6 +15,10 @@ pub struct Mmio {
+     len: usize,
+ }
+ 
++// SAFETY: the mapping is process-wide device memory; owners serialize
++// access (the controller lives behind a mutex).
++unsafe impl Send for Mmio {}
++
+ impl Mmio {
+     /// Map `len` bytes of physical address space starting at `phys`.
+     ///
+diff --git a/drivers/bluetooth/rk3399-btd/src/main.rs b/drivers/bluetooth/rk3399-btd/src/main.rs
+index d1b3fcad2872747152ec264aaaf02ebe6aaeaddf..0d7f8fdea182cd3cf282a9181076f8db150f314e 100644
+--- a/drivers/bluetooth/rk3399-btd/src/main.rs
++++ b/drivers/bluetooth/rk3399-btd/src/main.rs
+@@ -7,20 +7,26 @@
+ //! both sides to the device tree's `max-speed` (1.5 Mbaud).
+ //!
+ //! `rk3399-btd` (daemon) brings the controller up and serves the
+-//! `bluetooth` scheme (see scheme.rs). Exits quietly on machines without
+-//! a Broadcom UART Bluetooth node.
++//! `bluetooth` scheme (see scheme.rs). It is also an LE host for HID
++//! devices (le.rs, smp.rs, gatt.rs): a pump thread handles controller
++//! traffic whenever no scheme request holds the controller. Exits quietly
++//! on machines without a Broadcom UART Bluetooth node.
+ //!
+ //! `rk3399-btd --probe [--poll]` brings the controller up, prints its
+ //! identity and runs a BR/EDR inquiry and an LE scan.
+ 
+ mod board;
++mod gatt;
+ mod hci;
+ mod hw;
+ mod irq;
++mod le;
+ mod scheme;
++mod smp;
+ mod uart;
+ 
+ use std::process;
++use std::sync::{Arc, Mutex};
+ use std::time::Duration;
+ 
+ use log::{error, info, warn};
+@@ -41,6 +47,42 @@ pub struct Controller {
+     pub name: String,
+     pub version: hci::LocalVersion,
+     pub firmware: Option<String>,
++    pub le: le::LeState,
++}
++
++pub type Shared = Arc<Mutex<Option<Controller>>>;
++
++/// Handles controller traffic (HID reports, disconnections) between
++/// scheme requests.
++fn pump_thread(ctl: Shared) {
++    let mut bonds = Vec::new();
++    let mut last_tick = std::time::Instant::now() - Duration::from_secs(10);
++    let mut ticks = 0u32;
++    loop {
++        let busy = {
++            let mut guard = ctl.lock().unwrap_or_else(|e| e.into_inner());
++            match guard.as_mut() {
++                Some(c) => {
++                    if last_tick.elapsed() >= Duration::from_secs(1) {
++                        last_tick = std::time::Instant::now();
++                        // The bond file changes rarely; reread it every 5 s.
++                        if ticks % 5 == 0 {
++                            bonds = smp::load_bonds();
++                        }
++                        ticks = ticks.wrapping_add(1);
++                        c.auto_connect_tick(&bonds);
++                    }
++                    // Drain what is there, then wait briefly for more.
++                    while c.pump(Duration::ZERO) {}
++                    c.pump(Duration::from_millis(20));
++                    true
++                }
++                None => false,
++            }
++        };
++        // Let scheme requests take the lock.
++        std::thread::sleep(Duration::from_millis(if busy { 1 } else { 200 }));
++    }
+ }
+ 
+ fn find() -> Result<BtNode, String> {
+@@ -147,13 +189,18 @@ pub fn bring_up(bt: &BtNode, use_irq: bool) -> Result<Controller, String> {
+             info!("host-wakeup line {}", if level { "asserted" } else { "idle" });
+         }
+     }
+-    Ok(Controller {
++    let mut ctl = Controller {
+         hci,
+         addr,
+         name,
+         version,
+         firmware,
+-    })
++        le: le::LeState::default(),
++    };
++    if let Err(err) = ctl.le_init() {
++        warn!("LE setup failed: {err}; no LE connections");
++    }
++    Ok(ctl)
+ }
+ 
+ fn probe() -> Result<(), String> {
+@@ -220,7 +267,16 @@ fn daemon_main(daemon: daemon::Daemon) -> ! {
+     if let Err(err) = ctl.as_ref() {
+         error!("rk3399-btd: bring-up failed: {err}");
+     }
+-    let mut bluetooth = scheme::BtScheme::new(bt, true, ctl);
++    let (ctl, last_error) = match ctl {
++        Ok(c) => (Some(c), None),
++        Err(e) => (None, Some(e)),
++    };
++    let shared: Shared = Arc::new(Mutex::new(ctl));
++    {
++        let shared = shared.clone();
++        std::thread::spawn(move || pump_thread(shared));
++    }
++    let mut bluetooth = scheme::BtScheme::new(bt, true, shared, last_error);
+ 
+     let socket = match Socket::create() {
+         Ok(s) => s,
+@@ -233,10 +289,9 @@ fn daemon_main(daemon: daemon::Daemon) -> ! {
+         error!("rk3399-btd: failed to register the bluetooth scheme: {err}");
+         process::exit(1);
+     }
++    // No null namespace: HID devices get a usbhidd process, pairing needs
++    // /scheme/rand and the bond file.
+     info!("rk3399-btd: registered scheme bluetooth");
+-    if let Err(err) = libredox::call::setrens(0, 0) {
+-        warn!("rk3399-btd: failed to enter null namespace: {err}");
+-    }
+     let Err(err) = Blocking::new(&socket, 16).process_requests_blocking(bluetooth);
+     error!("rk3399-btd: scheme error: {err}");
+     process::exit(1);
+diff --git a/drivers/bluetooth/rk3399-btd/src/scheme.rs b/drivers/bluetooth/rk3399-btd/src/scheme.rs
+index 708af6f8cd21a29ef078c34786eb50c4d47c829d..9b389cbcc2e442c9edee20aea6e63e8540435472 100644
+--- a/drivers/bluetooth/rk3399-btd/src/scheme.rs
++++ b/drivers/bluetooth/rk3399-btd/src/scheme.rs
+@@ -6,6 +6,13 @@
+ //! - `/scheme/bluetooth/devices`  the result of the last scan
+ //! - `/scheme/bluetooth/power`    `1` or `0`; root may write it to power the
+ //!   controller up or down
++//! - `/scheme/bluetooth/connect`  root writes `AA:BB:CC:DD:EE:FF [public|random]`
++//!   to connect to an LE HID device (keyboard, mouse...): pairs (Just Works)
++//!   or uses the stored bond, then starts its input. Errors show in `info`.
++//! - `/scheme/bluetooth/disconnect`  root writes an address
++//! - `/scheme/bluetooth/connections` one line per LE connection
++//! - `/scheme/bluetooth/bonds`    paired devices (without keys)
++//! - `/scheme/bluetooth/unpair`   root writes an address to forget its bond
+ 
+ use log::{error, info, warn};
+ use redox_scheme::scheme::SchemeSync;
+@@ -17,9 +24,12 @@ use syscall::error::{Error, Result, EACCES, EBADF, EINVAL, EIO, EISDIR, ENOENT,
+ use syscall::flag::{MODE_DIR, MODE_FILE, O_ACCMODE, O_DIRECTORY, O_RDONLY, O_STAT};
+ use syscall::schemev2::NewFdFlags;
+ 
++use std::sync::MutexGuard;
++
+ use crate::board::BtNode;
+-use crate::hci::{describe_version, fmt_addr};
+-use crate::Controller;
++use crate::hci::{describe_version, fmt_addr, Found};
++use crate::smp::{self, parse_addr};
++use crate::{Controller, Shared};
+ 
+ #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+ enum Kind {
+@@ -28,6 +38,11 @@ enum Kind {
+     Scan,
+     Devices,
+     Power,
++    Connect,
++    Disconnect,
++    Connections,
++    Bonds,
++    Unpair,
+ }
+ 
+ const FILES: &[(&str, Kind)] = &[
+@@ -35,8 +50,19 @@ const FILES: &[(&str, Kind)] = &[
+     ("scan", Kind::Scan),
+     ("devices", Kind::Devices),
+     ("power", Kind::Power),
++    ("connect", Kind::Connect),
++    ("disconnect", Kind::Disconnect),
++    ("connections", Kind::Connections),
++    ("bonds", Kind::Bonds),
++    ("unpair", Kind::Unpair),
+ ];
+ 
++impl Kind {
++    fn writable(self) -> bool {
++        matches!(self, Kind::Power | Kind::Connect | Kind::Disconnect | Kind::Unpair)
++    }
++}
++
+ struct Handle {
+     kind: Kind,
+     data: Vec<u8>,
+@@ -46,36 +72,38 @@ struct Handle {
+ pub struct BtScheme {
+     node: BtNode,
+     use_irq: bool,
+-    ctl: Option<Controller>,
++    ctl: Shared,
+     last_error: Option<String>,
+     devices: String,
++    found: Vec<Found>,
+     handles: HandleMap<Handle>,
+     root_id: Option<usize>,
+ }
+ 
+ impl BtScheme {
+-    pub fn new(node: BtNode, use_irq: bool, ctl: Result<Controller, String>) -> Self {
+-        let (ctl, last_error) = match ctl {
+-            Ok(c) => (Some(c), None),
+-            Err(e) => (None, Some(e)),
+-        };
++    pub fn new(node: BtNode, use_irq: bool, ctl: Shared, last_error: Option<String>) -> Self {
+         Self {
+             node,
+             use_irq,
+             ctl,
+             last_error,
+             devices: String::new(),
++            found: Vec::new(),
+             handles: HandleMap::new(),
+             root_id: None,
+         }
+     }
+ 
++    fn lock(&self) -> MutexGuard<'_, Option<Controller>> {
++        self.ctl.lock().unwrap_or_else(|e| e.into_inner())
++    }
++
+     fn info_text(&self) -> String {
+         let mut s = format!(
+             "chip={}\nuart={}\n",
+             self.node.compatible, self.node.uart_index
+         );
+-        match self.ctl.as_ref() {
++        match self.lock().as_ref() {
+             Some(c) => {
+                 s.push_str("power=1\n");
+                 s.push_str(&format!("address={}\n", fmt_addr(&c.addr)));
+@@ -104,9 +132,12 @@ impl BtScheme {
+     }
+ 
+     fn scan(&mut self) -> Result<String> {
+-        let Some(ctl) = self.ctl.as_mut() else {
++        let mut guard = self.ctl.lock().unwrap_or_else(|e| e.into_inner());
++        let Some(ctl) = guard.as_mut() else {
+             return Err(Error::new(EIO));
+         };
++        let mut found = Vec::new();
++        ctl.auto_cancel();
+         let result = (|| -> std::result::Result<String, String> {
+             ctl.hci.setup_discovery()?;
+             let mut out = String::new();
+@@ -117,11 +148,14 @@ impl BtScheme {
+             for f in ctl.hci.le_scan(std::time::Duration::from_secs(5))? {
+                 out.push_str(&f.describe());
+                 out.push('\n');
++                found.push(f);
+             }
+             Ok(out)
+         })();
++        drop(guard);
+         match result {
+             Ok(out) => {
++                self.found = found;
+                 info!("scan: {} device(s)", out.lines().count());
+                 self.devices = out.clone();
+                 Ok(out)
+@@ -135,13 +169,13 @@ impl BtScheme {
+     }
+ 
+     fn set_power(&mut self, on: bool) -> Result<()> {
+-        if on == self.ctl.is_some() {
++        if on == self.lock().is_some() {
+             return Ok(());
+         }
+         if on {
+             match crate::bring_up(&self.node, self.use_irq) {
+                 Ok(c) => {
+-                    self.ctl = Some(c);
++                    *self.lock() = Some(c);
+                     self.last_error = None;
+                     Ok(())
+                 }
+@@ -152,7 +186,7 @@ impl BtScheme {
+                 }
+             }
+         } else {
+-            self.ctl = None;
++            *self.lock() = None;
+             crate::board::power_off(&self.node).map_err(|err| {
+                 error!("power off failed: {err}");
+                 Error::new(EIO)
+@@ -162,13 +196,129 @@ impl BtScheme {
+         }
+     }
+ 
++    fn connections_text(&self) -> String {
++        let guard = self.lock();
++        let Some(ctl) = guard.as_ref() else {
++            return String::new();
++        };
++        let mut s = String::new();
++        for c in &ctl.le.conns {
++            let reports: u64 = c.hid.iter().map(|h| h.report_count).sum();
++            s.push_str(&format!(
++                "{} handle={} encrypted={} bonded={} hid={} reports={} battery={} name={}\n",
++                fmt_addr(&c.addr),
++                c.handle,
++                u8::from(c.encrypted),
++                u8::from(c.bonded),
++                c.hid.len(),
++                reports,
++                c.battery.map_or("?".to_string(), |b| format!("{b}%")),
++                c.name
++            ));
++        }
++        s
++    }
++
++    fn bonds_text() -> String {
++        smp::load_bonds()
++            .iter()
++            .map(|b| {
++                format!(
++                    "{} {}{}\n",
++                    fmt_addr(&b.addr),
++                    if b.addr_type == 0 { "public" } else { "random" },
++                    if b.name.is_empty() { String::new() } else { format!(" {}", b.name) }
++                )
++            })
++            .collect()
++    }
++
++    /// Runs an operation on the controller; failures are logged and kept
++    /// for `info`.
++    fn with_ctl(
++        &mut self,
++        what: &str,
++        f: impl FnOnce(&mut Controller) -> std::result::Result<String, String>,
++    ) -> Result<()> {
++        let result = {
++            let mut guard = self.ctl.lock().unwrap_or_else(|e| e.into_inner());
++            match guard.as_mut() {
++                Some(ctl) => f(ctl),
++                None => Err("controller is off".to_string()),
++            }
++        };
++        match result {
++            Ok(msg) => {
++                info!("{what}: {msg}");
++                self.last_error = None;
++                Ok(())
++            }
++            Err(err) => {
++                warn!("{what} failed: {err}");
++                self.last_error = Some(format!("{what}: {err}"));
++                Err(Error::new(EIO))
++            }
++        }
++    }
++
++    fn connect(&mut self, arg: &str) -> Result<()> {
++        let mut words = arg.split_whitespace();
++        let addr = words.next().and_then(parse_addr).ok_or(Error::new(EINVAL))?;
++        let addr_type = match words.next() {
++            Some("public") => 0,
++            Some("random") => 1,
++            Some(_) => return Err(Error::new(EINVAL)),
++            // From the last scan or the bond, else public.
++            None => self
++                .found
++                .iter()
++                .find(|f| f.addr == addr)
++                .map(|f| f.addr_type)
++                .or_else(|| smp::load_bonds().iter().find(|b| b.addr == addr).map(|b| b.addr_type))
++                .unwrap_or(0),
++        };
++        self.with_ctl("connect", |ctl| crate::gatt::connect(ctl, addr, addr_type))
++    }
++
++    fn disconnect(&mut self, arg: &str) -> Result<()> {
++        let addr = parse_addr(arg.trim()).ok_or(Error::new(EINVAL))?;
++        self.with_ctl("disconnect", |ctl| {
++            let handle = ctl.conn_by_addr(&addr).ok_or("not connected")?.handle;
++            // Until the next explicit connect.
++            if !ctl.le.auto_skip.contains(&addr) {
++                ctl.le.auto_skip.push(addr);
++            }
++            ctl.le_disconnect(handle)?;
++            Ok(format!("{} disconnected", fmt_addr(&addr)))
++        })
++    }
++
++    fn unpair(&mut self, arg: &str) -> Result<()> {
++        let addr = parse_addr(arg.trim()).ok_or(Error::new(EINVAL))?;
++        self.with_ctl("unpair", |ctl| {
++            if let Some(handle) = ctl.conn_by_addr(&addr).map(|c| c.handle) {
++                ctl.le_disconnect(handle)?;
++            }
++            let mut bonds = smp::load_bonds();
++            let before = bonds.len();
++            bonds.retain(|b| b.addr != addr);
++            if bonds.len() == before {
++                return Err("no bond".into());
++            }
++            smp::save_bonds(&bonds);
++            Ok(format!("forgot {}", fmt_addr(&addr)))
++        })
++    }
++
+     fn generate(&mut self, kind: Kind) -> Result<Vec<u8>> {
+         Ok(match kind {
+-            Kind::Root => Vec::new(),
++            Kind::Root | Kind::Connect | Kind::Disconnect | Kind::Unpair => Vec::new(),
+             Kind::Info => self.info_text().into_bytes(),
+             Kind::Scan => self.scan()?.into_bytes(),
+             Kind::Devices => self.devices.clone().into_bytes(),
+-            Kind::Power => format!("{}\n", u8::from(self.ctl.is_some())).into_bytes(),
++            Kind::Power => format!("{}\n", u8::from(self.lock().is_some())).into_bytes(),
++            Kind::Connections => self.connections_text().into_bytes(),
++            Kind::Bonds => Self::bonds_text().into_bytes(),
+         })
+     }
+ }
+@@ -217,7 +367,7 @@ impl SchemeSync for BtScheme {
+             if !is_dir && flags & O_DIRECTORY == O_DIRECTORY {
+                 return Err(Error::new(ENOTDIR));
+             }
+-            if flags & O_ACCMODE != O_RDONLY && (kind != Kind::Power || ctx.uid != 0) {
++            if flags & O_ACCMODE != O_RDONLY && (!kind.writable() || ctx.uid != 0) {
+                 return Err(Error::new(EACCES));
+             }
+         }
+@@ -271,18 +421,28 @@ impl SchemeSync for BtScheme {
+         ctx: &CallerCtx,
+     ) -> Result<usize> {
+         let h = self.handles.get(id)?;
+-        if h.stat || h.kind != Kind::Power {
++        let kind = h.kind;
++        if h.stat || !kind.writable() {
+             return Err(Error::new(EBADF));
+         }
+         if ctx.uid != 0 {
+             return Err(Error::new(EACCES));
+         }
+-        let on = match buf.trim_ascii() {
+-            b"1" | b"on" => true,
+-            b"0" | b"off" => false,
+-            _ => return Err(Error::new(EINVAL)),
+-        };
+-        self.set_power(on)?;
++        let text = std::str::from_utf8(buf).map_err(|_| Error::new(EINVAL))?.trim();
++        match kind {
++            Kind::Power => {
++                let on = match text {
++                    "1" | "on" => true,
++                    "0" | "off" => false,
++                    _ => return Err(Error::new(EINVAL)),
++                };
++                self.set_power(on)?;
++            }
++            Kind::Connect => self.connect(text)?,
++            Kind::Disconnect => self.disconnect(text)?,
++            Kind::Unpair => self.unpair(text)?,
++            _ => return Err(Error::new(EBADF)),
++        }
+         Ok(buf.len())
+     }
+ 
+@@ -295,6 +455,7 @@ impl SchemeSync for BtScheme {
+         stat.st_mode = match h.kind {
+             Kind::Root => MODE_DIR | 0o555,
+             Kind::Power => MODE_FILE | 0o644,
++            Kind::Connect | Kind::Disconnect | Kind::Unpair => MODE_FILE | 0o200,
+             _ => MODE_FILE | 0o444,
+         };
+         stat.st_size = h.data.len() as u64;
+diff --git a/drivers/input/usbhidd/src/main.rs b/drivers/input/usbhidd/src/main.rs
+index bac28d34ec99488e4894398ea5b4633c17b34df6..84bb1562193496a7aa0531c7ee930426711d58c0 100644
+--- a/drivers/input/usbhidd/src/main.rs
++++ b/drivers/input/usbhidd/src/main.rs
+@@ -13,8 +13,81 @@ use crate::device::{interface, report_reader};
+ mod device;
+ mod input;
+ 
++/// One `[len u16 LE][data]` record, `None` at end of input.
++fn read_record(input: &mut impl std::io::Read) -> Result<Option<Vec<u8>>> {
++    let mut len = [0u8; 2];
++    match input.read_exact(&mut len) {
++        Ok(()) => {}
++        Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
++        Err(err) => return Err(err.into()),
++    }
++    let mut data = vec![0u8; usize::from(u16::from_le_bytes(len))];
++    input.read_exact(&mut data)?;
++    Ok(Some(data))
++}
++
++/// `usbhidd --stream <name>`: a HID device that is not on USB (Bluetooth
++/// LE HID through rk3399-btd). Standard input carries records: the report
++/// descriptor, then input reports (with the report ID first when the
++/// descriptor uses IDs). Exits at end of input (the device went away).
++fn stream_main(name: &str) -> Result<()> {
++    let log_name = format!(
++        "stream_{}_hid",
++        name.chars()
++            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
++            .collect::<String>()
++    );
++    common::setup_logging(
++        "usb",
++        "usbhid",
++        &log_name,
++        common::output_level(),
++        common::file_level(),
++    );
++    let mut input = std::io::stdin().lock();
++    let report_desc = read_record(&mut input)?.context("no report descriptor")?;
++    let mut handler = ReportHandler::new(&report_desc)
++        .map_err(|err| anyhow::anyhow!("failed to parse report descriptor: {err:?}"))?;
++    let report_collections = input::collect_report_collections(&handler);
++    let mut display = ProducerHandle::new().context("Failed to open input socket")?;
++    log::info!(
++        "HID stream {name:?}: report descriptor {} bytes",
++        report_desc.len()
++    );
++
++    let mut left_shift = false;
++    let mut right_shift = false;
++    let mut last_mouse_pos = (0, 0);
++    let mut last_buttons = [false, false, false];
++    let mut gamepad_state = HashMap::new();
++    while let Some(report) = read_record(&mut input)? {
++        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
++            input::process_report(
++                &mut handler,
++                &report,
++                &report_collections,
++                &mut display,
++                &mut left_shift,
++                &mut right_shift,
++                &mut last_mouse_pos,
++                &mut last_buttons,
++                &mut gamepad_state,
++            )
++        }));
++        if result.is_err() {
++            log::warn!("HID stream {name:?}: ignoring malformed report {report:02x?}");
++        }
++    }
++    log::info!("HID stream {name:?} ended");
++    Ok(())
++}
++
+ fn main() -> Result<()> {
+     let mut args = env::args().skip(1);
++    if env::args().nth(1).as_deref() == Some("--stream") {
++        let name = env::args().nth(2).unwrap_or_else(|| "stream".to_string());
++        return stream_main(&name);
++    }
+ 
+     const USAGE: &str = "usbhidd <scheme> <port> <interface>";
+ 

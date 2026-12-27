@@ -1,0 +1,13 @@
+diff --git a/src/ld_so/start.rs b/src/ld_so/start.rs
+index 963e72c2dc679c6f5c347e678e1e89d45d23233b..5441af16e0b750b93ec5f609f918a773deeb921f 100644
+--- a/src/ld_so/start.rs
++++ b/src/ld_so/start.rs
+@@ -527,7 +527,7 @@ fn stage2(
+     for obj in new_objects {
+         obj.run_init();
+     }
+-    if is_manual {
++    if is_manual && envs.contains_key("LD_DEBUG") {
+         eprintln!("[ld.so]: entry '{path}': {entry:#x}");
+     }
+     entry

@@ -1,0 +1,18 @@
+diff --git a/include/setjmp.h b/include/setjmp.h
+index 01257864ec549b5b7e58943a7bfcad52a75eaea1..728e0ad2d434bc5fdfcb7bccdc3808068e89600a 100644
+--- a/include/setjmp.h
++++ b/include/setjmp.h
+@@ -28,7 +28,12 @@ extern "C" {
+ int setjmp(jmp_buf buf);
+ void longjmp(jmp_buf buf, int value);
+ int sigsetjmp(jmp_buf buf, int savemask);
+-int siglongjmp(jmp_buf buf, int savemask);
++void siglongjmp(jmp_buf buf, int value);
++
++/* XSI: like setjmp and longjmp, without the signal mask (which setjmp
++   does not save here either). Lua's POSIX build uses them. */
++int _setjmp(jmp_buf buf);
++void _longjmp(jmp_buf buf, int value);
+ 
+ #ifdef __cplusplus
+ } // extern "C"

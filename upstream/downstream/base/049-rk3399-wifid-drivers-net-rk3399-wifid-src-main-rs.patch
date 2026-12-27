@@ -1,0 +1,393 @@
+diff --git a/drivers/net/rk3399-wifid/src/main.rs b/drivers/net/rk3399-wifid/src/main.rs
+index 34b7ebac5a6a86edd111dfe96146831e7804becc..dcc35529fd438eebf88552b65a2f7ea85406c556 100644
+--- a/drivers/net/rk3399-wifid/src/main.rs
++++ b/drivers/net/rk3399-wifid/src/main.rs
+@@ -7,15 +7,18 @@
+ use std::process;
+ use std::time::Duration;
+ 
+-use log::{error, info};
++use log::{error, info, warn};
+ 
+ mod backplane;
+ mod board;
+ mod bus;
+ mod chip;
++mod crypto;
+ mod fw;
+ mod hw;
++mod net;
+ mod sdio;
++mod wl;
+ 
+ use backplane::{Backplane, FUNC1, SBSDIO_FUNC1_CHIPCLKCSR};
+ use hw::poll_until;
+@@ -29,12 +32,19 @@ const SBSDIO_ALP_AVAIL: u8 = 0x40;
+ /// is the chip id.
+ const SI_ENUM_BASE: u32 = 0x1800_0000;
+ 
+-fn bring_up() -> Result<(Backplane, u16), String> {
++fn bring_up() -> Result<(Backplane, u16, Option<String>), String> {
+     let dtb = board::read_dtb().ok_or("no device tree")?;
+     let fdt: board::Fdt<'_> =
+         fdt::Fdt::new_unaligned(&dtb).map_err(|e| format!("bad device tree: {e:?}"))?;
+     let wifi = board::find_wifi(&fdt).ok_or("no SDIO Wi-Fi controller in the device tree")?;
+-    info!("{wifi:?}");
++    info!(
++        "SDIO Wi-Fi on {} at {:#x}, {}-bit{}",
++        wifi.name,
++        wifi.reg,
++        wifi.bus_width,
++        if wifi.high_speed { ", high speed" } else { "" }
++    );
++    log::debug!("{wifi:?}");
+ 
+     board::apply_pinmux(&wifi.pins)?;
+     board::apply_pinmux(&wifi.reset_pins)?;
+@@ -43,7 +53,10 @@ fn bring_up() -> Result<(Backplane, u16), String> {
+ 
+     let mut host = sdio::SdioHost::new(wifi.reg, wifi.size, ciu_hz, wifi.fifo_depth)?;
+     let card = host.init_card(wifi.bus_width, wifi.high_speed)?;
+-    if let Some(hz) = std::env::var("WIFI_SDIO_HZ").ok().and_then(|v| v.parse().ok()) {
++    if let Some(hz) = std::env::var("WIFI_SDIO_HZ")
++        .ok()
++        .and_then(|v| v.parse().ok())
++    {
+         host.set_clock(hz)
+             .map_err(|e| format!("WIFI_SDIO_HZ clock change failed: {e:?}"))?;
+     }
+@@ -52,7 +65,11 @@ fn bring_up() -> Result<(Backplane, u16), String> {
+         card.functions,
+         card.vendor,
+         card.device,
+-        if card.high_speed { "high speed" } else { "default speed" },
++        if card.high_speed {
++            "high speed"
++        } else {
++            "default speed"
++        },
+         host.clock_hz()
+     );
+ 
+@@ -78,7 +95,9 @@ fn bring_up() -> Result<(Backplane, u16), String> {
+         csr = host.read8(FUNC1, SBSDIO_FUNC1_CHIPCLKCSR).unwrap_or(0);
+         csr & SBSDIO_ALP_AVAIL != 0
+     }) {
+-        return Err(format!("ALP clock never became available (CHIPCLKCSR {csr:#x})"));
++        return Err(format!(
++            "ALP clock never became available (CHIPCLKCSR {csr:#x})"
++        ));
+     }
+     host.write8(
+         FUNC1,
+@@ -100,7 +119,7 @@ fn bring_up() -> Result<(Backplane, u16), String> {
+         (id >> 24) & 0xf,
+         if (id >> 28) & 0xf == 1 { "AXI" } else { "SB" }
+     );
+-    Ok((bp, card.device))
++    Ok((bp, card.device, wifi.irq))
+ }
+ 
+ fn read_fw(name: &str) -> Result<Vec<u8>, String> {
+@@ -108,26 +127,206 @@ fn read_fw(name: &str) -> Result<Vec<u8>, String> {
+     std::fs::read(&path).map_err(|e| format!("cannot read {path}: {e}"))
+ }
+ 
+-/// Bring the chip up, download the firmware and start the SDPCM bus.
+-fn start_firmware() -> Result<bus::Bus, String> {
+-    let (bp, device) = bring_up()?;
++/// Bring the chip up, download the firmware and start the station.
++fn start_firmware() -> Result<(wl::Wl, Option<String>), String> {
++    let (bp, device, irq) = bring_up()?;
+     let image = read_fw("brcmfmac43456-sdio.bin")?;
+     let nvram = fw::nvram_blob(&read_fw("brcmfmac43456-sdio.txt")?)?;
+-    let mut bus = bus::Bus::start(bp, device, &image, &nvram)?;
+-    let e = |what: &'static str| move |err| format!("{what}: {err:?}");
+-    for _ in 0..20 {
+-        bus.poll().map_err(e("poll"))?;
+-        hw::sleep_ms(5);
++    let clm = read_fw("brcmfmac43456-sdio.clm_blob").ok();
++    let bus = bus::Bus::start(bp, device, &image, &nvram)?;
++    Ok((wl::Wl::init(bus, clm.as_deref())?, irq))
++}
++
++const CONFIG: &str = "/etc/net/wifi.conf";
++
++/// `ssid=` and `psk=` lines (psk: 8-63 character passphrase or 64 hex
++/// digits; absent for an open network).
++/// `power_save=on|off` from the config (default on).
++fn power_save_setting(text: &str) -> bool {
++    text.lines()
++        .filter_map(|l| l.trim().strip_prefix("power_save="))
++        .last()
++        .is_none_or(|v| !matches!(v.trim(), "off" | "0" | "no" | "false"))
++}
++
++fn read_config(text: &str) -> Option<wl::Network> {
++    let mut ssid = None;
++    let mut psk = None;
++    for line in text.lines() {
++        let line = line.trim();
++        if line.starts_with('#') {
++            continue;
++        }
++        if let Some(v) = line.strip_prefix("ssid=") {
++            ssid = Some(v.as_bytes().to_vec());
++        } else if let Some(v) = line.strip_prefix("psk=") {
++            psk = Some(v.as_bytes().to_vec()).filter(|p| !p.is_empty());
++        }
+     }
+-    if let Err(err) = bus.set_var_u32("bus:txglom", 0) {
+-        log::warn!("bus:txglom=0 failed: {err:?}");
++    let ssid = ssid.filter(|s| !s.is_empty() && s.len() <= 32)?;
++    Some(wl::Network {
++        ssid,
++        passphrase: psk,
++    })
++}
++
++fn probe() -> Result<(), String> {
++    let (mut wl, _irq) = start_firmware()?;
++    let e = |err| format!("{err:?}");
++    wl.start_scan().map_err(e)?;
++    while wl.scanning() {
++        wl.poll().map_err(e)?;
++        hw::sleep_ms(10);
+     }
+-    let mac = bus.get_var("cur_etheraddr", 6).map_err(e("cur_etheraddr"))?;
+-    info!("MAC address {:02x?}", mac);
+-    let ver = bus.get_var("ver", 256).map_err(e("ver"))?;
+-    let ver = String::from_utf8_lossy(&ver);
+-    info!("firmware: {}", ver.trim_end_matches('\0').trim());
+-    Ok(bus)
++    if let Ok(ssid) = std::env::var("WIFI_SSID") {
++        let psk = std::env::var("WIFI_PSK").ok();
++        wl.configure(Some(wl::Network {
++            ssid: ssid.into_bytes(),
++            passphrase: psk.map(String::into_bytes),
++        }));
++        let start = std::time::Instant::now();
++        while !wl.is_up() && start.elapsed() < std::time::Duration::from_secs(30) {
++            wl.poll().map_err(e)?;
++            hw::sleep_ms(10);
++        }
++        if !wl.is_up() {
++            return Err("did not connect".into());
++        }
++        if let Some(ip) = std::env::var("WIFI_ARP")
++            .ok()
++            .and_then(|v| v.parse::<std::net::Ipv4Addr>().ok())
++        {
++            // ARP request "who has ip, tell 0.0.0.0" (an ARP probe).
++            let mut f = vec![0xffu8; 6];
++            f.extend_from_slice(&wl.mac);
++            f.extend_from_slice(&[0x08, 0x06, 0, 1, 0x08, 0, 6, 4, 0, 1]);
++            f.extend_from_slice(&wl.mac);
++            f.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
++            f.extend_from_slice(&ip.octets());
++            for _ in 0..3 {
++                if let Err(err) = wl.bus.send_data(&f) {
++                    log::warn!("ARP send failed: {err:?}");
++                }
++                hw::sleep_ms(300);
++                wl.poll().map_err(e)?;
++            }
++        }
++        // WIFI_PING=src_ip,dst_ip,size,...: ICMP echo requests to the AP's
++        // MAC (the BSSID), to test frame sizes without the network stack.
++        if let Ok(spec) = std::env::var("WIFI_PING") {
++            let parts: Vec<&str> = spec.split(',').collect();
++            let src: std::net::Ipv4Addr = parts[0].parse().map_err(|_| "bad WIFI_PING src")?;
++            let dst: std::net::Ipv4Addr = parts[1].parse().map_err(|_| "bad WIFI_PING dst")?;
++            let wl::Link::Up(ap) = wl.link.clone() else {
++                return Err("link down".into());
++            };
++            for (seq, size) in parts[2..]
++                .iter()
++                .filter_map(|p| p.parse::<usize>().ok())
++                .enumerate()
++            {
++                let f = icmp_echo(&wl.mac, &ap, src, dst, seq as u16, size);
++                let before = wl.bus.stats.rx_data;
++                if let Err(err) = wl.bus.send_data(&f) {
++                    log::warn!("ping send failed: {err:?}");
++                }
++                let start = std::time::Instant::now();
++                let mut reply = None;
++                while start.elapsed() < std::time::Duration::from_secs(2) && reply.is_none() {
++                    wl.poll().map_err(e)?;
++                    while let Some(r) = wl.bus.rx.pop_front() {
++                        if r.len() > 34 && r[12..14] == [8, 0] && r[23] == 1 && r[34] == 0 {
++                            reply = Some(r.len());
++                        }
++                    }
++                    hw::sleep_ms(2);
++                }
++                info!(
++                    "ping {size} bytes payload: frame {} bytes, reply {:?} after {:?} (rx_data +{})",
++                    f.len(),
++                    reply,
++                    start.elapsed(),
++                    wl.bus.stats.rx_data - before
++                );
++            }
++        }
++        // Watch the link for a while and count received frames.
++        let start = std::time::Instant::now();
++        let mut frames = 0;
++        while start.elapsed() < std::time::Duration::from_secs(10) {
++            wl.poll().map_err(e)?;
++            while let Some(f) = wl.bus.rx.pop_front() {
++                frames += 1;
++                if frames <= 5 {
++                    info!(
++                        "rx {} bytes: dst {} src {} type {:02x}{:02x}",
++                        f.len(),
++                        wl::mac_str(&f[0..6]),
++                        wl::mac_str(&f[6..12]),
++                        f[12],
++                        f[13]
++                    );
++                }
++            }
++            hw::sleep_ms(10);
++        }
++        info!(
++            "received {frames} frames in 10 s; link {:?}; {:?}",
++            wl.link, wl.bus.stats
++        );
++    }
++    Ok(())
++}
++
++fn csum(b: &[u8]) -> u16 {
++    let mut sum: u32 = b
++        .chunks(2)
++        .map(|c| u32::from(u16::from_be_bytes([c[0], *c.get(1).unwrap_or(&0)])))
++        .sum();
++    while sum > 0xffff {
++        sum = (sum & 0xffff) + (sum >> 16);
++    }
++    !(sum as u16)
++}
++
++fn icmp_echo(
++    mac: &[u8; 6],
++    dst_mac: &[u8; 6],
++    src: std::net::Ipv4Addr,
++    dst: std::net::Ipv4Addr,
++    seq: u16,
++    size: usize,
++) -> Vec<u8> {
++    let mut icmp = vec![8, 0, 0, 0, 0x12, 0x34];
++    icmp.extend_from_slice(&seq.to_be_bytes());
++    icmp.extend((0..size).map(|i| i as u8));
++    let c = csum(&icmp);
++    icmp[2..4].copy_from_slice(&c.to_be_bytes());
++    let total = 20 + icmp.len();
++    let mut ip = vec![
++        0x45,
++        0,
++        (total >> 8) as u8,
++        total as u8,
++        0,
++        1,
++        0x40,
++        0,
++        64,
++        1,
++        0,
++        0,
++    ];
++    ip.extend_from_slice(&src.octets());
++    ip.extend_from_slice(&dst.octets());
++    let c = csum(&ip);
++    ip[10..12].copy_from_slice(&c.to_be_bytes());
++    let mut f = dst_mac.to_vec();
++    f.extend_from_slice(mac);
++    f.extend_from_slice(&[0x08, 0x00]);
++    f.extend_from_slice(&ip);
++    f.extend_from_slice(&icmp);
++    f
+ }
+ 
+ fn main() {
+@@ -140,8 +339,8 @@ fn main() {
+             log::LevelFilter::Debug,
+             common::file_level(),
+         );
+-        match start_firmware() {
+-            Ok(_) => info!("probe done"),
++        match probe() {
++            Ok(()) => info!("probe done"),
+             Err(e) => {
+                 error!("probe failed: {e}");
+                 process::exit(1);
+@@ -162,9 +361,63 @@ fn daemon(daemon: daemon::Daemon) -> ! {
+     );
+     if common::driver_disabled("rk3399-wifid") {
+         info!("disabled by DRIVER_DISABLE");
+-    } else if let Err(e) = start_firmware() {
+-        error!("{e}");
++        daemon.ready();
++        process::exit(0);
++    }
++    let (mut wl, irq) = match start_firmware() {
++        Ok(v) => v,
++        Err(e) => {
++            error!("{e}");
++            daemon.ready();
++            process::exit(0);
++        }
++    };
++    let network = match std::fs::read_to_string(CONFIG) {
++        Ok(text) => {
++            if !power_save_setting(&text) {
++                info!("power save off");
++                if let Err(err) = wl.set_power_save(false) {
++                    warn!("cannot turn power save off: {err:?}");
++                }
++            }
++            read_config(&text)
++        }
++        Err(err) => {
++            info!("no {CONFIG} ({err}); not joining a network");
++            None
++        }
++    };
++    match &network {
++        Some(n) => info!(
++            "configured network \"{}\" ({})",
++            String::from_utf8_lossy(&n.ssid),
++            if n.passphrase.is_some() {
++                "WPA2-PSK"
++            } else {
++                "open"
++            }
++        ),
++        None => {
++            // Show what is around, to help writing the config.
++            let _ = wl.start_scan();
++        }
++    }
++    let joining = network.is_some();
++    wl.configure(network);
++    if joining {
++        // dhcpd starts right after the network stack and tries once, so
++        // give the link a chance to come up before reporting ready.
++        let start = std::time::Instant::now();
++        while !wl.is_up() && start.elapsed() < Duration::from_secs(15) {
++            if let Err(err) = wl.poll() {
++                error!("{err:?}");
++                break;
++            }
++            hw::sleep_ms(10);
++        }
++        if !wl.is_up() {
++            log::warn!("link not up yet; continuing in the background");
++        }
+     }
+-    daemon.ready();
+-    process::exit(0);
++    net::run(daemon, wl, irq)
+ }

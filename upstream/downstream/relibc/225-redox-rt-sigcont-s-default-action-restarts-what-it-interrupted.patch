@@ -1,0 +1,20 @@
+diff --git a/redox-rt/src/signal.rs b/redox-rt/src/signal.rs
+index ccfd492751bc18e9d37336866e67d06b4ccdd55e..b4a2758c00737ac00dde783e9fc923e24ef40087 100644
+--- a/redox-rt/src/signal.rs
++++ b/redox-rt/src/signal.rs
+@@ -166,9 +166,14 @@ unsafe fn inner(stack: &mut SigStack) {
+         }
+         action
+     };
+-    let shall_restart = sigaction.flags.contains(SigactionFlags::RESTART);
+     let sig = (stack.sig_num & 0x3f) as u8;
+     let si_signo = usize::from(sig);
++    // No handler runs for SIGCONT's default action (continuing is all it
++    // does), so what it interrupted goes on: as on Linux, a blocking read
++    // is not cut short with EINTR (a session leader's read failed so when
++    // its terminal hung up, which sends SIGHUP and SIGCONT).
++    let shall_restart = sigaction.flags.contains(SigactionFlags::RESTART)
++        || matches!(sigaction.kind, SigactionKind::Default) && si_signo == SIGCONT;
+ 
+     let handler = match sigaction.kind {
+         // TODO: Since sigaction may be called while procmgr is checking the IGNORED bit, it is

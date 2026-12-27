@@ -1,0 +1,353 @@
+diff --git a/src/arch/aarch64/interrupt/exception.rs b/src/arch/aarch64/interrupt/exception.rs
+index 2eade87ac2f1839131d676f8616b787ec00887c9..377db8cb9ce26ff9aedc3a195e55c31a007e10c6 100644
+--- a/src/arch/aarch64/interrupt/exception.rs
++++ b/src/arch/aarch64/interrupt/exception.rs
+@@ -275,11 +275,36 @@ exception_stack!(synchronous_exception_at_el0, |stack| {
+             0b010101 => {
+                 let scratch = &stack.scratch;
+                 let mut token = CleanLockToken::new();
++                let (nr, args) = (
++                    scratch.x8,
++                    [scratch.x0, scratch.x1, scratch.x2, scratch.x3, scratch.x4, scratch.x5],
++                );
++                // Syscall stops for a tracer (proc scheme `trace` handle).
++                crate::ptrace::syscall_stop(
++                    ::syscall::data::PtraceEvent {
++                        cause: ::syscall::flag::PTRACE_STOP_PRE_SYSCALL,
++                        a: nr,
++                        b: args[0],
++                        c: args[1],
++                        d: args[2],
++                        e: args[3],
++                        f: args[4],
++                    },
++                    &mut token,
++                );
+                 let ret = syscall::syscall(
+-                    scratch.x8, scratch.x0, scratch.x1, scratch.x2, scratch.x3, scratch.x4,
+-                    scratch.x5, &mut token,
++                    nr, args[0], args[1], args[2], args[3], args[4], args[5], &mut token,
+                 );
+                 stack.scratch.x0 = ret;
++                crate::ptrace::syscall_stop(
++                    ::syscall::data::PtraceEvent {
++                        cause: ::syscall::flag::PTRACE_STOP_POST_SYSCALL,
++                        a: nr,
++                        b: ret,
++                        ..Default::default()
++                    },
++                    &mut token,
++                );
+                 // Signal delivery saves x0 for the userspace trampoline.
+                 // It must see the completed syscall result, including when
+                 // SYS_YIELD is used to notice pending/spurious signals.
+diff --git a/src/context/context.rs b/src/context/context.rs
+index 3b6b0b6aa4c7b3570248d724118f46c5345acde0..95388c00a9d33ab5527badb6f494807933f25631 100644
+--- a/src/context/context.rs
++++ b/src/context/context.rs
+@@ -133,6 +133,9 @@ pub struct Context {
+     /// not running, otherwise the status must be read from the percpu (which can not be accessed
+     /// by other hw-threads, unless frozen).
+     pub inside_syscall: bool,
++    /// The trace session of this thread (proc scheme `trace` handle), if a
++    /// tracer has one open.
++    pub ptrace: Option<Arc<crate::ptrace::Session>>,
+ 
+     #[cfg(feature = "syscall_debug")]
+     pub syscall_debug_info: crate::syscall::debug::SyscallDebugInfo,
+@@ -233,6 +236,7 @@ impl Context {
+             sched_cpu_time: 0,
+             sched_affinity: LogicalCpuSet::all(),
+             inside_syscall: false,
++            ptrace: None,
+             syscall_head: SyscallFrame::Free(RaiiFrame::allocate()?),
+             syscall_tail: SyscallFrame::Free(RaiiFrame::allocate()?),
+             wake: None,
+diff --git a/src/ptrace.rs b/src/ptrace.rs
+index 6cf59407e3f28d6fa888fc4eddc8335743f10c81..5211e294ced57111d076252d6b8a60049fe90b8a 100644
+--- a/src/ptrace.rs
++++ b/src/ptrace.rs
+@@ -11,7 +11,14 @@ use crate::{
+ };
+ 
+ use alloc::{collections::VecDeque, sync::Arc};
+-use core::cmp;
++use core::{
++    cmp,
++    sync::atomic::{AtomicUsize, Ordering},
++};
++
++/// Open trace sessions: syscalls look for a session of their thread only
++/// while there is one somewhere.
++pub static SESSIONS: AtomicUsize = AtomicUsize::new(0);
+ use spin::Mutex;
+ use syscall::data::GlobalSchemes;
+ 
+@@ -25,7 +32,9 @@ use syscall::data::GlobalSchemes;
+ pub struct SessionData {
+     pub(crate) breakpoint: Option<Breakpoint>,
+     events: VecDeque<PtraceEvent>,
+-    file_id: usize,
++    pub(crate) file_id: usize,
++    /// The traced thread has exited: reads return what is queued, then 0.
++    pub(crate) tracee_gone: bool,
+ }
+ impl SessionData {
+     fn add_event(&mut self, event: PtraceEvent, token: &mut CleanLockToken) {
+@@ -94,6 +103,7 @@ impl Session {
+                 breakpoint: None,
+                 events: VecDeque::new(),
+                 file_id,
++                tracee_gone: false,
+             }),
+             tracee: WaitCondition::new(),
+             tracer: WaitCondition::new(),
+@@ -165,6 +175,21 @@ pub(crate) struct Breakpoint {
+ ///
+ /// Note: Don't call while holding any locks or allocated data, this will
+ /// switch contexts and may in fact just never terminate.
++/// Waits until the session has an event to read or its thread has exited.
++/// A signal to the tracer ends the wait with EINTR.
++pub fn wait_event(session: &Session, token: &mut CleanLockToken) -> Result<()> {
++    loop {
++        let data = session.data.lock();
++        if !data.events.is_empty() || data.tracee_gone {
++            return Ok(());
++        }
++        let mut token = token.downgrade();
++        if !session.tracer.wait(data, "ptrace::wait_event", &mut token) {
++            return Err(Error::new(EINTR));
++        }
++    }
++}
++
+ pub fn wait(session: Arc<Session>, token: &mut CleanLockToken) -> Result<()> {
+     loop {
+         // Lock the data, to make sure we're reading the final value before going
+@@ -173,7 +198,10 @@ pub fn wait(session: Arc<Session>, token: &mut CleanLockToken) -> Result<()> {
+         let mut token = token.downgrade();
+ 
+         // Wake up if a breakpoint is already reached or there's an unread event
+-        if data.breakpoint.as_ref().map(|b| b.reached).unwrap_or(false) || !data.events.is_empty() {
++        if data.breakpoint.as_ref().map(|b| b.reached).unwrap_or(false)
++            || !data.events.is_empty()
++            || data.tracee_gone
++        {
+             break;
+         }
+ 
+@@ -194,6 +222,62 @@ pub fn wait(session: Arc<Session>, token: &mut CleanLockToken) -> Result<()> {
+ ///
+ /// Note: Don't call while holding any locks or allocated data, this
+ /// will switch contexts and may in fact just never terminate.
++/// A syscall stop of the current thread (PTRACE_STOP_PRE_SYSCALL or
++/// PTRACE_STOP_POST_SYSCALL in `event.cause`): when its tracer asked for
++/// this kind of stop, queue the event for the tracer and sleep until the
++/// tracer resumes the thread (by writing new flags to its trace handle) or
++/// closes the session. A signal ends the stop as well, so that a killed
++/// thread still exits.
++pub fn syscall_stop(event: PtraceEvent, token: &mut CleanLockToken) {
++    if SESSIONS.load(Ordering::Relaxed) == 0 {
++        return;
++    }
++    let session = {
++        let context = crate::context::current();
++        let context = context.read(token.token());
++        match context.ptrace {
++            Some(ref session) => Arc::clone(session),
++            None => return,
++        }
++    };
++    {
++        let mut data = session.data.lock();
++        match data.breakpoint.as_mut() {
++            Some(bp) if bp.flags.contains(event.cause & PTRACE_STOP_MASK) => bp.reached = true,
++            _ => return,
++        }
++        data.add_event(event, token);
++    }
++    session.tracer.notify(token);
++    loop {
++        let data = session.data.lock();
++        if !data.is_reached() {
++            return;
++        }
++        let mut token = token.downgrade();
++        if !session.tracee.wait(data, "ptrace::syscall_stop", &mut token) {
++            return;
++        }
++    }
++}
++
++/// The traced thread exits: tell the tracer (a PTRACE_STOP_EXIT event when
++/// it asked for it) and let its reads end.
++pub fn tracee_exited(session: &Session, token: &mut CleanLockToken) {
++    {
++        let mut data = session.data.lock();
++        data.tracee_gone = true;
++        if data
++            .breakpoint
++            .as_ref()
++            .is_some_and(|bp| bp.flags.contains(PTRACE_STOP_EXIT))
++        {
++            data.add_event(ptrace_event!(PTRACE_STOP_EXIT), token);
++        }
++    }
++    close_tracee(session, token);
++}
++
+ pub fn breakpoint_callback(
+     match_flags: PtraceFlags,
+     event: Option<PtraceEvent>,
+diff --git a/src/scheme/proc.rs b/src/scheme/proc.rs
+index 836a8ecd33e734a93d3b68f40cab869f84669e83..6f05862c73ffc030a6061e147579869e21f3e2e7 100644
+--- a/src/scheme/proc.rs
++++ b/src/scheme/proc.rs
+@@ -14,7 +14,7 @@ use crate::{
+     },
+     sync::{CleanLockToken, LockToken, RwLock, L1, L4},
+     syscall::{
+-        data::{GrantDesc, Map, SetSighandlerData, Stat},
++        data::{GrantDesc, Map, PtraceEvent, SetSighandlerData, Stat},
+         error::*,
+         flag::*,
+         usercopy::{UserSliceRo, UserSliceRw, UserSliceWo},
+@@ -158,6 +158,10 @@ enum ContextHandle {
+     SchedAffinity,
+ 
+     MmapMinAddr(Arc<AddrSpaceWrapper>),
++    /// A trace session of the thread (one at a time): reading waits for and
++    /// returns PtraceEvents (0 once the thread has exited); writing
++    /// PtraceFlags sets which stops to make and resumes a stopped thread.
++    Trace(Arc<ptrace::Session>),
+ }
+ #[derive(Clone)]
+ struct Handle {
+@@ -260,6 +264,16 @@ impl ProcScheme {
+                 false,
+             ),
+             "sched-affinity" => (ContextHandle::SchedAffinity, true),
++            "trace" => {
++                let session = ptrace::Session::new(0);
++                let mut context = context.write(token.token());
++                if context.ptrace.is_some() {
++                    return Err(Error::new(EBUSY));
++                }
++                context.ptrace = Some(Arc::clone(&session));
++                ptrace::SESSIONS.fetch_add(1, Ordering::Relaxed);
++                (ContextHandle::Trace(session), false)
++            }
+             "status" => (ContextHandle::Status { privileged: false }, false),
+             _ if path.starts_with("auth-") => {
+                 let nonprefix = &path["auth-".len()..];
+@@ -428,8 +442,17 @@ impl KernelScheme for ProcScheme {
+         token: &mut CleanLockToken,
+     ) -> Result<EventFlags> {
+         let handles = HANDLES.read(token.token());
+-        let _handle = handles.get(&id).ok_or(Error::new(EBADF))?;
++        let handle = handles.get(&id).ok_or(Error::new(EBADF))?;
+ 
++        if let ContextHandle::Trace(ref session) = handle.kind {
++            let mut data = session.data.lock();
++            data.file_id = id;
++            let mut flags = data.session_fevent_flags();
++            if data.tracee_gone {
++                flags |= EventFlags::EVENT_READ;
++            }
++            return Ok(flags);
++        }
+         Ok(EventFlags::empty())
+     }
+ 
+@@ -488,6 +511,25 @@ impl KernelScheme for ProcScheme {
+             } => {
+                 context.write(token.token()).files = new_ft;
+             }
++            Handle {
++                kind: ContextHandle::Trace(session),
++                context,
++            } => {
++                {
++                    let mut context = context.write(token.token());
++                    if context
++                        .ptrace
++                        .as_ref()
++                        .is_some_and(|s| Arc::ptr_eq(s, &session))
++                    {
++                        context.ptrace = None;
++                    }
++                }
++                session.data.lock().set_breakpoint(None);
++                ptrace::SESSIONS.fetch_sub(1, Ordering::Relaxed);
++                // Wakes a thread stopped for this session.
++                ptrace::close_session(&session, token);
++            }
+             _ => (),
+         }
+         Ok(())
+@@ -998,6 +1040,13 @@ impl ContextHandle {
+         token: &mut CleanLockToken,
+     ) -> Result<usize> {
+         match self {
++            ContextHandle::Trace(session) => {
++                let flags = PtraceFlags::from_bits_truncate(unsafe { buf.read_exact::<u64>()? });
++                session.data.lock().set_breakpoint(Some(flags));
++                // Resumes the thread if it is stopped.
++                session.tracee.notify(token);
++                Ok(size_of::<u64>())
++            }
+             Self::AddrSpace { addrspace } => {
+                 let mut chunks = buf.usizes();
+                 let mut words_read = 0;
+@@ -1457,6 +1506,19 @@ impl ContextHandle {
+         token: &mut CleanLockToken,
+     ) -> Result<usize> {
+         match self {
++            ContextHandle::Trace(session) => {
++                ptrace::wait_event(session, token)?;
++                let mut events = [PtraceEvent::default(); 16];
++                let max = core::cmp::min(events.len(), buf.len() / size_of::<PtraceEvent>());
++                let count = session.data.lock().recv_events(&mut events[..max]);
++                let bytes = unsafe {
++                    core::slice::from_raw_parts(
++                        events.as_ptr().cast::<u8>(),
++                        count * size_of::<PtraceEvent>(),
++                    )
++                };
++                buf.copy_common_bytes_from_slice(bytes)
++            }
+             ContextHandle::Regs(kind) => {
+                 union Output {
+                     float: FloatRegisters,
+diff --git a/src/syscall/process.rs b/src/syscall/process.rs
+index 07ca646d124934accb28fb0b6c894a8f4a8b6366..4eb84f37320112cb6240259793fe9e0b730add2b 100644
+--- a/src/syscall/process.rs
++++ b/src/syscall/process.rs
+@@ -45,7 +45,7 @@ pub fn exit_context(
+     token: &mut CleanLockToken,
+     context_lock: Arc<RwLock<crate::sync::L4, context::Context>>,
+ ) {
+-    let (addrspace_opt, mut close_files) = {
++    let (addrspace_opt, mut close_files, ptrace_session) = {
+         let mut context = context_lock.write(token.token());
+         let (context, token) = context.token_split();
+         let close_files = Arc::try_unwrap(mem::take(&mut context.files))
+@@ -55,7 +55,7 @@ pub fn exit_context(
+             .and_then(|a| Arc::try_unwrap(a).ok());
+         drop(mem::replace(&mut context.syscall_head, SyscallFrame::Dummy));
+         drop(mem::replace(&mut context.syscall_tail, SyscallFrame::Dummy));
+-        (addrspace_opt, close_files)
++        (addrspace_opt, close_files, context.ptrace.take())
+     };
+ 
+     // Files must be closed while context is valid so that messages can be passed
+@@ -70,6 +70,9 @@ pub fn exit_context(
+ 
+         guard.owner_proc_id
+     };
++    if let Some(session) = ptrace_session {
++        crate::ptrace::tracee_exited(&session, token);
++    }
+     if let Some(owner) = owner {
+         event::trigger(
+             GlobalSchemes::Proc.scheme_id(),

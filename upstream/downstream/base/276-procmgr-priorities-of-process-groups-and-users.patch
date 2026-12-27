@@ -1,0 +1,137 @@
+diff --git a/bootstrap/src/procmgr.rs b/bootstrap/src/procmgr.rs
+index 357290c09c8dc114261565932b016009c2674211..3fd34f6884dfa029c399cdc4528b9289e768e2c6 100644
+--- a/bootstrap/src/procmgr.rs
++++ b/bootstrap/src/procmgr.rs
+@@ -1461,23 +1461,21 @@ impl<'a> ProcScheme<'a> {
+                     // FIXME remove this ProcCall variant
+                     ProcCall::Setrens => Response::ready_err(EINVAL, op),
+                     ProcCall::SetProcPriority => {
+-                        let target_pid = NonZeroUsize::new(metadata[1] as usize)
+-                            .map_or(fd_pid, |n| ProcessId(n.get()));
+-
++                        // [which] follows the priority; without it, a process.
++                        let which = metadata.get(3).copied().unwrap_or(0);
+                         let new_prio = metadata[2] as u32;
+ 
+                         Ready(Response::new(
+-                            self.on_setprocprio(fd_pid, target_pid, new_prio)
++                            self.on_setprocprio(fd_pid, which, metadata[1], new_prio)
+                                 .map(|()| 0),
+                             op,
+                         ))
+                     }
+                     ProcCall::GetProcPriority => {
+-                        let target_pid = NonZeroUsize::new(metadata[1] as usize)
+-                            .map_or(fd_pid, |n| ProcessId(n.get()));
++                        let which = metadata.get(2).copied().unwrap_or(0);
+ 
+                         Ready(Response::new(
+-                            self.on_getprocprio(fd_pid, target_pid)
++                            self.on_getprocprio(fd_pid, which, metadata[1])
+                                 .map(|prio| prio as usize),
+                             op,
+                         ))
+@@ -3237,10 +3235,55 @@ impl<'a> ProcScheme<'a> {
+         Ok(string.into_bytes())
+     }
+ 
++    /// The processes `which` (0 a process, 1 a process group, 2 a user, as
++    /// PRIO_PROCESS, PRIO_PGRP and PRIO_USER) and `who` (0: the caller's)
++    /// name, for getpriority and setpriority.
++    fn prio_targets(
++        &self,
++        caller_pid: ProcessId,
++        which: u64,
++        who: u64,
++    ) -> Result<Vec<Rc<RefCell<Process>>>> {
++        let caller = self
++            .processes
++            .get(&caller_pid)
++            .ok_or(Error::new(ESRCH))?
++            .borrow();
++        let who = who as usize;
++        let targets: Vec<_> = match which {
++            0 => {
++                let pid = if who == 0 { caller_pid } else { ProcessId(who) };
++                self.processes.get(&pid).into_iter().cloned().collect()
++            }
++            1 => {
++                let pgid = if who == 0 { caller.pgid } else { ProcessId(who) };
++                self.processes
++                    .iter()
++                    .filter(|(_, proc)| proc.borrow().pgid == pgid)
++                    .map(|(_, proc)| Rc::clone(proc))
++                    .collect()
++            }
++            2 => {
++                let uid = if who == 0 { caller.ruid } else { who as u32 };
++                self.processes
++                    .iter()
++                    .filter(|(_, proc)| proc.borrow().ruid == uid)
++                    .map(|(_, proc)| Rc::clone(proc))
++                    .collect()
++            }
++            _ => return Err(Error::new(EINVAL)),
++        };
++        if targets.is_empty() {
++            return Err(Error::new(ESRCH));
++        }
++        Ok(targets)
++    }
++
+     fn on_setprocprio(
+         &mut self,
+         caller_pid: ProcessId,
+-        target_pid: ProcessId,
++        which: u64,
++        who: u64,
+         new_prio: u32,
+     ) -> Result<()> {
+         if new_prio >= 40 {
+@@ -3254,25 +3297,33 @@ impl<'a> ProcScheme<'a> {
+             .borrow()
+             .euid;
+ 
+-        let target_rc = self.processes.get(&target_pid).ok_or(Error::new(ESRCH))?;
+-        let mut target = target_rc.borrow_mut();
++        // Every permitted target changes; EPERM if one could not.
++        let mut result = Ok(());
++        for target_rc in self.prio_targets(caller_pid, which, who)? {
++            let mut target = target_rc.borrow_mut();
+ 
+-        if caller_euid != 0 && caller_euid != target.euid {
+-            return Err(Error::new(EPERM));
+-        }
++            if caller_euid != 0 && caller_euid != target.euid {
++                result = Err(Error::new(EPERM));
++                continue;
++            }
+ 
+-        target.prio = new_prio;
++            target.prio = new_prio;
+ 
+-        if let Err(err) = target.sync_kernel_attrs(&self.auth) {
+-            log::warn!("Failed to sync proc attrs in setprocprio: {err}");
++            if let Err(err) = target.sync_kernel_attrs(&self.auth) {
++                log::warn!("Failed to sync proc attrs in setprocprio: {err}");
++            }
+         }
+-        Ok(())
++        result
+     }
+ 
+-    // FIXME use caller_pid or remove it from function signature
+-    fn on_getprocprio(&self, caller_pid: ProcessId, target_pid: ProcessId) -> Result<u32> {
+-        let target_rc = self.processes.get(&target_pid).ok_or(Error::new(ESRCH))?;
+-        Ok(target_rc.borrow().prio)
++    /// The highest priority (lowest nice value) among the targets.
++    fn on_getprocprio(&self, caller_pid: ProcessId, which: u64, who: u64) -> Result<u32> {
++        let targets = self.prio_targets(caller_pid, which, who)?;
++        Ok(targets
++            .iter()
++            .map(|target| target.borrow().prio)
++            .min()
++            .unwrap_or(20))
+     }
+ }
+ 

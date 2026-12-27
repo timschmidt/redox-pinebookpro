@@ -1,0 +1,26 @@
+diff --git a/src/arch/aarch64/interrupt/irq.rs b/src/arch/aarch64/interrupt/irq.rs
+index adc5b5505970fcbba641945011280822e6179d06..47d0f6258ba15953ce01cb558d8db01f03a69030 100644
+--- a/src/arch/aarch64/interrupt/irq.rs
++++ b/src/arch/aarch64/interrupt/irq.rs
+@@ -7,10 +7,20 @@ use crate::{
+     sync::CleanLockToken,
+ };
+ 
+-// use crate::percpu::PercpuBlock;
++use crate::percpu::PercpuBlock;
+ 
+ unsafe fn dispatch() {
+     let (raw_iar, hwirq, virq) = irqchip::acknowledge_root();
++    // Count it (/scheme/sys/stat "IRQs", the per-CPU irq field; vmstat's
++    // "in"), as x86 does: by the number drivers use (the virq) where it has
++    // one below 256, else the GIC ID (timer, IPIs). IDs 1020..1023 are
++    // spurious, nothing was acknowledged.
++    if hwirq < 1020 {
++        let index = virq.filter(|v| *v < 256).unwrap_or(hwirq as usize);
++        if let Ok(index) = u8::try_from(index) {
++            PercpuBlock::current().stats.add_irq(index);
++        }
++    }
+     if ipi::handle(hwirq, raw_iar) {
+         return;
+     }

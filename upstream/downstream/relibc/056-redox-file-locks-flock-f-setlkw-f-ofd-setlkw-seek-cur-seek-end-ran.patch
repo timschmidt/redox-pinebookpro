@@ -1,0 +1,185 @@
+diff --git a/src/platform/redox/mod.rs b/src/platform/redox/mod.rs
+index 133b8fb6bcea42b08e8c355f54bcf3af4652c1e5..3fdb9973cc180003297881297a2484f310146893 100644
+--- a/src/platform/redox/mod.rs
++++ b/src/platform/redox/mod.rs
+@@ -31,16 +31,19 @@ use crate::{
+     header::{
+         bits_sigset_t::sigset_t,
+         errno::{
+-            EACCES, EBADF, EBADFD, EFAULT, EFBIG, EINTR, EINVAL, EIO, EMFILE, ENAMETOOLONG,
+-            ENOENT, ENOEXEC, ENOMEM, ENOSYS, EOPNOTSUPP, EPERM, EPIPE,
++            EACCES, EAGAIN, EBADF, EBADFD, EFAULT, EFBIG, EINTR, EINVAL, EIO, EMFILE, ENAMETOOLONG,
++            ENOENT, ENOEXEC, ENOMEM, ENOSYS, EOPNOTSUPP, EOVERFLOW, EPERM, EPIPE, EWOULDBLOCK,
+         },
+         fcntl::{
+             self, AT_EACCESS, AT_EMPTY_PATH, AT_FDCWD, AT_REMOVEDIR, AT_SYMLINK_FOLLOW, F_GETLK,
+-            F_OFD_GETLK, F_OFD_SETLK, F_RDLCK, F_SETLK, F_SETLKW, F_UNLCK, F_WRLCK, flock,
++            F_OFD_GETLK, F_OFD_SETLK, F_OFD_SETLKW, F_RDLCK, F_SETLK, F_SETLKW, F_UNLCK, F_WRLCK,
++            flock,
+         },
+         limits::{self},
+         poll::pollfd,
+-        signal::{NSIG, SIGEV_NONE, SIGEV_SIGNAL, SIGEV_THREAD, SIGPIPE, SIGRTMAX, SIGRTMIN, sigevent},
++        signal::{
++            NSIG, SIGEV_NONE, SIGEV_SIGNAL, SIGEV_THREAD, SIGPIPE, SIGRTMAX, SIGRTMIN, sigevent,
++        },
+         stdio::RENAME_NOREPLACE,
+         sys_file,
+         sys_mman::{MAP_ANONYMOUS, PROT_READ, PROT_WRITE},
+@@ -59,7 +62,7 @@ use crate::{
+             CLOCK_MONOTONIC, CLOCK_PROCESS_CPUTIME_ID, CLOCK_REALTIME, CLOCK_THREAD_CPUTIME_ID,
+             TIMER_ABSTIME, itimerspec, timespec,
+         },
+-        unistd::{F_OK, R_OK, SEEK_CUR, SEEK_SET, W_OK, X_OK},
++        unistd::{F_OK, R_OK, SEEK_CUR, SEEK_END, SEEK_SET, W_OK, X_OK},
+     },
+     io::{self, BufReader, prelude::*},
+     iter::NulTerminated,
+@@ -276,7 +279,9 @@ impl Pal for Sys {
+         let mut mono = timespec::default();
+         Self::clock_gettime(CLOCK_MONOTONIC, Out::from_mut(&mut mono))?;
+         let mono_ns = mono.tv_sec as u128 * 1_000_000_000 + mono.tv_nsec as u128;
+-        let start = (sec * 1_000_000_000 + nsec).checked_sub(mono_ns).ok_or(Errno(EINVAL))?;
++        let start = (sec * 1_000_000_000 + nsec)
++            .checked_sub(mono_ns)
++            .ok_or(Errno(EINVAL))?;
+ 
+         // Opening it for writing fails with EPERM unless we are root.
+         let file = File::open(
+@@ -430,7 +435,12 @@ impl Pal for Sys {
+                             len + start,
+                             flock.l_pid
+                         );
+-                        return r.map(|_| 0).map_err(Errno::from);
++                        // A conflicting lock is EAGAIN for fcntl (the
++                        // scheme says EWOULDBLOCK, a separate errno here).
++                        return r.map(|_| 0).map_err(|err| match err.errno {
++                            EWOULDBLOCK => Errno(EAGAIN),
++                            errno => Errno(errno),
++                        });
+                     }
+ 
+                     _ => return Err(Errno(EINVAL)),
+@@ -502,7 +512,29 @@ impl Pal for Sys {
+                 return Ok(0);
+             }
+ 
+-            F_SETLKW => log::warn!("F_SETLKW: not yet implemented"),
++            F_SETLKW | F_OFD_SETLKW => {
++                // The lock table (in the filesystem scheme) has no queue of
++                // waiters, so wait by retrying: soon at first, then every
++                // 50 ms. A signal ends the wait with EINTR, as POSIX wants.
++                let try_cmd = if cmd == F_SETLKW {
++                    F_SETLK
++                } else {
++                    F_OFD_SETLK
++                };
++                let mut wait_ms = 1;
++                loop {
++                    match Self::fcntl(fd, try_cmd, args) {
++                        Err(Errno(EAGAIN)) => {}
++                        other => return other,
++                    }
++                    let ts = timespec {
++                        tv_sec: 0,
++                        tv_nsec: wait_ms * 1_000_000,
++                    };
++                    Self::nanosleep(&ts, None)?;
++                    wait_ms = (wait_ms * 2).min(50);
++                }
++            }
+ 
+             _ => {}
+         }
+@@ -516,9 +548,35 @@ impl Pal for Sys {
+         Ok(())
+     }
+ 
+-    fn flock(_fd: c_int, _operation: c_int) -> Result<()> {
+-        // TODO: Redox does not have file locking yet
+-        Ok(())
++    fn flock(fd: c_int, operation: c_int) -> Result<()> {
++        // A whole-file lock owned by the open file description, as flock()
++        // locks are: shared by dup() and fork(), released when the last
++        // descriptor of it is closed.
++        let l_type = match operation & !sys_file::LOCK_NB {
++            sys_file::LOCK_SH => F_RDLCK,
++            sys_file::LOCK_EX => F_WRLCK,
++            sys_file::LOCK_UN => F_UNLCK,
++            _ => return Err(Errno(EINVAL)),
++        };
++        let cmd = if operation & sys_file::LOCK_NB != 0 || l_type == F_UNLCK {
++            F_OFD_SETLK
++        } else {
++            F_OFD_SETLKW
++        };
++        let mut lock = flock {
++            l_type: l_type as c_short,
++            l_whence: SEEK_SET as c_short,
++            l_start: 0,
++            l_len: 0,
++            l_pid: 0,
++        };
++        match Self::fcntl(fd, cmd, &mut lock as *mut flock as c_ulonglong) {
++            // Files of schemes without a lock table (pipes, devices) can't
++            // be locked by anyone else either: the lock is trivially held.
++            Err(Errno(ENOSYS | EOPNOTSUPP)) => Ok(()),
++            Err(Errno(EAGAIN)) => Err(Errno(EWOULDBLOCK)),
++            other => other.map(|_| ()),
++        }
+     }
+ 
+     unsafe fn fork() -> Result<pid_t> {
+@@ -2138,29 +2196,30 @@ impl Sys {
+         start: off_t,
+         len: off_t,
+     ) -> Result<(off_t, off_t)> {
+-        // let file_off = Self::lseek(fd, 0, SEEK_SET)?;
+-        match i32::from(whence) {
+-            SEEK_SET => {
+-                let (start, len) = if len < 0 {
+-                    (start + len, -len)
+-                } else {
+-                    (start, len)
+-                };
+-
+-                if start < 0 {
+-                    return Err(Errno(EINVAL));
+-                }
+-
+-                assert!(len >= 0);
+-                Ok((start, len))
+-            }
+-            // FIXME: andypython: SEEK_CUR, SEEK_END
+-            _ => {
+-                log::warn!(
+-                    "Sys::relative_to_absolute_foffset: whence={whence} not yet implemented"
+-                );
+-                Ok((0, 0))
++        let base = match i32::from(whence) {
++            SEEK_SET => 0,
++            SEEK_CUR => Self::lseek(fd as c_int, 0, SEEK_CUR)?,
++            SEEK_END => {
++                let mut st = stat::default();
++                Self::fstat(fd as c_int, Out::from_mut(&mut st))?;
++                st.st_size
+             }
++            _ => return Err(Errno(EINVAL)),
++        };
++        let start = base.checked_add(start).ok_or(Errno(EOVERFLOW))?;
++        let (start, len) = if len < 0 {
++            (start.checked_add(len).ok_or(Errno(EINVAL))?, -len)
++        } else {
++            (start, len)
++        };
++        if start < 0 {
++            return Err(Errno(EINVAL));
++        }
++        // The lock's last byte must be a valid offset (the lock table
++        // rejects anything past i64::MAX).
++        if len > 0 && start.checked_add(len - 1).is_none() {
++            return Err(Errno(EOVERFLOW));
+         }
++        Ok((start, len))
+     }
+ }

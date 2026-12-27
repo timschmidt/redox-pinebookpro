@@ -1,0 +1,32 @@
+diff --git a/src/header/unistd/sysconf/redox.rs b/src/header/unistd/sysconf/redox.rs
+index cc5c6ba35cfb55348bfd4aaa28bfdf62b8f83e1e..6e38eb9853eefa50b32ce63f88d1753b71eb603f 100644
+--- a/src/header/unistd/sysconf/redox.rs
++++ b/src/header/unistd/sysconf/redox.rs
+@@ -12,7 +12,27 @@ use crate::{
+     },
+ };
+ 
++/// The values Redox used before the constants were unified (aedcb682).
++/// Rust's `libc` crate (0.2.191 and earlier) still passes them, so without
++/// these `std::thread::available_parallelism()` fails with EINVAL, and with
++/// it `cargo build`. None of them is used by a current constant.
++const LEGACY_SC_NPROCESSORS_CONF: c_int = 57;
++const LEGACY_SC_NPROCESSORS_ONLN: c_int = 58;
++const LEGACY_SC_PHYS_PAGES: c_int = 59;
++const LEGACY_SC_AVPHYS_PAGES: c_int = 60;
++const LEGACY_SC_SIGQUEUE_MAX: c_int = 190;
++const LEGACY_SC_REALTIME_SIGNALS: c_int = 191;
++
+ pub(super) fn sysconf_impl(name: c_int) -> c_long {
++    let name = match name {
++        LEGACY_SC_NPROCESSORS_CONF => _SC_NPROCESSORS_CONF,
++        LEGACY_SC_NPROCESSORS_ONLN => _SC_NPROCESSORS_ONLN,
++        LEGACY_SC_PHYS_PAGES => _SC_PHYS_PAGES,
++        LEGACY_SC_AVPHYS_PAGES => _SC_AVPHYS_PAGES,
++        LEGACY_SC_SIGQUEUE_MAX => _SC_SIGQUEUE_MAX,
++        LEGACY_SC_REALTIME_SIGNALS => _SC_REALTIME_SIGNALS,
++        name => name,
++    };
+     //TODO: Real values
+     match name {
+         _SC_ARG_MAX => 4096,

@@ -1,0 +1,365 @@
+diff --git a/drivers/storage/rk3399-mmcd/src/dt.rs b/drivers/storage/rk3399-mmcd/src/dt.rs
+index 8279e888c0ef436c46a279f82a6e0c01ff9e7c90..409e1c32bd50a05ab4cf5db66d91c7df3151c1de 100644
+--- a/drivers/storage/rk3399-mmcd/src/dt.rs
++++ b/drivers/storage/rk3399-mmcd/src/dt.rs
+@@ -20,6 +20,8 @@ pub struct MmcNode {
+     pub non_removable: bool,
+     pub sdio: bool,
+     pub has_phys: bool,
++    /// `/scheme/irq/phandle-…` path of the controller's interrupt.
++    pub irq: Option<String>,
+ }
+ 
+ pub fn read_dtb() -> Option<Vec<u8>> {
+@@ -88,6 +90,7 @@ pub fn find_mmc_nodes(fdt: &Fdt<'_>, compatible: &[&str]) -> Vec<MmcNode> {
+             non_removable: prop_present(&node, "non-removable"),
+             sdio: prop_present(&node, "cap-sdio-irq") || prop_present(&node, "mmc-pwrseq"),
+             has_phys: prop_present(&node, "phys"),
++            irq: irq_path(fdt, &node),
+         });
+     }
+     out
+@@ -119,3 +122,31 @@ pub fn find_emmc_phy(fdt: &Fdt<'_>) -> Option<usize> {
+     }
+     Some(grf_base + offset)
+ }
++
++/// The kernel IRQ scheme path for a node's first interrupt: its `interrupts`
++/// cells under the `interrupt-parent` phandle (the node's own or the root's).
++pub fn irq_path(fdt: &Fdt<'_>, node: &DtNode<'_>) -> Option<String> {
++    let be32 = |b: &[u8]| -> Vec<u32> {
++        b.chunks_exact(4)
++            .map(|c| u32::from_be_bytes([c[0], c[1], c[2], c[3]]))
++            .collect()
++    };
++    let cells = be32(node.raw_property("interrupts")?.value);
++    let parent = node
++        .raw_property("interrupt-parent")
++        .or_else(|| fdt.find_node("/")?.raw_property("interrupt-parent"))
++        .map(|p| be32(p.value))?;
++    let parent = *parent.first()?;
++    let ic = fdt.all_nodes().map(|(_, n)| n).find(|n| {
++        n.raw_property("phandle")
++            .is_some_and(|p| be32(p.value).first() == Some(&parent))
++    })?;
++    let ncells = ic
++        .raw_property("#interrupt-cells")
++        .and_then(|p| be32(p.value).first().copied())? as usize;
++    if ncells == 0 || cells.len() < ncells {
++        return None;
++    }
++    let addr: Vec<String> = cells[..ncells].iter().map(u32::to_string).collect();
++    Some(format!("/scheme/irq/phandle-{parent}/{}", addr.join(",")))
++}
+diff --git a/drivers/storage/rk3399-mmcd/src/dwmmc.rs b/drivers/storage/rk3399-mmcd/src/dwmmc.rs
+index 4a2971d51271b42260d151a0f0d9ae161091915e..ad2c61e8af980f57e89b7823cd1beb69e466c30c 100644
+--- a/drivers/storage/rk3399-mmcd/src/dwmmc.rs
++++ b/drivers/storage/rk3399-mmcd/src/dwmmc.rs
+@@ -14,7 +14,7 @@ use log::{debug, error, info, warn};
+ use syscall::{Error, Result, EINVAL, EIO, EOVERFLOW};
+ 
+ use crate::card::{self, Reg128, BLOCK_SIZE, MAX_BLOCKS_PER_CMD};
+-use crate::hw::{poll_until, sleep_ms, Deadline, Mmio};
++use crate::hw::{poll_backoff, poll_until, sleep_ms, Deadline, IrqWaiter, Mmio};
+ 
+ // Registers
+ const CTRL: usize = 0x000;
+@@ -252,6 +252,8 @@ pub struct DwMmc {
+     blocks: u64,
+     name: String,
+     idmac: Option<Idmac>,
++    /// The controller interrupt, for DMA completion (polled without it).
++    irq: Option<IrqWaiter>,
+ }
+ 
+ impl DwMmc {
+@@ -332,6 +334,7 @@ impl DwMmc {
+             high_capacity: false,
+             blocks: 0,
+             idmac: None,
++            irq: None,
+             name,
+         };
+         if opts.pio {
+@@ -467,7 +470,7 @@ impl DwMmc {
+     }
+ 
+     fn wait_not_busy(&self, timeout: Duration) -> bool {
+-        poll_until(timeout, || self.regs.r32(STATUS) & STATUS_BUSY == 0)
++        poll_backoff(timeout, || self.regs.r32(STATUS) & STATUS_BUSY == 0)
+     }
+ 
+     /// Issue a "update clock registers only" command.
+@@ -730,6 +733,17 @@ impl DwMmc {
+         Ok(r[0])
+     }
+ 
++    /// Use the controller interrupt to wait for DMA transfers.
++    pub fn set_irq(&mut self, irq: IrqWaiter) {
++        self.irq = Some(irq);
++    }
++
++    /// Whether block transfers use the IDMAC.
++    pub fn has_dma(&self) -> bool {
++        self.idmac.is_some()
++    }
++
++
+     /// Stop and reset the IDMAC and return the FIFO to the CPU (Linux
+     /// dw_mci_idmac_stop_dma).
+     fn idmac_stop(&self) {
+@@ -769,8 +783,18 @@ impl DwMmc {
+             IDINTEN,
+             IDSTS_TI | IDSTS_RI | IDSTS_NI | IDSTS_AI | IDSTS_ERR,
+         );
+-        self.regs
+-            .w32(CTRL, self.regs.r32(CTRL) | CTRL_USE_IDMAC | CTRL_DMA_ENABLE);
++        let int_enable = if self.irq.is_some() {
++            // Data over and data errors raise the interrupt (IDMAC completion
++            // through IDINTEN above); command completion stays polled.
++            self.regs.w32(INTMASK, INT_DTO | INT_DATA_ERR);
++            CTRL_INT_ENABLE
++        } else {
++            0
++        };
++        self.regs.w32(
++            CTRL,
++            self.regs.r32(CTRL) | CTRL_USE_IDMAC | CTRL_DMA_ENABLE | int_enable,
++        );
+         self.regs.w32(BMOD, BMOD_DE | BMOD_FB);
+         self.regs.w32(PLDMND, 1);
+ 
+@@ -790,19 +814,50 @@ impl DwMmc {
+         // finished with the last descriptor (status bit, or the descriptor
+         // handed back).
+         let dma_done = if write { IDSTS_TI } else { IDSTS_RI };
++        let timeout = Duration::from_millis(2000 + 4 * (bytes / 1024) as u64);
++        let idmac = self.idmac.as_ref().expect("IDMAC");
++        let done = |ints: u32, ists: u32| {
++            ints & INT_DATA_ERR != 0
++                || ists & IDSTS_ERR != 0
++                || (ints & INT_DTO != 0 && (ists & dma_done != 0 || idmac.released(last)))
++        };
+         let mut ints = 0;
+         let mut ists = 0;
+-        let idmac = self.idmac.as_ref().expect("IDMAC");
+-        let ok = poll_until(
+-            Duration::from_millis(2000 + 4 * (bytes / 1024) as u64),
+-            || {
++        let ok = if let Some(irq) = self.irq.as_mut() {
++            // Status bits are collected across interrupts: they are cleared
++            // after each one so the level-triggered line drops.
++            let deadline = std::time::Instant::now() + timeout;
++            loop {
++                ints |= self.regs.r32(RINTSTS);
++                ists |= self.regs.r32(IDSTS);
++                if done(ints, ists) {
++                    break true;
++                }
++                let left = deadline.saturating_duration_since(std::time::Instant::now());
++                if left.is_zero() {
++                    break false;
++                }
++                if irq.wait(left) {
++                    let ri = self.regs.r32(RINTSTS);
++                    let is = self.regs.r32(IDSTS);
++                    ints |= ri;
++                    ists |= is;
++                    self.regs.w32(RINTSTS, ri & (INT_DTO | INT_DATA_ERR));
++                    self.regs.w32(IDSTS, is);
++                    irq.ack();
++                }
++            }
++        } else {
++            poll_until(timeout, || {
+                 ints = self.regs.r32(RINTSTS);
+                 ists = self.regs.r32(IDSTS);
+-                ints & INT_DATA_ERR != 0
+-                    || ists & IDSTS_ERR != 0
+-                    || (ints & INT_DTO != 0 && (ists & dma_done != 0 || idmac.released(last)))
+-            },
+-        );
++                done(ints, ists)
++            })
++        };
++        if self.irq.is_some() {
++            self.regs.w32(CTRL, self.regs.r32(CTRL) & !CTRL_INT_ENABLE);
++            self.regs.w32(INTMASK, 0);
++        }
+         if !ok {
+             let idmac = self.idmac.as_ref().expect("IDMAC");
+             let des0 = unsafe { std::ptr::read_volatile(&idmac.desc[0][0]) };
+diff --git a/drivers/storage/rk3399-mmcd/src/hw.rs b/drivers/storage/rk3399-mmcd/src/hw.rs
+index 96744973f7d2f40a3b0145a8352f0fdc1da95617..3771df612eba9a2932b5bf3f7a8b6fe72965bbdf 100644
+--- a/drivers/storage/rk3399-mmcd/src/hw.rs
++++ b/drivers/storage/rk3399-mmcd/src/hw.rs
+@@ -1,8 +1,13 @@
+ //! Small MMIO and timing helpers shared by both host controller drivers.
+ 
++use std::fs::{File, OpenOptions};
++use std::io::{self, Read, Write};
++use std::os::fd::AsRawFd;
+ use std::time::{Duration, Instant};
+ use std::{ptr, thread};
+ 
++use event::{EventFlags, RawEventQueue};
++
+ const PAGE_SIZE: usize = 4096;
+ 
+ /// A physically mapped register window.
+@@ -121,6 +126,31 @@ pub fn poll_until(timeout: Duration, mut cond: impl FnMut() -> bool) -> bool {
+     }
+ }
+ 
++/// Like `poll_until` for conditions that can take milliseconds (card busy
++/// while programming): spin for a short while, then sleep between polls so
++/// the CPU is free.
++pub fn poll_backoff(timeout: Duration, mut cond: impl FnMut() -> bool) -> bool {
++    const SPIN: Duration = Duration::from_micros(50);
++    const MAX_SLEEP: Duration = Duration::from_micros(100);
++    let start = Instant::now();
++    let mut sleep = Duration::from_micros(25);
++    loop {
++        if cond() {
++            return true;
++        }
++        let elapsed = start.elapsed();
++        if elapsed > timeout {
++            return cond();
++        }
++        if elapsed < SPIN {
++            std::hint::spin_loop();
++        } else {
++            thread::sleep(sleep);
++            sleep = (sleep * 2).min(MAX_SLEEP);
++        }
++    }
++}
++
+ /// Simple deadline helper for loops that do more than just poll a condition.
+ pub struct Deadline {
+     start: Instant,
+@@ -145,3 +175,100 @@ impl Deadline {
+ pub const fn hiword_update(val: u32, mask: u32, shift: u32) -> u32 {
+     ((val & mask) << shift) | ((mask << shift) << 16)
+ }
++
++/// Waits for a level-triggered device interrupt from the kernel IRQ scheme,
++/// with a timeout (a `/scheme/time` timer in the same event queue).
++pub struct IrqWaiter {
++    irq: File,
++    timer: File,
++    queue: RawEventQueue,
++    /// Interrupt count read but not yet acknowledged.
++    pending: Option<[u8; size_of::<usize>()]>,
++}
++
++impl IrqWaiter {
++    const IRQ: usize = 1;
++    const TIMER: usize = 2;
++
++    pub fn open(path: &str) -> io::Result<Self> {
++        let irq = OpenOptions::new()
++            .read(true)
++            .write(true)
++            .create(true)
++            .open(path)?;
++        let timer = OpenOptions::new()
++            .read(true)
++            .write(true)
++            .open(format!("/scheme/time/{}", syscall::CLOCK_MONOTONIC))?;
++        let queue = RawEventQueue::new()?;
++        queue.subscribe(irq.as_raw_fd() as usize, Self::IRQ, EventFlags::READ)?;
++        queue.subscribe(timer.as_raw_fd() as usize, Self::TIMER, EventFlags::READ)?;
++        Ok(Self {
++            irq,
++            timer,
++            queue,
++            pending: None,
++        })
++    }
++
++    fn now(&mut self) -> Duration {
++        let mut time = syscall::TimeSpec::default();
++        let _ = self.timer.read(&mut time);
++        Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
++    }
++
++    /// Takes a pending interrupt, if any (reads never block).
++    fn take(&mut self) -> bool {
++        if self.pending.is_some() {
++            return true;
++        }
++        let mut count = [0u8; size_of::<usize>()];
++        if self.irq.read(&mut count).unwrap_or(0) == count.len() {
++            self.pending = Some(count);
++            true
++        } else {
++            false
++        }
++    }
++
++    /// Waits until the interrupt fires or `timeout` passes; returns whether
++    /// it fired. The kernel keeps the line masked until `ack`, which the
++    /// caller must call after clearing the device's interrupt status.
++    pub fn wait(&mut self, timeout: Duration) -> bool {
++        if self.take() {
++            return true;
++        }
++        let deadline = self.now() + timeout;
++        let time = syscall::TimeSpec {
++            tv_sec: deadline.as_secs() as i64,
++            tv_nsec: deadline.subsec_nanos() as i32,
++        };
++        if self.timer.write(&time).is_err() {
++            // No timer: fall back to a short sleep so the caller re-polls.
++            thread::sleep(Duration::from_millis(1));
++            return self.take();
++        }
++        loop {
++            match self.queue.next() {
++                Some(Ok(_)) => {}
++                _ => {
++                    thread::sleep(Duration::from_millis(1));
++                    return self.take();
++                }
++            }
++            if self.take() {
++                return true;
++            }
++            if self.now() >= deadline {
++                return false;
++            }
++        }
++    }
++
++    /// Unmasks the interrupt line again.
++    pub fn ack(&mut self) {
++        if let Some(count) = self.pending.take() {
++            let _ = self.irq.write(&count);
++        }
++    }
++}
+diff --git a/drivers/storage/rk3399-mmcd/src/main.rs b/drivers/storage/rk3399-mmcd/src/main.rs
+index 049bbf2e06ecf43ed4922df172f35c4ce826fd80..94720dc0c02544439c23d69f7108a21ee9e60c8d 100644
+--- a/drivers/storage/rk3399-mmcd/src/main.rs
++++ b/drivers/storage/rk3399-mmcd/src/main.rs
+@@ -219,7 +219,17 @@ fn daemon_main(daemon: daemon::Daemon) -> ! {
+                 };
+                 let name = format!("sdmmc{}", disks.len());
+                 match dwmmc::DwMmc::new(node.reg_addr, node.reg_size, ciu_hz, &opts, name.clone()) {
+-                    Ok(host) => {
++                    Ok(mut host) => {
++                        match node.irq.as_deref().map(hw::IrqWaiter::open) {
++                            Some(Ok(irq)) if host.has_dma() => {
++                                info!("{logname}: {desc}: DMA completion interrupt {}", node.irq.as_deref().unwrap());
++                                host.set_irq(irq);
++                            }
++                            Some(Err(err)) => {
++                                warn!("{logname}: {desc}: cannot open interrupt: {err}; polling")
++                            }
++                            _ => {}
++                        }
+                         info!(
+                             "{logname}: {desc}: SD card ready as disk.sdmmc/{}: {} ({} bytes), clock {} Hz",
+                             disks.len(),

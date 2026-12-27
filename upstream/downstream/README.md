@@ -1,0 +1,54 @@
+# Downstream technical review only
+
+These are **not candidates for submission**. See the [eligibility decision](../README.md).
+The original non-merge changes credit Timothy Schmidt and Claude Opus 5.5.
+Codex partitioned and checked the diffs. The indexes preserve the source
+IDs and historical subjects, including descriptions of unfinished work.
+Use the indexes for review within this port. There are no MR descriptions,
+sign-offs or claims of independent human authorship here.
+
+Read each numbered series in order against its historical base. A shared
+source ID across adjacent files denotes parts of one change. Review them
+together, including the final integration diff. Intermediate files are
+not necessarily buildable. Large new drivers are separated by module.
+Merge-only history, reverted experiments and superseded changes within
+folded fixes are omitted. These are raw diffs, so use the
+[isolated verifier](../README.md#replay-a-series-locally) or `git apply`,
+not a mail client.
+
+## Review order and cross-project dependencies
+
+| Area | Review together | What to check |
+| --- | --- | --- |
+| Early boot | [bootloader](bootloader/), [kernel](kernel/) 1–5, [base](base/) 1–5 | UEFI handoff, interrupt cells, GICv3, UART and root storage. Kernel scope 1–5 is one bootstrap unit. |
+| Filesystems | [RedoxFS 0.8 boot reader](redoxfs-boot/), [RedoxFS 0.9 runtime](redoxfs/), [scheme](redox-scheme/), [FAT](fatfs-0.3.6/) | Keep the boot reader separate from the runtime. Check close notifications, lock ownership and F_GETLK with the kernel and relibc. Check crash recovery before using deferred writes. |
+| Runtime | [relibc](relibc/), [openlibm](openlibm/) | Review signal frames and static TLS first. Test each changed interface with C coverage. Follow arithmetic changes in the math library separately. |
+| Device services | [base](base/), [kernel](kernel/) | Match controller registration to init scripts and DT nodes. Separate debug facilities, overlay and devmem from normal operation. Review power, DMA and suspend on hardware. |
+| Processes and tracing | [kernel](kernel/), [base](base/), [strace](strace-redox/), [gdbserver](gdbserver-redox/) | Trace sessions and procmgr handles precede the two new local tools. Check fork, exec, exit and signal delivery together. The new tools have no assumed upstream base. |
+| Accounts and commands | [userutils](userutils/), [netutils](netutils/), [extrautils](extrautils/) | Check utmpx against relibc and init, names against netstack, and archive timestamps against filetime. |
+
+## Boundaries and evidence
+
+* Kernel, openlibm, netutils, userutils and the two new tool trees reproduce
+  their snapshot tree IDs. The kernel ASID, base process-memory and relibc
+  math experiments were each reverted in the source history.
+* Base omits the imported fsd/fatfs directory. Its two changed Rust files
+  are isolated against fatfs 0.3.6. Current rust-fatfs already handles
+  short dot entries, FAT32 root parents and directory moves. Retain these
+  as backport evidence only. Bootloader omits vendor/redoxfs. Its single
+  library change is isolated against RedoxFS 0.8.0. For complete builds,
+  use the [vendored trees](../../sources/) with their original licenses.
+* Relibc keeps upstream submodule URLs and gitlinks. The local openlibm
+  changes have their own queue. Extrautils keeps its public filetime
+  dependency instead of embedding a workstation URL. These changes are
+  intentional differences from the installed snapshot.
+* RedoxFS uses the recipe's patch order on 581378a4. Its source directory
+  matched the local patched build byte for byte. The 0.12.0 redox-scheme
+  change is applied separately by the recipe. The host RedoxFS library
+  suite overflowed its default debug test stack. With
+  `RUST_MIN_STACK=33554432 cargo test --locked --lib`, 48 tests passed
+  and one was ignored. This does not exercise the Redox mount service.
+* GitLab had advanced beyond the recorded kernel, bootloader, base,
+  relibc and build-system bases when checked. Replay verifies the recorded
+  tree, not compatibility with later upstream history. No per-patch boot
+  or target CI result is implied.

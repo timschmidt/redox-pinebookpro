@@ -1,0 +1,176 @@
+diff --git a/drivers/usb/xhcid/src/xhci/controller/port.rs b/drivers/usb/xhcid/src/xhci/controller/port.rs
+index 0654ccc3a79c930c4adead5b0c8cdcf84f9a2dae..fca8c9b7fa4824cfc52c1b4b40a3ab25407d258e 100644
+--- a/drivers/usb/xhcid/src/xhci/controller/port.rs
++++ b/drivers/usb/xhcid/src/xhci/controller/port.rs
+@@ -70,6 +70,25 @@ impl Port {
+             .write((self.flags_preserved() | PortFlags::PRC).bits());
+     }
+ 
++    /// Warm port reset (USB 3 ports only).
++    pub fn set_wpr(&mut self) {
++        self.portsc
++            .write((self.flags_preserved() | PortFlags::WPR).bits());
++    }
++
++    /// Clears the given change bits (write-1-to-clear).
++    pub fn clear_changes(&mut self, changes: PortFlags) {
++        let changes = changes
++            & (PortFlags::CSC
++                | PortFlags::PEC
++                | PortFlags::WRC
++                | PortFlags::OCC
++                | PortFlags::PRC
++                | PortFlags::PLC
++                | PortFlags::CEC);
++        self.portsc.write((self.flags_preserved() | changes).bits());
++    }
++
+     pub fn set_pr(&mut self) {
+         self.portsc
+             .write((self.flags_preserved() | PortFlags::PR).bits());
+diff --git a/drivers/usb/xhcid/src/xhci/device.rs b/drivers/usb/xhcid/src/xhci/device.rs
+index 46a958f8e1036dced1efe5d7256c14047f8b64dc..9812c499a50327f65942fce051f25d85928029f8 100644
+--- a/drivers/usb/xhcid/src/xhci/device.rs
++++ b/drivers/usb/xhcid/src/xhci/device.rs
+@@ -87,6 +87,30 @@ impl<const N: usize> Xhci<N> {
+         Ok(())
+     }
+ 
++    /// Warm-resets a USB 3 root port, which takes a SuperSpeed link out of
++    /// SS.Inactive or Compliance mode (a hot reset does not).
++    pub fn warm_reset_port(&self, port_id: PortId) -> Result<()> {
++        let mut ports = self.ports.lock().unwrap();
++        let port = ports
++            .get_mut(port_id.root_hub_port_index())
++            .ok_or(Error::new(EIO))?;
++        port.set_wpr();
++        let timeout = Timeout::from_secs(1);
++        while !port.flags().contains(port::PortFlags::WRC) {
++            timeout.run().map_err(|()| {
++                log::error!("timeout on port {} WRC", port_id);
++                Error::new(EIO)
++            })?;
++        }
++        port.clear_changes(
++            port::PortFlags::WRC
++                | port::PortFlags::PRC
++                | port::PortFlags::PLC
++                | port::PortFlags::CEC,
++        );
++        Ok(())
++    }
++
+     pub async fn attach_device(&self, port_id: PortId) -> syscall::Result<()> {
+         if self.port_states.contains_key(&port_id) {
+             debug!("Already contains port {}", port_id);
+diff --git a/drivers/usb/xhcid/src/xhci/device/enumerator.rs b/drivers/usb/xhcid/src/xhci/device/enumerator.rs
+index 0c5eb7c6cc636e2c8b795d1dd457e811ea3350d1..26a1d05228ee714434cf37bd85a47a55fc220696 100644
+--- a/drivers/usb/xhcid/src/xhci/device/enumerator.rs
++++ b/drivers/usb/xhcid/src/xhci/device/enumerator.rs
+@@ -12,6 +12,10 @@ use crate::xhci::{PortId, Xhci};
+ /// Attach debounce interval (USB 2.0 TATTDB) and pause between attempts.
+ const ATTACH_DEBOUNCE: Duration = Duration::from_millis(100);
+ const ATTACH_ATTEMPTS: u32 = 3;
++/// How often root ports are checked for a stuck SuperSpeed link.
++const LINK_CHECK_PERIOD: Duration = Duration::from_secs(2);
++const PLS_SS_INACTIVE: u8 = 6;
++const PLS_COMPLIANCE: u8 = 10;
+ 
+ pub struct DeviceEnumerationRequest {
+     pub port_id: PortId,
+@@ -55,17 +59,68 @@ impl<const N: usize> DeviceEnumerator<N> {
+         }
+     }
+ 
++    /// Link state of a root port, if it exists.
++    fn link_state(&self, port_array_index: usize) -> Option<u8> {
++        let ports = self.hci.ports.lock().unwrap();
++        ports.get(port_array_index).map(|port| port.state())
++    }
++
++    /// A USB 3 link that failed training or recovery sits in SS.Inactive or
++    /// Compliance mode until a warm reset; the device behind it falls back
++    /// to its USB 2 connection meanwhile. Some controllers send no event
++    /// when a port enters Compliance mode, so ports are also checked
++    /// periodically (as Linux does with XHCI_COMP_MODE_QUIRK).
++    /// Returns whether the port was warm-reset.
++    fn recover_superspeed(&self, port_id: PortId) -> bool {
++        let state = match self.link_state(port_id.root_hub_port_index()) {
++            Some(state @ (PLS_SS_INACTIVE | PLS_COMPLIANCE)) => state,
++            _ => return false,
++        };
++        info!(
++            "Port {}: SuperSpeed link in {}, warm reset",
++            port_id,
++            if state == PLS_SS_INACTIVE { "SS.Inactive" } else { "Compliance mode" }
++        );
++        // The device loses its address in the reset.
++        if let Ok(true) = futures::executor::block_on(self.hci.detach_device(port_id)) {
++            info!("Device on port {} was detached", port_id);
++        }
++        if let Err(err) = self.hci.warm_reset_port(port_id) {
++            warn!("Port {} warm reset failed: {}", port_id, err);
++        }
++        std::thread::sleep(Duration::from_millis(16));
++        true
++    }
++
+     pub fn run(&mut self) {
+         loop {
+             debug!("Start Device Enumerator Loop");
+-            let request = match self.request_queue.recv() {
++            let request = match self.request_queue.recv_timeout(LINK_CHECK_PERIOD) {
+                 Ok(req) => req,
++                Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
++                    let ports = self.hci.ports.lock().unwrap().len();
++                    for index in 0..ports {
++                        let port_id = PortId {
++                            root_hub_port_num: index as u8 + 1,
++                            route_string: 0,
++                        };
++                        if self.recover_superspeed(port_id) {
++                            self.handle(port_id);
++                        }
++                    }
++                    continue;
++                }
+                 Err(err) => {
+                     panic!("Failed to received an enumeration request! error: {}", err)
+                 }
+             };
++            self.recover_superspeed(request.port_id);
++            self.handle(request.port_id);
++        }
++    }
+ 
+-            let port_id = request.port_id;
++    fn handle(&mut self, port_id: PortId) {
++        {
+             let port_array_index = port_id.root_hub_port_index();
+ 
+             debug!("Device Enumerator request for port {}", port_id);
+@@ -80,7 +135,7 @@ impl<const N: usize> DeviceEnumerator<N> {
+                         "Received out of bounds Device Enumeration request for port {}",
+                         port_id
+                     );
+-                    continue;
++                    return;
+                 }
+ 
+                 (len, ports[port_array_index].flags())
+@@ -103,7 +158,14 @@ impl<const N: usize> DeviceEnumerator<N> {
+                 for attempt in 1..=ATTACH_ATTEMPTS {
+                     let flags = self.hci.ports.lock().unwrap()[port_array_index].flags();
+                     if !flags.contains(PortFlags::CCS) {
+-                        info!("Device on port {} went away during enumeration", port_id);
++                        // A USB 3 device leaves its USB 2 port after the
++                        // reset when it switches to SuperSpeed.
++                        let states: Vec<u8> =
++                            self.hci.ports.lock().unwrap().iter().map(|p| p.state()).collect();
++                        info!(
++                            "Device on port {} went away during enumeration (root port link states {:?})",
++                            port_id, states
++                        );
+                         break;
+                     }
+                     // A USB 2 port must be reset to be enabled. A USB 3 port

@@ -1,0 +1,32 @@
+diff --git a/dhcpd/src/main.rs b/dhcpd/src/main.rs
+index eae557918a3c7810a83706f7b1fae7b2b82286a8..377c2a422b1758db65ac57a3b74954f22d20c9c5 100644
+--- a/dhcpd/src/main.rs
++++ b/dhcpd/src/main.rs
+@@ -456,9 +456,24 @@ fn main() {
+         }
+     }
+ 
+-    if let Err(err) = dhcp(iface, verbose) {
+-        eprintln!("dhcpd: {err}");
+-        process::exit(1);
++    // The link may come up after dhcpd starts (Wi-Fi joins a network a
++    // few seconds into boot): keep trying like other DHCP clients, for
++    // about ten minutes.
++    const ATTEMPTS: u32 = 20;
++    for attempt in 1..=ATTEMPTS {
++        match dhcp(iface, verbose) {
++            Ok(()) => return,
++            Err(err) if attempt == ATTEMPTS => {
++                eprintln!("dhcpd: {err}; giving up");
++                process::exit(1);
++            }
++            Err(err) => {
++                if attempt == 1 || verbose {
++                    eprintln!("dhcpd: {err}; retrying");
++                }
++                std::thread::sleep(Duration::from_secs(2));
++            }
++        }
+     }
+ }
+ 

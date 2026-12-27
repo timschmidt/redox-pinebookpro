@@ -1,0 +1,49 @@
+diff --git a/src/scheme/proc.rs b/src/scheme/proc.rs
+index ce5992f3f51cb4b38656cfeefd7ffa5c6d8b88cf..cefd2e110e95de75ebc46dfaba81e8334c5239fc 100644
+--- a/src/scheme/proc.rs
++++ b/src/scheme/proc.rs
+@@ -152,6 +152,10 @@ enum ContextHandle {
+     // directory.
+     OpenViaDup,
+     SchedAffinity,
++    /// The thread's CPU time (a TimeSpec), for other threads' CPU-time
++    /// clocks (pthread_getcpuclockid); CLOCK_THREAD_CPUTIME_ID only reads
++    /// the caller's.
++    CpuTime,
+ 
+     MmapMinAddr(Arc<AddrSpaceWrapper>),
+     /// A trace session of the thread (one at a time): reading waits for and
+@@ -262,6 +266,7 @@ impl ProcScheme {
+                 false,
+             ),
+             "sched-affinity" => (ContextHandle::SchedAffinity, true),
++            "cputime" => (ContextHandle::CpuTime, false),
+             "trace" => {
+                 let session = ptrace::Session::new(0);
+                 let mut context = context.write(token.token());
+@@ -1722,6 +1727,12 @@ impl ContextHandle {
+                 buf.write_usize(mmap_min)?;
+                 Ok(size_of::<usize>())
+             }
++            ContextHandle::CpuTime => {
++                let now = crate::time::monotonic(token);
++                let nanos = crate::syscall::time::cpu_time(&context.read(token.token()), now);
++                buf.copy_exactly(&syscall::data::TimeSpec::from_nanos(nanos))?;
++                Ok(size_of::<syscall::data::TimeSpec>())
++            }
+             ContextHandle::SchedAffinity => {
+                 let mask = syscall::CpuSet::from_raw_mask(
+                     context.read(token.token()).sched_affinity.to_raw(),
+diff --git a/src/syscall/time.rs b/src/syscall/time.rs
+index 43d47cb862c3e18b7aacd27ea09cca770abdf2f0..dd6316a0e9dfb1a364a0ad99094f30a077230b42 100644
+--- a/src/syscall/time.rs
++++ b/src/syscall/time.rs
+@@ -45,7 +45,7 @@ pub fn clock_gettime(clock: usize, buf: UserSliceWo, token: &mut CleanLockToken)
+ }
+ 
+ /// CPU time a context has used, including its current slice if it is running.
+-fn cpu_time(context: &context::Context, now: u128) -> u128 {
++pub(crate) fn cpu_time(context: &context::Context, now: u128) -> u128 {
+     let current_slice = if context.running {
+         now.saturating_sub(context.switch_time)
+     } else {

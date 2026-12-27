@@ -1,0 +1,47 @@
+diff --git a/src/header/stdio/printf.rs b/src/header/stdio/printf.rs
+index 683f2c78d39a5bb37ae1f7d16f34a569fe4f564f..bfc71f5c400d9813aedcc9dff3b996786178093b 100644
+--- a/src/header/stdio/printf.rs
++++ b/src/header/stdio/printf.rs
+@@ -237,16 +237,22 @@ impl VaArg {
+             &mut *ptr_to_struct
+         };
+ 
+-        let ptr = unsafe {
+-            ap_impl
+-                .vr_top
+-                .offset(ap_impl.vr_offs as isize)
+-                .cast::<c_longdouble>()
+-        };
+-
+-        ap_impl.vr_offs += 16;
+-
+-        unsafe { ptr.read() }
++        // AAPCS64 va_arg: from the saved vector registers while any are
++        // left (vr_offs < 0), then from the stack, 16-byte aligned. It
++        // always read the register area: a long double after eight float
++        // arguments printed as 0 and threw off the arguments after it.
++        let offs = ap_impl.vr_offs;
++        if offs < 0 && offs + 16 <= 0 {
++            ap_impl.vr_offs = offs + 16;
++            let ptr = unsafe { ap_impl.vr_top.offset(offs as isize).cast::<c_longdouble>() };
++            return unsafe { ptr.read() };
++        }
++        if offs < 0 {
++            ap_impl.vr_offs = offs + 16;
++        }
++        let addr = (ap_impl.stack as usize + 15) & !15;
++        ap_impl.stack = (addr + 16) as *const c_void;
++        unsafe { (addr as *const c_longdouble).read_unaligned() }
+     }
+ 
+     #[cfg(target_arch = "riscv64")]
+@@ -952,7 +958,8 @@ pub(crate) unsafe fn inner_printf<T: c_str::Kind>(
+             .precision
+             .map(|n| unsafe { n.resolve(&mut varargs, &mut ap) })
+             .filter(|&n| (n as c_int) >= 0);
+-        let pad_zero = if zero { min_width } else { 0 };
++        // The - flag overrides the 0 flag ("%-05d" of 3 is "3    ").
++        let pad_zero = if zero && !left { min_width } else { 0 };
+         let signed_space = match pad_zero {
+             0 => min_width.cast_signed(),
+             _ => 0,

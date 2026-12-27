@@ -1,0 +1,56 @@
+diff --git a/udsd/src/stream.rs b/udsd/src/stream.rs
+index 259865c1e246b1a7c8d7eae8f16603aa9c4cb051..170f8285048d1dc829dd056de8fd851aa086b5f7 100644
+--- a/udsd/src/stream.rs
++++ b/udsd/src/stream.rs
+@@ -541,19 +541,18 @@ impl super::scheme::Socket for Socket {
+         client_rc: &RefCell<Self>,
+         listener_rc: &RefCell<Self>,
+     ) -> Result<usize> {
+-        let (listener_id, connecting_res) = {
++        // connect() completes once the connection is queued at the
++        // listener, as on Linux: it waited for accept(), so a program that
++        // connects before its server thread accepts (CPython's
++        // test_socket Unix stream tests) deadlocked. Until the accept,
++        // writes are parked for the listener and reads wait.
++        let listener_id = {
+             let mut client = client_rc.borrow_mut();
+ 
+             // Phase 1: listener is bound but not yet listening
+             let mut listener = listener_rc.borrow_mut();
+             let listener_id = listener.primary_id;
+ 
+-            let connecting_res = if client.flags & O_NONBLOCK == O_NONBLOCK {
+-                Err(Error::new(EAGAIN))
+-            } else {
+-                Err(Error::new(EWOULDBLOCK))
+-            };
+-
+             match client.state {
+                 State::Connecting => {
+                     if client
+@@ -561,8 +560,7 @@ impl super::scheme::Socket for Socket {
+                         .as_ref()
+                         .is_some_and(|c| c.peer == listener_id)
+                     {
+-                        // No op
+-                        return connecting_res;
++                        return Err(Error::new(EISCONN));
+                     }
+                 }
+                 State::Established => {
+@@ -579,13 +577,13 @@ impl super::scheme::Socket for Socket {
+             // Phase 2: listener is now listening
+             listener.connect(&mut client)?;
+ 
+-            (listener_id, connecting_res)
++            listener_id
+         };
+         // smoltcp sends writeable whenever a listener gets a
+         // client, we'll do the same too (but also readable, why
+         // not)
+         scheme.post_fevent(listener_id, EVENT_READ | EVENT_WRITE)?;
+-        connecting_res
++        Ok(0)
+     }
+ 
+     fn handle_setsockopt(&mut self, option: i32, value_slice: &[u8]) -> Result<usize> {

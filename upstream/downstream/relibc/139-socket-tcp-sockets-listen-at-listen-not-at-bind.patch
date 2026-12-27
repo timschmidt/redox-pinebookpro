@@ -1,0 +1,40 @@
+diff --git a/src/platform/redox/socket.rs b/src/platform/redox/socket.rs
+index 2598d3b92f6bb49c761576df5c06c7e945171d1d..3db4eda531eea35e2af38a0ce4cbcbaf106a40b2 100644
+--- a/src/platform/redox/socket.rs
++++ b/src/platform/redox/socket.rs
+@@ -90,7 +90,21 @@ fn bind_or_connect(op: SocketCall, socket: c_int, address_raw: &[u8]) -> Result<
+ 
+             match op {
+                 SocketCall::Bind => {
+-                    format!("/{}.{}.{}.{}:{}", addr[0], addr[1], addr[2], addr[3], port)
++                    // A bound TCP socket takes connections only once
++                    // listen() is called (Linux refuses them before):
++                    // netstack listened at bind, so connects to a port
++                    // bound only to reserve it succeeded and then hung
++                    // (CPython test_ssl test_connect_ex_error).
++                    let unlistened = matches!(socket_domain_type(socket), Ok((_, SOCK_STREAM)));
++                    format!(
++                        "/{}.{}.{}.{}:{}{}",
++                        addr[0],
++                        addr[1],
++                        addr[2],
++                        addr[3],
++                        port,
++                        if unlistened { "/unlistened" } else { "" }
++                    )
+                 }
+                 SocketCall::Connect => {
+                     format!("{}.{}.{}.{}:{}", addr[0], addr[1], addr[2], addr[3], port)
+@@ -915,7 +929,11 @@ impl PalSocket for Sys {
+                 // as Linux does. It stayed unbound, so it had no events to
+                 // wait for (epoll_ctl gave EBADF; asyncio
+                 // test_create_server_stream_bittype).
+-                bind_any_if_unbound(socket)
++                bind_any_if_unbound(socket)?;
++                let _siglock = tmp_disable_signals();
++                let fd = redox_rt::sys::dup(socket as usize, b"listen-start")?;
++                drop(FdGuard::new(fd));
++                Ok(())
+             }
+             (_, SOCK_STREAM) => Ok(()),
+             _ => Err(Errno(EOPNOTSUPP)),

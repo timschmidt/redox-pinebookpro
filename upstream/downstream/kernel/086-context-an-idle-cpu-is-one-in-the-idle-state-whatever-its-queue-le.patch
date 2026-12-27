@@ -1,0 +1,38 @@
+diff --git a/src/context/mod.rs b/src/context/mod.rs
+index 90bece9cd6a2f482b195cc461fee2c27e6b07610..f7be23f2d3053b28286b90e2b776828d51fad313 100644
+--- a/src/context/mod.rs
++++ b/src/context/mod.rs
+@@ -203,13 +203,9 @@ pub(crate) fn wake_cpu(prev: LogicalCpuId, affinity: &LogicalCpuSet) -> LogicalC
+         if capacity <= best_capacity || !affinity.contains(block.cpu_id) {
+             continue;
+         }
+-        let idle = block.stats.get_state() as u8 == CpuState::Idle as u8
+-            && block
+-                .switch_internals
+-                .queue_len
+-                .load(core::sync::atomic::Ordering::Relaxed)
+-                == 0;
+-        if idle {
++        // Not its queue length: blocked contexts stay queued until that
++        // CPU's scheduler walks past them, so an idle CPU rarely has 0.
++        if block.stats.get_state() as u8 == CpuState::Idle as u8 {
+             best = block.cpu_id;
+             best_capacity = capacity;
+         }
+diff --git a/src/context/switch.rs b/src/context/switch.rs
+index 8a9e994afa75f7d4fe359d7f84a485afc0a0e339..5d8b957a2ecad144a4ded93a836cf227b7654c32 100644
+--- a/src/context/switch.rs
++++ b/src/context/switch.rs
+@@ -693,7 +693,11 @@ fn select_next_context(
+     if prev_runnable
+         && !was_idle
+         && prev_context_guard.userspace
+-        && elapsed_time as u128 >= (TICK_INTERVAL as u128 * NANOS_PER_TICK) / 2
++        // Running since it was picked for at least a tick interval: the
++        // time since the last schedule on this CPU is no measure, as
++        // sleepers' timers and interrupts reschedule far more often.
++        && schedule_time.saturating_sub(prev_context_guard.schedule_time)
++            >= TICK_INTERVAL as u128 * NANOS_PER_TICK
+         && context::is_current(&prev_context_lock)
+     {
+         let target = context::wake_cpu(cpu_id, &prev_context_guard.sched_affinity);

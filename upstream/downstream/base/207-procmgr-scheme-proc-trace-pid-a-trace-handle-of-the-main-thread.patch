@@ -1,0 +1,37 @@
+diff --git a/bootstrap/src/procmgr.rs b/bootstrap/src/procmgr.rs
+index e383a90f08ab2108ab8889f6ade3afd4646d512a..c39e30bc4d9c35c0b229a68143fc71580df44601 100644
+--- a/bootstrap/src/procmgr.rs
++++ b/bootstrap/src/procmgr.rs
+@@ -1001,6 +1001,32 @@ impl<'a> ProcScheme<'a> {
+                             flags: NewFdFlags::empty(),
+                         })
+                     }
++                    // trace/PID: a trace handle of the process's main thread
++                    // (the kernel's proc `trace`: syscall stops and events),
++                    // for strace. Root, or the process's own user (Linux's
++                    // ptrace rule without the setuid and capability cases).
++                    _ if path.starts_with("trace/") => {
++                        let pid = path["trace/".len()..]
++                            .parse::<usize>()
++                            .map_err(|_| Error::new(ENOENT))?;
++                        let process = self
++                            .processes
++                            .get(&ProcessId(pid))
++                            .ok_or(Error::new(ENOENT))?;
++                        let (thread, ruid, euid) = {
++                            let process = process.borrow();
++                            (
++                                process.threads.first().cloned().ok_or(Error::new(ENOENT))?,
++                                process.ruid,
++                                process.euid,
++                            )
++                        };
++                        if ctx.uid != 0 && (ctx.uid != ruid || ctx.uid != euid) {
++                            return Err(Error::new(EPERM));
++                        }
++                        let fd = thread.borrow().fd.dup(b"trace")?;
++                        Ok(OpenResult::OtherScheme { fd: fd.take() })
++                    }
+                     // fds/PID lists a process's file descriptors; fds/PID/N is
+                     // descriptor N itself (root only, like Linux's
+                     // /proc/PID/fd), for lsof and fuser.

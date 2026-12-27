@@ -1,0 +1,28 @@
+diff --git a/init.d/00_devoverlay.service b/init.d/00_devoverlay.service
+new file mode 100644
+index 0000000000000000000000000000000000000000..f1b8ef7d8f98688a206184def0047c6a03c709e3
+--- /dev/null
++++ b/init.d/00_devoverlay.service
+@@ -0,0 +1,10 @@
++[unit]
++description = "Development overlay: copy /scheme/initfs/overlay over the root filesystem"
++
++[service]
++# Lets a developer replace rootfs files (drivers, configs) by booting a modified
++# initfs (e.g. from the boot partition) instead of rebuilding the whole image.
++# Does nothing unless the initfs contains an overlay directory.
++cmd = "/usr/bin/ion"
++args = ["-c", "test -d /scheme/initfs/overlay && cp -rv /scheme/initfs/overlay/. /"]
++type = "oneshot"
+diff --git a/init.d/10_ohcid.service b/init.d/10_ohcid.service
+index a07cfe26f99cad10575e4daadbac7bc662db4370..57ff9dd6665188a524b14d439881ecd312f2def6 100644
+--- a/init.d/10_ohcid.service
++++ b/init.d/10_ohcid.service
+@@ -1,6 +1,7 @@
+ [unit]
+ description = "OHCI USB host controller driver (device tree generic-ohci)"
+ condition_architecture = ["aarch64"]
++requires_weak = ["00_devoverlay.service"]
+ 
+ [service]
+ # Without arguments ohcid drives every enabled generic-ohci node of the device tree (one

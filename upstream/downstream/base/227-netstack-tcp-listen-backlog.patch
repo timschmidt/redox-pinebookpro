@@ -1,0 +1,345 @@
+diff --git a/netstack/src/scheme/mod.rs b/netstack/src/scheme/mod.rs
+index 203d806d4a06841ba039ad20f1bc9066bf124057..5f23984a2c6748b40e4c3237876e5d7cca4e18e6 100644
+--- a/netstack/src/scheme/mod.rs
++++ b/netstack/src/scheme/mod.rs
+@@ -665,6 +665,7 @@ where
+             .map_err(|e| Error::from_syscall_error(e.into(), "Can't get time"))?;
+ 
+         self.scheme.reap_lingering();
++        self.scheme.refill_listeners();
+ 
+         // Notify non-blocking sockets
+         let scheme = &mut self.scheme;
+@@ -676,7 +677,12 @@ where
+             };
+             let events = {
+                 let mut socket_set = scheme.socket_set.borrow_mut();
+-                file.events(&mut socket_set)
++                let ready = socket::backlog_ready::<SocketT>(
++                    &scheme.backlog,
++                    &mut socket_set,
++                    file.socket_handle(),
++                );
++                file.events(&mut socket_set, ready)
+             };
+             if events > 0 {
+                 post_fevent(&scheme.scheme_file, fd, events)
+diff --git a/netstack/src/scheme/socket.rs b/netstack/src/scheme/socket.rs
+index c4555ecb98c5898e0714e30d4be29df492749c9e..b3d2171f413fb9bd915ab5be308d356bf4eb6664 100644
+--- a/netstack/src/scheme/socket.rs
++++ b/netstack/src/scheme/socket.rs
+@@ -1,6 +1,6 @@
+ use std::cell::RefCell;
+ use std::collections::btree_map::Entry;
+-use std::collections::BTreeMap;
++use std::collections::{BTreeMap, VecDeque};
+ use std::io::{Read, Write};
+ use std::marker::PhantomData;
+ use std::ops::{Deref, DerefMut};
+@@ -30,6 +30,24 @@ use crate::Smolnetd;
+ const SO_RCVBUF: usize = 8;
+ const SO_SNDBUF: usize = 7;
+ 
++/// Connections a listening socket keeps for accept() at most. Past this,
++/// further connections are refused until one is accepted.
++const MAX_BACKLOG: usize = 8;
++
++/// Whether the backlog of the listening socket `listener` holds a
++/// connection that accept() can take.
++pub fn backlog_ready<SocketT: SchemeSocket + AnySocket<'static>>(
++    backlog: &BTreeMap<SocketHandle, VecDeque<SocketHandle>>,
++    socket_set: &mut SocketSet,
++    listener: SocketHandle,
++) -> bool {
++    backlog.get(&listener).map_or(false, |queue| {
++        queue
++            .iter()
++            .any(|&h| socket_set.get::<SocketT>(h).accept_ready())
++    })
++}
++
+ pub struct Context {
+     pub iface: Interface,
+     pub route_table: Rc<RefCell<RouteTable>>,
+@@ -128,7 +146,9 @@ where
+         }
+     }
+ 
+-    pub fn events(&mut self, socket_set: &mut SocketSet) -> usize
++    /// `backlog_ready`: a connection waits in the backlog of this
++    /// (listening) file, so it is readable.
++    pub fn events(&mut self, socket_set: &mut SocketSet, backlog_ready: bool) -> usize
+     where
+         SocketT: AnySocket<'static>,
+     {
+@@ -145,7 +165,7 @@ where
+             let socket = socket_set.get_mut::<SocketT>(socket_handle);
+ 
+             if events & syscall::EVENT_READ.bits() == syscall::EVENT_READ.bits()
+-                && (socket.can_recv(data) || !socket.may_recv())
++                && (backlog_ready || socket.can_recv(data) || !socket.may_recv())
+             {
+                 if !*read_notified {
+                     *read_notified = true;
+@@ -231,6 +251,29 @@ where
+         true
+     }
+ 
++    /// For a listening file whose socket has taken a connection: a new
++    /// socket to listen in its place, so that the next connection is not
++    /// refused while this one waits for accept().
++    fn spawn_listener(&self, _data: &Self::DataT) -> Option<Self> {
++        None
++    }
++
++    /// A connection in a backlog that accept() can take.
++    fn accept_ready(&self) -> bool {
++        false
++    }
++
++    /// A connection in a backlog that went away before accept().
++    fn accept_dead(&self) -> bool {
++        false
++    }
++
++    /// The data of the file for a connection accepted from the backlog of
++    /// a listening file with `data`.
++    fn accepted_data(_data: &Self::DataT, _scheme_data: &mut Self::SchemeDataT) -> Option<Self::DataT> {
++        None
++    }
++
+     fn write_buf(&mut self, file: &mut SocketFile<Self::DataT>, buf: &[u8])
+         -> SyscallResult<usize>;
+ 
+@@ -307,6 +350,9 @@ where
+     /// Sockets closed by every file but still finishing (TCP: sending the
+     /// rest of the data and the FIN), with when they were closed.
+     lingering: Vec<(SocketHandle, std::time::Instant)>,
++    /// Connections taken by a listening socket and not accepted yet, by
++    /// the socket listening in its place (the one its files refer to).
++    pub backlog: BTreeMap<SocketHandle, VecDeque<SocketHandle>>,
+     context: Context,
+     pub socket_set: Rc<RefCell<SocketSet>>,
+     pub scheme_file: Socket,
+@@ -335,6 +381,67 @@ where
+         });
+     }
+ 
++    /// Moves each connection a listening socket has taken to its backlog
++    /// and has a new socket listen in its place. Without this a listening
++    /// file had one socket: from a connection's SYN until accept() nothing
++    /// listened, and other clients were refused (multiprocessing managers,
++    /// whose clients connect at once).
++    pub fn refill_listeners(&mut self) {
++        let mut swaps = Vec::new();
++        {
++            let mut socket_set = self.socket_set.borrow_mut();
++            for queue in self.backlog.values_mut() {
++                queue.retain(|&h| {
++                    let dead = socket_set.get::<SocketT>(h).accept_dead();
++                    if dead {
++                        socket_set.remove(h);
++                    }
++                    !dead
++                });
++            }
++            for (_, handle) in self.handles.iter() {
++                let Handle::File(SchemeFile::Socket(file)) = handle else {
++                    continue;
++                };
++                let old = file.socket_handle;
++                if swaps.iter().any(|&(o, _)| o == old)
++                    || self.backlog.get(&old).map_or(0, |q| q.len()) >= MAX_BACKLOG
++                {
++                    continue;
++                }
++                if let Some(listener) = socket_set.get::<SocketT>(old).spawn_listener(&file.data) {
++                    swaps.push((old, socket_set.add(listener)));
++                }
++            }
++        }
++        for (old, new) in swaps {
++            self.backlog.entry(old).or_default().push_back(old);
++            self.retarget(old, new);
++        }
++    }
++
++    /// Points the files (and settings) on socket `old` at `new`, with
++    /// their references and its backlog.
++    fn retarget(&mut self, old: SocketHandle, new: SocketHandle) {
++        for (_, handle) in self.handles.iter_mut() {
++            match handle {
++                Handle::File(SchemeFile::Socket(SocketFile { socket_handle, .. }))
++                | Handle::File(SchemeFile::Setting(SettingFile { socket_handle, .. }))
++                    if *socket_handle == old =>
++                {
++                    *socket_handle = new
++                }
++                _ => {}
++            }
++        }
++        if let Some(count) = self.ref_counts.remove(&old) {
++            *self.ref_counts.entry(new).or_insert(0) += count;
++        }
++        if let Some(queue) = self.backlog.remove(&old) {
++            self.backlog.insert(new, queue);
++        }
++    }
++
+     pub fn new(
+         name: &str,
+         iface: Interface,
+@@ -346,6 +453,7 @@ where
+             handles: HandleMap::new(),
+             ref_counts: BTreeMap::new(),
+             lingering: Vec::new(),
++            backlog: BTreeMap::new(),
+             socket_set,
+             scheme_data: SocketT::new_scheme_data(),
+             scheme_file,
+@@ -803,6 +911,10 @@ where
+                 };
+ 
+                 if remove {
++                    // Connections nobody will accept.
++                    for h in self.backlog.remove(&socket_handle).unwrap_or_default() {
++                        socket_set.remove(h);
++                    }
+                     if socket_set
+                         .get_mut::<SocketT>(socket_handle)
+                         .linger_on_close()
+@@ -974,38 +1086,57 @@ where
+                     }),
+                     None,
+                 ),
+-                _ => match SocketT::dup(
+-                    &mut self.socket_set.borrow_mut(),
+-                    file,
+-                    path,
+-                    &mut self.scheme_data,
+-                )? {
+-                    Some(some) => some,
+-                    None => return Err(SyscallError::new(syscall::EWOULDBLOCK)),
+-                },
++                _ => {
++                    let accepted = match (path, &*file) {
++                        ("listen", SchemeFile::Socket(listener)) => self
++                            .backlog
++                            .get_mut(&socket_handle)
++                            .and_then(|queue| {
++                                let socket_set = self.socket_set.borrow_mut();
++                                let i = queue
++                                    .iter()
++                                    .position(|&h| socket_set.get::<SocketT>(h).accept_ready())?;
++                                let data = SocketT::accepted_data(&listener.data, &mut self.scheme_data)?;
++                                Some((queue.remove(i)?, data))
++                            })
++                            .map(|(conn, data)| {
++                                let mut new_file = listener.clone_with_data(data);
++                                new_file.socket_handle = conn;
++                                new_file
++                            }),
++                        _ => None,
++                    };
++                    match accepted {
++                        Some(new_file) => (SchemeFile::Socket(new_file), None),
++                        None => match SocketT::dup(
++                            &mut self.socket_set.borrow_mut(),
++                            file,
++                            path,
++                            &mut self.scheme_data,
++                        )? {
++                            Some(some) => some,
++                            None => return Err(SyscallError::new(syscall::EWOULDBLOCK)),
++                        },
++                    }
++                }
+             };
+ 
++            let mut retarget = None;
+             if let Some((socket_handle, data)) = update_with {
+                 if let SchemeFile::Socket(ref mut file) = *file {
+-                    // We replace the socket_handle pointed by file so update the ref_counts
+-                    // accordingly
+-                    self.ref_counts
+-                        .entry(file.socket_handle)
+-                        .and_modify(|e| *e = e.saturating_sub(1))
+-                        .or_insert(0);
+-
+-                    // The file now refers to the new socket (for accept,
+-                    // the fresh listening socket). The old one is counted
+-                    // for new_handle below. Counting new_handle here too
+-                    // left every accepted connection with one reference
+-                    // that no file held: closing it never removed the
+-                    // socket, so no FIN was sent and its buffers leaked.
+-                    *self.ref_counts.entry(socket_handle).or_insert(0) += 1;
+-
+-                    file.socket_handle = socket_handle;
++                    retarget = Some((file.socket_handle, socket_handle));
+                     file.data = data;
+                 }
+             }
++            // The file, and the others on its socket, now refer to the new
++            // socket (for accept, the fresh listening socket), with their
++            // references. The old one is counted for new_handle below.
++            // Counting new_handle twice left every accepted connection
++            // with one reference that no file held: closing it never
++            // removed the socket, so no FIN was sent and its buffers leaked.
++            if let Some((old, new)) = retarget {
++                self.retarget(old, new);
++            }
+             *self
+                 .ref_counts
+                 .entry(new_handle.socket_handle())
+@@ -1043,7 +1174,8 @@ where
+             }
+         }
+         let mut socket_set = self.socket_set.borrow_mut();
+-        let revents = SyscallEventFlags::from_bits_truncate(file.events(&mut socket_set));
++        let ready = backlog_ready::<SocketT>(&self.backlog, &mut socket_set, file.socket_handle());
++        let revents = SyscallEventFlags::from_bits_truncate(file.events(&mut socket_set, ready));
+         Ok(revents)
+     }
+ 
+diff --git a/netstack/src/scheme/tcp.rs b/netstack/src/scheme/tcp.rs
+index 9a596466add3fe3406632e704abb3a2977a2d4e2..b83dd1d17cac8fc835451b2e3a29a6d025e0d333 100644
+--- a/netstack/src/scheme/tcp.rs
++++ b/netstack/src/scheme/tcp.rs
+@@ -228,6 +228,37 @@ impl<'a> SchemeSocket for TcpSocket<'a> {
+         matches!(self.state(), TcpState::Closed | TcpState::TimeWait)
+     }
+ 
++    fn spawn_listener(&self, data: &TcpData) -> Option<Self> {
++        let endpoint = data.listen?;
++        if self.state() == TcpState::Listen {
++            return None;
++        }
++        let rx_buffer = TcpSocketBuffer::new(vec![0; TCP_RX_BUFFER_SIZE]);
++        let tx_buffer = TcpSocketBuffer::new(vec![0; 0xffff]);
++        let mut socket = TcpSocket::new(rx_buffer, tx_buffer);
++        socket.listen(endpoint).ok()?;
++        Some(socket)
++    }
++
++    fn accept_ready(&self) -> bool {
++        handshake_done(self)
++    }
++
++    fn accept_dead(&self) -> bool {
++        // A connection reset during its handshake goes back to listening:
++        // it must not stay around to take connections.
++        matches!(self.state(), TcpState::Listen | TcpState::Closed)
++    }
++
++    fn accepted_data(data: &TcpData, port_set: &mut PortSet) -> Option<TcpData> {
++        // The connection's handle holds the port too.
++        port_set.acquire_port(data.port);
++        Some(TcpData {
++            listen: None,
++            port: data.port,
++        })
++    }
++
+     fn write_buf(
+         &mut self,
+         file: &mut SocketFile<Self::DataT>,

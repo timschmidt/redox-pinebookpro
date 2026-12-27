@@ -1,0 +1,108 @@
+diff --git a/src/scheme/event.rs b/src/scheme/event.rs
+index 371c50022cef19f234ddae009f0e788aa1778c61..feb0494d6399fd49e72760af5c8b72131d8c797a 100644
+--- a/src/scheme/event.rs
++++ b/src/scheme/event.rs
+@@ -72,47 +72,61 @@ impl KernelScheme for EventScheme {
+ 
+         let (input_slice, output_slice) = payload.split_at(write_len).ok_or(Error::new(EINVAL))?;
+ 
+-        let mut nval_count = 0;
++        // Events reported at once, without waiting: closed descriptors
++        // (NVAL) and descriptors that are always ready. A scheme answers
++        // EPERM to fevent for handles that are always readable and writable
++        // (RedoxFS files, as with Linux epoll on regular files); poll and
++        // select must report those as ready, not fail.
++        let mut immediate_count = 0;
+         let mut output_remain = output_slice.into_wo()?;
+ 
+-        if write_len > 0 {
+-            for chunk in input_slice.in_exact_chunks(size_of::<Event>()) {
+-                let event = unsafe { chunk.read_exact::<Event>()? };
+-
+-                match queue.write(&[event], token) {
+-                    Ok(_) => {}
+-                    Err(e) if e.errno == EBADF => {
+-                        let nval_event = Event {
+-                            id: event.id,
+-                            flags: EventFlags::EVENT_NVAL,
+-                            data: event.data,
+-                        };
+-
+-                        let chunk_wo = output_remain
+-                            .limit(size_of::<Event>())
+-                            .ok_or(Error::new(EFAULT))?;
+-                        unsafe { chunk_wo.copy_from_slice(&nval_event)? };
+-
+-                        output_remain = output_remain
+-                            .advance(size_of::<Event>())
+-                            .ok_or(Error::new(EFAULT))?;
+-                        nval_count += 1;
++        let result = (|| -> Result<usize> {
++            if write_len > 0 {
++                for chunk in input_slice.in_exact_chunks(size_of::<Event>()) {
++                    let event = unsafe { chunk.read_exact::<Event>()? };
++
++                    let flags = match queue.write(&[event], token) {
++                        Ok(_) => continue,
++                        Err(e) if e.errno == EBADF => EventFlags::EVENT_NVAL,
++                        Err(e) if e.errno == EPERM => {
++                            event.flags & (EventFlags::EVENT_READ | EventFlags::EVENT_WRITE)
++                        }
++                        Err(e) => return Err(e),
++                    };
++                    if flags.is_empty() {
++                        continue;
+                     }
+-                    Err(e) => return Err(e),
++                    let ready = Event {
++                        id: event.id,
++                        flags,
++                        data: event.data,
++                    };
++
++                    let chunk_wo = output_remain
++                        .limit(size_of::<Event>())
++                        .ok_or(Error::new(EFAULT))?;
++                    unsafe { chunk_wo.copy_from_slice(&ready)? };
++
++                    output_remain = output_remain
++                        .advance(size_of::<Event>())
++                        .ok_or(Error::new(EFAULT))?;
++                    immediate_count += 1;
+                 }
+             }
+-        }
+ 
+-        // nval must be reported immediately
+-        let block = read_flags & O_NONBLOCK == 0 && nval_count == 0;
++            let block = read_flags & O_NONBLOCK == 0 && immediate_count == 0;
+ 
+-        let bytes_read = match queue.read(output_remain, block, token) {
+-            Ok(bytes) => bytes,
+-            Err(Error { errno: EAGAIN }) => return Ok(nval_count * size_of::<Event>()),
+-            Err(e) => return Err(e),
+-        };
+-        let total_bytes_out = (nval_count * size_of::<Event>()) + bytes_read;
++            let bytes_read = match queue.read(output_remain, block, token) {
++                Ok(bytes) => bytes,
++                Err(Error { errno: EAGAIN }) => 0,
++                Err(e) => return Err(e),
++            };
++            Ok((immediate_count * size_of::<Event>()) + bytes_read)
++        })();
+ 
++        // Remove every registration this call made, on every path: one left
++        // behind would deliver its events to a later call on this queue
++        // (relibc caches one queue for all poll calls).
+         if write_len > 0 {
+             for chunk in input_slice.in_exact_chunks(size_of::<Event>()) {
+                 if let Ok(mut event) = unsafe { chunk.read_exact::<Event>() } {
+@@ -121,7 +135,7 @@ impl KernelScheme for EventScheme {
+                 }
+             }
+         }
+-        Ok(total_bytes_out)
++        result
+     }
+ 
+     fn close(&self, id: usize, token: &mut CleanLockToken) -> Result<()> {

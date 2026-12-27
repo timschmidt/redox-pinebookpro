@@ -1,0 +1,39 @@
+diff --git a/netstack/src/scheme/tcp.rs b/netstack/src/scheme/tcp.rs
+index 35529c6231cdadf8a847787e97963109e38fbbef..8a894edde8c697bc5847043a04ac272b18c25761 100644
+--- a/netstack/src/scheme/tcp.rs
++++ b/netstack/src/scheme/tcp.rs
+@@ -489,9 +489,14 @@ impl<'a> SchemeSocket for TcpSocket<'a> {
+             SchemeFile::Socket(ref mut sock_f) => sock_f,
+             _ => return Err(SyscallError::new(syscall::EBADF)),
+         };
++        // At end of stream (the peer closed, nothing left to read) the
++        // answer is an empty message, as read() returns 0. It was "would
++        // block": recvmsg() after the peer closed waited forever (CPython
++        // test_socket testRecvmsgEOF).
++        let eof = !self.can_recv(&socket_file.data) && !SchemeSocket::may_recv(self);
+         if !socket_file.read_enabled {
+             Ok(0)
+-        } else if self.can_recv(&socket_file.data) {
++        } else if self.can_recv(&socket_file.data) || eof {
+             let usize_length = size_of::<usize>();
+             let prepared_name_len = usize::from_le_bytes(
+                 how[0..usize_length]
+@@ -524,12 +529,15 @@ impl<'a> SchemeSocket for TcpSocket<'a> {
+ 
+             how[..usize_length].copy_from_slice(&address.len().to_le_bytes());
+             how[usize_length..address.len() + usize_length].copy_from_slice(address.as_bytes());
+-            let payload_length = self
+-                .recv_slice(
++            let payload_length = if eof {
++                0
++            } else {
++                self.recv_slice(
+                     &mut how[address.len() + 2 * usize_length
+                         ..address.len() + 2 * usize_length + prepared_whole_iov_size],
+                 )
+-                .unwrap();
++                .unwrap()
++            };
+             how[address.len() + usize_length..address.len() + 2 * usize_length]
+                 .copy_from_slice(&payload_length.to_le_bytes());
+ 

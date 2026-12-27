@@ -1,0 +1,131 @@
+diff --git a/src/context/memory.rs b/src/context/memory.rs
+index 058ec3db4d0573929f314c1b9e4d368cee37493e..dc550ec22491f984b92baea312e0e255fb15e9f8 100644
+--- a/src/context/memory.rs
++++ b/src/context/memory.rs
+@@ -1562,9 +1562,14 @@ impl Grant {
+         if let Some(src) = src {
+             let mut guard = src.addr_space_guard;
+             let mut src_addrspace = &mut *guard;
+-            let mut src_flusher_state =
+-                Flusher::with_cpu_set(&src.addr_space_lock.used_by, &src.addr_space_lock.tlb_ack)
+-                    .detach();
++            // Changes to the scheme's own mappings (write-protecting pages
++            // it now shares copy-on-write, replacing CoW pages) are
++            // invalidated when this is dropped, on every return path. (The
++            // state used to be detached and then dropped without a flush:
++            // only the destination's flush, which emptied every TLB,
++            // covered them, and queued frames were never freed.)
++            let mut src_flusher =
++                Flusher::with_cpu_set(&src.addr_space_lock.used_by, &src.addr_space_lock.tlb_ack);
+             // The scheme wrote these pages through the data cache; code
+             // mapped from them (exec mapping a program's text from its
+             // file) must be visible to instruction fetches.
+@@ -1610,7 +1615,17 @@ impl Grant {
+                             .utable
+                             .remap_with(src_page.start_address(), |flags| flags.write(false))
+                         {
+-                            Some((page_flags, phys, _)) => (Frame::containing(phys), page_flags),
++                            Some((page_flags, phys, flush)) => {
++                                flush.ignore();
++                                // The scheme must not keep writing through
++                                // a cached writable entry.
++                                src_flusher.queue(
++                                    Frame::containing(phys),
++                                    None,
++                                    TlbShootdownActions::REVOKE_WRITE,
++                                );
++                                (Frame::containing(phys), page_flags)
++                            }
+                             // TODO: ensure the correct context is hardblocked, if necessary
+                             None => {
+                                 let (frame, _, new_guard) = correct_inner(
+@@ -1648,7 +1663,7 @@ impl Grant {
+                             } = cow(frame, page_info, RefKind::Shared)
+                                 .map_err(|_| Error::new(ENOMEM))?;
+ 
+-                            let (old_flags, _, _flush) = src_addrspace
++                            let (_, _, _flush) = src_addrspace
+                                 .table
+                                 .utable
+                                 .remap_with_full(src_page.start_address(), |_, flags| {
+@@ -1661,20 +1676,13 @@ impl Grant {
+                             //
+                             //flush.ignore();
+ 
+-                            let mut src_flusher = Flusher {
+-                                active_cpus: &src.addr_space_lock.used_by,
+-                                state: src_flusher_state,
+-                            };
+-                            src_flusher.queue(
+-                                frame,
+-                                None,
+-                                TlbShootdownActions::change_of_flags(old_flags, new_flags),
+-                            );
++                            // A different frame: always invalidate (the
++                            // flags alone may not have changed).
++                            src_flusher.queue(frame, None, TlbShootdownActions::MOVE);
+ 
+                             if let Some(old_frame) = old_frame {
+                                 src_flusher.queue(old_frame, None, TlbShootdownActions::FREE);
+                             }
+-                            src_flusher_state = src_flusher.detach();
+ 
+                             // TODO: there used to be an additional remove_ref here, was that
+                             // correct?
+@@ -2941,21 +2949,24 @@ fn correct_inner<'l>(
+                                 old_frame,
+                             } = cow(src_frame, info, RefKind::Shared)?;
+ 
+-                            if let Some(old_frame) = old_frame {
+-                                flusher.queue(old_frame, None, TlbShootdownActions::FREE);
+-                                flusher.flush();
+-                            }
+-
+                             let mut guard = RwLockUpgradableGuard::upgrade(guard);
+ 
+-                            // TODO: flusher
+-                            unsafe {
++                            // Remap and invalidate before the old frame can
++                            // be freed (it used to be freed first, and the
++                            // remap was never invalidated at all).
++                            if let Some((_, _, flush)) = unsafe {
+                                 guard
+                                     .table
+                                     .utable
+                                     .remap_with_full(src_page.start_address(), |_, f| {
+                                         Some((new_frame.base(), f))
+-                                    });
++                                    })
++                            } {
++                                flush.flush();
++                            }
++                            if let Some(old_frame) = old_frame {
++                                flusher.queue(old_frame, None, TlbShootdownActions::FREE);
++                                flusher.flush();
+                             }
+ 
+                             new_frame
+@@ -3249,23 +3260,6 @@ impl<'a, 'addrsp> Flusher<'a, 'addrsp> {
+             },
+         }
+     }
+-    fn detach(mut self) -> FlusherState<'addrsp> {
+-        static DUMMY: AtomicU32 = AtomicU32::new(0);
+-        let state = core::mem::replace(
+-            &mut self.state,
+-            FlusherState {
+-                pagequeue: ArrayVec::new(),
+-                ackword: &DUMMY,
+-                dirty: false,
+-                #[cfg(target_arch = "aarch64")]
+-                dirty_pages: ArrayVec::new(),
+-                #[cfg(target_arch = "aarch64")]
+-                new_mappings: false,
+-            },
+-        );
+-        core::mem::forget(self);
+-        state
+-    }
+     // NOTE: Lock must be held, which must be guaranteed by the caller.
+     pub fn flush(&mut self) {
+         let pages = core::mem::take(&mut self.state.pagequeue);

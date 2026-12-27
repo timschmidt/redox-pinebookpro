@@ -1,0 +1,118 @@
+diff --git a/src/header/unistd/mod.rs b/src/header/unistd/mod.rs
+index 6ac91232db6d67a4b7c30c8c134eb0d7d46f6371..a39be7a08084da1f726751a86f5bfda50fe98169 100644
+--- a/src/header/unistd/mod.rs
++++ b/src/header/unistd/mod.rs
+@@ -1084,6 +1084,28 @@ pub extern "C" fn seteuid(uid: uid_t) -> c_int {
+     Sys::setresuid(-1, uid, -1).map(|()| 0).or_minus_one_errno()
+ }
+ 
++/// Set the host name (not in POSIX; as on Linux and the BSDs).
++///
++/// Fails with `EINVAL` if `len` is over `HOST_NAME_MAX` or the name contains
++/// a NUL byte or a newline.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn sethostname(name: *const c_char, len: size_t) -> c_int {
++    if len > limits::HOST_NAME_MAX as size_t {
++        platform::ERRNO.set(EINVAL);
++        return -1;
++    }
++    let name = if len == 0 {
++        &[][..]
++    } else {
++        unsafe { slice::from_raw_parts(name.cast::<u8>(), len) }
++    };
++    if name.iter().any(|&b| b == 0 || b == b'\n') {
++        platform::ERRNO.set(EINVAL);
++        return -1;
++    }
++    Sys::sethostname(name).map(|()| 0).or_minus_one_errno()
++}
++
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/setgid.html>.
+ #[unsafe(no_mangle)]
+ pub extern "C" fn setgid(gid: gid_t) -> c_int {
+diff --git a/src/platform/linux/mod.rs b/src/platform/linux/mod.rs
+index 15ef330ca2942c59ceb20f2940641a35a2cccb6a..61ef6a16117f009b7a7624619ab304ef2c3bd813 100644
+--- a/src/platform/linux/mod.rs
++++ b/src/platform/linux/mod.rs
+@@ -806,6 +806,10 @@ impl Pal for Sys {
+         e_raw(unsafe { syscall!(SETPRIORITY, which, who, prio) }).map(|_| ())
+     }
+ 
++    fn sethostname(name: &[u8]) -> Result<()> {
++        e_raw(unsafe { syscall!(SETHOSTNAME, name.as_ptr(), name.len()) }).map(|_| ())
++    }
++
+     fn setresgid(rgid: gid_t, egid: gid_t, sgid: gid_t) -> Result<()> {
+         e_raw(unsafe { syscall!(SETRESGID, rgid, egid, sgid) }).map(|_| ())
+     }
+diff --git a/src/platform/pal/mod.rs b/src/platform/pal/mod.rs
+index 59c4130c12c91180d9a1d0ce0ffab8ab2e94168d..8d312a1130d2ee5c0aa7217276872e4beae99f23 100644
+--- a/src/platform/pal/mod.rs
++++ b/src/platform/pal/mod.rs
+@@ -438,6 +438,9 @@ pub trait Pal {
+     /// Platform implementation of [`setgroups()`](crate::header::grp::setgroups) from [`grp.h`](crate::header::grp).
+     unsafe fn setgroups(size: size_t, list: *const gid_t) -> Result<()>;
+ 
++    /// Platform implementation of [`sethostname()`](crate::header::unistd::sethostname) from [`unistd.h`](crate::header::unistd).
++    fn sethostname(name: &[u8]) -> Result<()>;
++
+     /// Platform implementation of [`setpgid()`](crate::header::unistd::setpgid) from [`unistd.h`](crate::header::unistd).
+     fn setpgid(pid: pid_t, pgid: pid_t) -> Result<()>;
+ 
+diff --git a/src/platform/redox/mod.rs b/src/platform/redox/mod.rs
+index 50ab3517f98116ea61e425c66ff14ceb6d24939b..be2db9e307ab31954b5b44211753b6bc121f5c50 100644
+--- a/src/platform/redox/mod.rs
++++ b/src/platform/redox/mod.rs
+@@ -1679,6 +1679,19 @@ impl Pal for Sys {
+         Ok(pid_t::try_from(child.pid).unwrap())
+     }
+ 
++    fn sethostname(name: &[u8]) -> Result<()> {
++        let _siglock = tmp_disable_signals();
++        // uname() reads the host name from /etc/hostname every time.
++        let mut file = File::create(
++            c"/etc/hostname".into(),
++            fcntl::O_WRONLY | fcntl::O_CREAT | fcntl::O_TRUNC | fcntl::O_CLOEXEC,
++            0o644,
++        )?;
++        file.write_all(name)
++            .map_err(|err| Errno(err.raw_os_error().unwrap_or(EIO)))?;
++        Ok(())
++    }
++
+     fn symlinkat(path1: CStr, fd: c_int, path2: CStr) -> Result<()> {
+         let _siglock = tmp_disable_signals();
+         let mut file = File::createat(
+@@ -1842,15 +1855,28 @@ impl Pal for Sys {
+ 
+             let mut file = File::open(c"/etc/hostname".into(), fcntl::O_RDONLY | fcntl::O_CLOEXEC)?;
+ 
++            let mut buf = [0_u8; UTSLENGTH];
+             let mut read = 0;
+-            let name_len = name.len();
++            let limit = name.len().min(buf.len()) - 1;
+             loop {
+-                match file.read_out(name.subslice(read, name_len - 1))? {
++                match file.read(&mut buf[read..limit])? {
+                     0 => break,
+                     n => read += n,
+                 }
++                if read == limit {
++                    break;
++                }
++            }
++            // The name is the first line: a file written by hand usually
++            // ends with a newline, which is not part of the name.
++            let len = buf[..read]
++                .iter()
++                .position(|&b| b == b'\n' || b == b'\r')
++                .unwrap_or(read);
++            for (i, &b) in buf[..len].iter().enumerate() {
++                name.index(i).write(b);
+             }
+-            name.index(read).write(0);
++            name.index(len).write(0);
+             Ok(())
+         }
+         out_project! {

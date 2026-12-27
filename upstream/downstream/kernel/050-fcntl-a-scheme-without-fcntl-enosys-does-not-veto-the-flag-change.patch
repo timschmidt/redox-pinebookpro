@@ -1,0 +1,24 @@
+diff --git a/src/syscall/fs.rs b/src/syscall/fs.rs
+index 725eb3e10db310e62b14032c697a529622ff31ab..0a8efaaa204001af56084a7796957f839cbd54bf 100644
+--- a/src/syscall/fs.rs
++++ b/src/syscall/fs.rs
+@@ -384,9 +384,17 @@ pub fn fcntl(fd: FileHandle, cmd: usize, arg: usize, token: &mut CleanLockToken)
+         (desc.scheme_ref.upgrade()?, desc.number, desc.flags)
+     };
+ 
+-    // Communicate fcntl with scheme
++    // Communicate fcntl with scheme. A scheme that does not implement
++    // fcntl (ENOSYS) has no objection: the kernel keeps the flags. Failing
++    // there made F_GETFL fail on every file of such schemes (gawk and cat
++    // could not read /scheme/proc/ps).
+     if cmd != F_GET_SCHEMEID {
+-        scheme.fcntl(number, cmd, arg, token)?;
++        match scheme.fcntl(number, cmd, arg, token) {
++            Err(err) if err.errno == ENOSYS => {}
++            res => {
++                res?;
++            }
++        }
+     }
+ 
+     // Perform kernel operation if scheme agrees

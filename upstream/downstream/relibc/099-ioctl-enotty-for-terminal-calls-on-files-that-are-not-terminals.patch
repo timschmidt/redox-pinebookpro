@@ -1,0 +1,41 @@
+diff --git a/src/header/sys_ioctl/redox/mod.rs b/src/header/sys_ioctl/redox/mod.rs
+index 8b4bd8a437a970feaca09110db90a2920eb72583..f1539d43084d7cfa8cb137e89e0cf089bb47f2e7 100644
+--- a/src/header/sys_ioctl/redox/mod.rs
++++ b/src/header/sys_ioctl/redox/mod.rs
+@@ -45,6 +45,16 @@ mod drm;
+ 
+ // TODO: some of the structs passed as T have padding bytes, so casting to a byte slice is UB
+ 
++/// A file whose scheme has no terminal calls (a regular file, a pipe, a
++/// socket) is not a terminal: ENOTTY, as POSIX says for terminal ioctls
++/// (callers such as CPython's os.get_terminal_size check for it).
++fn not_a_tty(err: syscall::Error) -> syscall::Error {
++    match err.errno {
++        syscall::EOPNOTSUPP | syscall::ENOSYS => syscall::Error::new(syscall::ENOTTY),
++        _ => err,
++    }
++}
++
+ fn sys_call_read<T>(fd: c_int, verb: TtyCall, t: &mut T) -> syscall::Result<usize> {
+     let size = mem::size_of::<T>();
+ 
+@@ -56,7 +66,8 @@ fn sys_call_read<T>(fd: c_int, verb: TtyCall, t: &mut T) -> syscall::Result<usiz
+         payload,
+         CallFlags::READ,
+         &[verb as u64, REQ_READ],
+-    )?;
++    )
++    .map_err(not_a_tty)?;
+ 
+     Ok(bytes / size)
+ }
+@@ -72,7 +83,8 @@ fn sys_call_write<T>(fd: c_int, verb: TtyCall, t: &T) -> Result<usize> {
+         payload,
+         CallFlags::WRITE,
+         &[verb as u64, REQ_WRITE],
+-    )?;
++    )
++    .map_err(not_a_tty)?;
+ 
+     Ok(bytes / size)
+ }

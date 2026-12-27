@@ -1,0 +1,26 @@
+diff --git a/src/platform/redox/libredox.rs b/src/platform/redox/libredox.rs
+index 438ca0916fdca325f4c8ce957fb7dce8ccc8c1e8..419ff44e74bcc723ff6765a5c77e98eb46ef48f9 100644
+--- a/src/platform/redox/libredox.rs
++++ b/src/platform/redox/libredox.rs
+@@ -258,7 +258,9 @@ fn sched_set_affinity(thread: pthread_t, cpuset: &[u8]) -> Result<()> {
+             .thread_fd
+     };
+     let aff = redox_rt::sys::dup(thread_fd, b"sched-affinity")?;
+-    syscall::write(aff, cpuset)?;
++    let res = syscall::write(aff, cpuset);
++    let _ = syscall::close(aff);
++    res?;
+     Ok(())
+ }
+ 
+@@ -274,7 +276,9 @@ fn sched_get_affinity(thread: pthread_t, cpuset: &mut [u8]) -> Result<()> {
+             .thread_fd
+     };
+     let aff = redox_rt::sys::dup(thread_fd, b"sched-affinity")?;
+-    syscall::read(aff, cpuset)?;
++    let res = syscall::read(aff, cpuset);
++    let _ = syscall::close(aff);
++    res?;
+     Ok(())
+ }
+ 

@@ -1,0 +1,131 @@
+diff --git a/src/header/netdb/mod.rs b/src/header/netdb/mod.rs
+index f559e442d672415c7f538d5c71a19cd3468a58a2..1821c430ee3f60d33603bd542661df481bfcdf1e 100644
+--- a/src/header/netdb/mod.rs
++++ b/src/header/netdb/mod.rs
+@@ -17,7 +17,7 @@ use crate::{
+         errno::{ENOENT, ETIMEDOUT},
+         netinet_in::{in_addr, sockaddr_in},
+         sys_socket::{
+-            constants::{AF_INET, AF_INET6, AF_UNSPEC},
++            constants::{AF_INET, AF_INET6, AF_UNSPEC, SOCK_DGRAM},
+             sockaddr, socklen_t,
+         },
+     },
+@@ -565,11 +565,22 @@ fn getaddrinfo_inner(
+ 
+     let mut port = 0;
+     if let Some(service) = service_opt {
+-        //TODO: Support other service definitions as well as AI_NUMERICSERV
+-        if let Ok(service) = str::from_utf8(service.to_bytes())
+-            && let Ok(ok) = service.parse::<u16>()
++        if let Ok(numeric) = str::from_utf8(service.to_bytes())
++            .map_err(|_| ())
++            .and_then(|s| s.parse::<u16>().map_err(|_| ()))
+         {
+-            port = ok;
++            port = numeric;
++        } else if ai_flags & AI_NUMERICSERV != 0 {
++            return Err(AddrInfoErr::EAI_NONAME);
++        } else {
++            // A service name ("http"): look it up in /etc/services, for the
++            // protocol of the socket type asked for (TCP unless datagrams).
++            let proto: &[u8] = if ai_socktype == SOCK_DGRAM { b"udp\0" } else { b"tcp\0" };
++            let servent = SERV_STATE
++                .lock()
++                .getservbyname(service.to_bytes_with_nul(), Some(proto))
++                .ok_or(AddrInfoErr::EAI_SERVICE)?;
++            port = u16::from_be(unsafe { (*servent).s_port } as u16);
+         }
+     }
+     let node_cstr = node_opt.unwrap_or_else(|| {
+diff --git a/src/platform/redox/socket.rs b/src/platform/redox/socket.rs
+index c70995fdb5bb0fe1901e8db81122a658e7b599c2..f6a0a61e5055f5d2d3c4a9a73bbe960059e02a5a 100644
+--- a/src/platform/redox/socket.rs
++++ b/src/platform/redox/socket.rs
+@@ -839,6 +839,22 @@ impl PalSocket for Sys {
+             return Ok(size_of::<c_int>() as socklen_t);
+         }
+ 
++        // Passed to netstack with the level as a third word.
++        if level == c_int::from(IPPROTO_TCP) && option_name == TCP_NODELAY {
++            let metadata = [
++                SocketCall::GetSockOpt as u64,
++                option_name as u64,
++                IPPROTO_TCP as u64,
++            ];
++            let true_len = redox_rt::sys::sys_call_ro(
++                socket as usize,
++                option_value,
++                CallFlags::empty(),
++                &metadata,
++            )? as socklen_t;
++            return Ok(true_len);
++        }
++
+         todo_skip!(
+             0,
+             "getsockopt({}, {}, {}, {:#x?})",
+@@ -855,6 +871,29 @@ impl PalSocket for Sys {
+         // Sockets listen once bound (accept does the work), but the fd must
+         // be a stream socket: a closed fd gave success (test_socket).
+         match socket_domain_type(socket)? {
++            (AF_INET, SOCK_STREAM) => {
++                // Not bound: listen on a port of its own on all addresses,
++                // as Linux does. It stayed unbound, so it had no events to
++                // wait for (epoll_ctl gave EBADF; asyncio
++                // test_create_server_stream_bittype).
++                let mut buf = [0; 256];
++                let len = syscall::fpath(socket as usize, &mut buf)?;
++                if matches!(&buf[..len], b"/scheme/tcp/" | b"tcp:") {
++                    let any = sockaddr_in {
++                        sin_family: AF_INET as sa_family_t,
++                        sin_port: 0,
++                        sin_addr: in_addr { s_addr: 0 },
++                        sin_zero: [0; 8],
++                    };
++                    bind_or_connect_into(SocketCall::Bind, socket, unsafe {
++                        slice::from_raw_parts(
++                            (&raw const any).cast::<u8>(),
++                            size_of::<sockaddr_in>(),
++                        )
++                    })?;
++                }
++                Ok(())
++            }
+             (_, SOCK_STREAM) => Ok(()),
+             _ => Err(Errno(EOPNOTSUPP)),
+         }
+@@ -1237,13 +1276,27 @@ impl PalSocket for Sys {
+             return Ok(());
+         }
+ 
+-        // Nagle and keepalive tuning are hints the network stack has no
+-        // knob for yet. Every TCP client sets them, so ignore them quietly.
++        // TCP_NODELAY turns Nagle's algorithm off in netstack (the level
++        // goes as a third word).
++        if level == c_int::from(IPPROTO_TCP) && option_name == TCP_NODELAY {
++            let metadata = [
++                SocketCall::SetSockOpt as u64,
++                option_name as u64,
++                IPPROTO_TCP as u64,
++            ];
++            redox_rt::sys::sys_call_wo(
++                socket as usize,
++                option_value,
++                CallFlags::empty(),
++                &metadata,
++            )?;
++            return Ok(());
++        }
++
++        // Keepalive tuning is a hint the network stack has no knob for
++        // yet. TCP clients set it, so ignore it quietly.
+         if level == c_int::from(IPPROTO_TCP)
+-            && matches!(
+-                option_name,
+-                TCP_NODELAY | TCP_KEEPIDLE | TCP_KEEPINTVL | TCP_KEEPCNT
+-            )
++            && matches!(option_name, TCP_KEEPIDLE | TCP_KEEPINTVL | TCP_KEEPCNT)
+         {
+             log::debug!("setsockopt({socket}, IPPROTO_TCP, {option_name}) ignored");
+             return Ok(());

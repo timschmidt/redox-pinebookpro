@@ -1,0 +1,37 @@
+diff --git a/udsd/src/stream.rs b/udsd/src/stream.rs
+index 170f8285048d1dc829dd056de8fd851aa086b5f7..51f32387621111b381edc5b7008defa2ca429e96 100644
+--- a/udsd/src/stream.rs
++++ b/udsd/src/stream.rs
+@@ -830,15 +830,23 @@ impl super::scheme::Socket for Socket {
+         socket: &RefCell<Self>,
+         payload: &mut [u8],
+     ) -> Result<usize> {
+-        let (_, socket_rc) = Socket::get_connected_peer(scheme, socket)?;
+-        let socket_borrow = socket_rc.borrow();
+-        match socket_borrow.path.as_ref() {
+-            Some(path_string) => scheme.fpath_inner(path_string, payload),
+-            None => {
+-                let empty_path = "".to_string();
+-                scheme.fpath_inner(&empty_path, payload)
+-            }
+-        }
++        // The peer's name even when the peer has closed, as on Linux (an
++        // unnamed one if it is gone): it was EPIPE, and accept(), which
++        // asks for it, failed for a client that had connected, sent and
++        // closed before the server accepted (CPython test_socket Unix
++        // stream tests, now that connect does not wait for accept).
++        let peer_id = socket
++            .borrow()
++            .connection
++            .as_ref()
++            .map(|connection| connection.peer)
++            .ok_or(Error::new(ENOTCONN))?;
++        let path = scheme
++            .get_socket(peer_id)
++            .ok()
++            .and_then(|peer| peer.borrow().path.clone())
++            .unwrap_or_default();
++        scheme.fpath_inner(&path, payload)
+     }
+ 
+     fn handle_listen(

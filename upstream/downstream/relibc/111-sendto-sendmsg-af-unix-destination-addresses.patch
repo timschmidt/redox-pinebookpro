@@ -1,0 +1,70 @@
+diff --git a/src/platform/redox/socket.rs b/src/platform/redox/socket.rs
+index 7bd9398173897ae39d22f57c6d3613cd9794ca66..245371477f7f4e6480e699d29d65c72422977634 100644
+--- a/src/platform/redox/socket.rs
++++ b/src/platform/redox/socket.rs
+@@ -1035,13 +1035,49 @@ impl PalSocket for Sys {
+         // Send the message stream.
+         let metadata = [SocketCall::SendMsg as u64, flags as u64];
+         let call_flags = CallFlags::empty();
++        // An AF_UNIX address: udsd sends to the socket bound there rather
++        // than to the connected peer (the call carries both fds). sendto
++        // with an AF_UNIX address failed with EAFNOSUPPORT, so a datagram
++        // server could not answer its clients (CPython socketserver).
++        let unix_dest = if !mhdr.msg_name.is_null()
++            && mhdr.msg_namelen as usize > mem::offset_of!(sockaddr_un, sun_path)
++        {
++            let name = unsafe {
++                slice::from_raw_parts(mhdr.msg_name.cast::<u8>(), mhdr.msg_namelen as usize)
++            };
++            if extract_sa_family(name)? == AF_UNIX {
++                let path = CStr::from_chars_until_nul(&name[mem::offset_of!(sockaddr_un, sun_path)..])
++                    .map_err(|_| Errno(EINVAL));
++                match path.and_then(|path| Sys::open(path, fcntl::O_RDWR, 0)) {
++                    Ok(fd) => Some(FdGuard::new(fd as usize)),
++                    Err(err) => {
++                        IPC_BUFFER.replace(msg_stream);
++                        return Err(err);
++                    }
++                }
++            } else {
++                None
++            }
++        } else {
++            None
++        };
+         // FIXME use written to check against payload?
+-        let _written = match redox_rt::sys::sys_call_rw(
+-            socket as usize,
+-            msg_stream.as_mut_slice(),
+-            call_flags,
+-            &metadata,
+-        ) {
++        let sent = if let Some(dest) = &unix_dest {
++            redox_rt::sys::sys_call_wo(
++                &[socket as usize, dest.as_raw_fd()][..],
++                msg_stream.as_slice(),
++                call_flags,
++                &metadata,
++            )
++        } else {
++            redox_rt::sys::sys_call_rw(
++                socket as usize,
++                msg_stream.as_mut_slice(),
++                call_flags,
++                &metadata,
++            )
++        };
++        let _written = match sent {
+             Ok(len) => len,
+             Err(e) => {
+                 IPC_BUFFER.replace(msg_stream);
+@@ -1083,7 +1119,8 @@ impl PalSocket for Sys {
+         let flags = flags & !MSG_NOSIGNAL;
+ 
+         // TODO: TCP lacks `SocketCall::SendMsg` handling
+-        let result = if flags != 0 {
++        let unix_dest = dest_addr.is_some_and(|dest| extract_sa_family(dest) == Ok(AF_UNIX));
++        let result = if flags != 0 || unix_dest {
+             // Convert to sendmsg
+             let mut iov = iovec {
+                 iov_base: buf.as_ptr().cast::<c_void>().cast_mut(),

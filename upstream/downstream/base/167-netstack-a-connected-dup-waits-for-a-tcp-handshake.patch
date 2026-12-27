@@ -1,0 +1,30 @@
+diff --git a/netstack/src/scheme/tcp.rs b/netstack/src/scheme/tcp.rs
+index 03c14807e39256667192ad299cfffd3ade88bf78..fdc0b6ef1d4b73689a7ae7bbfc4839b4944d4121 100644
+--- a/netstack/src/scheme/tcp.rs
++++ b/netstack/src/scheme/tcp.rs
+@@ -300,6 +300,25 @@ impl<'a> SchemeSocket for TcpSocket<'a> {
+                     return Err(SyscallError::new(syscall::EBADF));
+                 }
+             }
++            "connected" => {
++                // Asked by a blocking connect(): wait for the handshake
++                // that opening the socket started, and fail if it did.
++                let SchemeFile::Socket(ref tcp_handle) = *file else {
++                    return Err(SyscallError::new(syscall::EBADF));
++                };
++                match socket_set.get::<TcpSocket>(socket_handle).state() {
++                    TcpState::SynSent | TcpState::SynReceived => {
++                        if tcp_handle.flags & syscall::O_NONBLOCK == syscall::O_NONBLOCK {
++                            return Err(SyscallError::new(syscall::EINPROGRESS));
++                        }
++                        // Retried as the socket changes state.
++                        return Ok(None);
++                    }
++                    // Reset by the peer (or never got anywhere).
++                    TcpState::Closed => return Err(SyscallError::new(syscall::ECONNREFUSED)),
++                    _ => SchemeFile::Socket(tcp_handle.clone_with_data(tcp_handle.data)),
++                }
++            }
+             _ => {
+                 trace!("TCP dup unknown {}", path);
+                 if let SchemeFile::Socket(ref tcp_handle) = *file {

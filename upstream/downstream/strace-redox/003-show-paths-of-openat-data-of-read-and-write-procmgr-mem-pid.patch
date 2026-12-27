@@ -1,0 +1,178 @@
+diff --git a/src/main.rs b/src/main.rs
+index 1cf35d56a4431c6a3b1e2d723aa100c218c72e79..62f42d1c336eb12592d3c3d997df4ac6a99d6c84 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -177,6 +177,91 @@ fn fd_path(pid: usize, fd: usize) -> Option<String> {
+     Some(String::from_utf8_lossy(&buf[..len]).into_owned())
+ }
+ 
++/// The tracee's memory, through procmgr's mem/PID (its address space):
++/// pages holding an argument are mapped shared and read-only while the
++/// thread is stopped.
++struct Memory {
++    file: Option<File>,
++}
++
++const SHOWN_BYTES: usize = 32;
++
++impl Memory {
++    fn open(pid: usize) -> Self {
++        Memory {
++            file: File::open(format!("/scheme/proc/mem/{pid}")).ok(),
++        }
++    }
++
++    fn read(&self, addr: usize, len: usize) -> Option<Vec<u8>> {
++        let file = self.file.as_ref()?;
++        if len == 0 {
++            return Some(Vec::new());
++        }
++        let page = addr & !0xfff;
++        let end = addr.checked_add(len)?;
++        let map_len = (end - page + 0xfff) & !0xfff;
++        let map = |size: usize| unsafe {
++            let ptr = libc::mmap(
++                std::ptr::null_mut(),
++                size,
++                libc::PROT_READ,
++                libc::MAP_SHARED,
++                file.as_raw_fd(),
++                page as libc::off_t,
++            );
++            (ptr != libc::MAP_FAILED).then_some(ptr)
++        };
++        // The second page may not be mapped: then only what the first holds.
++        let (ptr, size) = match map(map_len) {
++            Some(ptr) => (ptr, map_len),
++            None => (map(0x1000)?, 0x1000),
++        };
++        let avail = (page + size).saturating_sub(addr).min(len);
++        let bytes =
++            unsafe { std::slice::from_raw_parts(ptr.cast::<u8>().add(addr - page), avail) }
++                .to_vec();
++        unsafe { libc::munmap(ptr, size) };
++        Some(bytes)
++    }
++
++    /// `"text"` as strace shows it, cut after `limit` bytes.
++    fn quoted(&self, addr: usize, len: usize, limit: usize) -> Option<String> {
++        let bytes = self.read(addr, len.min(limit))?;
++        let mut out = String::from("\"");
++        for &b in &bytes {
++            match b {
++                b'\n' => out.push_str("\\n"),
++                b'\t' => out.push_str("\\t"),
++                b'\r' => out.push_str("\\r"),
++                b'"' => out.push_str("\\\""),
++                b'\\' => out.push_str("\\\\"),
++                0x20..=0x7e => out.push(b as char),
++                _ => out.push_str(&format!("\\x{b:02x}")),
++            }
++        }
++        out.push('"');
++        if len > limit {
++            out.push_str("...");
++        }
++        Some(out)
++    }
++}
++
++/// A syscall that has entered and not returned yet.
++struct Pending {
++    prefix: String,
++    nr: usize,
++    args: [usize; 5],
++    shown: Vec<String>,
++}
++
++impl Pending {
++    fn line(&self) -> String {
++        format!("{}({})", self.prefix, self.shown.join(", "))
++    }
++}
++
+ struct Options {
+     output: Box<dyn Write>,
+     timestamps: bool,
+@@ -223,7 +308,8 @@ fn trace_loop(trace: &mut File, pid: usize, opts: &mut Options) -> io::Result<()
+     let flags = PTRACE_STOP_PRE_SYSCALL | PTRACE_STOP_POST_SYSCALL | PTRACE_STOP_EXIT;
+     let mut events = [PtraceEvent::default(); 16];
+     // The syscall entered last, printed when it returns.
+-    let mut pending: Option<String> = None;
++    let mut pending: Option<Pending> = None;
++    let memory = Memory::open(pid);
+     loop {
+         let bytes = unsafe {
+             std::slice::from_raw_parts_mut(
+@@ -242,12 +328,12 @@ fn trace_loop(trace: &mut File, pid: usize, opts: &mut Options) -> io::Result<()
+             match event.cause & PTRACE_STOP_MASK {
+                 PTRACE_STOP_PRE_SYSCALL => {
+                     stopped = true;
+-                    if let Some(line) = pending.take() {
+-                        writeln!(opts.output, "{line} = ?")?;
++                    if let Some(p) = pending.take() {
++                        writeln!(opts.output, "{} = ?", p.line())?;
+                     }
+                     let (name, nargs) = syscall_info(event.a);
+                     let args = [event.b, event.c, event.d, event.e, event.f];
+-                    let shown: Vec<String> = args[..nargs]
++                    let mut shown: Vec<String> = args[..nargs]
+                         .iter()
+                         .enumerate()
+                         .map(|(i, &arg)| {
+@@ -265,18 +351,49 @@ fn trace_loop(trace: &mut File, pid: usize, opts: &mut Options) -> io::Result<()
+                     } else {
+                         String::new()
+                     };
+-                    pending = Some(format!("{stamp}{name}({})", shown.join(", ")));
++                    // What the arguments point to, where it is known.
++                    match event.a {
++                        SYS_OPENAT_INTO | SYS_OPENAT_INTO2 => {
++                            if let Some(path) = memory.quoted(args[1], args[2], 4096) {
++                                shown[1] = path;
++                            }
++                        }
++                        SYS_WRITE | SYS_WRITE2 => {
++                            if let Some(data) = memory.quoted(args[1], args[2], SHOWN_BYTES) {
++                                shown[1] = data;
++                            }
++                        }
++                        _ => {}
++                    }
++                    pending = Some(Pending {
++                        prefix: format!("{stamp}{name}"),
++                        nr: event.a,
++                        args,
++                        shown,
++                    });
+                 }
+                 PTRACE_STOP_POST_SYSCALL => {
+                     stopped = true;
+-                    let line = pending.take().unwrap_or_else(|| {
+-                        format!("<... {} resumed>", syscall_info(event.a).0)
+-                    });
++                    let line = match pending.take() {
++                        Some(mut p) if p.nr == event.a => {
++                            // read and pread: what was read.
++                            let ret = event.b as isize;
++                            if matches!(p.nr, SYS_READ | SYS_READ2) && ret >= 0 {
++                                if let Some(data) =
++                                    memory.quoted(p.args[1], ret as usize, SHOWN_BYTES)
++                                {
++                                    p.shown[1] = data;
++                                }
++                            }
++                            p.line()
++                        }
++                        _ => format!("<... {} resumed>", syscall_info(event.a).0),
++                    };
+                     writeln!(opts.output, "{line} = {}", format_result(event.a, event.b, pid))?;
+                 }
+                 PTRACE_STOP_EXIT => {
+-                    if let Some(line) = pending.take() {
+-                        writeln!(opts.output, "{line} = ?")?;
++                    if let Some(p) = pending.take() {
++                        writeln!(opts.output, "{} = ?", p.line())?;
+                     }
+                     writeln!(opts.output, "+++ exited +++")?;
+                 }

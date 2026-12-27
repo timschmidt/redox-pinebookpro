@@ -1,0 +1,12 @@
+diff --git a/src/bin/lsof.rs b/src/bin/lsof.rs
+--- a/src/bin/lsof.rs
++++ b/src/bin/lsof.rs
+@@ -195,6 +195,8 @@ fn display_name(info: &FdInfo) -> (String, String, String) {
+     let name = match info.path.strip_prefix("/scheme/file") {
+         Some(rest) if rest.is_empty() => "/".to_string(),
+         Some(rest) if rest.starts_with('/') => rest.to_string(),
++        // Anonymous pipes have no path.
++        _ if info.path.is_empty() && info.mode & 0o170000 == 0o010000 => "pipe".to_string(),
+         _ => info.path.clone(),
+     };
+     (

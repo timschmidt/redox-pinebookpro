@@ -1,0 +1,90 @@
+diff --git a/netstack/src/port_set.rs b/netstack/src/port_set.rs
+index 16712b38bb98dfca1597508b316d1ca3a22a3654..9c49cc8954c203d722ae172050d7678b44838724 100644
+--- a/netstack/src/port_set.rs
++++ b/netstack/src/port_set.rs
+@@ -5,6 +5,9 @@ pub struct PortSet {
+     range: u16,
+     next: u16,
+     ports: BTreeMap<u16, usize>,
++    /// Listening handles per port (TCP): a port that only connections
++    /// hold can be listened on again (see add_listener).
++    listeners: BTreeMap<u16, usize>,
+ }
+ 
+ impl PortSet {
+@@ -18,6 +21,7 @@ impl PortSet {
+             range: (to - from).saturating_add(1),
+             next: 0,
+             ports: BTreeMap::new(),
++            listeners: BTreeMap::new(),
+         })
+     }
+ 
+@@ -55,6 +59,24 @@ impl PortSet {
+         *self.ports.entry(port).or_insert(0) += 1;
+     }
+ 
++    /// Whether a listening handle holds the port.
++    pub fn has_listener(&self, port: u16) -> bool {
++        self.listeners.contains_key(&port)
++    }
++
++    pub fn add_listener(&mut self, port: u16) {
++        *self.listeners.entry(port).or_insert(0) += 1;
++    }
++
++    pub fn remove_listener(&mut self, port: u16) {
++        if let Entry::Occupied(mut entry) = self.listeners.entry(port) {
++            *entry.get_mut() -= 1;
++            if *entry.get() == 0 {
++                entry.remove();
++            }
++        }
++    }
++
+     pub fn release_port(&mut self, port: u16) {
+         if let Entry::Occupied(mut entry) = self.ports.entry(port) {
+             *entry.get_mut() -= 1;
+diff --git a/netstack/src/scheme/tcp.rs b/netstack/src/scheme/tcp.rs
+index 1fdda14d6c953f94bc413e8cc9db6eeb022c3cb1..1ac365bffea262ae3872ed5984037c7a27375da4 100644
+--- a/netstack/src/scheme/tcp.rs
++++ b/netstack/src/scheme/tcp.rs
+@@ -126,7 +126,17 @@ impl<'a> SchemeSocket for TcpSocket<'a> {
+                 .get_port()
+                 .ok_or_else(|| SyscallError::new(syscall::EINVAL))?;
+         } else if !port_set.claim_port(local_endpoint.port) {
+-            return Err(SyscallError::new(syscall::EADDRINUSE));
++            // As with SO_REUSEADDR (which servers set, sshd among them):
++            // a server may listen again on a port that connections it
++            // accepted before still use. Another listener, or a connection
++            // binding the port explicitly, is refused.
++            if remote_endpoint.is_specified() || port_set.has_listener(local_endpoint.port) {
++                return Err(SyscallError::new(syscall::EADDRINUSE));
++            }
++            port_set.acquire_port(local_endpoint.port);
++        }
++        if !remote_endpoint.is_specified() {
++            port_set.add_listener(local_endpoint.port);
+         }
+ 
+         let socket_handle = socket_set.add(socket);
+@@ -186,6 +196,9 @@ impl<'a> SchemeSocket for TcpSocket<'a> {
+         if let SchemeFile::Socket(SocketFile { data, .. }) = *file {
+             if data.port != 0 {
+                 port_set.release_port(data.port);
++                if data.listen.is_some() {
++                    port_set.remove_listener(data.port);
++                }
+             }
+         }
+         Ok(())
+@@ -350,6 +363,9 @@ impl<'a> SchemeSocket for TcpSocket<'a> {
+         if let SchemeFile::Socket(SocketFile { data, .. }) = &file {
+             if data.port != 0 {
+                 port_set.acquire_port(data.port);
++                if data.listen.is_some() {
++                    port_set.add_listener(data.port);
++                }
+             }
+         }
+ 

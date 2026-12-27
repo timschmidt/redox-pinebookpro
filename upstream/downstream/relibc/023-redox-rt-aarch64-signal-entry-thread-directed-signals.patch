@@ -1,0 +1,106 @@
+diff --git a/redox-rt/src/arch/aarch64.rs b/redox-rt/src/arch/aarch64.rs
+index b4ec8ec2a05b2e215e7e37b9429b5e870033beb5..bbdd5d16ffc66390664fe6bc6351d47fb6cf9bfd 100644
+--- a/redox-rt/src/arch/aarch64.rs
++++ b/redox-rt/src/arch/aarch64.rs
+@@ -212,6 +212,7 @@ asmfunction!(__relibc_internal_sigentry: ["
+     // Try clearing the bit, retrying on failure.
+     stxr w1, x4, [x5] // try setting pending set to x4, set w1 := 0 on success
+     cbnz w1, 1b // retry everything if this fails
++    str x2, [x0, #{tcb_sa_off} + {sa_tmp_id_inf}]
+     mov x1, x3
+     b 2f
+ 4:
+@@ -262,55 +263,47 @@ asmfunction!(__relibc_internal_sigentry: ["
+     cbnz x3, 1b
+     b 2f
+ 5:
+-    // A realtime signal was sent to this thread, try clearing its bit.
+-    // x3 contains last rt signal word, x2 contains rt_idx
++    // A realtime signal was sent to this thread (x2 = its index - 32):
++    // clear its pending bit in the second word.
+     clrex
+-
+-    // Calculate the absolute sig_idx
+-    add x1, x3, 32
+-
+-    // Load si_pid and si_uid
+-    add x2, x0, #{tcb_sc_off} + {sc_sender_infos}
+-    add x2, x2, w1, uxtb #3
+-    ldar x2, [x2]
+-
+     add x3, x0, #{tcb_sc_off} + {sc_word} + 8
+-    ldxr x2, [x3]
+-
+-    // Calculate new mask
+-    mov x4, #1
+-    lsl x4, x4, x2
+-    sub x2, x2, x4 // remove bit
+-
+-    stxr w5, x2, [x3]
+-    cbnz w5, 1b
+-    str x2, [x0, #{tcb_sa_off} + {sa_tmp_id_inf}]
++    ldaxr x4, [x3]
++    mov x7, #1
++    lsl x7, x7, x2
++    bic x4, x4, x7
++    stxr w7, x4, [x3]
++    cbnz w7, 1b
++
++    // No sender info is kept for realtime signals sent to a thread.
++    str xzr, [x0, #{tcb_sa_off} + {sa_tmp_id_inf}]
++    add x1, x2, #32 + 64 // sig_idx, targeted at the thread
+     b 2f
+ 3:
+-    // A standard signal was sent to this thread, try clearing its bit.
+-    clz w1, w1
+-    mov x2, #31
+-    sub x1, x2, x1
++    // A standard signal was sent to this thread. x1 is the word (pending
++    // in the low half, allowed in the high half), x4 the pending allowed
++    // ones: take the lowest, clear its pending bit and keep the rest of the
++    // word. (This chose among blocked signals too and stored the signal
++    // index as the new word, so a pthread_kill made up pending signals and
++    // blocked all others.)
++    rbit w3, w4
++    clz w3, w3 // x3 := sig_idx
++    mov x2, #1
++    lsl x2, x2, x3
++    bic x4, x1, x2
++    stxr w2, x4, [x5]
++    cbnz w2, 1b
+ 
+     // Load si_pid and si_uid
+     add x2, x0, #{tcb_sc_off} + {sc_sender_infos}
+-    add x2, x2, w1, uxtb #3
+-    ldar x2, [x2]
+-
+-    // Clear bit from mask
+-    mov x3, #1
+-    lsl x3, x3, x1
+-    sub x4, x4, x3
+-
+-    // Try updating the mask
+-    stxr w3, x1, [x5]
+-    cbnz w3, 1b
+-
++    ldr x2, [x2, x3, lsl #3]
+     str x2, [x0, #{tcb_sa_off} + {sa_tmp_id_inf}]
++
++    add x1, x3, #64 // targeted at the thread
+ 2:
+     ldr x3, [x0, #{tcb_sa_off} + {sa_pctl}]
+     add x3, x3, {pctl_actions}
+-    add x2, x3, w1, uxtb #4 // actions_base + sig_idx * sizeof Action
++    and x7, x1, #63 // without the targeted-at-thread flag
++    add x2, x3, x7, lsl #4 // actions_base + sig_idx * sizeof Action
+     // TODO: NOT ATOMIC (tearing allowed between regs)!
+     ldxp x2, x3, [x2]
+     clrex
+@@ -448,6 +441,7 @@ asmfunction!(__relibc_internal_sigentry: ["
+     ldp x1, x2, [x0, #{tcb_sa_off} + {sa_tmp_x1_x2}]
+     ldp x3, x4, [x0, #{tcb_sa_off} + {sa_tmp_x3_x4}]
+     ldp x5, x6, [x0, #{tcb_sa_off} + {sa_tmp_x5_x6}]
++    ldp x7, x8, [x0, #{tcb_sa_off} + {sa_tmp_x7_x8}] // x8 by the sigdeq syscall
+     ldr x18, [x0, #{tcb_sc_off} + {sc_saved_pc}]
+     ldr x0, [x0, #{tcb_sc_off} + {sc_saved_x0}]
+     br x18

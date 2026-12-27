@@ -1,0 +1,45 @@
+diff --git a/src/platform/redox/mod.rs b/src/platform/redox/mod.rs
+index 8ea3cf913f8b2e2662768c051fbd71a21b271a3d..7e44fef37f40199a7fb765263292ea8b3a302407 100644
+--- a/src/platform/redox/mod.rs
++++ b/src/platform/redox/mod.rs
+@@ -956,21 +956,32 @@ impl Pal for Sys {
+     }
+ 
+     fn mknodat(dir_fd: c_int, path_name: CStr, mode: mode_t, _dev: dev_t) -> Result<()> {
+-        // Only regular files can be made: the file systems have no FIFO,
+-        // device or socket nodes, and creating a regular file instead (as
+-        // this used to) made mkfifo appear to work, so programs that fall
+-        // back without FIFOs (make's jobserver) did not. Linux also says
++        // Regular files and FIFOs (which RedoxFS stores) can be made. The
++        // file systems have no device or socket nodes: Linux also says
+         // EPERM where a file system lacks the node type.
+-        match mode & sys_stat::S_IFMT {
+-            0 | sys_stat::S_IFREG => {}
++        let kind = mode & sys_stat::S_IFMT;
++        match kind {
++            0 | sys_stat::S_IFREG | sys_stat::S_IFIFO => {}
+             _ => return Err(Errno(EPERM)),
+         }
+-        File::createat(
++        let file = File::createat(
+             dir_fd,
+             path_name,
+             fcntl::O_CREAT | fcntl::O_EXCL | fcntl::O_CLOEXEC,
+-            mode & 0o7777,
++            (mode & 0o7777) | (kind & sys_stat::S_IFIFO),
+         )?;
++        if kind == sys_stat::S_IFIFO {
++            // A file system without FIFO nodes ignores the type and makes a
++            // regular file, and mkfifo would seem to work (programs that
++            // fall back without FIFOs, as make's jobserver, would not).
++            let mut st = syscall::Stat::default();
++            redox_rt::sys::fstat(*file as usize, &mut st)?;
++            if st.st_mode as mode_t & sys_stat::S_IFMT != sys_stat::S_IFIFO {
++                drop(file);
++                let _ = Self::unlinkat(dir_fd, path_name, 0);
++                return Err(Errno(EPERM));
++            }
++        }
+         Ok(())
+     }
+ 

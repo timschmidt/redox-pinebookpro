@@ -1,0 +1,75 @@
+diff --git a/src/context/mod.rs b/src/context/mod.rs
+index aaf14237836070f35b2d73e3dc623585cb8df905..f130479a31dc0590d54d5cbbb383c1f3f4cb0006 100644
+--- a/src/context/mod.rs
++++ b/src/context/mod.rs
+@@ -166,6 +166,57 @@ pub fn unblock_context(context_lock: &Arc<ContextLock>, token: &mut LockToken<'_
+     true
+ }
+ 
++/// The relative performance of a CPU (1024 for the fastest kind). On
++/// big.LITTLE parts (RK3399: four Cortex-A53 and two Cortex-A72) the little
++/// cores are about half as fast.
++pub fn cpu_capacity(percpu: &PercpuBlock) -> u32 {
++    #[cfg(target_arch = "aarch64")]
++    {
++        let midr = percpu
++            .misc_arch_info
++            .midr
++            .load(core::sync::atomic::Ordering::Relaxed);
++        // Arm in-order cores: Cortex-A53, A35, A55, A510, A520.
++        if midr >> 24 == 0x41 && matches!((midr >> 4) & 0xfff, 0xd03 | 0xd04 | 0xd05 | 0xd46 | 0xd80)
++        {
++            return 512;
++        }
++    }
++    let _ = percpu;
++    1024
++}
++
++/// The CPU a waking context goes to: where it ran last (its caches), unless
++/// that is a slower core while a faster one it may run on is idle. Contexts
++/// otherwise stayed where they started: with work stealing taking only
++/// queued contexts, a busy process kept a little core while the big ones
++/// idled (CPython ran two to three times slower than it could).
++fn wake_cpu(prev: LogicalCpuId, affinity: &LogicalCpuSet) -> LogicalCpuId {
++    let Some(prev_block) = get_percpu_block(prev) else {
++        return prev;
++    };
++    let prev_capacity = cpu_capacity(prev_block);
++    let mut best = prev;
++    let mut best_capacity = prev_capacity;
++    for block in percpu::all_percpu_blocks() {
++        let capacity = cpu_capacity(block);
++        if capacity <= best_capacity || !affinity.contains(block.cpu_id) {
++            continue;
++        }
++        let idle = block.stats.get_state() as u8 == CpuState::Idle as u8
++            && block
++                .switch_internals
++                .queue_len
++                .load(core::sync::atomic::Ordering::Relaxed)
++                == 0;
++        if idle {
++            best = block.cpu_id;
++            best_capacity = capacity;
++        }
++    }
++    best
++}
++
+ pub fn wakeup_context(
+     context_lock: &Arc<ContextLock>,
+     cpu_id: Option<LogicalCpuId>,
+@@ -174,7 +225,11 @@ pub fn wakeup_context(
+     let weak = WeakContextRef(Arc::downgrade(context_lock));
+     let curr_cpu = crate::cpu_id();
+ 
+-    let target_cpu = cpu_id.unwrap_or(curr_cpu);
++    let mut target_cpu = cpu_id.unwrap_or(curr_cpu);
++    // The context may be locked by the caller: then it wakes where it was.
++    if let Some(guard) = context_lock.try_read(token.token()) {
++        target_cpu = wake_cpu(target_cpu, &guard.sched_affinity);
++    }
+ 
+     if target_cpu != curr_cpu
+         && let Some(percpu) = get_percpu_block(target_cpu)

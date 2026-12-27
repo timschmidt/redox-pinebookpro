@@ -1,0 +1,106 @@
+diff --git a/drivers/bluetooth/rk3399-btd/src/main.rs b/drivers/bluetooth/rk3399-btd/src/main.rs
+index ce0120cfcbb943140e375bfa375f7def56a41a88..fdff280e1d93028ffbe04395e7cdcc93633bb338 100644
+--- a/drivers/bluetooth/rk3399-btd/src/main.rs
++++ b/drivers/bluetooth/rk3399-btd/src/main.rs
+@@ -63,7 +63,17 @@ fn pump_thread(ctl: Shared) {
+     let mut bonds = Vec::new();
+     let mut last_tick = std::time::Instant::now() - Duration::from_secs(10);
+     let mut ticks = 0u32;
++    let mut resume = common::resume::ResumeWatch::open()
++        .inspect_err(|err| info!("no resume notification: {err}"))
++        .ok();
++    let mut last_resume_check = std::time::Instant::now();
+     loop {
++        if last_resume_check.elapsed() >= Duration::from_secs(1) {
++            last_resume_check = std::time::Instant::now();
++            if resume.as_mut().is_some_and(|r| r.resumed() > 0) {
++                restart_after_resume(&ctl);
++            }
++        }
+         let busy = {
+             let mut guard = ctl.lock().unwrap_or_else(|e| e.into_inner());
+             match guard.as_mut() {
+@@ -95,6 +105,29 @@ fn pump_thread(ctl: Shared) {
+     }
+ }
+ 
++/// UART0 is in the PERILP power domain, which TF-A powers down while the
++/// system is suspended: the host UART loses its baud rate and FIFO setup
++/// while the controller keeps running at the firmware's speed. Power-cycle
++/// the controller and bring it up again (links drop; bonded devices
++/// reconnect by themselves). Nothing happens if it was powered off.
++fn restart_after_resume(ctl: &Shared) {
++    let mut guard = ctl.lock().unwrap_or_else(|e| e.into_inner());
++    if guard.is_none() {
++        return;
++    }
++    info!("system resumed: restarting the controller");
++    *guard = None;
++    let result = find().and_then(|node| {
++        board::power_off(&node)?;
++        std::thread::sleep(Duration::from_millis(50));
++        bring_up(&node, true)
++    });
++    match result {
++        Ok(c) => *guard = Some(c),
++        Err(err) => error!("restart after resume failed: {err}"),
++    }
++}
++
+ fn find() -> Result<BtNode, String> {
+     let dtb = board::read_dtb().ok_or("no device tree")?;
+     let fdt = Fdt::new_unaligned(&dtb).map_err(|err| format!("bad device tree: {err:?}"))?;
+diff --git a/drivers/power/rk3399-powerd/src/rk808.rs b/drivers/power/rk3399-powerd/src/rk808.rs
+index 3399bc7b66bdbc49c33d156603497e606545bff9..214dee0aeda8d416c9823bb7fdb7eae810a0f57b 100644
+--- a/drivers/power/rk3399-powerd/src/rk808.rs
++++ b/drivers/power/rk3399-powerd/src/rk808.rs
+@@ -405,6 +405,19 @@ impl Rk808 {
+         Ok(())
+     }
+ 
++    /// Test aid: the Pinebook Pro device tree's regulator-state-mem (what
++    /// Linux programs, and what the RK808 held from Manjaro): vdd_center,
++    /// vdd_cpu_l, vcc3v3_s3, vcc3v3_s0 and LDO5/LDO7 off in sleep, LDO1/2
++    /// at 1.8 V. With these the armed power key fires as soon as the board
++    /// sleeps, which makes a suspend/resume cycle without a key press.
++    pub fn prepare_suspend_rails_off(&self, i2c: &I2c) -> Result<(), I2cError> {
++        for (reg, val) in [(0x3c, 0x13), (0x3e, 0x13), (0x25, 0x63), (0x26, 0x50)] {
++            i2c.write_reg(self.addr, reg, val)?;
++        }
++        info!("RK808 sleep state = device tree state-mem (rails off)");
++        Ok(())
++    }
++
+     /// Turn the board off. Only called on an explicit request.
+     pub fn power_off(&self, i2c: &I2c) -> Result<(), I2cError> {
+         let devctrl = i2c.read_reg(self.addr, REG_DEVCTRL)?;
+diff --git a/drivers/power/rk3399-powerd/src/scheme.rs b/drivers/power/rk3399-powerd/src/scheme.rs
+index 3d98c203e81e4a62750b8fad80ed2b26b6a8d355..4bce8d4a218976441cf8757156639a3146272046 100644
+--- a/drivers/power/rk3399-powerd/src/scheme.rs
++++ b/drivers/power/rk3399-powerd/src/scheme.rs
+@@ -262,7 +262,9 @@ impl Hw {
+     }
+ 
+     /// Suspend to RAM (`mem`, optionally followed by `edge` or `debounce`
+-    /// for the power key interrupt and kernel options such as `led=...`): prepare the PMIC, suspend through the kernel, and set the
++    /// for the power key interrupt, `rails-off` (test aid, see
++    /// `Rk808::prepare_suspend_rails_off`) and kernel options such as
++    /// `led=...`): prepare the PMIC, suspend through the kernel, and set the
+     /// system clock from the RTC afterwards (the CPU counters stop while
+     /// suspended).
+     fn suspend(&mut self, arg: &[u8]) -> Result<()> {
+@@ -270,7 +272,13 @@ impl Hw {
+             return Err(Error::new(EINVAL));
+         }
+         let pmic = self.pmic.as_ref().ok_or(Error::new(ENODEV))?;
+-        pmic.chip.prepare_suspend(&pmic.i2c).map_err(|err| {
++        let rails_off = arg.split(|b| b.is_ascii_whitespace()).any(|w| w == b"rails-off");
++        let prepared = if rails_off {
++            pmic.chip.prepare_suspend_rails_off(&pmic.i2c)
++        } else {
++            pmic.chip.prepare_suspend(&pmic.i2c)
++        };
++        prepared.map_err(|err| {
+             error!("suspend: PMIC preparation failed: {err}");
+             Error::new(EIO)
+         })?;

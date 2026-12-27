@@ -1,0 +1,13 @@
+diff --git a/src/header/sys_shm/mod.rs b/src/header/sys_shm/mod.rs
+index 31b716d835b4f14e9d7f7da466a4ede382673ddc..49944435197e4e87b399cd9d1ba6b8e8423714b4 100644
+--- a/src/header/sys_shm/mod.rs
++++ b/src/header/sys_shm/mod.rs
+@@ -181,7 +181,7 @@ pub unsafe extern "C" fn shmctl(shmid: c_int, cmd: c_int, buf: *mut shmid_ds) ->
+         }
+         IPC_SET => {
+             let perm = unsafe { &(*buf).shm_perm };
+-            let words = [u64::from(perm.uid), u64::from(perm.gid), u64::from(perm.mode & 0o777)];
++            let words = [u64::from(perm.uid), u64::from(perm.gid), (perm.mode & 0o777) as u64];
+             let fd = unsafe { open_path(&scheme_path(format!("ctl/{shmid}")), O_WRONLY) };
+             if fd < 0 {
+                 return -1;

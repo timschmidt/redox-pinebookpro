@@ -1,0 +1,22 @@
+diff --git a/src/platform/redox/path.rs b/src/platform/redox/path.rs
+index d79cf982dcada8e28c3d5f68a26a55b329122ac8..b159b85ef7d4b21d6844cc5ba2d0f5af5252a879 100644
+--- a/src/platform/redox/path.rs
++++ b/src/platform/redox/path.rs
+@@ -355,7 +355,16 @@ pub fn resolve_open_to_dir<'a>(
+         return Err(Error::new(EINVAL));
+     };
+     let (fd, newpath, is_rela) = match dirname.clone() {
+-        RedoxStr::Absolute(abs) => (None, abs.to_standard(), false),
++        RedoxStr::Absolute(abs) => {
++            let std = abs.to_standard();
++            // dirname_split gives "" for the parent of "/name".
++            let std = if std.as_ref().is_empty() {
++                RedoxReference::new("/").unwrap()
++            } else {
++                std
++            };
++            (None, std, false)
++        }
+         RedoxStr::Relative(mut rel) => {
+             if rel.as_ref().is_empty() {
+                 rel = RedoxReference::new(".").unwrap();

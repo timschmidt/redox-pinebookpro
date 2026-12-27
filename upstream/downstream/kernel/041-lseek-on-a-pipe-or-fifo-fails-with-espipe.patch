@@ -1,0 +1,21 @@
+diff --git a/src/syscall/fs.rs b/src/syscall/fs.rs
+index 0848660853c556f7ba426777f02fb04be6a2af75..725eb3e10db310e62b14032c697a529622ff31ab 100644
+--- a/src/syscall/fs.rs
++++ b/src/syscall/fs.rs
+@@ -535,6 +535,16 @@ pub fn mremap(
+ 
+ pub fn lseek(fd: FileHandle, pos: i64, whence: usize, token: &mut CleanLockToken) -> Result<usize> {
+     file_op_generic_ext(fd, token, |scheme, desc_arc, desc, token| {
++        // Pipes and FIFOs have no offset (POSIX: ESPIPE). SEEK_END already
++        // failed (no size), but SEEK_CUR/SEEK_SET "worked", so
++        // lseek(fd, 0, SEEK_CUR), the usual seekability test (Python's
++        // seekable(), for one), called a pipe seekable.
++        if matches!(
++            desc.scheme_ref,
++            context::file::KernelSchemeRef::Global(syscall::data::GlobalSchemes::Pipe)
++        ) {
++            return Err(Error::new(ESPIPE));
++        }
+         // Not while a read or write uses the offset (see PosLock).
+         let _pos = desc.pos_lock.lock(token)?;
+         let fsize = if whence == SEEK_END {

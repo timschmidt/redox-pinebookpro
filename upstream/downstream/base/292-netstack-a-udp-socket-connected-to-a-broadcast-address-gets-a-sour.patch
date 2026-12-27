@@ -1,0 +1,29 @@
+diff --git a/netstack/src/scheme/udp.rs b/netstack/src/scheme/udp.rs
+index 594afed0f1ff4da539cfa73c2d37d2da7d4607d6..3e49e5dc81e395c8a23b4153123730d2eb6fdaf3 100644
+--- a/netstack/src/scheme/udp.rs
++++ b/netstack/src/scheme/udp.rs
+@@ -125,8 +125,8 @@ impl<'a> SchemeSocket for UdpSocket<'a> {
+     /// address of the route to its peer, as on Linux, so that getsockname()
+     /// reports the address datagrams go out from (programs learn their own
+     /// address this way). sendto() connects a copy for each datagram and
+-    /// does not send it. Not for broadcast or multicast peers (a DHCP
+-    /// client must keep receiving broadcasts), and not with datagrams
++    /// does not send it. Not for multicast peers or a DHCP client's
++    /// broadcasts to its server, and not with datagrams
+     /// queued: rebinding a smoltcp socket drops them. An address picked
+     /// this way is picked again by the next connect() (127.0.0.1, then
+     /// the LAN address for a peer on the LAN); one bind() gave is kept.
+@@ -146,7 +146,12 @@ impl<'a> SchemeSocket for UdpSocket<'a> {
+             return Ok(false);
+         };
+         let smoltcp::wire::IpAddress::Ipv4(remote_v4) = remote_addr;
+-        if remote_v4.is_broadcast() || remote_v4.is_multicast() {
++        // A DHCP client (peer port 67) stays unbound: replies come to the
++        // address it is being offered, which it does not have yet.
++        // Broadcasts reach a socket bound to an address anyway.
++        const DHCP_SERVER_PORT: u16 = 67;
++        if remote_v4.is_multicast() || (remote_v4.is_broadcast() && remote.port == DHCP_SERVER_PORT)
++        {
+             return Ok(false);
+         }
+         let local = self.endpoint();

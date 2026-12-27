@@ -1,0 +1,56 @@
+diff --git a/src/header/stdlib/mod.rs b/src/header/stdlib/mod.rs
+index 8f498a7738096cf0bb515f0dc893fb9f49d7bacb..de9d5321f0d31f7412e301222dc8afe00f8246c3 100644
+--- a/src/header/stdlib/mod.rs
++++ b/src/header/stdlib/mod.rs
+@@ -471,6 +471,51 @@ unsafe fn find_env(search: *const c_char) -> Option<(usize, *mut c_char)> {
+     None
+ }
+ 
++/// Non-POSIX (BSD, glibc), see <https://man7.org/linux/man-pages/man3/getloadavg.3.html>.
++///
++/// Up to `nelem` (at most 3) of the 1, 5 and 15 minute load averages, from
++/// the kernel's /proc/loadavg-format file. Returns how many were stored, or
++/// -1.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn getloadavg(loadavg: *mut c_double, nelem: c_int) -> c_int {
++    use crate::io::Read;
++
++    #[cfg(target_os = "redox")]
++    let path = c"/scheme/sys/loadavg";
++    #[cfg(not(target_os = "redox"))]
++    let path = c"/proc/loadavg";
++
++    let Ok(count) = usize::try_from(nelem) else {
++        platform::ERRNO.set(EINVAL);
++        return -1;
++    };
++    let Ok(mut file) = File::open(path.into(), crate::header::fcntl::O_RDONLY | O_CLOEXEC) else {
++        return -1;
++    };
++    let mut buf = [0_u8; 128];
++    let Ok(len) = file.read(&mut buf) else {
++        return -1;
++    };
++    let Ok(text) = core::str::from_utf8(&buf[..len]) else {
++        platform::ERRNO.set(EIO);
++        return -1;
++    };
++
++    let mut stored = 0;
++    for (i, field) in text.split_ascii_whitespace().take(count.min(3)).enumerate() {
++        let Ok(value) = field.parse::<c_double>() else {
++            break;
++        };
++        unsafe { *loadavg.add(i) = value };
++        stored += 1;
++    }
++    if stored == 0 && count > 0 {
++        platform::ERRNO.set(EIO);
++        return -1;
++    }
++    stored
++}
++
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/getenv.html>.
+ #[unsafe(no_mangle)]
+ pub unsafe extern "C" fn getenv(name: *const c_char) -> *mut c_char {

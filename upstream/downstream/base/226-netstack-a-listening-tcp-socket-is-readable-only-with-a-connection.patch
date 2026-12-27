@@ -1,0 +1,19 @@
+diff --git a/netstack/src/scheme/tcp.rs b/netstack/src/scheme/tcp.rs
+index 1ac365bffea262ae3872ed5984037c7a27375da4..9a596466add3fe3406632e704abb3a2977a2d4e2 100644
+--- a/netstack/src/scheme/tcp.rs
++++ b/netstack/src/scheme/tcp.rs
+@@ -70,8 +70,12 @@ impl<'a> SchemeSocket for TcpSocket<'a> {
+ 
+     fn may_recv(&self) -> bool {
+         // During the handshake smoltcp says the socket may not receive,
+-        // which reads would report as end of stream. It may yet.
+-        self.may_recv() || handshake_in_progress(self)
++        // which reads would report as end of stream. It may yet. A
++        // listening socket waiting for a connection is not at end of
++        // stream either: it polled readable all the time, so a blocking
++        // accept() after select() waited forever (CPython socketserver)
++        // and non-blocking servers spun.
++        self.may_recv() || handshake_in_progress(self) || self.state() == TcpState::Listen
+     }
+ 
+     fn hop_limit(&self) -> u8 {

@@ -1,0 +1,74 @@
+diff --git a/netstack/src/router/route_table.rs b/netstack/src/router/route_table.rs
+index 9e2a2204cef2737cfa68ce2a1f7a51426a247d5c..d0ab0f6e28bd35b18cafb31519aa69f76783bfab 100644
+--- a/netstack/src/router/route_table.rs
++++ b/netstack/src/router/route_table.rs
+@@ -58,6 +58,16 @@ impl RouteTable {
+         Some(self.lookup_rule(dst)?.src)
+     }
+ 
++    /// Whether a socket may bind to `addr`: the unspecified address, a
++    /// loopback or multicast address, or an address of an interface (the
++    /// source of some route).
++    pub fn is_bindable(&self, addr: &IpAddress) -> bool {
++        addr.is_unspecified()
++            || matches!(addr, IpAddress::Ipv4(v4) if v4.is_loopback())
++            || addr.is_multicast()
++            || self.rules.iter().any(|rule| rule.src == *addr)
++    }
++
+     /// Rules are kept sorted by prefix length and looked up from the end,
+     /// so the longest prefix wins. Among rules with the same prefix (two
+     /// default routes, one per adapter) the newest wins: it goes after the
+diff --git a/netstack/src/scheme/socket.rs b/netstack/src/scheme/socket.rs
+index 76adc8c990edd9ddf47f1a3c87142641d33796ec..d1750dc20c4fc2043ae0cb33a9a49045346b54f5 100644
+--- a/netstack/src/scheme/socket.rs
++++ b/netstack/src/scheme/socket.rs
+@@ -1206,6 +1206,12 @@ where
+                 Handle::File(ref mut file) => file,
+             };
+ 
++            // A bind (a "/local" path) of a socket that is already bound,
++            // which the dup would have taken for a peer address.
++            if path.starts_with('/') {
++                return Err(SyscallError::new(syscall::EINVAL));
++            }
++
+             if let SchemeFile::Socket(ref mut socket_file) = *file {
+                 let mut socket_set = self.socket_set.borrow_mut();
+                 socket_set.get_mut::<SocketT>(socket_file.socket_handle).connect_bound(
+diff --git a/netstack/src/scheme/tcp.rs b/netstack/src/scheme/tcp.rs
+index 61ab45169b94de8f0e431947bf158d8560407f32..d2881819992cf359a74803e980522964e11feb6e 100644
+--- a/netstack/src/scheme/tcp.rs
++++ b/netstack/src/scheme/tcp.rs
+@@ -190,6 +190,13 @@ impl<'a> SchemeSocket for TcpSocket<'a> {
+         // programs) a bound socket listens at once.
+         let unlistened = parts.next() == Some("unlistened");
+ 
++        // Only an address of this host can be bound.
++        if let Some(addr) = local_endpoint.addr {
++            if !context.route_table.borrow().is_bindable(&addr) {
++                return Err(SyscallError::new(syscall::EADDRNOTAVAIL));
++            }
++        }
++
+         if local_endpoint.port > 0 && local_endpoint.port <= 1024 && uid != 0 {
+             return Err(SyscallError::new(syscall::EACCES));
+         }
+diff --git a/netstack/src/scheme/udp.rs b/netstack/src/scheme/udp.rs
+index 8b4822e68eb5969c7203a95f3039e0590898d900..746311dfe1477226427ddab03f32eb589a57cfd1 100644
+--- a/netstack/src/scheme/udp.rs
++++ b/netstack/src/scheme/udp.rs
+@@ -193,6 +193,13 @@ impl<'a> SchemeSocket for UdpSocket<'a> {
+         let remote_endpoint = parse_endpoint(parts.next().unwrap_or(""));
+         let mut local_endpoint = parse_endpoint(parts.next().unwrap_or(""));
+ 
++        // Only an address of this host can be bound.
++        if let Some(addr) = local_endpoint.addr {
++            if !context.route_table.borrow().is_bindable(&addr) {
++                return Err(SyscallError::new(syscall::EADDRNOTAVAIL));
++            }
++        }
++
+         if local_endpoint.port > 0 && local_endpoint.port <= 1024 && uid != 0 {
+             return Err(SyscallError::new(syscall::EACCES));
+         }

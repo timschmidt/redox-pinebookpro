@@ -1,0 +1,156 @@
+diff --git a/audiod/src/main.rs b/audiod/src/main.rs
+index 6423d3428914deb2c0ff95a1fbe739307c0e3252..c402685796402702a09af1806fa093fd9e9fbd98 100644
+--- a/audiod/src/main.rs
++++ b/audiod/src/main.rs
+@@ -1,7 +1,7 @@
+ //! The audio daemon for RedoxOS.
+ use std::mem::MaybeUninit;
+ use std::ptr::addr_of_mut;
+-use std::sync::{Arc, Mutex};
++use std::sync::{Arc, Condvar, Mutex};
+ use std::{process, thread};
+ 
+ use anyhow::Context;
+@@ -28,7 +28,7 @@ fn uring_thread(inner_mutex: Arc<Mutex<AudioSchemeInner>>, pid: usize, shm_fd: F
+     loop {
+         let buffer = {
+             let mut inner = inner_mutex.lock().unwrap();
+-            inner.buffer()
++            inner.buffer().unwrap_or([(0, 0); audiod::HW_BUFFER_SIZE])
+         };
+         // Wake up the scheme thread
+         libredox::call::kill(pid, libredox::flag::SIGUSR1 as u32)?;
+@@ -46,11 +46,30 @@ fn uring_thread(inner_mutex: Arc<Mutex<AudioSchemeInner>>, pid: usize, shm_fd: F
+     }
+ }
+ 
+-fn scheme_thread(inner_mutex: Arc<Mutex<AudioSchemeInner>>, pid: usize, hw_file: Fd) -> Result<()> {
++/// Mixes the handles' samples and writes them to the hardware driver.
++///
++/// With `may_idle` (the driver plays silence on an underrun) it waits while
++/// no handle has samples: writing silence nonstop kept this thread and the
++/// driver (which follows the DMA closely while blocks are queued) awake for
++/// nothing. Other drivers loop their last blocks on an underrun, so they
++/// are always fed, with silence when nothing plays.
++fn scheme_thread(
++    inner_mutex: Arc<Mutex<AudioSchemeInner>>,
++    queued: Arc<Condvar>,
++    may_idle: bool,
++    pid: usize,
++    hw_file: Fd,
++) -> Result<()> {
+     loop {
+         let buffer = {
+             let mut inner = inner_mutex.lock().unwrap();
+-            inner.buffer()
++            loop {
++                match inner.buffer() {
++                    Some(buffer) => break buffer,
++                    None if may_idle => inner = queued.wait(inner).unwrap(),
++                    None => break [(0, 0); audiod::HW_BUFFER_SIZE],
++                }
++            }
+         };
+         // Wake up the scheme thread
+         libredox::call::kill(pid, libredox::flag::SIGUSR1 as u32)?;
+@@ -82,6 +101,10 @@ fn daemon(daemon: SchemeDaemon) -> anyhow::Result<()> {
+     // For opening the driver's capture file later; drivers without one
+     // fail that open, and recording then reports the error.
+     let hw_dir = Fd::open("/scheme/audiohw", flag::O_RDONLY | flag::O_CLOEXEC, 0).ok();
++    let may_idle = hw_dir.as_ref().is_some_and(|dir| {
++        dir.openat("underrun-silent", flag::O_RDONLY | flag::O_CLOEXEC, 0)
++            .is_ok()
++    });
+ 
+     let socket = Socket::create().context("failed to create scheme")?;
+ 
+@@ -99,8 +122,10 @@ fn daemon(daemon: SchemeDaemon) -> anyhow::Result<()> {
+ 
+     // Spawn a thread to mix and send audio data
+     let inner_thread = scheme.inner.clone();
++    let queued = scheme.queued.clone();
+ 
+-    let _join_handle = thread::spawn(move || scheme_thread(inner_thread, pid, hw_file).unwrap());
++    let _join_handle =
++        thread::spawn(move || scheme_thread(inner_thread, queued, may_idle, pid, hw_file).unwrap());
+     /*TODO: fix crackling when using ring
+     let _join_handle = match hw_file.openat("audio_shm", 0, 0) {
+         Ok(shm_fd) => thread::spawn(move || uring_thread(inner_thread, pid, shm_fd).unwrap()),
+diff --git a/audiod/src/scheme.rs b/audiod/src/scheme.rs
+index 6e9cfc8de79e743bd04d1d3987153bdad3446b13..43bb3edcef65b722156ecb64cb79a1854053a496 100644
+--- a/audiod/src/scheme.rs
++++ b/audiod/src/scheme.rs
+@@ -1,6 +1,6 @@
+ use std::collections::VecDeque;
+ use std::str;
+-use std::sync::{Arc, Mutex};
++use std::sync::{Arc, Condvar, Mutex};
+ 
+ use audiod::{AudioChunk, HANDLE_BUFFER_SIZE, HW_BUFFER_SIZE};
+ use redox_scheme::scheme::SchemeSync;
+@@ -33,8 +33,12 @@ impl AudioSchemeInner {
+         }
+     }
+ 
+-    pub fn buffer(&mut self) -> AudioChunk {
++    /// Mix the next hardware block from every handle's queue, or `None`
++    /// when no handle has samples: then nothing needs to reach the
++    /// hardware, which plays silence once its ring runs empty.
++    pub fn buffer(&mut self) -> Option<AudioChunk> {
+         let mut mix_buffer = [(0i16, 0i16); HW_BUFFER_SIZE];
++        let mut mixed = false;
+ 
+         // Multiply each sample by the cube of volume divided by 100
+         // This mimics natural perception of loudness
+@@ -53,15 +57,19 @@ impl AudioSchemeInner {
+                     }
+                     i += 1;
+                 }
++                mixed |= i > 0;
+             }
+         }
+ 
+-        mix_buffer
++        mixed.then_some(mix_buffer)
+     }
+ }
+ 
+ pub struct AudioScheme {
+     pub inner: Arc<Mutex<AudioSchemeInner>>,
++    /// Signalled (with `inner` locked) when a handle queues samples, to
++    /// wake the mixing thread waiting for something to play.
++    pub queued: Arc<Condvar>,
+     /// The hardware driver's scheme root, for opening its `capture` file
+     /// (audiod cannot open paths once it has entered its namespace).
+     hw_dir: Option<libredox::Fd>,
+@@ -71,6 +79,7 @@ impl AudioScheme {
+     pub fn new(hw_dir: Option<libredox::Fd>) -> Self {
+         Self {
+             inner: Arc::new(Mutex::new(AudioSchemeInner::new())),
++            queued: Arc::new(Condvar::new()),
+             hw_dir,
+         }
+     }
+@@ -184,6 +193,7 @@ impl SchemeSync for AudioScheme {
+                         i += 4;
+                     }
+ 
++                    self.queued.notify_one();
+                     Ok(i)
+                 }
+             }
+diff --git a/drivers/audio/rk3399-audiod/src/main.rs b/drivers/audio/rk3399-audiod/src/main.rs
+index e6dda1a7e66ac5798598561769e8ec7a8bc2cb5f..e62e0ce5bbc4314e0903399a6c9f7fe0f586fe3e 100644
+--- a/drivers/audio/rk3399-audiod/src/main.rs
++++ b/drivers/audio/rk3399-audiod/src/main.rs
+@@ -346,6 +346,10 @@ impl SchemeSync for Audio {
+         self.next_handle += 1;
+         match path.trim_matches('/') {
+             "" => {}
++            // Opens only to tell audiod that an underrun plays silence
++            // (played blocks are zeroed), so it may stop writing while
++            // nothing plays instead of feeding silence nonstop.
++            "underrun-silent" => {}
+             "codec" => {
+                 self.codec_handles.insert(self.next_handle);
+             }

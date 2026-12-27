@@ -1,0 +1,146 @@
+diff --git a/src/header/sys_time/mod.rs b/src/header/sys_time/mod.rs
+index 28cc560bf7f38e257ea01c835af41390be23ab7a..6d0ae7fe03effb6738a5d5d4a979691eac08deca 100644
+--- a/src/header/sys_time/mod.rs
++++ b/src/header/sys_time/mod.rs
+@@ -92,6 +92,29 @@ pub unsafe extern "C" fn gettimeofday(tp: *mut timeval, tzp: *mut timezone) -> c
+         .or_minus_one_errno()
+ }
+ 
++/// Non-POSIX, see <https://man7.org/linux/man-pages/man2/settimeofday.2.html>.
++///
++/// Sets the realtime clock (root only). The obsolete `tz` argument is
++/// ignored, as Linux does for everything but the first call.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn settimeofday(tv: *const timeval, tz: *const timezone) -> c_int {
++    let _ = tz;
++    let Some(tv) = (unsafe { tv.as_ref() }) else {
++        return 0;
++    };
++    if !(0..1_000_000).contains(&tv.tv_usec) {
++        crate::platform::ERRNO.set(crate::header::errno::EINVAL);
++        return -1;
++    }
++    let ts = timespec {
++        tv_sec: tv.tv_sec,
++        tv_nsec: c_long::from(tv.tv_usec) * 1000,
++    };
++    unsafe { Sys::clock_settime(crate::header::time::CLOCK_REALTIME, &raw const ts) }
++        .map(|()| 0)
++        .or_minus_one_errno()
++}
++
+ // `select()` declared in `sys/select.h`, as specified in modern POSIX
+ 
+ /// See <https://pubs.opengroup.org/onlinepubs/9699919799/functions/getitimer.html>.
+diff --git a/src/platform/redox/mod.rs b/src/platform/redox/mod.rs
+index 8bac1b355c6950b818376899d77f27cbde0ae9c6..e8b8f3e151bf48c46c40f059cbfe8218c42dc730 100644
+--- a/src/platform/redox/mod.rs
++++ b/src/platform/redox/mod.rs
+@@ -246,8 +246,34 @@ impl Pal for Sys {
+     }
+ 
+     unsafe fn clock_settime(clk_id: clockid_t, tp: *const timespec) -> Result<()> {
+-        todo_skip!(0, "clock_settime({}, {:p}): not implemented", clk_id, tp);
+-        Err(Errno(ENOSYS))
++        // Only the realtime clock can be set. The kernel computes it as
++        // START + monotonic time, and root sets START (nanoseconds since the
++        // epoch at monotonic time zero) through /scheme/sys/update_time_offset.
++        if clk_id != CLOCK_REALTIME {
++            return Err(Errno(EINVAL));
++        }
++        let tp = unsafe { tp.as_ref() }.ok_or(Errno(EFAULT))?;
++        let (Ok(sec), Ok(nsec)) = (u128::try_from(tp.tv_sec), u128::try_from(tp.tv_nsec)) else {
++            return Err(Errno(EINVAL));
++        };
++        if nsec >= 1_000_000_000 {
++            return Err(Errno(EINVAL));
++        }
++        let mut mono = timespec::default();
++        Self::clock_gettime(CLOCK_MONOTONIC, Out::from_mut(&mut mono))?;
++        let mono_ns = mono.tv_sec as u128 * 1_000_000_000 + mono.tv_nsec as u128;
++        let start = (sec * 1_000_000_000 + nsec).checked_sub(mono_ns).ok_or(Errno(EINVAL))?;
++
++        // Opening it for writing fails with EPERM unless we are root.
++        let file = File::open(
++            c"/scheme/sys/update_time_offset".into(),
++            fcntl::O_WRONLY | fcntl::O_CLOEXEC,
++        )?;
++        let bytes = start.to_ne_bytes();
++        if Self::write(*file, &bytes)? != bytes.len() {
++            return Err(Errno(EIO));
++        }
++        Ok(())
+     }
+ 
+     fn close(fd: c_int) -> Result<()> {
+diff --git a/tests/Makefile.tests.mk b/tests/Makefile.tests.mk
+index 0a3e9431dbf0ec1064e9f7be902fa02e8792bb95..f5f24585daf827963f2687b4e43ba15e10b45c3c 100644
+--- a/tests/Makefile.tests.mk
++++ b/tests/Makefile.tests.mk
+@@ -160,6 +160,7 @@ EXPECT_NAMES=\
+ 	sys_syslog/syslog \
+ 	sys_uio/basic \
+ 	time/asctime \
++	time/clock_settime \
+ 	time/constants \
+ 	time/gmtime \
+ 	time/localtime \
+diff --git a/tests/expected/time/clock_settime.stdout b/tests/expected/time/clock_settime.stdout
+new file mode 100644
+index 0000000000000000000000000000000000000000..72deb427bc79b3181a319ee30306bf53c42d8ed5
+--- /dev/null
++++ b/tests/expected/time/clock_settime.stdout
+@@ -0,0 +1,4 @@
++monotonic: -1 Invalid argument
++bad nsec: -1 Invalid argument
++realtime: ok, drift ok: 1
++settimeofday: ok
+diff --git a/tests/time/clock_settime.c b/tests/time/clock_settime.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..164e31ee63ddfe0687f232999ce3f030030a2e11
+--- /dev/null
++++ b/tests/time/clock_settime.c
+@@ -0,0 +1,43 @@
++#define _DEFAULT_SOURCE
++#include <errno.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/time.h>
++#include <time.h>
++
++int main(void) {
++    struct timespec now;
++    clock_gettime(CLOCK_REALTIME, &now);
++
++    // The monotonic clock can't be set.
++    errno = 0;
++    int ret = clock_settime(CLOCK_MONOTONIC, &now);
++    printf("monotonic: %d %s\n", ret, strerror(errno));
++
++    // Out of range nanoseconds.
++    struct timespec bad = {.tv_sec = now.tv_sec, .tv_nsec = 1000000000};
++    errno = 0;
++    ret = clock_settime(CLOCK_REALTIME, &bad);
++    printf("bad nsec: %d %s\n", ret, strerror(errno));
++
++    // Set the clock to (about) its current value: works for root, EPERM
++    // for others. Either way the clock must still be right afterwards.
++    clock_gettime(CLOCK_REALTIME, &now);
++    errno = 0;
++    ret = clock_settime(CLOCK_REALTIME, &now);
++    int set_ok = ret == 0 || (ret == -1 && errno == EPERM);
++    struct timespec after;
++    clock_gettime(CLOCK_REALTIME, &after);
++    long long drift = (long long)(after.tv_sec - now.tv_sec);
++    printf("realtime: %s, drift ok: %d\n", set_ok ? "ok" : strerror(errno), drift >= 0 && drift <= 1);
++
++    struct timeval tv;
++    gettimeofday(&tv, NULL);
++    errno = 0;
++    ret = settimeofday(&tv, NULL);
++    printf("settimeofday: %s\n", (ret == 0 || errno == EPERM) ? "ok" : strerror(errno));
++
++
++    return EXIT_SUCCESS;
++}

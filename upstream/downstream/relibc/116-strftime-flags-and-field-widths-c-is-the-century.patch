@@ -1,0 +1,162 @@
+diff --git a/src/header/time/strftime.rs b/src/header/time/strftime.rs
+index 90cd8f282026d904418934ba4a744074c6e4c377..41bbbcb17e7f734172fd34e6833b0a4fb8694e1e 100644
+--- a/src/header/time/strftime.rs
++++ b/src/header/time/strftime.rs
+@@ -2,7 +2,8 @@
+ //
+ // See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/strftime.html>.
+ 
+-use alloc::string::String;
++use alloc::{string::String, vec::Vec};
++use core::fmt;
+ 
+ use super::tm;
+ use crate::{
+@@ -97,6 +98,46 @@ pub unsafe fn strftime<W: WriteByte>(w: &mut W, format: *const c_char, t: *const
+             // Skip '%'
+             format = unsafe { format.add(1) };
+ 
++            // An optional flag and minimum field width (POSIX '0' and '+',
++            // GNU '_', '-' and '^'), as in "%4Y" or "%+6Y": the conversion
++            // is formatted on its own and then padded. They were rejected
++            // (strftime returned 0).
++            let mut flag = 0;
++            if let c @ (b'_' | b'-' | b'0' | b'+' | b'^' | b'#') =
++                unsafe { CCharPtrToU8::from_const(format) }
++            {
++                flag = c;
++                format = unsafe { format.add(1) };
++            }
++            let mut width = None;
++            while let c @ b'0'..=b'9' = unsafe { CCharPtrToU8::from_const(format) } {
++                width = Some(width.unwrap_or(0usize).saturating_mul(10) + usize::from(c - b'0'));
++                format = unsafe { format.add(1) };
++            }
++            if flag != 0 || width.is_some() {
++                let mut spec = String::from("%");
++                let mut c = unsafe { CCharPtrToU8::from_const(format) };
++                if c == b'E' || c == b'O' {
++                    spec.push(char::from(c));
++                    format = unsafe { format.add(1) };
++                    c = unsafe { CCharPtrToU8::from_const(format) };
++                }
++                if c == 0 {
++                    return false;
++                }
++                spec.push(char::from(c));
++                spec.push('\0');
++                let mut buf = ByteBuf(Vec::new());
++                if unsafe { !inner_strftime(&mut buf, U8PtrToCCharPtr::cast_mut(spec.as_ptr()), t) } {
++                    return false;
++                }
++                for b in pad_field(buf.0, flag, width, c) {
++                    w!(byte b);
++                }
++                format = unsafe { format.add(1) };
++                continue;
++            }
++
+             // POSIX says '%E' and '%O' can modify numeric formats for locales,
+             // but we ignore them in this minimal "C" locale approach.
+             if unsafe { CCharPtrToU8::from_const(format) } == b'E'
+@@ -140,13 +181,8 @@ pub unsafe fn strftime<W: WriteByte>(w: &mut W, format: *const c_char, t: *const
+                 }
+ 
+                 // Century: %C
+-                b'C' => {
+-                    let mut year = unsafe { (*t).tm_year } / 100;
+-                    if unsafe { (*t).tm_year } % 100 != 0 {
+-                        year += 1;
+-                    }
+-                    w!("{:02}", year + 19);
+-                }
++                // (It was 21 for 2001-2099: tm_year / 100 rounded up, + 19.)
++                b'C' => w!("{:02}", (unsafe { (*t).tm_year } + 1900).div_euclid(100)),
+ 
+                 // Day of month: %d
+                 b'd' => w!("{:02}", unsafe { (*t).tm_mday }),
+@@ -293,6 +329,84 @@ pub unsafe fn strftime<W: WriteByte>(w: &mut W, format: *const c_char, t: *const
+     cw.written
+ }
+ 
++struct ByteBuf(Vec<u8>);
++
++impl fmt::Write for ByteBuf {
++    fn write_str(&mut self, s: &str) -> fmt::Result {
++        self.0.extend_from_slice(s.as_bytes());
++        Ok(())
++    }
++}
++
++impl WriteByte for ByteBuf {
++    fn write_u8(&mut self, byte: u8) -> fmt::Result {
++        self.0.push(byte);
++        Ok(())
++    }
++}
++
++/// Applies a strftime flag and minimum width to one formatted conversion.
++fn pad_field(mut s: Vec<u8>, flag: u8, width: Option<usize>, conv: u8) -> Vec<u8> {
++    let negative = s.first() == Some(&b'-');
++    let digits = &s[usize::from(negative)..];
++    let numeric = !digits.is_empty() && digits.iter().all(|b| b.is_ascii_digit() || *b == b' ');
++
++    // '-' and '_': no padding, or spaces in place of zeros.
++    if numeric && (flag == b'-' || flag == b'_') {
++        let len = s.len();
++        let start = usize::from(negative);
++        let first = s[start..]
++            .iter()
++            .position(|&b| b != b'0' && b != b' ')
++            .map_or(s.len() - 1, |i| start + i);
++        s.drain(start..first);
++        if flag == b'_' {
++            let pad = len - s.len();
++            s.splice(0..0, core::iter::repeat_n(b' ', pad));
++        }
++    }
++    if flag == b'^' {
++        s.make_ascii_uppercase();
++    }
++    let Some(width) = width else {
++        return s;
++    };
++    if flag == b'-' {
++        return s;
++    }
++
++    // '+': a year wider than its usual digits gets a sign.
++    let year_digits = match conv {
++        b'Y' | b'G' => Some(4),
++        b'C' => Some(2),
++        b'F' => Some(10),
++        _ => None,
++    };
++    if flag == b'+'
++        && !negative
++        && year_digits.is_some_and(|usual| width.max(s.len()) > usual)
++    {
++        let mut out = Vec::with_capacity(width.max(s.len() + 1));
++        out.push(b'+');
++        out.extend(core::iter::repeat_n(b'0', width.saturating_sub(s.len() + 1)));
++        out.extend_from_slice(&s);
++        return out;
++    }
++    if s.len() >= width {
++        return s;
++    }
++    let fill = match flag {
++        b'_' => b' ',
++        b'0' | b'+' => b'0',
++        _ if numeric || year_digits.is_some() => b'0',
++        _ => b' ',
++    };
++    let at = if fill == b'0' && negative { 1 } else { 0 };
++    let pad = width - s.len();
++    s.splice(at..at, core::iter::repeat_n(fill, pad));
++    s
++}
++
+ /// Number of ISO 8601 weeks (52 or 53) in the calendar year `year`.
+ ///
+ /// ## Source

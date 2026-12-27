@@ -1,0 +1,123 @@
+diff --git a/src/main.rs b/src/main.rs
+index 6d93d03a124b756ba9cb0a138816b55d12c50c5f..eedeef5782c6733d8656b7635efad27af1254596 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -184,6 +184,9 @@ fn select_mode(
+     let (off_x, off_y) = os.get_text_position();
+     let rows = 12;
+     let mut mode_opt = None;
++    // Continue with the default mode unless a key arrives soon, so that
++    // unattended boots (and remote hardware testing) do not stall here.
++    let mut timeout_armed = true;
+     while !modes.is_empty() {
+         let mut row = 0;
+         let mut col = 0;
+@@ -202,7 +205,14 @@ fn select_mode(
+         }
+ 
+         // Read keypress
+-        match os.get_key() {
++        let key = if timeout_armed {
++            timeout_armed = false;
++            os.get_key_timeout(BOOT_MENU_TIMEOUT_MS)
++                .unwrap_or(OsKey::Enter)
++        } else {
++            os.get_key()
++        };
++        match key {
+             OsKey::Left => {
+                 if let Some(mut mode_i) = modes.iter().position(|x| x.0.id == selected) {
+                     if mode_i < rows {
+@@ -464,6 +474,8 @@ fn elf_entry(data: &[u8]) -> (u64, bool) {
+     }
+ }
+ 
++const BOOT_MENU_TIMEOUT_MS: u32 = 3000;
++
+ fn main(os: &impl Os) -> (usize, u64, KernelArgs) {
+     println!(
+         "Redox OS Bootloader {} on {}",
+diff --git a/src/os/mod.rs b/src/os/mod.rs
+index 36149b05240c675aa754b79dcb574101eb9a8f81..898a5f6ae7d1b908065649f4a2f8f9901a6fca1e 100644
+--- a/src/os/mod.rs
++++ b/src/os/mod.rs
+@@ -117,6 +117,12 @@ pub trait Os {
+ 
+     fn get_key(&self) -> OsKey;
+ 
++    /// Wait up to `ms` milliseconds for a key. Firmware without a usable
++    /// timer blocks like `get_key`.
++    fn get_key_timeout(&self, _ms: u32) -> Option<OsKey> {
++        Some(self.get_key())
++    }
++
+     fn clear_text(&self);
+     fn get_text_position(&self) -> (usize, usize);
+     fn set_text_position(&self, x: usize, y: usize);
+diff --git a/src/os/uefi/mod.rs b/src/os/uefi/mod.rs
+index febcd04101d1d080ec1fc355f1f98409cff791ff..17c272d955e8d0bdc70660d0c252c0f81e7ec668 100644
+--- a/src/os/uefi/mod.rs
++++ b/src/os/uefi/mod.rs
+@@ -64,6 +64,25 @@ pub(crate) fn alloc_zeroed_page_aligned(size: usize) -> *mut u8 {
+     ptr
+ }
+ 
++fn map_key(key: TextInputKey) -> OsKey {
++    match key.ScanCode {
++        0 => match key.UnicodeChar {
++            8 => OsKey::Backspace,
++            13 => OsKey::Enter,
++            w => match char::from_u32(w as u32) {
++                Some(c) => OsKey::Char(c),
++                None => OsKey::Other,
++            },
++        },
++        1 => OsKey::Up,
++        2 => OsKey::Down,
++        3 => OsKey::Right,
++        4 => OsKey::Left,
++        8 => OsKey::Delete,
++        _ => OsKey::Other,
++    }
++}
++
+ pub struct OsEfi {
+     st: &'static SystemTable,
+     outputs: RefCell<Vec<(Output, Option<EdidActive>)>>,
+@@ -342,22 +361,21 @@ impl Os for OsEfi {
+         })
+         .unwrap();
+ 
+-        match key.ScanCode {
+-            0 => match key.UnicodeChar {
+-                8 => OsKey::Backspace,
+-                13 => OsKey::Enter,
+-                w => match char::from_u32(w as u32) {
+-                    Some(c) => OsKey::Char(c),
+-                    None => OsKey::Other,
+-                },
+-            },
+-            1 => OsKey::Up,
+-            2 => OsKey::Down,
+-            3 => OsKey::Right,
+-            4 => OsKey::Left,
+-            8 => OsKey::Delete,
+-            _ => OsKey::Other,
++        map_key(key)
++    }
++
++    fn get_key_timeout(&self, ms: u32) -> Option<OsKey> {
++        for _ in 0..ms.div_ceil(10) {
++            let mut key = TextInputKey {
++                ScanCode: 0,
++                UnicodeChar: 0,
++            };
++            if (self.st.ConsoleIn.ReadKeyStroke)(self.st.ConsoleIn, &mut key).is_success() {
++                return Some(map_key(key));
++            }
++            let _ = (self.st.BootServices.Stall)(10_000);
+         }
++        None
+     }
+ 
+     fn clear_text(&self) {

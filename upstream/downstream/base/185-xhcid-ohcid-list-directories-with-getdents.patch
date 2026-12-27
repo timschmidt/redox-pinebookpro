@@ -1,0 +1,109 @@
+diff --git a/drivers/usb/ohcid/src/scheme.rs b/drivers/usb/ohcid/src/scheme.rs
+index 8030eb60bd5238a21631341fe01fb6c5d71b5708..2e865a397b0ec3dc4e7be806456d682524ceb0f6 100644
+--- a/drivers/usb/ohcid/src/scheme.rs
++++ b/drivers/usb/ohcid/src/scheme.rs
+@@ -21,10 +21,11 @@ use std::{cmp, io};
+ use log::{debug, trace, warn};
+ use redox_scheme::scheme::SchemeSync;
+ use redox_scheme::{CallerCtx, OpenResult};
++use syscall::dirent::{DirEntry, DirentBuf, DirentKind};
+ use scheme_utils::FpathWriter;
+ use syscall::schemev2::NewFdFlags;
+ use syscall::{
+-    Error, Result, Stat, EACCES, EBADF, EBADMSG, EINVAL, EISDIR, ENOENT, ENOTDIR, EWOULDBLOCK,
++    Error, Result, Stat, EACCES, EBADF, EBADMSG, EINVAL, EIO, EISDIR, ENOENT, ENOTDIR, EWOULDBLOCK,
+     MODE_CHR, MODE_DIR, MODE_FILE, O_ACCMODE, O_DIRECTORY, O_STAT, O_WRONLY,
+ };
+ use xhcid_interface::{
+@@ -480,6 +481,39 @@ impl<H: HostController> SchemeSync for OhciScheme<H> {
+         Ok(())
+     }
+ 
++    fn getdents<'buf>(
++        &mut self,
++        id: usize,
++        mut buf: DirentBuf<&'buf mut [u8]>,
++        opaque_offset: u64,
++    ) -> Result<DirentBuf<&'buf mut [u8]>> {
++        // Directory handles hold their listing as newline-separated names
++        // (what read() returns); ls and readdir() need getdents.
++        let handle = self.handles.get(&id).ok_or(Error::new(EBADF))?;
++        let listing = match handle {
++            Handle::TopLevel(b)
++            | Handle::Port(_, b)
++            | Handle::Endpoints(_, b)
++            | Handle::EndpointRoot(_, _, b) => b,
++            _ => return Err(Error::new(ENOTDIR)),
++        };
++        let names = std::str::from_utf8(listing).map_err(|_| Error::new(EIO))?;
++        for (i, name) in names
++            .lines()
++            .filter(|name| !name.is_empty())
++            .enumerate()
++            .skip(opaque_offset as usize)
++        {
++            buf.entry(DirEntry {
++                inode: 0,
++                name,
++                kind: DirentKind::Unspecified,
++                next_opaque_id: i as u64 + 1,
++            })?;
++        }
++        Ok(buf)
++    }
++
+     fn fpath(&mut self, id: usize, buf: &mut [u8], _ctx: &CallerCtx) -> Result<usize> {
+         let path = self.handles.get(&id).ok_or(Error::new(EBADF))?.path();
+         FpathWriter::with(buf, &self.ohci.scheme_name, |w| {
+diff --git a/drivers/usb/xhcid/src/xhci/scheme.rs b/drivers/usb/xhcid/src/xhci/scheme.rs
+index 5fa0f1063518ed993abe3fbe98cf7a9f02aef304..e1f436f15d34d3a081fd7d76624f5441d9c45ed7 100644
+--- a/drivers/usb/xhcid/src/xhci/scheme.rs
++++ b/drivers/usb/xhcid/src/xhci/scheme.rs
+@@ -26,6 +26,7 @@ use futures::executor::block_on;
+ use log::{info, trace};
+ use redox_scheme::scheme::SchemeSync;
+ use redox_scheme::{CallerCtx, OpenResult};
++use syscall::dirent::{DirEntry, DirentBuf, DirentKind};
+ use scheme_utils::FpathWriter;
+ use syscall::schemev2::NewFdFlags;
+ use syscall::{
+@@ -525,6 +526,39 @@ impl<const N: usize> SchemeSync for &Xhci<N> {
+         Ok(())
+     }
+ 
++    fn getdents<'buf>(
++        &mut self,
++        id: usize,
++        mut buf: DirentBuf<&'buf mut [u8]>,
++        opaque_offset: u64,
++    ) -> Result<DirentBuf<&'buf mut [u8]>> {
++        // Directory handles hold their listing as newline-separated names
++        // (what read() returns); ls and readdir() need getdents.
++        let guard = self.handles.get(&id).ok_or(Error::new(EBADF))?;
++        let listing = match &*guard {
++            Handle::TopLevel(ref list)
++            | Handle::Port(_, ref list)
++            | Handle::Endpoints(_, ref list)
++            | Handle::Endpoint(_, _, EndpointHandleTy::Root(ref list)) => list,
++            _ => return Err(Error::new(ENOTDIR)),
++        };
++        let names = str::from_utf8(listing).map_err(|_| Error::new(EIO))?;
++        for (i, name) in names
++            .lines()
++            .filter(|name| !name.is_empty())
++            .enumerate()
++            .skip(opaque_offset as usize)
++        {
++            buf.entry(DirEntry {
++                inode: 0,
++                name,
++                kind: DirentKind::Unspecified,
++                next_opaque_id: i as u64 + 1,
++            })?;
++        }
++        Ok(buf)
++    }
++
+     fn fpath(&mut self, fd: usize, buf: &mut [u8], _ctx: &CallerCtx) -> Result<usize> {
+         FpathWriter::with(buf, "xhci", |w| {
+             let handle = self.handles.get(&fd).ok_or(Error::new(EBADF))?;

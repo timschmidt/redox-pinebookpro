@@ -1,0 +1,112 @@
+diff --git a/drivers/input/usbhidd/src/input.rs b/drivers/input/usbhidd/src/input.rs
+index 91830f40909f50dc6e66c5a3b2fef4e14ab92ec8..63af462565f41d3b7b6bc028117d829a8d7c435c 100644
+--- a/drivers/input/usbhidd/src/input.rs
++++ b/drivers/input/usbhidd/src/input.rs
+@@ -5,7 +5,7 @@ use rehid::hidreport::{Collection, Report};
+ use rehid::report_handler::{ReportEvent, ReportHandler};
+ use rehid::usage_tables::{GenericDesktopUsage, UsagePage};
+ 
+-use self::keyboard::send_key_event;
++use self::keyboard::{send_consumer_event, send_key_event};
+ 
+ mod gamepad;
+ mod keyboard;
+@@ -124,6 +124,13 @@ pub(super) fn process_report(
+             Some(UsagePage::Button) => {
+                 pointer::accumulate_button(&event, &mut buttons);
+             }
++            Some(UsagePage::Consumer) => {
++                // Media keys (Fn keys on laptop keyboards). Consumer controls
++                // are arrays: the parser reports usage 0 for empty slots.
++                if event.usage != 0 {
++                    send_consumer_event(display, event.usage, event.value != 0);
++                }
++            }
+             _ => {
+                 if event.usage_page >= 0xFF00 {
+                     // Ignore vendor defined event
+diff --git a/drivers/input/usbhidd/src/input/keyboard.rs b/drivers/input/usbhidd/src/input/keyboard.rs
+index 8e718064fd8307b954bb531c6ba7af0b8efbd643..f7452f95c9c60aab6c80706f37abb8dcb3bdcece 100644
+--- a/drivers/input/usbhidd/src/input/keyboard.rs
++++ b/drivers/input/usbhidd/src/input/keyboard.rs
+@@ -111,6 +111,17 @@ pub(crate) fn send_key_event(
+             // 0x64 non-us \ and |
+             0x64 => orbclient::K_APP,
+             0x66 => orbclient::K_POWER,
++            0x7F => orbclient::K_VOLUME_TOGGLE,
++            0x80 => orbclient::K_VOLUME_UP,
++            0x81 => orbclient::K_VOLUME_DOWN,
++            // Reserved usages that the Pinebook Pro keyboard (258a:001e)
++            // sends for Fn+F1/F2; systemd's hwdb maps them to brightness.
++            0xA5 | 0xA6 => {
++                if pressed {
++                    step_brightness(if usage == 0xA6 { BRIGHTNESS_STEP } else { -BRIGHTNESS_STEP });
++                }
++                return;
++            }
+             // 0x67 num =
+             // unmapped values
+             0xE0 => orbclient::K_LEFT_CTRL,
+@@ -146,3 +157,62 @@ pub(crate) fn send_key_event(
+         }
+     }
+ }
++
++/// Brightness step of the backlight keys, in percent.
++const BRIGHTNESS_STEP: i32 = 10;
++const BACKLIGHT: &str = "/scheme/power/backlight";
++
++/// Consumer page (0x0C) usages: media and volume keys become Orbital key
++/// events (Orbital adjusts the volume itself); the brightness keys step the
++/// panel backlight, for which Orbital has no key code.
++pub(crate) fn send_consumer_event(display: &mut ProducerHandle, usage: u16, pressed: bool) {
++    let scancode = match usage {
++        0x6F | 0x70 => {
++            if pressed {
++                step_brightness(if usage == 0x6F { BRIGHTNESS_STEP } else { -BRIGHTNESS_STEP });
++            }
++            return;
++        }
++        0xB0 | 0xCD => orbclient::K_MEDIA_PLAY_PAUSE,
++        0xB5 | 0xB3 => orbclient::K_MEDIA_FAST_FORWARD,
++        0xB6 | 0xB4 => orbclient::K_MEDIA_REWIND,
++        0xB7 => orbclient::K_MEDIA_STOP,
++        0xE2 => orbclient::K_VOLUME_TOGGLE,
++        0xE9 => orbclient::K_VOLUME_UP,
++        0xEA => orbclient::K_VOLUME_DOWN,
++        _ => {
++            log::info!("unmapped consumer usage {usage:#x}");
++            return;
++        }
++    };
++    let key_event = OrbKeyEvent {
++        character: '\0',
++        scancode,
++        pressed,
++    };
++    if let Err(err) = display.write_event(key_event.to_event()) {
++        log::warn!("failed to send key event to orbital: {}", err);
++    }
++}
++
++/// Reads `brightness=N` from the power scheme and writes N + `delta`.
++/// Boards without a backlight driver have no such file: nothing happens.
++fn step_brightness(delta: i32) {
++    let Ok(text) = std::fs::read_to_string(BACKLIGHT) else {
++        return;
++    };
++    let Some(current) = text
++        .trim()
++        .strip_prefix("brightness=")
++        .and_then(|v| v.parse::<i32>().ok())
++    else {
++        return;
++    };
++    // Keep a little light: 0 would leave the panel black.
++    let next = (current + delta).clamp(5, 100);
++    if next != current {
++        if let Err(err) = std::fs::write(BACKLIGHT, next.to_string()) {
++            log::warn!("brightness: {err}");
++        }
++    }
++}

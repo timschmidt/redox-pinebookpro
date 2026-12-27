@@ -1,0 +1,34 @@
+diff --git a/netstack/src/scheme/tcp.rs b/netstack/src/scheme/tcp.rs
+index 44cbdf9fa394a7df350d86f4c64b9456a77b95e8..e314ef237294095c7e000ed9a6f760684dc2d045 100644
+--- a/netstack/src/scheme/tcp.rs
++++ b/netstack/src/scheme/tcp.rs
+@@ -247,6 +247,15 @@ impl<'a> SchemeSocket for TcpSocket<'a> {
+     }
+ 
+     fn linger_on_close(&mut self) -> bool {
++        // Closed with data still unread: reset the connection, as other
++        // systems do (RFC 2525). A FIN left both ends stuck when the unread
++        // data had closed the window: the peer could deliver neither its
++        // data nor its FIN (pairs left in FIN-WAIT-2 and CLOSING with full
++        // buffers through CPython's test_socket).
++        if self.recv_queue() > 0 && self.is_active() {
++            self.abort();
++            return true;
++        }
+         // Like close(2) on other systems: what was written is still sent,
+         // followed by a FIN. Removing the socket at once dropped unsent
+         // data and left the peer waiting for an end of stream.
+@@ -263,7 +272,12 @@ impl<'a> SchemeSocket for TcpSocket<'a> {
+     }
+ 
+     fn done_closing(&self) -> bool {
+-        matches!(self.state(), TcpState::Closed | TcpState::TimeWait)
++        // An aborted socket keeps its endpoint until its RST has gone out.
++        match self.state() {
++            TcpState::TimeWait => true,
++            TcpState::Closed => self.remote_endpoint().is_none(),
++            _ => false,
++        }
+     }
+ 
+     fn spawn_listener(&self, data: &TcpData) -> Option<Self> {

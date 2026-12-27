@@ -1,0 +1,198 @@
+diff --git a/drivers/input/usbhidd/src/input.rs b/drivers/input/usbhidd/src/input.rs
+index 63af462565f41d3b7b6bc028117d829a8d7c435c..09d29ce0a37983487c17f2d0182f93248b322c97 100644
+--- a/drivers/input/usbhidd/src/input.rs
++++ b/drivers/input/usbhidd/src/input.rs
+@@ -43,6 +43,7 @@ pub(super) fn process_report(
+     last_mouse_pos: &mut (i32, i32),
+     last_buttons: &mut [bool; 3],
+     gamepad_state: &mut HashMap<(u16, u16), (i64, i64)>,
++    caps_lock: &mut bool,
+ ) {
+     let mut mouse_pos = *last_mouse_pos;
+     let mut mouse_dx = 0i32;
+@@ -118,6 +119,9 @@ pub(super) fn process_report(
+                     *left_shift = pressed;
+                 } else if event.usage == 0xE5 {
+                     *right_shift = pressed;
++                } else if event.usage == crate::leds::KEY_CAPS_LOCK && pressed {
++                    // inputd keeps its own Caps Lock state, toggled the same way.
++                    *caps_lock = !*caps_lock;
+                 }
+                 send_key_event(display, event.usage_page, event.usage, pressed);
+             }
+diff --git a/drivers/input/usbhidd/src/leds.rs b/drivers/input/usbhidd/src/leds.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..dc0ac5996bb29b3d5975ea754f99d67d2db93dd8
+--- /dev/null
++++ b/drivers/input/usbhidd/src/leds.rs
+@@ -0,0 +1,61 @@
++//! Keyboard lock LEDs: the Caps Lock LED follows Caps Lock, which inputd
++//! applies to letters. Num Lock and Scroll Lock have no effect in Redox, so
++//! their LEDs stay off.
++//!
++//! The LED output report comes from the keyboard's report descriptor (LED
++//! page 0x08: Num Lock 1, Caps Lock 2, Scroll Lock 3) and is sent with
++//! SET_REPORT on the control pipe.
++
++use rehid::hidreport::{Field, Report};
++use rehid::report_handler::ReportHandler;
++
++const USAGE_PAGE_LED: u16 = 0x08;
++const LED_CAPS_LOCK: u16 = 0x02;
++
++/// Keyboard usage of the Caps Lock key.
++pub const KEY_CAPS_LOCK: u16 = 0x39;
++
++pub struct Leds {
++    report_id: Option<u8>,
++    len: usize,
++    caps_bit: usize,
++}
++
++impl Leds {
++    /// The keyboard's Caps Lock LED, if its report descriptor has one.
++    pub fn find(handler: &ReportHandler) -> Option<Self> {
++        for report in handler.descriptor.output_reports() {
++            for field in report.fields() {
++                let Field::Variable(v) = field else { continue };
++                if u16::from(v.usage.usage_page) == USAGE_PAGE_LED
++                    && u16::from(v.usage.usage_id) == LED_CAPS_LOCK
++                    && v.bits.len() == 1
++                {
++                    return Some(Self {
++                        report_id: report.report_id().as_ref().map(u8::from),
++                        len: report.size_in_bytes(),
++                        caps_bit: v.bits.start,
++                    });
++                }
++            }
++        }
++        None
++    }
++
++    pub fn report_id(&self) -> u8 {
++        self.report_id.unwrap_or(0)
++    }
++
++    /// The output report for this Caps Lock state (the report ID, if any,
++    /// in the first byte; field bit positions count it).
++    pub fn report(&self, caps_lock: bool) -> Vec<u8> {
++        let mut buf = vec![0u8; self.len.max(1)];
++        if let Some(id) = self.report_id {
++            buf[0] = id;
++        }
++        if caps_lock && self.caps_bit / 8 < buf.len() {
++            buf[self.caps_bit / 8] |= 1 << (self.caps_bit % 8);
++        }
++        buf
++    }
++}
+diff --git a/drivers/input/usbhidd/src/main.rs b/drivers/input/usbhidd/src/main.rs
+index 84bb1562193496a7aa0531c7ee930426711d58c0..23c1a60e609d8c1c6be07f06f3d6447f9e2370b8 100644
+--- a/drivers/input/usbhidd/src/main.rs
++++ b/drivers/input/usbhidd/src/main.rs
+@@ -12,6 +12,7 @@ use crate::device::{interface, report_reader};
+ 
+ mod device;
+ mod input;
++mod leds;
+ 
+ /// One `[len u16 LE][data]` record, `None` at end of input.
+ fn read_record(input: &mut impl std::io::Read) -> Result<Option<Vec<u8>>> {
+@@ -60,6 +61,8 @@ fn stream_main(name: &str) -> Result<()> {
+     let mut last_mouse_pos = (0, 0);
+     let mut last_buttons = [false, false, false];
+     let mut gamepad_state = HashMap::new();
++    // No control channel here for the LED report.
++    let mut caps_lock = false;
+     while let Some(report) = read_record(&mut input)? {
+         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+             input::process_report(
+@@ -72,6 +75,7 @@ fn stream_main(name: &str) -> Result<()> {
+                 &mut last_mouse_pos,
+                 &mut last_buttons,
+                 &mut gamepad_state,
++                &mut caps_lock,
+             )
+         }));
+         if result.is_err() {
+@@ -171,6 +175,17 @@ fn main() -> Result<()> {
+     let mut last_mouse_pos = (0, 0);
+     let mut last_buttons = [false, false, false];
+     let mut gamepad_state = HashMap::new();
++    let leds = leds::Leds::find(&handler);
++    if let Some(leds) = leds.as_ref() {
++        // Start with the LEDs off, matching inputd's Caps Lock state.
++        let report = leds.report(false);
++        match device::requests::set_report(&handle, ReportTy::Output, leds.report_id(), u16::from(interface_num), &report) {
++            Ok(()) => log::info!("keyboard LEDs: output report {report:02x?} accepted"),
++            Err(err) => log::warn!("keyboard LEDs: output report {report:02x?} refused: {err}"),
++        }
++    }
++    let mut caps_lock = false;
++    let mut led_caps_lock = false;
+     loop {
+         let timer = time::Instant::now();
+         report_reader::read(
+@@ -193,7 +208,16 @@ fn main() -> Result<()> {
+             &mut last_mouse_pos,
+             &mut last_buttons,
+             &mut gamepad_state,
++            &mut caps_lock,
+         );
++        if let Some(leds) = leds.as_ref().filter(|_| caps_lock != led_caps_lock) {
++            led_caps_lock = caps_lock;
++            let report = leds.report(caps_lock);
++            match device::requests::set_report(&handle, ReportTy::Output, leds.report_id(), u16::from(interface_num), &report) {
++                Ok(()) => log::debug!("Caps Lock LED {}", if caps_lock { "on" } else { "off" }),
++                Err(err) => log::warn!("cannot set the keyboard LEDs: {err}"),
++            }
++        }
+ 
+         // log::trace!("took {}ms", timer.elapsed().as_millis())
+     }
+diff --git a/drivers/inputd/src/main.rs b/drivers/inputd/src/main.rs
+index f6f6d979b255fde1eb2ec4601a833b2b7cd07c64..1cbe29fded02e69e9d339e9f844dbbab28a7a5bb 100644
+--- a/drivers/inputd/src/main.rs
++++ b/drivers/inputd/src/main.rs
+@@ -84,6 +84,8 @@ struct InputScheme<'a> {
+     active_keymap: KeymapData,
+     lshift: bool,
+     rshift: bool,
++    /// Caps Lock: letters as if Shift were inverted.
++    caps_lock: bool,
+ 
+     has_new_events: bool,
+     pending_activate: Option<usize>,
+@@ -105,6 +107,7 @@ impl<'a> InputScheme<'a> {
+             active_keymap: KeymapData::new(KeymapKind::US),
+             lshift: false,
+             rshift: false,
++            caps_lock: false,
+             has_new_events: false,
+             pending_activate: None,
+         }
+@@ -431,10 +434,22 @@ impl SchemeSync for InputScheme<'_> {
+                     orbclient::K_RIGHT_SHIFT => {
+                         self.rshift = key_event.pressed;
+                     }
++                    orbclient::K_CAPS => {
++                        if key_event.pressed {
++                            self.caps_lock = !self.caps_lock;
++                        }
++                    }
+ 
+                     key => {
+                         let shift = self.lshift | self.rshift;
+-                        let ev = self.active_keymap.get_char(key, shift);
++                        let mut ev = self.active_keymap.get_char(key, shift);
++                        if self.caps_lock {
++                            // Only letters: digits and punctuation keep Shift's meaning.
++                            let other = self.active_keymap.get_char(key, !shift);
++                            if ev.is_alphabetic() && other.is_alphabetic() {
++                                ev = other;
++                            }
++                        }
+                         key_event.character = ev;
+                         events.to_mut()[i] = key_event.to_event();
+                     }

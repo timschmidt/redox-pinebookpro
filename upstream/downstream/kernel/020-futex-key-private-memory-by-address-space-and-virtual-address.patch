@@ -1,0 +1,104 @@
+diff --git a/src/syscall/futex.rs b/src/syscall/futex.rs
+index 65047d81e6e2f56cdb3d4496e37abaa750c928ad..4ad5680314f3b6d5fef4602eeec3c40cc4c05a9b 100644
+--- a/src/syscall/futex.rs
++++ b/src/syscall/futex.rs
+@@ -32,9 +32,21 @@ use crate::syscall::{
+ 
+ use super::usercopy::UserSlice;
+ 
+-// Physical address used as key, required if synchronizing across address spaces
+-// (necessitates MAP_SHARED since CoW would invalidate this address).
+-type FutexList = HashMap<PhysicalAddress, Vec<FutexEntry>>;
++// Waiters, by the futex word they wait on (see FutexKey).
++type FutexList = HashMap<FutexKey, Vec<FutexEntry>>;
++
++/// What a futex word is identified by. Private (copy-on-write) memory is
++/// keyed by address space and virtual address: a fork shares its frames
++/// copy-on-write, and the first write afterwards moves the word to a new
++/// frame, so a physical key would strand every thread already waiting on it
++/// (the waker would look under the new frame). Memory that is really shared
++/// between address spaces keeps the physical key, which is the same in all
++/// of them.
++#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
++enum FutexKey {
++    Physical(PhysicalAddress),
++    Private { space: usize, addr: usize },
++}
+ 
+ pub struct FutexEntry {
+     // Context to wake up, and compare address spaces.
+@@ -98,10 +110,13 @@ pub fn futex(
+     // Keep the address space locked so we can safely read from the physical address. Unlock it
+     // before context switching.
+     let addr_space_guard = current_addrsp.acquire_read(token.downgrade());
+-    let needs_correction = match addr_space_guard.grants.contains(page) {
++    let is_private = match addr_space_guard.grants.contains(page) {
+         Some((_, info)) => matches!(info.provider, Provider::Allocated { .. }),
+         None => false,
+     };
++    // Break copy-on-write first, so the word read below is the one this
++    // address space will keep writing to.
++    let needs_correction = is_private;
+ 
+     let addr_space_guard = if needs_correction {
+         drop(addr_space_guard);
+@@ -118,6 +133,14 @@ pub fn futex(
+ 
+     let target_physaddr = validate_and_translate_virt(&addr_space_guard, target_virtaddr)
+         .ok_or(Error::new(EFAULT))?;
++    let key = if is_private {
++        FutexKey::Private {
++            space: Arc::as_ptr(&current_addrsp) as usize,
++            addr,
++        }
++    } else {
++        FutexKey::Physical(target_physaddr)
++    };
+ 
+     match op {
+         // TODO: FUTEX_WAIT_MULTIPLE?
+@@ -153,7 +176,7 @@ pub fn futex(
+                 let futexes = FUTEXES.lock(token.token());
+                 let (mut futexes, mut lock_token) = futexes.into_split();
+                 futexes
+-                    .entry(target_physaddr)
++                    .entry(key)
+                     .or_insert_with(Vec::new)
+                     .push(FutexEntry {
+                         context_lock: Arc::downgrade(&context_lock),
+@@ -213,7 +236,7 @@ pub fn futex(
+                 {
+                     // The value or physical address is changed before switching, rollback
+                     // TODO: Changing physical address should still be allowed, but our futex can't handle remap
+-                    if let Entry::Occupied(futexes_entry) = futexes.entry(target_physaddr) {
++                    if let Entry::Occupied(futexes_entry) = futexes.entry(key) {
+                         if let Some(futex) = remove_futex_entry(futexes_entry) {
+                             drop(futexes);
+                             if let Some(ctx) = futex.context_lock.upgrade() {
+@@ -239,7 +262,7 @@ pub fn futex(
+             let mut futexes_lock = FUTEXES.lock(token.token());
+             let (futexes_map, _) = futexes_lock.token_split();
+ 
+-            let Entry::Occupied(futexes) = futexes_map.entry(target_physaddr) else {
++            let Entry::Occupied(futexes) = futexes_map.entry(key) else {
+                 return Ok(0);
+             };
+             if remove_futex_entry(futexes).is_none() {
+@@ -266,7 +289,7 @@ pub fn futex(
+                 let mut futexes_map = FUTEXES.lock(token.token());
+                 let (futexes_map, mut token) = futexes_map.token_split();
+ 
+-                if let Entry::Occupied(mut futexes_entry) = futexes_map.entry(target_physaddr) {
++                if let Entry::Occupied(mut futexes_entry) = futexes_map.entry(key) {
+                     let futexes = futexes_entry.get_mut();
+                     let mut i = 0;
+                     // TODO: Use something like retain, once it is possible to tell it when to stop iterating...
+@@ -291,7 +314,7 @@ pub fn futex(
+ }
+ 
+ fn remove_futex_entry(
+-    mut futexes_entry: OccupiedEntry<'_, PhysicalAddress, Vec<FutexEntry>>,
++    mut futexes_entry: OccupiedEntry<'_, FutexKey, Vec<FutexEntry>>,
+ ) -> Option<FutexEntry> {
+     let current_lock = context::current();
+     let futexes = futexes_entry.get_mut();

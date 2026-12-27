@@ -1,0 +1,99 @@
+diff --git a/src/header/sys_select/mod.rs b/src/header/sys_select/mod.rs
+index b73d19ef6be15961c20706525d809eaef3c515a9..8c5fa15719a05c8b6b7f13400bafa83060064ea5 100644
+--- a/src/header/sys_select/mod.rs
++++ b/src/header/sys_select/mod.rs
+@@ -12,7 +12,7 @@ use crate::{
+         bits_sigset_t::sigset_t,
+         errno,
+         sys_epoll::{
+-            EPOLL_CLOEXEC, EPOLL_CTL_ADD, EPOLLERR, EPOLLIN, EPOLLOUT, epoll_create1, epoll_ctl,
++            EPOLL_CLOEXEC, EPOLL_CTL_ADD, EPOLLERR, EPOLLHUP, EPOLLIN, EPOLLOUT, epoll_create1, epoll_ctl,
+             epoll_data, epoll_event, epoll_pwait,
+         },
+         time::timespec,
+@@ -70,7 +70,11 @@ pub unsafe fn select_epoll(
+     // select() after EINTR with the same sets; clearing the registered bits
+     // early made that retry wait on nothing until its timeout (asyncio's
+     // SIGCHLD wakeup through set_wakeup_fd was lost with SelectSelector).
+-    let mut registered = FdBitSet::new();
++    // Which fds were registered, per set: the sets themselves are cleared
++    // before the results are filled in.
++    let mut registered_read = FdBitSet::new();
++    let mut registered_write = FdBitSet::new();
++    let mut registered_except = FdBitSet::new();
+     for fd in 0..nfds {
+         let fd_usize = usize::try_from(fd).expect("already checked for negative values");
+         let mut events = 0;
+@@ -108,7 +112,15 @@ pub unsafe fn select_epoll(
+                     return -1;
+                 }
+             } else {
+-                registered.insert(fd_usize);
++                if events & EPOLLIN != 0 {
++                    registered_read.insert(fd_usize);
++                }
++                if events & EPOLLOUT != 0 {
++                    registered_write.insert(fd_usize);
++                }
++                if events & EPOLLERR != 0 {
++                    registered_except.insert(fd_usize);
++                }
+             }
+         }
+     }
+@@ -150,13 +162,16 @@ pub unsafe fn select_epoll(
+         return -1;
+     }
+ 
+-    for fd_set in [&mut read_bitset, &mut write_bitset, &mut except_bitset]
+-        .into_iter()
+-        .flatten()
+-    {
+-        for fd in 0..usize::try_from(nfds).expect("already checked for negative values") {
+-            if registered.contains(fd) {
+-                fd_set.remove(fd);
++    for (fd_set, registered) in [
++        (&mut read_bitset, &registered_read),
++        (&mut write_bitset, &registered_write),
++        (&mut except_bitset, &registered_except),
++    ] {
++        if let Some(fd_set) = fd_set {
++            for fd in 0..usize::try_from(nfds).expect("already checked for negative values") {
++                if registered.contains(fd) {
++                    fd_set.remove(fd);
++                }
+             }
+         }
+     }
+@@ -170,20 +185,29 @@ pub unsafe fn select_epoll(
+         // TODO: Error status when fd does not match?
+         if fd >= 0 && fd < c_int::try_from(FD_SETSIZE).expect("constant value within c_int::MAX") {
+             let fd_usize = usize::try_from(fd).expect("already checked for negative values");
+-            if event.events & EPOLLIN > 0
++            // As on Linux, a hangup or an error makes a descriptor readable
++            // (a read will not block: it returns EOF or the error), and an
++            // error makes it writable. The write end of a pipe whose reader
++            // is gone reports only EVENT_ERR: select() returned at once with
++            // no fd set, and asyncio, which watches its subprocesses' stdin
++            // pipes for readability, spun forever (test_subprocess_kill).
++            if event.events & (EPOLLIN | EPOLLHUP | EPOLLERR) > 0
+                 && let Some(ref mut fd_set) = read_bitset
++                && registered_read.contains(fd_usize)
+             {
+                 fd_set.insert(fd_usize);
+                 count += 1;
+             }
+-            if event.events & EPOLLOUT > 0
++            if event.events & (EPOLLOUT | EPOLLERR) > 0
+                 && let Some(ref mut fd_set) = write_bitset
++                && registered_write.contains(fd_usize)
+             {
+                 fd_set.insert(fd_usize);
+                 count += 1;
+             }
+             if event.events & EPOLLERR > 0
+                 && let Some(ref mut fd_set) = except_bitset
++                && registered_except.contains(fd_usize)
+             {
+                 fd_set.insert(fd_usize);
+                 count += 1;

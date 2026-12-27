@@ -1,0 +1,229 @@
+diff --git a/src/arch/aarch64/device/cpu/mod.rs b/src/arch/aarch64/device/cpu/mod.rs
+index 56fb30079793de075886bc57435fa7936bf6cdb2..73ba585ecba10b75cdae95e8a94c68d3bc0095f4 100644
+--- a/src/arch/aarch64/device/cpu/mod.rs
++++ b/src/arch/aarch64/device/cpu/mod.rs
+@@ -103,7 +103,10 @@ struct CpuInfo {
+ 
+ impl CpuInfo {
+     fn new() -> CpuInfo {
+-        let midr_raw = unsafe { control_regs::midr() };
++        Self::from_midr(unsafe { control_regs::midr() })
++    }
++
++    fn from_midr(midr_raw: u32) -> CpuInfo {
+         let midr = MachineId(midr_raw);
+ 
+         let implementer = match midr.get_implementer() {
+@@ -278,6 +281,44 @@ pub fn cpu_info<W: Write>(w: &mut W) -> Result {
+ 
+     writeln!(w)?;
+ 
++    // Per-CPU models: big.LITTLE parts (RK3399: 4x Cortex-A53 + 2x
++    // Cortex-A72) differ between cores, and the lines above describe only
++    // the CPU that serves this read.
++    let mut models: alloc::vec::Vec<&'static str> = alloc::vec::Vec::new();
++    let mut cpus: alloc::vec::Vec<(u32, CpuInfo)> = alloc::vec::Vec::new();
++    for block in crate::percpu::all_percpu_blocks() {
++        let midr = block
++            .misc_arch_info
++            .midr
++            .load(core::sync::atomic::Ordering::Relaxed);
++        let info = if midr == 0 {
++            CpuInfo::new()
++        } else {
++            CpuInfo::from_midr(midr)
++        };
++        if !models.contains(&info.part_number) {
++            models.push(info.part_number);
++        }
++        cpus.push((block.cpu_id.get(), info));
++    }
++    writeln!(w, "Vendor: {}", cpuinfo.implementer)?;
++    write!(w, "Model: ")?;
++    for (i, model) in models.iter().enumerate() {
++        let count = cpus.iter().filter(|(_, c)| c.part_number == *model).count();
++        if i > 0 {
++            write!(w, " + ")?;
++        }
++        write!(w, "{}x {}", count, model)?;
++    }
++    writeln!(w)?;
++    for (id, info) in cpus.iter() {
++        writeln!(
++            w,
++            "CPU {}: {} {} r{}p{} (MIDR 0x{:08x})",
++            id, info.implementer, info.part_number, info.variant, info.revision, info.midr
++        )?;
++    }
++
+     Ok(())
+ }
+ 
+diff --git a/src/arch/aarch64/device/cpu/registers/id_regs.rs b/src/arch/aarch64/device/cpu/registers/id_regs.rs
+index 83332b5cdb9975ef949421e1ff74d1ac818bd33d..b010ff576d885ef0e39fdc502ea0f2c6950aae3c 100644
+--- a/src/arch/aarch64/device/cpu/registers/id_regs.rs
++++ b/src/arch/aarch64/device/cpu/registers/id_regs.rs
+@@ -44,93 +44,93 @@ bitfield::bitfield! {
+ 
+ impl AA64Isar0 {
+     pub fn has_feat_rng(&self) -> bool {
+-        self.rndr() == 0b0001
++        self.rndr() >= 0b0001
+     }
+     pub fn has_feat_flagm(&self) -> bool {
+-        self.ts() == 0b0001
++        self.ts() >= 0b0001
+     }
+     pub fn has_feat_flagm2(&self) -> bool {
+-        self.ts() == 0b0010
++        self.ts() >= 0b0010
+     }
+     pub fn has_feat_fhm(&self) -> bool {
+-        self.fhm() == 0b0001
++        self.fhm() >= 0b0001
+     }
+     pub fn has_feat_dotprod(&self) -> bool {
+-        self.dp() == 0b0001
++        self.dp() >= 0b0001
+     }
+     pub fn has_feat_sm4(&self) -> bool {
+-        self.sm4() == 0b0001
++        self.sm4() >= 0b0001
+     }
+     pub fn has_feat_sm3(&self) -> bool {
+-        self.sm3() == 0b0001
++        self.sm3() >= 0b0001
+     }
+     pub fn has_feat_sha3(&self) -> bool {
+-        self.sha3() == 0b0001
++        self.sha3() >= 0b0001
+     }
+     pub fn has_feat_rdm(&self) -> bool {
+-        self.rdm() == 0b0001
++        self.rdm() >= 0b0001
+     }
+     pub fn has_feat_lse(&self) -> bool {
+-        self.atomic() == 0b0010
++        self.atomic() >= 0b0010
+     }
+     pub fn has_feat_lse128(&self) -> bool {
+-        self.atomic() == 0b0011
++        self.atomic() >= 0b0011
+     }
+     /// The current Arm Architecture Registers Manual calls it FEAT_CRC32,
+     /// but everyone else seems to call it FEAT_CRC.
+     pub fn has_feat_crc(&self) -> bool {
+-        self.crc32() == 0b0001
++        self.crc32() >= 0b0001
+     }
+     pub fn has_feat_sha256(&self) -> bool {
+-        self.sha2() == 0b0001
++        self.sha2() >= 0b0001
+     }
+     pub fn has_feat_sha512(&self) -> bool {
+-        self.sha2() == 0b0010
++        self.sha2() >= 0b0010
+     }
+     pub fn has_feat_sha1(&self) -> bool {
+-        self.sha1() == 0b0001
++        self.sha1() >= 0b0001
+     }
+     pub fn has_feat_aes(&self) -> bool {
+-        self.aes() == 0b0001
++        self.aes() >= 0b0001
+     }
+     pub fn has_feat_pmull(&self) -> bool {
+-        self.aes() == 0b0010
++        self.aes() >= 0b0010
+     }
+ }
+ 
+ impl AA64Isar1 {
+     pub fn has_feat_i8mm(&self) -> bool {
+-        self.i8mm() == 0b0001
++        self.i8mm() >= 0b0001
+     }
+     pub fn has_feat_bf16(&self) -> bool {
+-        self.bf16() == 0b0001
++        self.bf16() >= 0b0001
+     }
+     pub fn has_feat_sb(&self) -> bool {
+-        self.sb() == 0b0001
++        self.sb() >= 0b0001
+     }
+     pub fn has_feat_frintts(&self) -> bool {
+-        self.frintts() == 0b0001
++        self.frintts() >= 0b0001
+     }
+     pub fn has_feat_lrcpc(&self) -> bool {
+-        self.lrcpc() == 0b0001
++        self.lrcpc() >= 0b0001
+     }
+     pub fn has_feat_lrcpc2(&self) -> bool {
+-        self.lrcpc() == 0b0010
++        self.lrcpc() >= 0b0010
+     }
+     pub fn has_feat_lrcpc3(&self) -> bool {
+-        self.lrcpc() == 0b0011
++        self.lrcpc() >= 0b0011
+     }
+     pub fn has_feat_fcma(&self) -> bool {
+-        self.fcma() == 0b0001
++        self.fcma() >= 0b0001
+     }
+     pub fn has_feat_jscvt(&self) -> bool {
+-        self.jscvt() == 0b0011
++        self.jscvt() >= 0b0001
+     }
+     pub fn has_feat_dpb(&self) -> bool {
+-        self.dpb() == 0b0001
++        self.dpb() >= 0b0001
+     }
+     pub fn has_feat_dpb2(&self) -> bool {
+-        self.dpb() == 0b0010
++        self.dpb() >= 0b0010
+     }
+ }
+ 
+diff --git a/src/arch/aarch64/device/mod.rs b/src/arch/aarch64/device/mod.rs
+index bee688414399645fb9bf4ec0d8a814ea65ea226d..3329c54148801eaa3e53dc0f3acc2cd2e880af98 100644
+--- a/src/arch/aarch64/device/mod.rs
++++ b/src/arch/aarch64/device/mod.rs
+@@ -1,4 +1,4 @@
+-use core::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
++use core::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+ 
+ pub mod cpu;
+ pub mod generic_timer;
+@@ -65,6 +65,8 @@ pub struct ArchPercpuMisc {
+     pub gic_target_mask: AtomicU8,
+     pub gic_affinity: AtomicU64,
+     pub gic_redistributor: AtomicUsize,
++    /// MIDR_EL1 of this CPU (the RK3399 mixes Cortex-A53 and A72 cores).
++    pub midr: AtomicU32,
+ }
+ 
+ impl ArchPercpuMisc {
+@@ -73,6 +75,7 @@ impl ArchPercpuMisc {
+             gic_target_mask: AtomicU8::new(0),
+             gic_affinity: AtomicU64::new(0),
+             gic_redistributor: AtomicUsize::new(0),
++            midr: AtomicU32::new(0),
+         }
+     }
+ }
+diff --git a/src/arch/aarch64/misc.rs b/src/arch/aarch64/misc.rs
+index 93d051fa68e45f0f4d8c559ee020abc71979afb8..f2a1cae7f4fd5d1819ac0b7e0e7d027b77656e73 100644
+--- a/src/arch/aarch64/misc.rs
++++ b/src/arch/aarch64/misc.rs
+@@ -51,6 +51,10 @@ pub(crate) unsafe fn install(frame: &RaiiFrame) {
+ pub(crate) unsafe fn install_address(virt: *mut PercpuBlock) {
+     unsafe {
+         crate::arch::device::cpu::registers::control_regs::tpidr_el1_write(virt as u64);
++        (*virt).misc_arch_info.midr.store(
++            crate::arch::device::cpu::registers::control_regs::midr(),
++            core::sync::atomic::Ordering::Relaxed,
++        );
+         crate::percpu::init_tlb_shootdown((*virt).cpu_id, virt);
+     }
+ }

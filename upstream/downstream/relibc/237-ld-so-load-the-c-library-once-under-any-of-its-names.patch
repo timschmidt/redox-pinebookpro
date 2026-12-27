@@ -1,0 +1,27 @@
+diff --git a/src/ld_so/linker.rs b/src/ld_so/linker.rs
+index be0c90e759bbca5f535c298e66db755d412fb6d8..c65f0d34e343289467f2afc1d1999ec41692fd0d 100644
+--- a/src/ld_so/linker.rs
++++ b/src/ld_so/linker.rs
+@@ -791,6 +791,13 @@ impl Linker {
+         dependent_scope: Option<&mut Scope>,
+         scope_kind: ScopeKind,
+     ) -> Result<Arc<DSO>> {
++        // The C library is this object, registered as "libc.so.6": a
++        // program that needs it under two of its names (Go's binaries need
++        // libc.so.6 and libc.so) got it twice, with a second TLS module.
++        let name = match name {
++            "libc.so" | "/lib/libc.so.1" => "libc.so.6",
++            name => name,
++        };
+         if let Some(obj) = self
+             .name_to_object(name)
+             .or_else(|| new_objects.iter().find(|o| o.name == name))
+@@ -802,7 +809,7 @@ impl Linker {
+         let debug = self.config.debug_flags.contains(DebugFlags::LOAD);
+         let load_symbols = self.config.debug_flags.contains(DebugFlags::SYMBOLS);
+ 
+-        if name == "libc.so.6" || name == "libc.so" || name == "/lib/libc.so.1" {
++        if name == "libc.so.6" {
+             let (me, master) = DSO::from_raw(
+                 self.me.base,
+                 self.me.dyns,

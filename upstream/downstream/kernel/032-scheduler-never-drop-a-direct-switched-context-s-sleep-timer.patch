@@ -1,0 +1,91 @@
+diff --git a/src/context/switch.rs b/src/context/switch.rs
+index 48a3f46a9dc3f8240809b64fe82c9ac42a1b241b..3122f3823e95e9ef1db9f1d55353358c1775a9ab 100644
+--- a/src/context/switch.rs
++++ b/src/context/switch.rs
+@@ -280,22 +280,58 @@ fn switch_inner(
+ /// was direct-switched to (e.g. a scheme daemon handling a call) runs on the caller's sched
+ /// context; if it sleeps (nanosleep), its own timer must be registered here, or it never wakes.
+ fn register_current_context_timer(percpu: &PercpuBlock, token: &mut CleanLockToken) {
++    // Contexts an earlier switch on this CPU could not read: retry them first.
++    let deferred = core::mem::take(&mut *percpu.switch_internals.deferred_timers.borrow_mut());
++    for context in deferred {
++        register_timer_or_defer(percpu, context, 100, token);
++    }
++
+     let current = Arc::clone(&*percpu.switch_internals.current_context());
+     if Arc::ptr_eq(&current, &*percpu.switch_internals.sched_context()) {
+         return;
+     }
+-    let wake = match current.try_read(token.token()) {
+-        Some(guard) if guard.status.is_soft_blocked() => guard.wake,
+-        _ => None,
+-    };
+-    if let Some(wake) = wake {
+-        percpu
+-            .switch_internals
+-            .run_queue
+-            .lock()
+-            .timers
+-            .insert((wake, WeakContextRef(Arc::downgrade(&current))));
++    register_timer_or_defer(percpu, current, 10_000, token);
++}
++
++/// Register the wake-up timer of `context` if it sleeps with one. A timer not
++/// registered is never registered later, so the context would sleep forever
++/// (seen: a Wi-Fi driver asleep in a 1 ms nanosleep for good, which stopped all
++/// networking). Another CPU may be writing the context (waking it for a scheme
++/// call, its scheduler), sometimes for longer than a short spin: then the
++/// context is kept and tried again at this CPU's next switch, at most a tick
++/// later. Waiting for the lock instead could deadlock: the holder may be
++/// waiting for this CPU, which has interrupts masked here, to acknowledge a
++/// TLB shootdown.
++fn register_timer_or_defer(
++    percpu: &PercpuBlock,
++    context: Arc<ContextLock>,
++    spins: usize,
++    token: &mut CleanLockToken,
++) {
++    for _ in 0..spins {
++        let wake = match context.try_read(token.token()) {
++            Some(guard) if guard.status.is_soft_blocked() => guard.wake,
++            Some(_) => None,
++            None => {
++                core::hint::spin_loop();
++                continue;
++            }
++        };
++        if let Some(wake) = wake {
++            percpu
++                .switch_internals
++                .run_queue
++                .lock()
++                .timers
++                .insert((wake, WeakContextRef(Arc::downgrade(&context))));
++        }
++        return;
+     }
++    percpu
++        .switch_internals
++        .deferred_timers
++        .borrow_mut()
++        .push(context);
+ }
+ 
+ enum ScheduleResult {
+@@ -1368,6 +1404,8 @@ pub struct ContextSwitchPercpu {
+     pub(crate) local_wakeup_list: RefCell<Vec<WeakContextRef>>,
+     tmp_wakeups: RefCell<Vec<(Option<u128>, WeakContextRef)>>,
+     tmp_timers: RefCell<Vec<(u128, WeakContextRef)>>,
++    /// Contexts whose timer register_current_context_timer could not read yet.
++    deferred_timers: RefCell<Vec<Arc<ContextLock>>>,
+ 
+     /// Holds the data necessary for work-stealing
+     /// (key, weight, context_ref, guard, addr_space)
+@@ -1396,6 +1434,7 @@ impl ContextSwitchPercpu {
+             local_wakeup_list: RefCell::new(Vec::new()),
+             tmp_wakeups: RefCell::new(Vec::new()),
+             tmp_timers: RefCell::new(Vec::new()),
++            deferred_timers: RefCell::new(Vec::new()),
+             tmp_steal: RefCell::new(Vec::new()),
+             run_queue: SpinMutex::new(RunContextData::new()),
+             stealable: AtomicBool::new(false),

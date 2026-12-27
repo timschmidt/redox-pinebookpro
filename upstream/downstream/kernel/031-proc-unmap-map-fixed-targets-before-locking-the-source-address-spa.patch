@@ -1,0 +1,68 @@
+diff --git a/src/scheme/proc.rs b/src/scheme/proc.rs
+index cba8ebf5942034921401493cfdb711a0d36e64d8..5d88df1b545d4e0c157818ec9d045ec6eafdb960 100644
+--- a/src/scheme/proc.rs
++++ b/src/scheme/proc.rs
+@@ -513,10 +513,8 @@ impl KernelScheme for ProcScheme {
+                     return Err(Error::new(EBUSY));
+                 }
+ 
+-                let PageSpan {
+-                    base: requested_dst_page,
+-                    ..
+-                } = crate::syscall::validate_region(map.address, map.size)?;
++                let dst_span = crate::syscall::validate_region(map.address, map.size)?;
++                let requested_dst_page = dst_span.base;
+                 let src_span =
+                     PageSpan::validate_nonempty(VirtualAddress::new(map.offset), map.size)
+                         .ok_or(Error::new(EINVAL))?;
+@@ -525,6 +523,23 @@ impl KernelScheme for ProcScheme {
+                     || map.flags.contains(MapFlags::MAP_FIXED_NOREPLACE);
+                 let requested_dst_base = (map.address != 0 || fixed).then_some(requested_dst_page);
+ 
++                // MAP_FIXED replaces whatever the destination range holds. If
++                // that is a grant borrowed from this same source address
++                // space (exec moving its window over the new stack does
++                // this), unmapping it takes the source lock, which the code
++                // below already holds: the CPU spins on it forever. Unmap
++                // first, without the source lock, and then insist that the
++                // range is still free.
++                let mut map_flags = map.flags;
++                if map_flags.contains(MapFlags::MAP_FIXED)
++                    && !map_flags.contains(MapFlags::MAP_FIXED_NOREPLACE)
++                {
++                    let notify_files = dst_addr_space.munmap(dst_span, false, token)?;
++                    handle_notify_files(notify_files, token);
++                    map_flags.remove(MapFlags::MAP_FIXED);
++                    map_flags.insert(MapFlags::MAP_FIXED_NOREPLACE);
++                }
++
+                 let mut src_addr_space_guard = addrspace.acquire_write(token.downgrade());
+                 let (src_addr_space, lock_token) = src_addr_space_guard.token_split();
+ 
+@@ -539,7 +554,7 @@ impl KernelScheme for ProcScheme {
+                         src_span,
+                         requested_dst_base,
+                         src_page_count.get(),
+-                        map.flags,
++                        map_flags,
+                         Some(&mut notify_files),
+                         lock_token,
+                     )?
+@@ -551,7 +566,7 @@ impl KernelScheme for ProcScheme {
+                         dst_addr_space,
+                         requested_dst_base,
+                         src_page_count,
+-                        map.flags,
++                        map_flags,
+                         Some(&mut notify_files),
+                         |dst_page, _, dst_mapper, flusher| {
+                             Grant::borrow(
+@@ -560,7 +575,7 @@ impl KernelScheme for ProcScheme {
+                                 src_span.base,
+                                 dst_page,
+                                 src_span.count,
+-                                map.flags,
++                                map_flags,
+                                 dst_mapper,
+                                 flusher,
+                                 true,

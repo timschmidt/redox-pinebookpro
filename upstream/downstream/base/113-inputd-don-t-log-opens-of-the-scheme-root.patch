@@ -1,0 +1,14 @@
+diff --git a/drivers/inputd/src/main.rs b/drivers/inputd/src/main.rs
+index 4d849c8f79b068fefadf8f0540f85232f8e4f3d7..f6f6d979b255fde1eb2ec4601a833b2b7cd07c64 100644
+--- a/drivers/inputd/src/main.rs
++++ b/drivers/inputd/src/main.rs
+@@ -271,6 +271,9 @@ impl SchemeSync for InputScheme<'_> {
+             }
+             "control" => Handle::Control,
+ 
++            // `ls /scheme` stats every scheme root: not an error worth logging.
++            "" => return Err(SysError::new(EINVAL)),
++
+             _ => {
+                 log::error!("invalid path '{path}'");
+                 return Err(SysError::new(EINVAL));

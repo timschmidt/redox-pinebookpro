@@ -1,0 +1,112 @@
+diff --git a/udsd/src/scheme.rs b/udsd/src/scheme.rs
+index 62898e6e9534a9fbcde8e3bb0c349a0509af8fab..2c697fb0d1a279de5cceee4b4783fe60cec55e4a 100644
+--- a/udsd/src/scheme.rs
++++ b/udsd/src/scheme.rs
+@@ -22,6 +22,10 @@ impl MsgFlags {
+     pub(super) fn nonblock(&self) -> bool {
+         self.0 & libc::MSG_DONTWAIT == libc::MSG_DONTWAIT
+     }
++
++    pub(super) fn peek(&self) -> bool {
++        self.0 & libc::MSG_PEEK == libc::MSG_PEEK
++    }
+ }
+ 
+ pub trait Socket: Sized {
+diff --git a/udsd/src/stream.rs b/udsd/src/stream.rs
+index b926c5908d5f5153b7aacf39377d8dfb3a901183..4ce738a75122f8a9180da30359867ec2402e0f9c 100644
+--- a/udsd/src/stream.rs
++++ b/udsd/src/stream.rs
+@@ -65,15 +65,20 @@ impl Connection {
+         name_buf_size: usize,
+         iov_size: usize,
+         options: BTreeSet<i32>,
++        peek: bool,
+     ) -> Result<usize> {
++        // MSG_PEEK copies without taking anything off the queue (it
++        // consumed what it copied). Peeked file descriptors are not
++        // passed.
+         let mut name: Option<String> = None;
+         let mut payload_buffer: Vec<u8> = Vec::with_capacity(iov_size);
+         let mut ancillary_data_buffer: VecDeque<AncillaryData> = VecDeque::new();
+         let mut total_copied_len = 0;
+         let mut user_buf_offset = 0;
++        let mut index = 0;
+ 
+         while user_buf_offset < iov_size {
+-            let Some(packet) = self.packets.front_mut() else {
++            let Some(packet) = self.packets.get_mut(index) else {
+                 // No more packets to read
+                 break;
+             };
+@@ -90,20 +95,33 @@ impl Connection {
+             payload_buffer.extend_from_slice(&packet_rem_payload[..copied_len]);
+ 
+             if !packet.ancillary_taken {
+-                name = name.or_else(|| packet.ancillary_data.name.take());
+-                ancillary_data_buffer.push_back(packet.ancillary_data.clone());
+-                packet.ancillary_taken = true; // Mark ancillary data as taken
++                if peek {
++                    name = name.or_else(|| packet.ancillary_data.name.clone());
++                    let mut ancillary = packet.ancillary_data.clone();
++                    ancillary.num_fds = 0;
++                    ancillary_data_buffer.push_back(ancillary);
++                } else {
++                    name = name.or_else(|| packet.ancillary_data.name.take());
++                    ancillary_data_buffer.push_back(packet.ancillary_data.clone());
++                    packet.ancillary_taken = true; // Mark ancillary data as taken
++                }
+             }
+ 
+-            packet.read_offset += copied_len;
+             user_buf_offset += copied_len;
+             total_copied_len += copied_len;
++            if peek {
++                index += 1;
++                continue;
++            }
++            packet.read_offset += copied_len;
+             if packet.read_offset >= packet.payload.len() {
+                 // If the packet is fully read, remove it from the queue
+                 self.packets.pop_front();
+             }
+         }
+-        self.queued = self.queued.saturating_sub(total_copied_len);
++        if !peek {
++            self.queued = self.queued.saturating_sub(total_copied_len);
++        }
+ 
+         let mut msg_writer = MsgWriter::new(stream);
+ 
+@@ -371,7 +389,14 @@ impl Socket {
+     ) -> Result<usize> {
+         let options = self.options.clone();
+         let connection = self.require_connected_connection(msg_flags)?;
+-        connection.serialize_to_msgstream(scheme, stream, name_buf_size, iov_size, options)
++        connection.serialize_to_msgstream(
++            scheme,
++            stream,
++            name_buf_size,
++            iov_size,
++            options,
++            msg_flags.peek(),
++        )
+     }
+ 
+     fn write_eof(buffer: &mut [u8]) -> Result<usize> {
+@@ -578,14 +603,9 @@ impl super::scheme::Socket for Socket {
+                         return Err(Error::new(EISCONN));
+                     }
+                 }
+-                State::Established => {
++                State::Established | State::Accepted => {
+                     return Err(Error::new(EISCONN));
+                 }
+-                State::Accepted => {
+-                    // Phase 3: Socket is already connected
+-                    client.state = State::Established;
+-                    return Ok(0);
+-                }
+                 _ => {}
+             }
+ 

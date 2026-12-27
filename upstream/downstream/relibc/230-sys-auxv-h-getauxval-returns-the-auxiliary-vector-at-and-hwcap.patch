@@ -1,0 +1,203 @@
+diff --git a/src/header/sys_auxv/cbindgen.toml b/src/header/sys_auxv/cbindgen.toml
+index 1ac42b211bb48d34c32cb2fa2184cd6272775590..d60a879eed11c3f345a95df1626fd21cfefcbabd 100644
+--- a/src/header/sys_auxv/cbindgen.toml
++++ b/src/header/sys_auxv/cbindgen.toml
+@@ -2,6 +2,8 @@ include_guard = "_RELIBC_SYS_AUXV_H"
+ language = "C"
+ style = "Tag"
+ no_includes = true
++# As on Linux: <elf.h> defines the AT_* types.
++sys_includes = ["elf.h"]
+ cpp_compat = true
+ 
+ [enum]
+diff --git a/src/header/sys_auxv/mod.rs b/src/header/sys_auxv/mod.rs
+index dbd26a8c754e349add3166c500f86c2b459a8a85..3ddee4176957b77fc2a1d17199e4cdcddea804dd 100644
+--- a/src/header/sys_auxv/mod.rs
++++ b/src/header/sys_auxv/mod.rs
+@@ -1,13 +1,110 @@
+ //! `sys/auxv.h` implementation.
+ //!
+ //! Non-POSIX, see <https://www.man7.org/linux/man-pages/man3/getauxval.3.html>.
++//!
++//! As on Linux, the header includes `<elf.h>` for the `AT_*` types and, on
++//! aarch64, defines the `HWCAP_*` bits of `AT_HWCAP`.
++
++use alloc::boxed::Box;
+ 
+-use crate::platform::types::c_ulong;
++use crate::{
++    header::errno::ENOENT,
++    platform::{self, types::c_ulong},
++    sync::Once,
++};
+ 
+ pub use crate::platform::auxv_defs::*;
+ 
++/// The process's auxiliary vector, sorted by type (see `platform::get_auxvs`).
++static AUXV: Once<Box<[[usize; 2]]>> = Once::new();
++
++/// Keeps a copy of the auxiliary vector for [`getauxval`].
++///
++/// # Safety
++/// `auxv` must point to the process's initial auxiliary vector, ended by
++/// `AT_NULL`.
++pub(crate) unsafe fn init(auxv: *const usize) {
++    AUXV.call_once(|| unsafe { platform::get_auxvs(auxv) });
++}
++
+ /// See <https://www.man7.org/linux/man-pages/man3/getauxval.3.html>.
++///
++/// Returns 0 and sets `errno` to `ENOENT` if the vector has no entry of type
++/// `t`.
+ #[unsafe(no_mangle)]
+-pub extern "C" fn getauxval(_t: c_ulong) -> c_ulong {
+-    0
++pub extern "C" fn getauxval(t: c_ulong) -> c_ulong {
++    let auxv = AUXV.call_once(|| Box::new([]));
++    match platform::get_auxv(auxv, t as usize) {
++        Some(value) => value as c_ulong,
++        None => {
++            platform::ERRNO.set(ENOENT);
++            0
++        }
++    }
+ }
++
++// Bits of AT_HWCAP on aarch64, with the values of Linux's <asm/hwcap.h>.
++#[cfg(target_arch = "aarch64")]
++pub const HWCAP_FP: c_ulong = 0x1;
++#[cfg(target_arch = "aarch64")]
++pub const HWCAP_ASIMD: c_ulong = 0x2;
++#[cfg(target_arch = "aarch64")]
++pub const HWCAP_EVTSTRM: c_ulong = 0x4;
++#[cfg(target_arch = "aarch64")]
++pub const HWCAP_AES: c_ulong = 0x8;
++#[cfg(target_arch = "aarch64")]
++pub const HWCAP_PMULL: c_ulong = 0x10;
++#[cfg(target_arch = "aarch64")]
++pub const HWCAP_SHA1: c_ulong = 0x20;
++#[cfg(target_arch = "aarch64")]
++pub const HWCAP_SHA2: c_ulong = 0x40;
++#[cfg(target_arch = "aarch64")]
++pub const HWCAP_CRC32: c_ulong = 0x80;
++#[cfg(target_arch = "aarch64")]
++pub const HWCAP_ATOMICS: c_ulong = 0x100;
++#[cfg(target_arch = "aarch64")]
++pub const HWCAP_FPHP: c_ulong = 0x200;
++#[cfg(target_arch = "aarch64")]
++pub const HWCAP_ASIMDHP: c_ulong = 0x400;
++#[cfg(target_arch = "aarch64")]
++pub const HWCAP_CPUID: c_ulong = 0x800;
++#[cfg(target_arch = "aarch64")]
++pub const HWCAP_ASIMDRDM: c_ulong = 0x1000;
++#[cfg(target_arch = "aarch64")]
++pub const HWCAP_JSCVT: c_ulong = 0x2000;
++#[cfg(target_arch = "aarch64")]
++pub const HWCAP_FCMA: c_ulong = 0x4000;
++#[cfg(target_arch = "aarch64")]
++pub const HWCAP_LRCPC: c_ulong = 0x8000;
++#[cfg(target_arch = "aarch64")]
++pub const HWCAP_DCPOP: c_ulong = 0x10000;
++#[cfg(target_arch = "aarch64")]
++pub const HWCAP_SHA3: c_ulong = 0x20000;
++#[cfg(target_arch = "aarch64")]
++pub const HWCAP_SM3: c_ulong = 0x40000;
++#[cfg(target_arch = "aarch64")]
++pub const HWCAP_SM4: c_ulong = 0x80000;
++#[cfg(target_arch = "aarch64")]
++pub const HWCAP_ASIMDDP: c_ulong = 0x100000;
++#[cfg(target_arch = "aarch64")]
++pub const HWCAP_SHA512: c_ulong = 0x200000;
++#[cfg(target_arch = "aarch64")]
++pub const HWCAP_SVE: c_ulong = 0x400000;
++#[cfg(target_arch = "aarch64")]
++pub const HWCAP_ASIMDFHM: c_ulong = 0x800000;
++#[cfg(target_arch = "aarch64")]
++pub const HWCAP_DIT: c_ulong = 0x1000000;
++#[cfg(target_arch = "aarch64")]
++pub const HWCAP_USCAT: c_ulong = 0x2000000;
++#[cfg(target_arch = "aarch64")]
++pub const HWCAP_ILRCPC: c_ulong = 0x4000000;
++#[cfg(target_arch = "aarch64")]
++pub const HWCAP_FLAGM: c_ulong = 0x8000000;
++#[cfg(target_arch = "aarch64")]
++pub const HWCAP_SSBS: c_ulong = 0x10000000;
++#[cfg(target_arch = "aarch64")]
++pub const HWCAP_SB: c_ulong = 0x20000000;
++#[cfg(target_arch = "aarch64")]
++pub const HWCAP_PACA: c_ulong = 0x40000000;
++#[cfg(target_arch = "aarch64")]
++pub const HWCAP_PACG: c_ulong = 0x80000000;
+diff --git a/src/start.rs b/src/start.rs
+index dd9961e9a07de05f65ebae903f30c2248311c8cb..192f6149b5c27cd61edf1e261bf7f5708bf5c3e8 100644
+--- a/src/start.rs
++++ b/src/start.rs
+@@ -256,6 +256,9 @@ pub unsafe extern "C" fn relibc_start_v1(
+ 
+     let argc = sp.argc();
+     let envp = sp.envp_with_last_null();
++    // For getauxval(): the program gets the same initial stack whether ld.so
++    // ran first or not.
++    unsafe { crate::header::sys_auxv::init(sp.auxv().cast()) };
+     if !is_dynamically_linked {
+         unsafe { init_argv_and_environ(sp) };
+         let auxvs = unsafe { get_auxvs(sp.auxv().cast()) };
+diff --git a/tests/Makefile.tests.mk b/tests/Makefile.tests.mk
+index f5f24585daf827963f2687b4e43ba15e10b45c3c..671d8e448cd2f5231470da3509d12d395145013c 100644
+--- a/tests/Makefile.tests.mk
++++ b/tests/Makefile.tests.mk
+@@ -302,6 +302,7 @@ VARIED_NAMES=\
+ 	stdlib/bsearch \
+ 	stdlib/mktemp \
+ 	stdlib/realpath \
++	sys_auxv/getauxval \
+ 	sys_epoll/epoll \
+ 	sys_epoll/epoll_del \
+ 	sys_epoll/epollet \
+diff --git a/tests/sys_auxv/getauxval.c b/tests/sys_auxv/getauxval.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..3af68351e381fc8eed68d1a2f168a0a75885c625
+--- /dev/null
++++ b/tests/sys_auxv/getauxval.c
+@@ -0,0 +1,40 @@
++#include <errno.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <sys/auxv.h>
++#include <unistd.h>
++
++int main(void) {
++    // <sys/auxv.h> provides the AT_* types (through <elf.h>, as on Linux).
++    unsigned long pagesz = getauxval(AT_PAGESZ);
++    long sc_pagesz = sysconf(_SC_PAGESIZE);
++    if (pagesz == 0 || (long)pagesz != sc_pagesz) {
++        fprintf(stderr, "getauxval(AT_PAGESZ) = %lu, sysconf(_SC_PAGESIZE) = %ld\n",
++                pagesz, sc_pagesz);
++        exit(EXIT_FAILURE);
++    }
++
++    if (getauxval(AT_PHDR) == 0) {
++        fprintf(stderr, "getauxval(AT_PHDR) = 0\n");
++        exit(EXIT_FAILURE);
++    }
++
++    // A type that is not in the vector: 0 and ENOENT.
++    errno = 0;
++    unsigned long missing = getauxval(1000);
++    if (missing != 0 || errno != ENOENT) {
++        fprintf(stderr, "getauxval(1000) = %lu, errno = %d\n", missing, errno);
++        exit(EXIT_FAILURE);
++    }
++
++#ifdef __aarch64__
++    // The AT_HWCAP bits are defined on aarch64.
++    unsigned long known = HWCAP_FP | HWCAP_ASIMD | HWCAP_AES | HWCAP_CRC32 | HWCAP_PACG;
++    if (known != 0x800000cbUL) {
++        fprintf(stderr, "HWCAP_* bits: %#lx\n", known);
++        exit(EXIT_FAILURE);
++    }
++#endif
++
++    return EXIT_SUCCESS;
++}

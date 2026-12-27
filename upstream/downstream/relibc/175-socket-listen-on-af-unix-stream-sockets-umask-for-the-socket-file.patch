@@ -1,0 +1,57 @@
+diff --git a/src/platform/redox/socket.rs b/src/platform/redox/socket.rs
+index 60e2eac9dc939f37c80c5713d54d15150c657995..039256f63de7d7f5f575006955ff3049d89e6514 100644
+--- a/src/platform/redox/socket.rs
++++ b/src/platform/redox/socket.rs
+@@ -13,7 +13,7 @@ use super::{
+     path::dir_path_and_fd_path,
+ };
+ use crate::{
+-    c_str::CStr,
++    c_str::{CStr, CString},
+     error::{Errno, Result},
+     header::{
+         arpa_inet::inet_aton_inner,
+@@ -698,11 +698,14 @@ impl PalSocket for Sys {
+                 let path = RedoxStr::new(path).ok_or(Errno(EINVAL))?;
+                 let (dir_path, fd_path) = dir_path_and_fd_path(path)?;
+ 
++                // The second word tells udsd that listen() follows: a
++                // stream socket takes connections only from then on. (It
++                // listened at bind, for programs built before listen().)
+                 redox_rt::sys::sys_call_wo(
+                     socket as usize,
+                     fd_path.as_ref().as_bytes(),
+                     CallFlags::empty(),
+-                    &[SocketCall::Bind as u64],
++                    &[SocketCall::Bind as u64, 1],
+                 )?;
+ 
+                 let dir_path: Cow<'_, str> = dir_path.into();
+@@ -747,6 +750,13 @@ impl PalSocket for Sys {
+                     }
+                     return Err(original_error);
+                 }
++
++                // The file system makes the socket file 0777: apply the
++                // umask, as other systems do.
++                if let Ok(path) = CString::new(&path_bytes[..path_len]) {
++                    let mode = 0o777 & !(redox_rt::sys::get_umask() as mode_t);
++                    let _ = Sys::chmod(CStr::borrow(&path), mode);
++                }
+             }
+             _ => {
+                 return Err(Errno(EAFNOSUPPORT));
+@@ -944,6 +954,13 @@ impl PalSocket for Sys {
+                 drop(FdGuard::new(fd));
+                 Ok(())
+             }
++            (AF_UNIX, SOCK_STREAM) => {
++                // udsd: EDESTADDRREQ if not bound, EINVAL if connected.
++                let _siglock = tmp_disable_signals();
++                let fd = redox_rt::sys::dup(socket as usize, b"listen-start")?;
++                drop(FdGuard::new(fd));
++                Ok(())
++            }
+             (_, SOCK_STREAM) => Ok(()),
+             _ => Err(Errno(EOPNOTSUPP)),
+         }

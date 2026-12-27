@@ -1,0 +1,104 @@
+diff --git a/udsd/src/dgram.rs b/udsd/src/dgram.rs
+index 3831c9eae607c16def60da8ae35b893e9672b1cf..640dde4b8e750b78caf313124cb92d773d214aef 100644
+--- a/udsd/src/dgram.rs
++++ b/udsd/src/dgram.rs
+@@ -22,6 +22,11 @@ use crate::scheme::{MsgFlags, UdsScheme};
+ 
+ pub type UdsDgramScheme<'sock> = UdsScheme<'sock, Socket>;
+ 
++/// Unread bytes a datagram socket may queue before sends to it block
++/// (EAGAIN when non-blocking). Without a limit a sender whose peer does
++/// not read grows udsd until the system runs out of memory.
++const QUEUE_LIMIT: usize = 256 * 1024;
++
+ #[derive(Debug, Default)]
+ pub struct Socket {
+     primary_id: usize,
+@@ -47,6 +52,12 @@ impl Socket {
+         ready
+     }
+ 
++    /// Whether a message can be queued here now (one may go past the limit).
++    fn has_room(&self) -> bool {
++        let limit = cmp::min(self.snd_buf_size, QUEUE_LIMIT);
++        self.messages.iter().map(|msg| msg.len()).sum::<usize>() < limit
++    }
++
+     fn drop_fds(&mut self, num_fd: usize) -> Result<()> {
+         for i in 0..num_fd {
+             if self.fds.pop_front().is_none() {
+@@ -147,6 +158,7 @@ impl Socket {
+         name: Option<String>,
+         msg_stream: &[u8],
+         ctx: &CallerCtx,
++        nonblocking: bool,
+     ) -> Result<usize> {
+         if msg_stream.is_empty() {
+             eprintln!("sendmsg_inner: msg_stream is empty.");
+@@ -165,14 +177,8 @@ impl Socket {
+             eprintln!("sendmsg_inner: msg_stream is longer than SO_SNDBUF.");
+         }
+ 
+-        let space_left = socket
+-            .messages
+-            .iter()
+-            .try_fold(socket.snd_buf_size, |acc, msg| acc.checked_sub(msg.len()))
+-            .unwrap_or_default();
+-
+-        if space_left == 0 {
+-            return if socket.flags & O_NONBLOCK == O_NONBLOCK {
++        if !socket.has_room() {
++            return if nonblocking {
+                 Err(Error::new(EAGAIN))
+             } else {
+                 Err(Error::new(EWOULDBLOCK))
+@@ -344,7 +350,7 @@ impl super::scheme::Socket for Socket {
+     fn handle_sendmsg(
+         scheme: &UdsScheme<Self>,
+         socket_rc: &RefCell<Self>,
+-        _msg_flags: MsgFlags,
++        msg_flags: MsgFlags,
+         msg_stream: &[u8],
+         ctx: &CallerCtx,
+     ) -> Result<usize> {
+@@ -357,6 +363,8 @@ impl super::scheme::Socket for Socket {
+         }
+ 
+         let name = socket_rc.borrow().path.clone();
++        let nonblocking =
++            socket_rc.borrow().flags & O_NONBLOCK == O_NONBLOCK || msg_flags.nonblock();
+         let (remote_id, remote_rc) = Self::get_connected_peer(scheme, socket_rc)?;
+ 
+         let bytes_written = Self::sendmsg_inner(
+@@ -365,6 +373,7 @@ impl super::scheme::Socket for Socket {
+             name,
+             msg_stream,
+             ctx,
++            nonblocking,
+         )?;
+         scheme.post_fevent(remote_id, EVENT_READ)?;
+         Ok(bytes_written)
+@@ -498,18 +507,21 @@ impl super::scheme::Socket for Socket {
+             return Err(Error::new(EMSGSIZE));
+         }
+ 
+-        let name = {
++        let (name, nonblocking) = {
+             let socket = sender_rc.borrow();
+             if matches!(socket.state, State::Closed) {
+                 return Err(Error::new(EPIPE));
+             }
+ 
+-            socket.path.clone()
++            (socket.path.clone(), socket.flags & O_NONBLOCK == O_NONBLOCK)
+         };
+ 
+         // Assume writing to the connected socket if the given id is the primary id
+         let (remote_id, remote_rc) = Self::get_connected_peer(scheme, sender_rc)?;
+         let mut remote = remote_rc.borrow_mut();
++        if !remote.has_room() {
++            return Err(Error::new(if nonblocking { EAGAIN } else { EWOULDBLOCK }));
++        }
+         let message = DataPacket::new(
+             buf.to_vec(),
+             AncillaryData::new(

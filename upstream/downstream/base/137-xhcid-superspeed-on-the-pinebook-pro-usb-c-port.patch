@@ -1,0 +1,157 @@
+diff --git a/drivers/usb/xhcid/src/platform.rs b/drivers/usb/xhcid/src/platform.rs
+index 4a11bc9f9b392b31dc7004c44da922ac5a5fb76f..d2120a7784ba3f0e7b50926a47e77e7353788e86 100644
+--- a/drivers/usb/xhcid/src/platform.rs
++++ b/drivers/usb/xhcid/src/platform.rs
+@@ -231,22 +231,31 @@ fn rk3399_setup(phys: usize) -> Result<(), String> {
+     let grf = Mmio::map(RK3399_GRF, 0x10000)?;
+     // phy_sus [1:0]: 1 = suspend, 2 = normal.
+     grf.w32(phy_sus, hiword(2, 3, 0));
+-    // SuperSpeed needs the Type-C PHY. Only the controller behind Type-C
+-    // PHY 1 is tried: on the Pinebook Pro that is the USB-A port, whose
+-    // orientation is fixed. The USB-C port would need the cable
+-    // orientation from the FUSB302, which has no driver yet.
+-    let superspeed = phys == 0xfe90_0000
++    // SuperSpeed needs the Type-C PHY set up for the plug orientation. On
++    // the Pinebook Pro the controller behind PHY 1 is the USB-A port (fixed
++    // orientation); the one behind PHY 0 is the USB-C port, whose
++    // orientation rk3399-powerd reads from the FUSB302. A device plugged
++    // into the USB-C port later stays at USB 2.0.
++    let (tcphy, flip) = match phys {
++        0xfe90_0000 => (Some(1), false),
++        0xfe80_0000 => match typec_orientation() {
++            Some(flip) => (Some(0), flip),
++            None => (None, false),
++        },
++        _ => (None, false),
++    };
++    let superspeed = tcphy.is_some()
+         && !common::driver_disabled("xhcid-usb3")
+-        && (1..=3).any(|attempt| match crate::tcphy::usb3_power_on(1) {
++        && (1..=3).any(|attempt| match crate::tcphy::usb3_power_on(tcphy.unwrap(), flip) {
+             Ok(()) => true,
+             // The PIPE interface occasionally never comes up (about one
+             // boot in five); a full reset and re-init brings it up.
+             Err(err) if attempt < 3 => {
+-                warn!("Type-C PHY1: {err}; retrying (attempt {attempt})");
++                warn!("Type-C PHY{}: {err}; retrying (attempt {attempt})", tcphy.unwrap());
+                 false
+             }
+             Err(err) => {
+-                warn!("Type-C PHY1: {err}; using USB 2.0 only");
++                warn!("Type-C PHY{}: {err}; using USB 2.0 only", tcphy.unwrap());
+                 false
+             }
+         });
+@@ -266,6 +275,22 @@ fn rk3399_setup(phys: usize) -> Result<(), String> {
+     Ok(())
+ }
+ 
++/// Orientation of whatever is plugged into the USB-C port (`true`:
++/// reversed), from rk3399-powerd. Waits briefly for the FUSB302 to settle
++/// after boot; `None` when nothing is attached or powerd is not running.
++fn typec_orientation() -> Option<bool> {
++    for _ in 0..10 {
++        let text = std::fs::read_to_string("/scheme/power/typec").ok()?;
++        if let Some(o) = text.lines().find_map(|l| l.strip_prefix("orientation=")) {
++            info!("USB-C: {} plug orientation", o.trim());
++            return Some(o.trim() == "reverse");
++        }
++        thread::sleep(Duration::from_millis(50));
++    }
++    info!("USB-C: nothing attached, USB 2.0 only");
++    None
++}
++
+ /// Reset the DWC3 core and put it in host mode. Returns the mapped base.
+ pub fn dwc3_host_init(controller: &Controller) -> Result<usize, String> {
+     if controller.rk3399 {
+diff --git a/drivers/usb/xhcid/src/tcphy.rs b/drivers/usb/xhcid/src/tcphy.rs
+index bee5612aa204f79ea2788f9ed7f5c82586c12c9e..7a2e1de79678b89387834258ec0053bb7e0a3351 100644
+--- a/drivers/usb/xhcid/src/tcphy.rs
++++ b/drivers/usb/xhcid/src/tcphy.rs
+@@ -1,9 +1,9 @@
+ //! RK3399 Type-C PHY (Cadence) in USB 3 mode, for SuperSpeed on a DWC3.
+ //!
+ //! Port of Linux drivers/phy/rockchip/phy-rockchip-typec.c (tcphy_phy_init
+-//! and rockchip_usb3_phy_power_on) for a fixed, unflipped connection such
+-//! as the Pinebook Pro's USB-A port on Type-C PHY 1. Without an orientation
+-//! source (FUSB302) a real Type-C port cannot use this yet.
++//! and rockchip_usb3_phy_power_on): the Pinebook Pro's USB-A port on Type-C
++//! PHY 1 (fixed, unflipped) and its USB-C port on PHY 0, whose plug
++//! orientation comes from the FUSB302 (rk3399-powerd).
+ 
+ use std::thread;
+ use std::time::{Duration, Instant};
+@@ -165,9 +165,10 @@ fn gpll_hz(cru: &Mmio) -> u64 {
+     24_000_000 * fbdiv / refdiv / post1 / post2
+ }
+ 
+-/// Bring Type-C PHY `phy` up in USB 3 mode (not flipped) and route the
+-/// DWC3's SuperSpeed port to it. Must run before the DWC3 core reset.
+-pub fn usb3_power_on(phy: u8) -> Result<(), String> {
++/// Bring Type-C PHY `phy` up in USB 3 mode (`flip`: plug reversed) and
++/// route the DWC3's SuperSpeed port to it. Must run before the DWC3 core
++/// reset.
++pub fn usb3_power_on(phy: u8, flip: bool) -> Result<(), String> {
+     let c = cfg_for(phy);
+     let cru = Mmio::map(CRU, 0x1000)?;
+     let grf = Mmio::map(GRF, 0x10000)?;
+@@ -194,11 +195,16 @@ pub fn usb3_power_on(phy: u8) -> Result<(), String> {
+         div + 1
+     );
+ 
+-    // tcphy_phy_init(MODE_DFP_USB), flip = 0.
++    // tcphy_phy_init(MODE_DFP_USB)
+     cru.w32(CRU_SOFTRST_CON20, hiword(0, 1, c.rst_tcphy));
+     thread::sleep(Duration::from_micros(100));
+-    set_bit(&grf, c.conn_dir, false);
+-    pma.w32(TX_ANA_CTRL_REG_1, pma.r32(TX_ANA_CTRL_REG_1) | AUXDA_POLARITY);
++    set_bit(&grf, c.conn_dir, flip);
++    // tcphy_dp_aux_set_flip
++    let aux = pma.r32(TX_ANA_CTRL_REG_1);
++    pma.w32(
++        TX_ANA_CTRL_REG_1,
++        if flip { aux & !AUXDA_POLARITY } else { aux | AUXDA_POLARITY },
++    );
+ 
+     // tcphy_cfg_24m
+     pma.w32(PMA_CMN_CTRL1, 0x830);
+@@ -218,24 +224,26 @@ pub fn usb3_power_on(phy: u8) -> Result<(), String> {
+         pma.w32(reg << 2, val);
+     }
+ 
+-    // USB 3 TX on lane 0, RX on lane 1; DP on lanes 2 and 3.
++    // USB 3 TX on lane 0, RX on lane 1, DP on lanes 2 and 3; reversed:
++    // TX on 3, RX on 2, DP on 0 and 1.
++    let (tx, rx, dp) = if flip { (3, 2, [0, 1]) } else { (0, 1, [2, 3]) };
+     for (i, val) in [0x7799, 0x7798, 0x5098, 0x5098].iter().copied().enumerate() {
+-        pma.w32(lane(TX_PSC_A[i], 0), val);
++        pma.w32(lane(TX_PSC_A[i], tx), val);
+     }
+-    pma.w32(lane(TX_TXCC_MGNFS_MULT_000, 0), 0);
+-    pma.w32(lane(XCVR_DIAG_BIDI_CTRL, 0), 0xbf);
++    pma.w32(lane(TX_TXCC_MGNFS_MULT_000, tx), 0);
++    pma.w32(lane(XCVR_DIAG_BIDI_CTRL, tx), 0xbf);
+ 
+     for (i, val) in [0xa6fd, 0xa6fd, 0xa410, 0x2410].iter().copied().enumerate() {
+-        pma.w32(lane(RX_PSC_A[i], 1), val);
++        pma.w32(lane(RX_PSC_A[i], rx), val);
+     }
+-    pma.w32(lane(RX_PSC_CAL, 1), 0x23ff);
+-    pma.w32(lane(RX_SIGDET_HL_FILT_TMR, 1), 0x13);
+-    pma.w32(lane(RX_REE_CTRL_DATA_MASK, 1), 0x03e7);
+-    pma.w32(lane(RX_DIAG_SIGDET_TUNE, 1), 0x1004);
+-    pma.w32(lane(RX_PSC_RDY, 1), 0x2010);
+-    pma.w32(lane(XCVR_DIAG_BIDI_CTRL, 1), 0xfb);
++    pma.w32(lane(RX_PSC_CAL, rx), 0x23ff);
++    pma.w32(lane(RX_SIGDET_HL_FILT_TMR, rx), 0x13);
++    pma.w32(lane(RX_REE_CTRL_DATA_MASK, rx), 0x03e7);
++    pma.w32(lane(RX_DIAG_SIGDET_TUNE, rx), 0x1004);
++    pma.w32(lane(RX_PSC_RDY, rx), 0x2010);
++    pma.w32(lane(XCVR_DIAG_BIDI_CTRL, rx), 0xfb);
+ 
+-    for n in [2, 3] {
++    for n in dp {
+         pma.w32(lane(XCVR_PSM_RCTRL, n), 0xbefc);
+         for (i, val) in [0x6799, 0x6798, 0x98, 0x98].iter().copied().enumerate() {
+             pma.w32(lane(TX_PSC_A[i], n), val);

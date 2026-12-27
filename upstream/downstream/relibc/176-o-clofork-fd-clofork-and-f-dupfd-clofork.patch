@@ -1,0 +1,223 @@
+diff --git a/redox-rt/src/proc.rs b/redox-rt/src/proc.rs
+index 667b2c3dd6ce209fdf187903befa6d93b0f5eaa0..bdb07a760a33724f151e4492e3cb5daeef3cdd7b 100644
+--- a/redox-rt/src/proc.rs
++++ b/redox-rt/src/proc.rs
+@@ -1057,6 +1057,7 @@ pub fn fork_impl(args: &ForkArgs<'_>) -> Result<usize> {
+     };
+ 
+     if pid == 0 {
++        crate::sys::close_clofork_fds();
+         unsafe { crate::signal::reset_signals_in_fork_child(depth) };
+         crate::signal::set_sigmask(Some(old_mask), None)?;
+     }
+diff --git a/redox-rt/src/sys.rs b/redox-rt/src/sys.rs
+index 2cee39129405843fddbcecd48f18794a96853b31..a4408451ede256e949f3b3fcfdb8b025cb8e5b33 100644
+--- a/redox-rt/src/sys.rs
++++ b/redox-rt/src/sys.rs
+@@ -1072,6 +1072,27 @@ pub fn close(fd: usize) -> Result<usize> {
+     res
+ }
+ 
++/// In a forked child: close the fds marked FD_CLOFORK.
++pub fn close_clofork_fds() {
++    if !ANY_CLOFORK.load(core::sync::atomic::Ordering::Relaxed) {
++        return;
++    }
++    let fds: Vec<usize> = {
++        let guard = current_filetable().inner.lock();
++        guard
++            .posix_fdtbl
++            .table
++            .iter()
++            .enumerate()
++            .filter(|(_, flags)| flags.contains(FdFlags::OCCUPIED | FdFlags::CLOFORK))
++            .map(|(fd, _)| fd)
++            .collect()
++    };
++    for fd in fds {
++        let _ = close(fd);
++    }
++}
++
+ pub fn close_raw(fd: usize) -> Result<usize> {
+     let res = unsafe { syscall::syscall1(syscall::SYS_CLOSE, fd) };
+ 
+@@ -1192,6 +1213,9 @@ impl FdTblInner {
+             if flags.contains(FdFlags::CLOEXEC) {
+                 raw_flags |= O_CLOEXEC;
+             }
++            if flags.contains(FdFlags::CLOFORK) {
++                raw_flags |= FD_CLOFORK;
++            }
+             Ok(raw_flags)
+         }
+     }
+@@ -1209,6 +1233,10 @@ impl FdTblInner {
+             if raw_flags & O_CLOEXEC != 0 {
+                 new_flags.insert(FdFlags::CLOEXEC);
+             }
++            if raw_flags & FD_CLOFORK != 0 {
++                new_flags.insert(FdFlags::CLOFORK);
++                ANY_CLOFORK.store(true, core::sync::atomic::Ordering::Relaxed);
++            }
+             self.posix_fdtbl.set_flags(fd, new_flags)?;
+         }
+         Ok(())
+@@ -1441,6 +1469,13 @@ pub struct PosixFdTbl {
+     lowest_idx: u32,
+ }
+ 
++/// FD_CLOFORK in F_GETFD/F_SETFD flags (FD_CLOEXEC is O_CLOEXEC). The
++/// kernel does not know it: a forked child closes these fds itself.
++pub const FD_CLOFORK: usize = 0x0000_8000;
++/// Set once any fd was marked FD_CLOFORK: until then fork children skip
++/// the table walk (and its lock).
++static ANY_CLOFORK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
++
+ bitflags::bitflags! {
+     #[derive(Clone, Copy, Default, PartialEq, Eq)]
+     pub struct FdFlags: u8 {
+diff --git a/src/header/bits_open-flags/redox.rs b/src/header/bits_open-flags/redox.rs
+index 0ed9da8b83a13e29c68df26238178bda9b589370..bab4be7a97359dc9cadc1615c57de1cf57bd3ddd 100644
+--- a/src/header/bits_open-flags/redox.rs
++++ b/src/header/bits_open-flags/redox.rs
+@@ -55,6 +55,9 @@ pub const O_NOFOLLOW: c_int = -0x8000_0000;
+ /// Do not assign controlling terminal.
+ pub const O_NOCTTY: c_int = 0x0000_0200;
+ 
++/// Atomically set the `FD_CLOFORK` flag on the new file descriptor.
++pub const O_CLOFORK: c_int = 0x0000_0400;
++
+ /// Non-POSIX, see <https://www.man7.org/linux/man-pages/man2/open.2.html>.
+ ///
+ /// Alternative name for `O_NONBLOCK`.
+diff --git a/src/header/fcntl/mod.rs b/src/header/fcntl/mod.rs
+index 919a24fc5ecd80042bb71a1ab919591b271336a0..f78f907300950150f06d40de0ac541a2522fc22c 100644
+--- a/src/header/fcntl/mod.rs
++++ b/src/header/fcntl/mod.rs
+@@ -119,6 +119,8 @@ pub unsafe extern "C" fn fcntl(fildes: c_int, cmd: c_int, mut __valist: ...) ->
+     let arg = match cmd {
+         F_DUPFD | F_SETFD | F_SETFL | F_GETLK | F_SETLK | F_SETLKW | F_OFD_GETLK | F_OFD_SETLK
+         | F_OFD_SETLKW | F_DUPFD_CLOEXEC => unsafe { __valist.next_arg::<c_ulonglong>() },
++        #[cfg(target_os = "redox")]
++        F_DUPFD_CLOFORK => unsafe { __valist.next_arg::<c_ulonglong>() },
+         _ => 0,
+     };
+ 
+diff --git a/src/header/fcntl/redox.rs b/src/header/fcntl/redox.rs
+index f2cfcf18759fa0f27f8d0a7ceef062f8e7c9154b..0ea42e2eae6d9d845aca5d5f20ecd963fb75eb8c 100644
+--- a/src/header/fcntl/redox.rs
++++ b/src/header/fcntl/redox.rs
+@@ -3,6 +3,12 @@ use crate::platform::types::c_int;
+ /// Close the file descriptor upon execution of an `exec` family function and
+ /// in the new process image created by `posix_spawn()` or `posix_spawnp()`.
+ pub const FD_CLOEXEC: c_int = 0x0100_0000;
++/// Close the file descriptor in the child of `fork()` (and of
++/// `posix_spawn()`).
++pub const FD_CLOFORK: c_int = 0x0000_8000;
++
++/// Duplicate a file descriptor, setting `FD_CLOFORK` on the new one.
++pub const F_DUPFD_CLOFORK: c_int = 1031;
+ 
+ // Flags for capability based "at" functions {
+ /// Use the current working directory to determine the target of relative file
+diff --git a/src/header/unistd/mod.rs b/src/header/unistd/mod.rs
+index d299b9b4af828c24a10e74240a59490965e00065..29c58ed863ebfcc49764c1ef6a90c4e803b47f39 100644
+--- a/src/header/unistd/mod.rs
++++ b/src/header/unistd/mod.rs
+@@ -299,12 +299,25 @@ pub extern "C" fn dup2(fildes: c_int, fildes2: c_int) -> c_int {
+ #[unsafe(no_mangle)]
+ pub extern "C" fn dup3(fildes: c_int, fildes2: c_int, flag: c_int) -> c_int {
+     (|| {
+-        if fildes == fildes2 || flag & !fcntl::O_CLOEXEC != 0 {
++        #[cfg(target_os = "redox")]
++        let (allowed, clofork) = (fcntl::O_CLOEXEC | fcntl::O_CLOFORK, flag & fcntl::O_CLOFORK != 0);
++        #[cfg(not(target_os = "redox"))]
++        let (allowed, clofork) = (fcntl::O_CLOEXEC, false);
++        if fildes == fildes2 || flag & !allowed != 0 {
+             return Err(Errno(EINVAL));
+         }
+         let fd = Sys::dup2(fildes, fildes2)?;
++        let mut fd_flags = 0;
+         if flag & fcntl::O_CLOEXEC != 0 {
+-            if let Err(err) = Sys::fcntl(fd, fcntl::F_SETFD, fcntl::FD_CLOEXEC as _) {
++            fd_flags |= fcntl::FD_CLOEXEC;
++        }
++        #[cfg(target_os = "redox")]
++        if clofork {
++            fd_flags |= fcntl::FD_CLOFORK;
++        }
++        let _ = clofork;
++        if fd_flags != 0 {
++            if let Err(err) = Sys::fcntl(fd, fcntl::F_SETFD, fd_flags as _) {
+                 let _ = Sys::close(fd);
+                 return Err(err);
+             }
+diff --git a/src/platform/redox/mod.rs b/src/platform/redox/mod.rs
+index b43ddc39dedae0e443dd87efb7532add187fd537..57b5761f55582982821c611be119e7656e99b091 100644
+--- a/src/platform/redox/mod.rs
++++ b/src/platform/redox/mod.rs
+@@ -589,6 +589,15 @@ impl Pal for Sys {
+                 }
+             }
+ 
++            fcntl::F_DUPFD_CLOFORK => {
++                let new = Self::fcntl(fd, fcntl::F_DUPFD, args)?;
++                if let Err(err) = set_clofork(new) {
++                    let _ = Self::close(new);
++                    return Err(err);
++                }
++                return Ok(new);
++            }
++
+             _ => {}
+         }
+ 
+@@ -1312,6 +1321,12 @@ impl Pal for Sys {
+         let fd = path::with_c_path(path.to_cstr(), |path| {
+             Ok(libredox::openat(dirfd, path, oflag, effective_mode)?)
+         })? as c_int;
++        if oflag & fcntl::O_CLOFORK == fcntl::O_CLOFORK {
++            if let Err(err) = set_clofork(fd) {
++                let _ = Self::close(fd);
++                return Err(err);
++            }
++        }
+ 
+         // BSD O_SHLOCK/O_EXLOCK: take the flock() lock as part of the open
+         // (waiting for it unless O_NONBLOCK).
+@@ -1338,9 +1353,17 @@ impl Pal for Sys {
+ 
+     fn pipe2(mut fds: Out<[c_int; 2]>, flags: c_int) -> Result<()> {
+         let _siglock = tmp_disable_signals();
+-        let r = extra::pipe2(flags as usize);
++        let r = extra::pipe2((flags & !fcntl::O_CLOFORK) as usize);
+         trace_log!("pipe2({flags:x}) = {:?}", r);
+-        fds.write(r?);
++        let pair = r?;
++        if flags & fcntl::O_CLOFORK == fcntl::O_CLOFORK {
++            if let Err(err) = set_clofork(pair[0]).and_then(|()| set_clofork(pair[1])) {
++                let _ = Self::close(pair[0]);
++                let _ = Self::close(pair[1]);
++                return Err(err);
++            }
++        }
++        fds.write(pair);
+         Ok(())
+     }
+ 
+@@ -2459,3 +2482,14 @@ impl Sys {
+ fn ends_with_slash(path: CStr) -> bool {
+     path.to_bytes().last() == Some(&b'/')
+ }
++
++/// Set FD_CLOFORK on `fd` (redox-rt keeps it; the kernel does not know it).
++fn set_clofork(fd: c_int) -> Result<()> {
++    let flags = redox_rt::sys::fcntl(fd as usize, fcntl::F_GETFD as usize, 0)?;
++    redox_rt::sys::fcntl(
++        fd as usize,
++        fcntl::F_SETFD as usize,
++        flags | redox_rt::sys::FD_CLOFORK,
++    )?;
++    Ok(())
++}

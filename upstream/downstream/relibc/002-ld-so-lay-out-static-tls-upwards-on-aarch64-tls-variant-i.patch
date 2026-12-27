@@ -1,0 +1,87 @@
+diff --git a/src/ld_so/dso.rs b/src/ld_so/dso.rs
+index 788f26149b094c8fed9b8d5e08f80a4332cd7406..67cf1f90e82452d708752842d73135d7d33db4b0 100644
+--- a/src/ld_so/dso.rs
++++ b/src/ld_so/dso.rs
+@@ -438,7 +438,7 @@ impl DSO {
+                     image_size: usize::try_from(ph.p_filesz(NativeEndian))
+                         .expect("always within bounds"),
+                     segment_size: memsz,
+-                    offset: (tls_offset + memsz).next_multiple_of(align),
++                    offset: static_tls_offset(tls_offset, memsz, align),
+                     dlopened: false,
+                 }
+             })
+@@ -862,7 +862,7 @@ impl DSO {
+                         image_size: usize::try_from(ph.p_filesz(endian))
+                             .expect("always within bounds"),
+                         segment_size: memsz,
+-                        offset: (tls_offset + memsz).next_multiple_of(align),
++                        offset: static_tls_offset(tls_offset, memsz, align),
+                         dlopened,
+                     });
+                     log::trace!("  tcb master {:x?}", tcb_master);
+@@ -1418,7 +1418,10 @@ impl DSO {
+                     0
+                 };
+ 
+-                set_usize(if reloc.kind == RelocationKind::TPOFF {
++                set_usize(if cfg!(target_arch = "aarch64") {
++                    // Variant I: TP, the 16-byte TCB header, then the blocks.
++                    (a + b) + tls_obj.tls_offset + 16
++                } else if reloc.kind == RelocationKind::TPOFF {
+                     (a + b).wrapping_sub(tls_obj.tls_offset)
+                 } else {
+                     tls_obj.tls_offset.wrapping_sub(a + b)
+@@ -1812,3 +1815,30 @@ pub unsafe fn apply_relr(base: *const u8, relr: &[Relr]) {
+ // TODO: Add safety comment.
+ unsafe impl Send for DSO {}
+ unsafe impl Sync for DSO {}
++
++/// Offset of a module's block in the static TLS area, given the size of the
++/// area so far (`tls_size`).
++///
++/// x86 (TLS variant II) places blocks below the thread pointer: the offset is
++/// the distance from the end of the area to the block's start, so it grows by
++/// the module's own size. Everywhere else (variant I) blocks follow each other
++/// upwards: the offset is the block's start, after everything before it.
++/// Using the x86 formula as a start offset made a module whose block is
++/// smaller than its predecessor's overlap it.
++pub(crate) fn static_tls_offset(tls_size: usize, memsz: usize, align: usize) -> usize {
++    if cfg!(any(target_arch = "x86", target_arch = "x86_64")) {
++        (tls_size + memsz).next_multiple_of(align)
++    } else {
++        tls_size.next_multiple_of(align)
++    }
++}
++
++/// Size of the static TLS area after adding a module whose block is at
++/// `offset` (from [`static_tls_offset`]).
++pub(crate) fn static_tls_end(offset: usize, memsz: usize) -> usize {
++    if cfg!(any(target_arch = "x86", target_arch = "x86_64")) {
++        offset
++    } else {
++        offset + memsz
++    }
++}
+diff --git a/src/ld_so/linker.rs b/src/ld_so/linker.rs
+index bd665a15be678b40e73a289474d9b2aa145fef72..17d45b53c898b9b6758476478a71db3a2ddc0303 100644
+--- a/src/ld_so/linker.rs
++++ b/src/ld_so/linker.rs
+@@ -814,7 +814,7 @@ impl Linker {
+                 );
+             }
+ 
+-            self.tls_size = master.offset;
++            self.tls_size = super::dso::static_tls_end(master.offset, master.segment_size);
+             self.next_tls_module_id += 1;
+             self.next_object_id += 1;
+ 
+@@ -885,7 +885,7 @@ impl Linker {
+ 
+         if let Some(master) = tcb_master {
+             if !dlopened {
+-                self.tls_size = master.offset; // => aligned ph.p_memsz
++                self.tls_size = super::dso::static_tls_end(master.offset, master.segment_size);
+             }
+ 
+             tcb_masters.push(master);

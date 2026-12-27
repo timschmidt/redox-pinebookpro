@@ -1,0 +1,16 @@
+diff --git a/bootstrap/src/procmgr.rs b/bootstrap/src/procmgr.rs
+index cb9bd4416451451fc5fd9079f1c74b3c99aaa4d8..2fe0645a1b716dc0927426d19830b3d60a0fb1b1 100644
+--- a/bootstrap/src/procmgr.rs
++++ b/bootstrap/src/procmgr.rs
+@@ -2854,6 +2854,11 @@ impl<'a> ProcScheme<'a> {
+                         }
+ 
+                         sig_pctl.pending.fetch_or(sig_bit(sig), Ordering::Release);
++                        // Pairs with the fence after a thread changes its
++                        // allowed set (redox-rt set_allowset_raw): either the
++                        // thread sees this pending bit or this loop sees the
++                        // thread allowing it.
++                        core::sync::atomic::fence(Ordering::SeqCst);
+ 
+                         for thread in target_proc.threads.iter() {
+                             let thread = thread.borrow();

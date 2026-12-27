@@ -1,0 +1,27 @@
+diff --git a/src/scheme/proc.rs b/src/scheme/proc.rs
+index 5d88df1b545d4e0c157818ec9d045ec6eafdb960..836a8ecd33e734a93d3b68f40cab869f84669e83 100644
+--- a/src/scheme/proc.rs
++++ b/src/scheme/proc.rs
+@@ -792,6 +792,22 @@ impl KernelScheme for ProcScheme {
+                         },
+                     context,
+                 } => {
++                    // "fd-N" gives the holder the file description behind fd N
++                    // (like Linux's pidfd_getfd), so tools such as lsof can
++                    // fpath and fstat other processes' files.
++                    if let Some(number) = buf.strip_prefix(b"fd-") {
++                        let number = core::str::from_utf8(number)
++                            .ok()
++                            .and_then(|s| s.parse::<usize>().ok())
++                            .ok_or(Error::new(EINVAL))?;
++                        let filetable = filetable.upgrade().ok_or(Error::new(EOWNERDEAD))?;
++                        let description = filetable
++                            .read(token.token())
++                            .get_file(FileHandle::from(number))
++                            .map(|file| Arc::clone(&file.description))
++                            .ok_or(Error::new(EBADF))?;
++                        return Ok(OpenResult::External(description));
++                    }
+                     // TODO: Maybe allow userspace to either copy or transfer recently dupped file
+                     // descriptors between file tables.
+                     let new_handle = match buf {

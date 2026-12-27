@@ -1,0 +1,765 @@
+diff --git a/include/math.h b/include/math.h
+index 4d1d1eaee63bf0f9bdd31018c85d89d06a01475c..efcfb4678615c73f88cd389b80d3f115598fd7fc 100644
+--- a/include/math.h
++++ b/include/math.h
+@@ -1,3 +1,8 @@
++// openlibm hides its XSI functions (j0, y0, signgam, ...) unless
++// __XSI_VISIBLE is set, and nothing else sets it.
++#ifndef __XSI_VISIBLE
++#define __XSI_VISIBLE 700
++#endif
+ #include <openlibm_math.h>
+ 
+ // Missing typedefs
+@@ -113,4 +118,16 @@ typedef double double_t;
+ 
+ #ifndef M_SQRT1_2l
+ #define M_SQRT1_2l  0.707106781186547524400844362104849039L /* 1/sqrt(2) */
+-#endif
+\ No newline at end of file
++#endif
++#ifndef M_EGAMMA
++#define M_EGAMMA    0.577215664901532860606512090082402431 /* Euler-Mascheroni */
++#define M_PHI       1.61803398874989484820458683436563812  /* golden ratio */
++#define M_SQRT3     1.73205080756887729352744634150587237  /* sqrt(3) */
++#define M_SQRT1_3   0.577350269189625764509148780501957456 /* 1/sqrt(3) */
++#define M_1_SQRTPI  0.564189583547756286948079451560772586 /* 1/sqrt(pi) */
++#define M_EGAMMAl   0.577215664901532860606512090082402431L
++#define M_PHIl      1.61803398874989484820458683436563812L
++#define M_SQRT3l    1.73205080756887729352744634150587237L
++#define M_SQRT1_3l  0.577350269189625764509148780501957456L
++#define M_1_SQRTPIl 0.564189583547756286948079451560772586L
++#endif
+diff --git a/src/c/wchar.c b/src/c/wchar.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..e666fb6b60df7bb195e647a6c5f4348b332a97a7
+--- /dev/null
++++ b/src/c/wchar.c
+@@ -0,0 +1,6 @@
++// relibc's wchar_t is int.
++double wcstod(const int *nptr, int **endptr);
++
++long double wcstold(const int *nptr, int **endptr) {
++    return (long double)wcstod(nptr, endptr);
++}
+diff --git a/src/header/bits_open-flags/redox.rs b/src/header/bits_open-flags/redox.rs
+index 9c4ef74d3b03384768a05c7b24897165c64a7f4b..0ed9da8b83a13e29c68df26238178bda9b589370 100644
+--- a/src/header/bits_open-flags/redox.rs
++++ b/src/header/bits_open-flags/redox.rs
+@@ -24,6 +24,10 @@ pub const O_ASYNC: c_int = 0x0040_0000;
+ pub const O_FSYNC: c_int = 0x0080_0000;
+ /// Write according to synchronized I/O file integrity completion.
+ pub const O_SYNC: c_int = O_FSYNC;
++/// Write according to synchronized I/O data integrity completion.
++pub const O_DSYNC: c_int = O_SYNC;
++/// Synchronized read I/O.
++pub const O_RSYNC: c_int = O_SYNC;
+ /// Atomically set the `FD_CLOEXEC` flag on the new file desciptor.
+ pub const O_CLOEXEC: c_int = 0x0100_0000;
+ /// Create file if it does not exist.
+diff --git a/src/header/dirent/cbindgen.toml b/src/header/dirent/cbindgen.toml
+index 6e8d9fbba96baca44d491a585ec56c606e2e75e6..bdbbea4653fe72a156c041aa199ecf62e9af2418 100644
+--- a/src/header/dirent/cbindgen.toml
++++ b/src/header/dirent/cbindgen.toml
+@@ -3,6 +3,8 @@
+ # Spec quotations relating to includes:
+ # - "The <dirent.h> header shall define the ino_t, reclen_t, size_t, and ssize_t types as described in <sys/types.h>."
+ include_guard = "_RELIBC_DIRENT_H"
++# features.h for the deprecated annotation on readdir_r
++sys_includes = ["features.h"]
+ language = "C"
+ style = "Both"
+ after_includes = """
+diff --git a/src/header/dirent/mod.rs b/src/header/dirent/mod.rs
+index aa8861e6053aa1487bc1866abb849b7f2158edd2..8ecf850019e15472fd84c959c818af6f5c658b56 100644
+--- a/src/header/dirent/mod.rs
++++ b/src/header/dirent/mod.rs
+@@ -316,14 +316,31 @@ pub extern "C" fn readdir(dir: &mut DIR) -> *mut dirent {
+ /// # Deprecation
+ /// The `readdir_r()` function was marked obsolescent in the Open Group Base
+ /// Specifications Issue 8.
++///
++/// # Safety
++/// `entry` must point to a `struct dirent` and `result` to a pointer.
+ #[deprecated]
+-// #[unsafe(no_mangle)]
+-pub extern "C" fn readdir_r(
+-    _dir: *mut DIR,
+-    _entry: *mut dirent,
+-    _result: *mut *mut dirent,
+-) -> *mut dirent {
+-    unimplemented!(); // plus, deprecated
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn readdir_r(
++    dir: &mut DIR,
++    entry: *mut dirent,
++    result: *mut *mut dirent,
++) -> c_int {
++    match dir.next_dirent() {
++        Ok(next) => {
++            unsafe {
++                if next.is_null() {
++                    *result = ptr::null_mut();
++                } else {
++                    let len = usize::from((*next).d_reclen).min(mem::size_of::<dirent>());
++                    ptr::copy_nonoverlapping(next.cast::<u8>(), entry.cast::<u8>(), len);
++                    *result = entry;
++                }
++            }
++            0
++        }
++        Err(Errno(e)) => e,
++    }
+ }
+ 
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/rewinddir.html>.
+diff --git a/src/header/fcntl/mod.rs b/src/header/fcntl/mod.rs
+index 4abdb6baf07ce0f604056e402c0a295f640ae80f..42a71f5a3e0f3a1fdbf9f8ebd1fbd57da81ffe7d 100644
+--- a/src/header/fcntl/mod.rs
++++ b/src/header/fcntl/mod.rs
+@@ -175,6 +175,33 @@ pub unsafe extern "C" fn openat(
+     Sys::openat(fd, path, oflag, mode).or_minus_one_errno()
+ }
+ 
++/// No particular access pattern.
++pub const POSIX_FADV_NORMAL: c_int = 0;
++/// Random access.
++pub const POSIX_FADV_RANDOM: c_int = 1;
++/// Sequential access, lower offsets first.
++pub const POSIX_FADV_SEQUENTIAL: c_int = 2;
++/// The data will be accessed soon.
++pub const POSIX_FADV_WILLNEED: c_int = 3;
++/// The data will not be accessed soon.
++pub const POSIX_FADV_DONTNEED: c_int = 4;
++/// The data will be accessed once.
++pub const POSIX_FADV_NOREUSE: c_int = 5;
++
++/// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/posix_fadvise.html>.
++///
++/// Advice only: nothing acts on it, so this checks the arguments.
++#[unsafe(no_mangle)]
++pub extern "C" fn posix_fadvise(fd: c_int, _offset: off_t, len: off_t, advice: c_int) -> c_int {
++    if !(POSIX_FADV_NORMAL..=POSIX_FADV_NOREUSE).contains(&advice) || len < 0 {
++        return EINVAL;
++    }
++    match Sys::fcntl(fd, F_GETFL, 0) {
++        Ok(_) => 0,
++        Err(e) => e.0,
++    }
++}
++
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/posix_fallocate.html>.
+ ///
+ /// Ensures that any required storage for regular file data starting at
+diff --git a/src/header/float/cbindgen.toml b/src/header/float/cbindgen.toml
+index a6924a268e5b475c62545dbde25cf81ed92daac7..d846de9f1cf6f5040ada7387325f7662d8667ba5 100644
+--- a/src/header/float/cbindgen.toml
++++ b/src/header/float/cbindgen.toml
+@@ -40,22 +40,22 @@ after_includes = """
+ #define DBL_MIN_10_EXP (-307)
+ #define DBL_MAX_10_EXP 308
+ 
++// long double is the compiler's: 80-bit on x86_64, 128-bit on aarch64.
+ #define LDBL_HAS_SUBNORM 1
+-// TODO: Real values once relibc fully support c_longdouble
+-#define LDBL_DIG DBL_DIG
+-#define LDBL_DECIMAL_DIG DECIMAL_DIG
+-#define LDBL_MIN_10_EXP DBL_MIN_10_EXP
+-#define LDBL_MAX_10_EXP DBL_MAX_10_EXP
++#define LDBL_DIG __LDBL_DIG__
++#define LDBL_DECIMAL_DIG __LDBL_DECIMAL_DIG__
++#define LDBL_MIN_10_EXP __LDBL_MIN_10_EXP__
++#define LDBL_MAX_10_EXP __LDBL_MAX_10_EXP__
++#define LDBL_TRUE_MIN __LDBL_DENORM_MIN__
++#define LDBL_MIN __LDBL_MIN__
++#define LDBL_MAX __LDBL_MAX__
++#define LDBL_EPSILON __LDBL_EPSILON__
++#define LDBL_MANT_DIG __LDBL_MANT_DIG__
++#define LDBL_MIN_EXP __LDBL_MIN_EXP__
++#define LDBL_MAX_EXP __LDBL_MAX_EXP__
+ 
+-// TODO: Support more architectures than x86_64 here:
+-#define LDBL_TRUE_MIN 3.6451995318824746025e-4951L
+-#define LDBL_MIN     3.3621031431120935063e-4932L
+-#define LDBL_MAX     1.1897314953572317650e+4932L
+-#define LDBL_EPSILON 1.0842021724855044340e-19L
+-
+-#define LDBL_MANT_DIG 64
+-#define LDBL_MIN_EXP (-16381)
+-#define LDBL_MAX_EXP 16384
++#define DECIMAL_DIG __DECIMAL_DIG__
++#define FLT_EVAL_METHOD __FLT_EVAL_METHOD__
+ 
+ #endif // _RELIBC_BITS_FLOAT_H
+ """
+diff --git a/src/header/net_if/mod.rs b/src/header/net_if/mod.rs
+index 854579a30ca4c1fd37f3d3ad53b04b3db9ef8136..1379e538142ee4f79c16da23e3b5203e63688e5b 100644
+--- a/src/header/net_if/mod.rs
++++ b/src/header/net_if/mod.rs
+@@ -31,7 +31,7 @@ pub struct if_nameindex {
+     /// Numeric index of the interface.
+     if_index: c_uint,
+     /// Null-terminated name of the interface.
+-    if_name: *const c_char,
++    if_name: *mut c_char,
+ }
+ 
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/basedefs/net_if.h.html>.
+@@ -97,7 +97,7 @@ pub unsafe extern "C" fn if_freenameindex(ptr: *mut if_nameindex) {
+     let mut entry = ptr;
+     unsafe {
+         while (*entry).if_index != 0 {
+-            free((*entry).if_name.cast_mut().cast());
++            free((*entry).if_name.cast());
+             entry = entry.add(1);
+         }
+         free(ptr.cast());
+diff --git a/src/header/netdb/mod.rs b/src/header/netdb/mod.rs
+index 2399a0ed948dbf2c4f7798d9fe12a66f7a2f0168..b2e42033ad5658baa13781f3937dc4c3522db1d6 100644
+--- a/src/header/netdb/mod.rs
++++ b/src/header/netdb/mod.rs
+@@ -235,6 +235,10 @@ pub const NI_NOFQDN: c_int = 0x0004;
+ pub const NI_NAMEREQD: c_int = 0x0008;
+ /// Indicates that the service is a datagram service (`SOCK_DGRAM`).
+ pub const NI_DGRAM: c_int = 0x0010;
++/// Return the numeric form of the scope identifier.
++pub const NI_NUMERICSCOPE: c_int = 0x0100;
++/// Highest port reserved for privileged processes.
++pub const IPPORT_RESERVED: c_int = 1024;
+ 
+ #[thread_local]
+ pub static H_ERRNO: Cell<c_int> = Cell::new(0);
+diff --git a/src/header/pthread/attr.rs b/src/header/pthread/attr.rs
+index c3d64f049628a35ae5df33572c9eed64b6149662..875cffa7dd08cedc8307c80f7f361180c610e10b 100644
+--- a/src/header/pthread/attr.rs
++++ b/src/header/pthread/attr.rs
+@@ -301,17 +301,12 @@ pub unsafe extern "C" fn pthread_attr_setdetachstate(
+ #[unsafe(no_mangle)]
+ pub unsafe extern "C" fn pthread_attr_setguardsize(
+     attr: *mut pthread_attr_t,
+-    guardsize: c_int,
++    guardsize: size_t,
+ ) -> c_int {
+-    if guardsize < 0 {
+-        crate::header::errno::EINVAL
+-    } else {
+-        unsafe {
+-            (*attr.cast::<RlctAttr>()).guardsize =
+-                usize::try_from(guardsize).expect("already checked for negative values");
+-        }
+-        0
++    unsafe {
++        (*attr.cast::<RlctAttr>()).guardsize = guardsize;
+     }
++    0
+ }
+ 
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/pthread_attr_setinheritsched.html>.
+diff --git a/src/header/stdio/constants.rs b/src/header/stdio/constants.rs
+index 6b5e7f56d9070fcaba53c3472f2c35eeb8623e59..39f68a1255feb63190c391eb3b95144e22e0602f 100644
+--- a/src/header/stdio/constants.rs
++++ b/src/header/stdio/constants.rs
+@@ -6,6 +6,8 @@ pub const BUFSIZ: c_int = 1024;
+ pub const UNGET: c_int = 8;
+ 
+ pub const FILENAME_MAX: c_int = 4096;
++/// Streams that can surely be open at once (more can, up to the fd limit).
++pub const FOPEN_MAX: c_int = 16;
+ 
+ pub const F_PERM: c_int = 1;
+ pub const F_NORD: c_int = 4;
+diff --git a/src/header/strings/mod.rs b/src/header/strings/mod.rs
+index eef455ed9c853f20049717a900a477bed8347e61..48a31eb700f23c58f4a682437e778db5582d124e 100644
+--- a/src/header/strings/mod.rs
++++ b/src/header/strings/mod.rs
+@@ -137,12 +137,34 @@ pub unsafe extern "C" fn strcasecmp(s1: *const c_char, s2: *const c_char) -> c_i
+     inner_casecmp(zipped)
+ }
+ 
+-// TODO: needs locale_t
+-// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/strcasecmp.html>.
+-// #[unsafe(no_mangle)]
+-/*pub extern "C" fn strcasecmp_l(s1: *const c_char, s2: *const c_char, locale: locale_t) -> c_int {
+-    unimplemented!();
+-}*/
++/// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/strcasecmp.html>.
++///
++/// Only the C locale exists, so `_locale` changes nothing.
++///
++/// # Safety
++/// As for `strcasecmp()`.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn strcasecmp_l(
++    s1: *const c_char,
++    s2: *const c_char,
++    _locale: crate::header::bits_locale_t::locale_t,
++) -> c_int {
++    unsafe { strcasecmp(s1, s2) }
++}
++
++/// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/strcasecmp.html>.
++///
++/// # Safety
++/// As for `strncasecmp()`.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn strncasecmp_l(
++    s1: *const c_char,
++    s2: *const c_char,
++    n: size_t,
++    _locale: crate::header::bits_locale_t::locale_t,
++) -> c_int {
++    unsafe { strncasecmp(s1, s2, n) }
++}
+ 
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/strcasecmp.html>.
+ ///
+diff --git a/src/header/sys_socket/mod.rs b/src/header/sys_socket/mod.rs
+index 6aafe7cfc1e07973fcd1e403a1395946387abf76..4176447f325b11c03e104f6b18d02c7df2795d69 100644
+--- a/src/header/sys_socket/mod.rs
++++ b/src/header/sys_socket/mod.rs
+@@ -207,6 +207,51 @@ pub unsafe extern "C" fn accept(
+     )
+ }
+ 
++/// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/accept.html>.
++///
++/// `accept()` that also sets `SOCK_CLOEXEC` and `SOCK_NONBLOCK` on the new
++/// socket.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn accept4(
++    socket: c_int,
++    address: *mut sockaddr,
++    address_len: *mut socklen_t,
++    flags: c_int,
++) -> c_int {
++    use crate::{
++        header::{errno::EINVAL, fcntl},
++        platform::{ERRNO, Pal, types::c_ulonglong},
++    };
++    use constants::{SOCK_CLOEXEC, SOCK_NONBLOCK};
++
++    if flags & !(SOCK_CLOEXEC | SOCK_NONBLOCK) != 0 {
++        ERRNO.set(EINVAL);
++        return -1;
++    }
++    let fd = unsafe { accept(socket, address, address_len) };
++    if fd < 0 {
++        return fd;
++    }
++    let set = || -> crate::error::Result<()> {
++        if flags & SOCK_CLOEXEC != 0 {
++            Sys::fcntl(fd, fcntl::F_SETFD, fcntl::FD_CLOEXEC as c_ulonglong)?;
++        }
++        if flags & SOCK_NONBLOCK != 0 {
++            let fl = Sys::fcntl(fd, fcntl::F_GETFL, 0)?;
++            Sys::fcntl(fd, fcntl::F_SETFL, (fl | fcntl::O_NONBLOCK) as c_ulonglong)?;
++        }
++        Ok(())
++    };
++    match set() {
++        Ok(()) => fd,
++        Err(e) => {
++            let _ = Sys::close(fd);
++            ERRNO.set(e.0);
++            -1
++        }
++    }
++}
++
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/bind.html>.
+ #[unsafe(no_mangle)]
+ pub unsafe extern "C" fn bind(
+diff --git a/src/header/sys_stat/cbindgen.toml b/src/header/sys_stat/cbindgen.toml
+index 8113f6953b7649443f6f5d6ee790a14411d97fbb..066549269a20df228a2a87fc66683ab7c41d31a6 100644
+--- a/src/header/sys_stat/cbindgen.toml
++++ b/src/header/sys_stat/cbindgen.toml
+@@ -26,6 +26,11 @@ after_includes = """
+ #define S_ISLNK(mode)  (((mode) & S_IFMT) == S_IFLNK)
+ #define S_ISSOCK(mode) (((mode) & S_IFMT) == S_IFSOCK)
+ 
++#define S_TYPEISMQ(buf)  (0)
++#define S_TYPEISSEM(buf) (0)
++#define S_TYPEISSHM(buf) (0)
++#define S_TYPEISTMO(buf) (0)
++
+ #define st_atime st_atim.tv_sec
+ #define st_mtime st_mtim.tv_sec
+ #define st_ctime st_ctim.tv_sec
+diff --git a/src/header/sys_statvfs/mod.rs b/src/header/sys_statvfs/mod.rs
+index 866768b8857d79cbbf5e42385bc44435b03fed91..07081bb0d859018bc204591f3776c57a5016d9ba 100644
+--- a/src/header/sys_statvfs/mod.rs
++++ b/src/header/sys_statvfs/mod.rs
+@@ -13,8 +13,10 @@ use crate::{
+     },
+ };
+ 
+-//pub const ST_RDONLY
+-//pub const ST_NOSUID
++/// Read-only file system.
++pub const ST_RDONLY: c_ulong = 1;
++/// Setuid/setgid bits are ignored by exec.
++pub const ST_NOSUID: c_ulong = 2;
+ 
+ #[repr(C)]
+ #[derive(Default)]
+diff --git a/src/header/sys_syslog/cbindgen.toml b/src/header/sys_syslog/cbindgen.toml
+index 9f62d1a556216f5837deab30e3dce6c8c6ba3a65..7b34d268491be066af83c9b37e23dc67602f3d7b 100644
+--- a/src/header/sys_syslog/cbindgen.toml
++++ b/src/header/sys_syslog/cbindgen.toml
+@@ -1,11 +1,15 @@
+-# POSIX header spec: https://pubs.opengroup.org/onlinepubs/9799919799/basedefs/syslog.h.html
+-#
+-# There are no spec quotations relating to includes
+-include_guard = "_RELIBC_SYS_SYSLOG_H"
+-language = "C"
+-style = "Type"
+-no_includes = true
+-cpp_compat = true
+-
+-[enum]
+-prefix_with_name = true
++# POSIX header spec: https://pubs.opengroup.org/onlinepubs/9799919799/basedefs/syslog.h.html
++#
++# There are no spec quotations relating to includes
++include_guard = "_RELIBC_SYS_SYSLOG_H"
++trailer = """
++#define LOG_MASK(pri) (1 << (pri))
++#define LOG_UPTO(pri) ((1 << ((pri) + 1)) - 1)
++"""
++language = "C"
++style = "Type"
++no_includes = true
++cpp_compat = true
++
++[enum]
++prefix_with_name = true
+diff --git a/src/header/termios/constants.rs b/src/header/termios/constants.rs
+index 6415d2513f4da77a1de391afb01775f29093af44..beccdde664c9845b3afc1fcb43d40875919e98c3 100644
+--- a/src/header/termios/constants.rs
++++ b/src/header/termios/constants.rs
+@@ -51,6 +51,30 @@ pub const ONLRET: usize = 0o000_040;
+ pub const OFILL: usize = 0o000_100;
+ /// Fill is DEL.
+ pub const OFDEL: usize = 0o000_200;
++/// Newline delay mask and types.
++pub const NLDLY: usize = 0o000_400;
++pub const NL0: usize = 0o000_000;
++pub const NL1: usize = 0o000_400;
++/// Carriage-return delay mask and types.
++pub const CRDLY: usize = 0o003_000;
++pub const CR0: usize = 0o000_000;
++pub const CR1: usize = 0o001_000;
++pub const CR2: usize = 0o002_000;
++pub const CR3: usize = 0o003_000;
++/// Horizontal-tab delay mask and types.
++pub const TABDLY: usize = 0o014_000;
++pub const TAB0: usize = 0o000_000;
++pub const TAB1: usize = 0o004_000;
++pub const TAB2: usize = 0o010_000;
++pub const TAB3: usize = 0o014_000;
++/// Backspace delay mask and types.
++pub const BSDLY: usize = 0o020_000;
++pub const BS0: usize = 0o000_000;
++pub const BS1: usize = 0o020_000;
++/// Form-feed delay mask and types.
++pub const FFDLY: usize = 0o100_000;
++pub const FF0: usize = 0o000_000;
++pub const FF1: usize = 0o100_000;
+ /* } c_oflag */
+ 
+ /* c_cflag { */
+diff --git a/src/header/termios/redox.rs b/src/header/termios/redox.rs
+index 2cd2f893c5b97f42cbc6df30a1bb038b5831a084..7ad74f41042d37e4d30da276ee9854302fafe2bf 100644
+--- a/src/header/termios/redox.rs
++++ b/src/header/termios/redox.rs
+@@ -83,6 +83,10 @@ pub const ONLCR: usize = 0o000_002;
+ ///
+ /// Map lowercase characters to uppercase on output.
+ pub const OLCUC: usize = 0o000_004;
++/// Vertical-tab delay mask and types.
++pub const VTDLY: usize = 0o040_000;
++pub const VT0: usize = 0o000_000;
++pub const VT1: usize = 0o040_000;
+ /* } c_oflag */
+ 
+ /* c_cflag { */
+diff --git a/src/header/time/mod.rs b/src/header/time/mod.rs
+index a3735eeaa94e9d8745caa5c1f4ac39493b35e5ad..8ef51cb011f5528fe6bb696bbe8360832bcf0f29 100755
+--- a/src/header/time/mod.rs
++++ b/src/header/time/mod.rs
+@@ -652,6 +652,20 @@ pub unsafe extern "C" fn timer_delete(timerid: timer_t) -> c_int {
+     Sys::timer_delete(timerid).map(|()| 0).or_minus_one_errno()
+ }
+ 
++/// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/strftime.html>.
++///
++/// Only the C locale exists, so `_locale` changes nothing.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn strftime_l(
++    s: *mut c_char,
++    maxsize: size_t,
++    format: *const c_char,
++    timeptr: *const tm,
++    _locale: crate::header::bits_locale_t::locale_t,
++) -> size_t {
++    unsafe { strftime(s, maxsize, format, timeptr) }
++}
++
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/timer_getoverrun.html>.
+ // #[unsafe(no_mangle)]
+ #[expect(unused_variables, reason = "function not yet implemented")]
+diff --git a/src/header/wchar/cbindgen.toml b/src/header/wchar/cbindgen.toml
+index 9bde4dc7dd0f7ea404cf73015edd1e43384f2a9f..a064a507c92ea7a85cb9a3893b0b6d6f61a1f8d6 100644
+--- a/src/header/wchar/cbindgen.toml
++++ b/src/header/wchar/cbindgen.toml
+@@ -41,6 +41,17 @@ after_includes = """
+ #define WEOF (0xffffffffu)
+ """
+ include_guard = "_RELIBC_WCHAR_H"
++trailer = """
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++long double wcstold(const wchar_t *nptr, wchar_t **endptr);
++
++#ifdef __cplusplus
++}
++#endif
++"""
+ language = "C"
+ style = "Type"
+ no_includes = true
+diff --git a/src/header/wchar/mod.rs b/src/header/wchar/mod.rs
+index 2e49cc333f74a7e8fd8f30024a62befcf2e218b9..352f500fd79b3cdca7eae5a7df3e4c93404e994f 100644
+--- a/src/header/wchar/mod.rs
++++ b/src/header/wchar/mod.rs
+@@ -1167,3 +1167,95 @@ pub unsafe extern "C" fn wcsncasecmp(
+         0
+     }
+ }
++
++/// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/wcstod.html>.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn wcstof(ptr: *const wchar_t, end: *mut *mut wchar_t) -> f32 {
++    let d = unsafe { wcstod(ptr, end) };
++    #[expect(clippy::cast_possible_truncation, reason = "rounding to float is the point")]
++    let f = d as f32;
++    if f.is_infinite() && d.is_finite() {
++        platform::ERRNO.set(ERANGE);
++    }
++    f
++}
++
++/// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/wcslcpy.html>.
++///
++/// Copies at most `n - 1` wide characters of `src` to `dst`, terminating
++/// it when `n` is not 0. Returns the length of `src`.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn wcslcpy(dst: *mut wchar_t, src: *const wchar_t, n: size_t) -> size_t {
++    let len = unsafe { wcslen(src) };
++    if n != 0 {
++        let copy = len.min(n - 1);
++        unsafe {
++            ptr::copy_nonoverlapping(src, dst, copy);
++            *dst.add(copy) = 0;
++        }
++    }
++    len
++}
++
++/// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/wcslcpy.html>.
++///
++/// Appends `src` to `dst`, whose buffer holds `n` wide characters, as far
++/// as it fits. Returns the length the result would have had.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn wcslcat(dst: *mut wchar_t, src: *const wchar_t, n: size_t) -> size_t {
++    let dlen = unsafe { wcsnlen(dst, n) };
++    let slen = unsafe { wcslen(src) };
++    if dlen == n {
++        return n + slen;
++    }
++    let copy = slen.min(n - dlen - 1);
++    unsafe {
++        ptr::copy_nonoverlapping(src, dst.add(dlen), copy);
++        *dst.add(dlen + copy) = 0;
++    }
++    dlen + slen
++}
++
++// The *_l variants: only the C locale exists, so the locale changes nothing.
++
++/// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/wcscasecmp.html>.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn wcscasecmp_l(
++    s1: *const wchar_t,
++    s2: *const wchar_t,
++    _locale: crate::header::bits_locale_t::locale_t,
++) -> c_int {
++    unsafe { wcscasecmp(s1, s2) }
++}
++
++/// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/wcscasecmp.html>.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn wcsncasecmp_l(
++    s1: *const wchar_t,
++    s2: *const wchar_t,
++    n: size_t,
++    _locale: crate::header::bits_locale_t::locale_t,
++) -> c_int {
++    unsafe { wcsncasecmp(s1, s2, n) }
++}
++
++/// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/wcscoll.html>.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn wcscoll_l(
++    ws1: *const wchar_t,
++    ws2: *const wchar_t,
++    _locale: crate::header::bits_locale_t::locale_t,
++) -> c_int {
++    unsafe { wcscoll(ws1, ws2) }
++}
++
++/// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/wcsxfrm.html>.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn wcsxfrm_l(
++    ws1: *mut wchar_t,
++    ws2: *const wchar_t,
++    n: size_t,
++    _locale: crate::header::bits_locale_t::locale_t,
++) -> size_t {
++    unsafe { wcsxfrm(ws1, ws2, n) }
++}
+diff --git a/src/header/wctype/mod.rs b/src/header/wctype/mod.rs
+index 729245035b7ee662f8e019bf55ae96fb19fec601..2e4715acedc8fd5b797d6fe61f478da587aee9f2 100644
+--- a/src/header/wctype/mod.rs
++++ b/src/header/wctype/mod.rs
+@@ -2,8 +2,6 @@
+ //!
+ //! See <https://pubs.opengroup.org/onlinepubs/9799919799/basedefs/wctype.h.html>.
+ 
+-// TODO: *_l functions
+-
+ use self::casecmp::casemap;
+ use crate::{
+     c_str::CStr,
+@@ -230,3 +228,119 @@ pub unsafe extern "C" fn wctype(name: *const c_char) -> wctype_t {
+         _ => 0,
+     }
+ }
++
++// The *_l variants: only the C locale exists, so the locale changes nothing.
++
++/// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/iswalnum.html>.
++#[unsafe(no_mangle)]
++pub extern "C" fn iswalnum_l(wc: wint_t, _locale: crate::header::bits_locale_t::locale_t) -> c_int {
++    iswalnum(wc)
++}
++
++/// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/iswalpha.html>.
++#[unsafe(no_mangle)]
++pub extern "C" fn iswalpha_l(wc: wint_t, _locale: crate::header::bits_locale_t::locale_t) -> c_int {
++    iswalpha(wc)
++}
++
++/// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/iswblank.html>.
++#[unsafe(no_mangle)]
++pub extern "C" fn iswblank_l(wc: wint_t, _locale: crate::header::bits_locale_t::locale_t) -> c_int {
++    iswblank(wc)
++}
++
++/// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/iswcntrl.html>.
++#[unsafe(no_mangle)]
++pub extern "C" fn iswcntrl_l(wc: wint_t, _locale: crate::header::bits_locale_t::locale_t) -> c_int {
++    iswcntrl(wc)
++}
++
++/// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/iswdigit.html>.
++#[unsafe(no_mangle)]
++pub extern "C" fn iswdigit_l(wc: wint_t, _locale: crate::header::bits_locale_t::locale_t) -> c_int {
++    iswdigit(wc)
++}
++
++/// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/iswgraph.html>.
++#[unsafe(no_mangle)]
++pub extern "C" fn iswgraph_l(wc: wint_t, _locale: crate::header::bits_locale_t::locale_t) -> c_int {
++    iswgraph(wc)
++}
++
++/// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/iswlower.html>.
++#[unsafe(no_mangle)]
++pub extern "C" fn iswlower_l(wc: wint_t, _locale: crate::header::bits_locale_t::locale_t) -> c_int {
++    iswlower(wc)
++}
++
++/// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/iswprint.html>.
++#[unsafe(no_mangle)]
++pub extern "C" fn iswprint_l(wc: wint_t, _locale: crate::header::bits_locale_t::locale_t) -> c_int {
++    iswprint(wc)
++}
++
++/// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/iswpunct.html>.
++#[unsafe(no_mangle)]
++pub extern "C" fn iswpunct_l(wc: wint_t, _locale: crate::header::bits_locale_t::locale_t) -> c_int {
++    iswpunct(wc)
++}
++
++/// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/iswspace.html>.
++#[unsafe(no_mangle)]
++pub extern "C" fn iswspace_l(wc: wint_t, _locale: crate::header::bits_locale_t::locale_t) -> c_int {
++    iswspace(wc)
++}
++
++/// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/iswupper.html>.
++#[unsafe(no_mangle)]
++pub extern "C" fn iswupper_l(wc: wint_t, _locale: crate::header::bits_locale_t::locale_t) -> c_int {
++    iswupper(wc)
++}
++
++/// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/iswxdigit.html>.
++#[unsafe(no_mangle)]
++pub extern "C" fn iswxdigit_l(wc: wint_t, _locale: crate::header::bits_locale_t::locale_t) -> c_int {
++    iswxdigit(wc)
++}
++
++/// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/iswctype.html>.
++#[unsafe(no_mangle)]
++pub extern "C" fn iswctype_l(wc: wint_t, desc: wctype_t, _locale: crate::header::bits_locale_t::locale_t) -> c_int {
++    iswctype(wc, desc)
++}
++
++/// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/towctrans.html>.
++#[unsafe(no_mangle)]
++pub extern "C" fn towctrans_l(wc: wint_t, trans: wctrans_t, _locale: crate::header::bits_locale_t::locale_t) -> wint_t {
++    towctrans(wc, trans)
++}
++
++/// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/towlower.html>.
++#[unsafe(no_mangle)]
++pub extern "C" fn towlower_l(wc: wint_t, _locale: crate::header::bits_locale_t::locale_t) -> wint_t {
++    towlower(wc)
++}
++
++/// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/towupper.html>.
++#[unsafe(no_mangle)]
++pub extern "C" fn towupper_l(wc: wint_t, _locale: crate::header::bits_locale_t::locale_t) -> wint_t {
++    towupper(wc)
++}
++
++/// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/wctrans.html>.
++///
++/// # Safety
++/// As for `wctrans()`.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn wctrans_l(class: *const c_char, _locale: crate::header::bits_locale_t::locale_t) -> wctrans_t {
++    unsafe { wctrans(class) }
++}
++
++/// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/wctype.html>.
++///
++/// # Safety
++/// As for `wctype()`.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn wctype_l(name: *const c_char, _locale: crate::header::bits_locale_t::locale_t) -> wctype_t {
++    unsafe { wctype(name) }
++}

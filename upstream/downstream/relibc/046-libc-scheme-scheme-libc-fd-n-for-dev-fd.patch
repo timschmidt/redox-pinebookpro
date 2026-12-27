@@ -1,0 +1,41 @@
+diff --git a/src/platform/redox/libcscheme.rs b/src/platform/redox/libcscheme.rs
+index f2c00f766223f4e64654c9fcf73fa494b828673f..fae5a418395f725a23d9fb8bb84afd14c5f56821 100644
+--- a/src/platform/redox/libcscheme.rs
++++ b/src/platform/redox/libcscheme.rs
+@@ -1,4 +1,5 @@
+ use crate::{c_str::CStr, header::stdlib::getenv, platform::types::c_char};
++use redox_protocols::protocol::{F_DUPFD, F_DUPFD_CLOEXEC, O_CLOEXEC};
+ use syscall::{EIO, ENOENT, Error, Result, flag::O_SYMLINK};
+ 
+ pub const LIBC_SCHEME: &str = "/scheme/libc";
+@@ -33,11 +34,27 @@ pub fn open(path: &str, flags: usize) -> Result<usize> {
+         _ => return Err(Error::new(EIO)),
+     };
+ 
++    // A new descriptor for an open one, as the BSDs' /dev/fd (Linux reopens
++    // the file instead); O_CLOEXEC applies to the new descriptor.
++    let duplicate = |fd: usize| {
++        let cmd = if flags & O_CLOEXEC != 0 {
++            F_DUPFD_CLOEXEC
++        } else {
++            F_DUPFD
++        };
++        redox_rt::sys::fcntl(fd, cmd, 0)
++    };
++
+     // Linux seems to allow you to read from or write to any of /dev/{stdin,stderr,stdout}
+     match basename {
+-        "stderr" => redox_rt::sys::dup(2, &[]),
+-        "stdin" => redox_rt::sys::dup(0, &[]),
+-        "stdout" => redox_rt::sys::dup(1, &[]),
++        "stderr" => duplicate(2),
++        "stdin" => duplicate(0),
++        "stdout" => duplicate(1),
++        // /dev/fd/N (bash's process substitution, `diff <(a) <(b)`).
++        fd if fd.starts_with("fd/") => match fd["fd/".len()..].parse::<usize>() {
++            Ok(fd) => duplicate(fd),
++            Err(_) => Err(Error::new(ENOENT)),
++        },
+         "tty" => {
+             if let Some(tty) = env_str!("TTY") {
+                 return redox_rt::sys::open(tty, flags);

@@ -1,0 +1,262 @@
+diff --git a/drivers/usb/usbhubd/src/main.rs b/drivers/usb/usbhubd/src/main.rs
+index 8e198a3b3534add6aeccc0ad177bb9ca80ca5706..4c0cc75912aaf389b4aa52667981daa45fda15bc 100644
+--- a/drivers/usb/usbhubd/src/main.rs
++++ b/drivers/usb/usbhubd/src/main.rs
+@@ -114,27 +114,85 @@ fn main() {
+             .expect("Failed to set hub depth");
+     }
+ 
+-    // Initialize states
++    let port_status = |port: u8| -> usb::HubPortStatus {
++        let mut buf = [0u8; 4];
++        handle
++            .device_request(
++                PortReqTy::Class,
++                PortReqRecipient::Other,
++                usb::SetupReq::GetStatus as u8,
++                0,
++                u16::from(port),
++                DeviceReqData::In(&mut buf),
++            )
++            .expect("Failed to retrieve port status");
++        let raw = u32::from_le_bytes(buf);
++        if usb_3 {
++            usb::HubPortStatus::V3(usb::HubPortStatusV3::from_bits_retain(raw))
++        } else {
++            usb::HubPortStatus::V2(usb::HubPortStatusV2::from_bits_retain(raw))
++        }
++    };
++    let port_feature = |set: bool, feature: usb::HubPortFeature, port: u8| {
++        let req = if set {
++            usb::SetupReq::SetFeature
++        } else {
++            usb::SetupReq::ClearFeature
++        };
++        handle.device_request(
++            PortReqTy::Class,
++            PortReqRecipient::Other,
++            req as u8,
++            feature as u16,
++            u16::from(port),
++            DeviceReqData::NoData,
++        )
++    };
++
++    /// Attempts to enumerate a device before giving up until it is unplugged.
++    const MAX_ATTACH_ATTEMPTS: u8 = 3;
++    /// Reset recovery time (USB 2.0 7.1.7.5, TRSTRCY) plus some margin.
++    const RESET_RECOVERY: time::Duration = time::Duration::from_millis(20);
++
+     struct PortState {
+         port_id: PortId,
+         port_sts: usb::HubPortStatus,
+         handle: XhciClientHandle,
+         attached: bool,
++        failures: u8,
+     }
+ 
+     impl PortState {
+-        pub fn ensure_attached(&mut self, attached: bool) {
+-            if attached == self.attached {
+-                return;
++        fn attach(&mut self) -> bool {
++            if !self.attached {
++                match self.handle.attach() {
++                    Ok(()) => self.attached = true,
++                    Err(err) => {
++                        self.failures += 1;
++                        log::warn!(
++                            "port {}: attach attempt {} failed: {err}",
++                            self.port_id,
++                            self.failures
++                        );
++                        if self.failures >= MAX_ATTACH_ATTEMPTS {
++                            log::error!(
++                                "port {}: giving up until the device is unplugged",
++                                self.port_id
++                            );
++                        }
++                    }
++                }
+             }
++            self.attached
++        }
+ 
+-            if attached {
+-                self.handle.attach().expect("Failed to attach");
+-            } else {
+-                self.handle.detach().expect("Failed to detach");
++        fn detach(&mut self) {
++            if self.attached {
++                if let Err(err) = self.handle.detach() {
++                    log::warn!("port {}: detach failed: {err}", self.port_id);
++                }
++                self.attached = false;
+             }
+-
+-            self.attached = attached;
+         }
+     }
+ 
+@@ -151,42 +209,19 @@ fn main() {
+             handle: XhciClientHandle::new(scheme.clone(), child_port_id)
+                 .expect("Failed to open XhciClientHandle"),
+             attached: false,
++            failures: 0,
+         });
+     }
+ 
+-    //TODO: use change flags?
++    // Ports are enumerated one at a time: a port is reset, and its device
++    // gets its address, before the next port is reset. Two devices in the
++    // default state would both answer requests to address 0.
+     loop {
+         for port in 1..=ports {
+             let port_idx: usize = port.checked_sub(1).unwrap().into();
+             let state = states.get_mut(port_idx).unwrap();
+ 
+-            let port_sts = if usb_3 {
+-                let mut port_sts = usb::HubPortStatusV3::default();
+-                handle
+-                    .device_request(
+-                        PortReqTy::Class,
+-                        PortReqRecipient::Other,
+-                        usb::SetupReq::GetStatus as u8,
+-                        0,
+-                        u16::from(port),
+-                        DeviceReqData::In(unsafe { plain::as_mut_bytes(&mut port_sts) }),
+-                    )
+-                    .expect("Failed to retrieve port status");
+-                usb::HubPortStatus::V3(port_sts)
+-            } else {
+-                let mut port_sts = usb::HubPortStatusV2::default();
+-                handle
+-                    .device_request(
+-                        PortReqTy::Class,
+-                        PortReqRecipient::Other,
+-                        usb::SetupReq::GetStatus as u8,
+-                        0,
+-                        u16::from(port),
+-                        DeviceReqData::In(unsafe { plain::as_mut_bytes(&mut port_sts) }),
+-                    )
+-                    .expect("Failed to retrieve port status");
+-                usb::HubPortStatus::V2(port_sts)
+-            };
++            let mut port_sts = port_status(port);
+             if state.port_sts != port_sts {
+                 state.port_sts = port_sts;
+                 log::info!("port {} status {:X?}", port, port_sts);
+@@ -195,50 +230,68 @@ fn main() {
+             // Ensure port is powered on
+             if !port_sts.is_powered() {
+                 log::info!("power on port {port}");
+-                handle
+-                    .device_request(
+-                        PortReqTy::Class,
+-                        PortReqRecipient::Other,
+-                        usb::SetupReq::SetFeature as u8,
+-                        usb::HubPortFeature::PortPower as u16,
+-                        u16::from(port),
+-                        DeviceReqData::NoData,
+-                    )
++                port_feature(true, usb::HubPortFeature::PortPower, port)
+                     .expect("Failed to set port power");
+-                state.ensure_attached(false);
++                state.detach();
+                 continue;
+             }
+ 
++            if port_sts.connect_changed() {
++                let _ = port_feature(false, usb::HubPortFeature::CPortConnection, port);
++                // A new device may have replaced the old one.
++                state.detach();
++                state.failures = 0;
++            }
++
+             // Ignore disconnected port
+             if !port_sts.is_connected() {
+-                state.ensure_attached(false);
++                state.detach();
++                state.failures = 0;
+                 continue;
+             }
+ 
+-            // Ignore port in reset
+-            if port_sts.is_resetting() {
+-                state.ensure_attached(false);
++            if state.attached {
++                if !port_sts.is_enabled() {
++                    // The hub disabled the port after an error.
++                    log::warn!("port {port} was disabled");
++                    state.detach();
++                }
+                 continue;
+             }
+ 
+-            // Ensure port is enabled
+-            if !port_sts.is_enabled() {
+-                log::info!("reset port {port}");
+-                handle
+-                    .device_request(
+-                        PortReqTy::Class,
+-                        PortReqRecipient::Other,
+-                        usb::SetupReq::SetFeature as u8,
+-                        usb::HubPortFeature::PortReset as u16,
+-                        u16::from(port),
+-                        DeviceReqData::NoData,
+-                    )
+-                    .expect("Failed to set port enable");
+-                state.ensure_attached(false);
++            if state.failures >= MAX_ATTACH_ATTEMPTS || port_sts.is_resetting() {
+                 continue;
+             }
+ 
+-            state.ensure_attached(true);
++            // Reset the port, unless a USB 3 port is already enabled, and
++            // wait for the reset to finish.
++            if !port_sts.is_enabled() || state.failures > 0 {
++                log::info!("reset port {port}");
++                port_feature(true, usb::HubPortFeature::PortReset, port)
++                    .expect("Failed to reset port");
++                for _ in 0..50 {
++                    thread::sleep(time::Duration::from_millis(10));
++                    port_sts = port_status(port);
++                    if !port_sts.is_resetting() {
++                        break;
++                    }
++                }
++                let _ = port_feature(false, usb::HubPortFeature::CPortReset, port);
++                if state.port_sts != port_sts {
++                    state.port_sts = port_sts;
++                    log::info!("port {} status {:X?}", port, port_sts);
++                }
++                if !port_sts.is_connected() {
++                    continue;
++                }
++                if !port_sts.is_enabled() || port_sts.is_resetting() {
++                    state.failures += 1;
++                    log::warn!("port {port}: not enabled after reset");
++                    continue;
++                }
++            }
++            thread::sleep(RESET_RECOVERY);
++            state.attach();
+         }
+ 
+         //TODO: use interrupts or poll faster?
+diff --git a/drivers/usb/xhcid/src/usb/hub.rs b/drivers/usb/xhcid/src/usb/hub.rs
+index 9dab55e85abd05ebf5e23ad32d137cc5771955bb..8c640b1028c08d8ffbbeda14bb75a8b54b3d0409 100644
+--- a/drivers/usb/xhcid/src/usb/hub.rs
++++ b/drivers/usb/xhcid/src/usb/hub.rs
+@@ -184,4 +184,11 @@ impl HubPortStatus {
+             Self::V3(x) => x.contains(HubPortStatusV3::ENABLE),
+         }
+     }
++
++    pub fn connect_changed(&self) -> bool {
++        match self {
++            Self::V2(x) => x.contains(HubPortStatusV2::CONNECTION_CHANGED),
++            Self::V3(x) => x.contains(HubPortStatusV3::CONNECTION_CHANGED),
++        }
++    }
+ }

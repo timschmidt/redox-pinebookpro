@@ -1,0 +1,54 @@
+diff --git a/udsd/src/dgram.rs b/udsd/src/dgram.rs
+index 111c8d776793de5a5fe968a081f7c8c39b4169f7..c479f2b967084bc0d4caad9b12dc2ed2a23ebcb6 100644
+--- a/udsd/src/dgram.rs
++++ b/udsd/src/dgram.rs
+@@ -258,8 +258,12 @@ impl super::scheme::Socket for Socket {
+         socket_rc: &RefCell<Self>,
+         target_rc: &RefCell<Self>,
+     ) -> Result<usize> {
+-        let target_id = target_rc.borrow().primary_id;
+-        socket_rc.borrow_mut().peer = Some(target_id);
++        // A datagram socket whose owner closed it is gone, as on Linux.
++        let target = target_rc.borrow();
++        if target.state == State::Closed {
++            return Err(Error::new(ECONNREFUSED));
++        }
++        socket_rc.borrow_mut().peer = Some(target.primary_id);
+         Ok(0)
+     }
+ 
+diff --git a/udsd/src/stream.rs b/udsd/src/stream.rs
+index 2d5a8f3b922d64dbe81644ea10976a3228179f8a..94052defd60c380bf561e13b42f84e1b690705de 100644
+--- a/udsd/src/stream.rs
++++ b/udsd/src/stream.rs
+@@ -1214,11 +1214,20 @@ impl super::scheme::Socket for Socket {
+ 
+ impl Socket {
+     fn handle_listening_closure(scheme: &mut UdsScheme<Self>, socket_rc: Rc<RefCell<Socket>>) {
+-        let socket = socket_rc.borrow();
++        // The bound file still leads here (an entrypoint handle holds the
++        // socket), so mark it closed: it stayed Listening, and a later
++        // connect() was queued at the dead listener and succeeded, where
++        // Linux refuses it (CPython test_logging UnixSocketHandler
++        // test_noserver).
++        let mut socket = socket_rc.borrow_mut();
++        socket.state = State::Closed;
++        socket.path = None;
++        let awaiting = core::mem::take(&mut socket.awaiting);
++        drop(socket);
+ 
+         // Notify all waiting clients about listener closure
+         let mut orphans = Vec::new();
+-        for client_id in &socket.awaiting {
++        for client_id in &awaiting {
+             if let Ok(client_rc) = scheme.get_socket(*client_id) {
+                 {
+                     let mut client = client_rc.borrow_mut();
+@@ -1231,7 +1240,6 @@ impl Socket {
+                 let _ = scheme.post_fevent(*client_id, EVENT_READ);
+             }
+         }
+-        drop(socket);
+         for id in orphans {
+             scheme.remove_socket(id);
+         }

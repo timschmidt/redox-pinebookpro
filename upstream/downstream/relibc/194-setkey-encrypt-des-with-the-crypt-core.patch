@@ -1,0 +1,211 @@
+diff --git a/src/header/crypt/des.rs b/src/header/crypt/des.rs
+index 6125043b758a30592d366f895fa211a9864573fe..481640c8c50d5c8913f207ae4ccd75bfa6299573 100644
+--- a/src/header/crypt/des.rs
++++ b/src/header/crypt/des.rs
+@@ -85,6 +85,66 @@ fn permute<const N: usize>(input: &[u8], table: &[u8; N]) -> [u8; N] {
+     out
+ }
+ 
++/// The 16 round keys of a 64-bit key (one bit per byte; every 8th bit,
++/// parity, is unused).
++pub fn key_schedule(key_bits: &[u8; 64]) -> [[u8; 48]; 16] {
++    let mut cd = permute(key_bits, &PC1);
++    let mut subkeys = [[0_u8; 48]; 16];
++    for (round, subkey) in subkeys.iter_mut().enumerate() {
++        for _ in 0..SHIFTS[round] {
++            cd[..28].rotate_left(1);
++            cd[28..].rotate_left(1);
++        }
++        *subkey = permute(&cd, &PC2);
++    }
++    subkeys
++}
++
++/// The expansion table without salt.
++pub const EXPANSION: [u8; 48] = E;
++
++/// One DES encryption (or decryption) of a 64-bit block, one bit per byte,
++/// with expansion table `e`.
++pub fn des_block(
++    block: &[u8; 64],
++    subkeys: &[[u8; 48]; 16],
++    e: &[u8; 48],
++    decrypt: bool,
++) -> [u8; 64] {
++    let lr = permute(block, &IP);
++    let (mut l, mut r) = ([0_u8; 32], [0_u8; 32]);
++    l.copy_from_slice(&lr[..32]);
++    r.copy_from_slice(&lr[32..]);
++    for round in 0..16 {
++        let subkey = &subkeys[if decrypt { 15 - round } else { round }];
++        let mut x = permute(&r, e);
++        for (b, k) in x.iter_mut().zip(subkey) {
++            *b ^= k;
++        }
++        let mut f_in = [0_u8; 32];
++        for (s, chunk) in x.chunks(6).enumerate() {
++            let row = (chunk[0] << 1 | chunk[5]) as usize;
++            let col = (chunk[1] << 3 | chunk[2] << 2 | chunk[3] << 1 | chunk[4]) as usize;
++            let v = S[s][row * 16 + col];
++            for k in 0..4 {
++                f_in[s * 4 + k] = (v >> (3 - k)) & 1;
++            }
++        }
++        let f = permute(&f_in, &P);
++        let mut new_r = [0_u8; 32];
++        for k in 0..32 {
++            new_r[k] = l[k] ^ f[k];
++        }
++        l = r;
++        r = new_r;
++    }
++    // The halves are swapped before the final permutation.
++    let mut rl = [0_u8; 64];
++    rl[..32].copy_from_slice(&r);
++    rl[32..].copy_from_slice(&l);
++    permute(&rl, &FP)
++}
++
+ /// `crypt(key, setting)` for a setting of two salt characters (more are
+ /// ignored); None for an invalid salt.
+ pub fn crypt_des(key: &[u8], setting: &str) -> Option<String> {
+@@ -101,15 +161,7 @@ pub fn crypt_des(key: &[u8], setting: &str) -> Option<String> {
+             key_bits[i * 8 + j] = (c >> (6 - j)) & 1;
+         }
+     }
+-    let mut cd = permute(&key_bits, &PC1);
+-    let mut subkeys = [[0_u8; 48]; 16];
+-    for (round, subkey) in subkeys.iter_mut().enumerate() {
+-        for _ in 0..SHIFTS[round] {
+-            cd[..28].rotate_left(1);
+-            cd[28..].rotate_left(1);
+-        }
+-        *subkey = permute(&cd, &PC2);
+-    }
++    let subkeys = key_schedule(&key_bits);
+ 
+     // The salt swaps expansion entries: bit j of salt character i swaps
+     // E[6i + j] and E[6i + j + 24].
+@@ -124,37 +176,7 @@ pub fn crypt_des(key: &[u8], setting: &str) -> Option<String> {
+ 
+     let mut block = [0_u8; 64];
+     for _ in 0..25 {
+-        let lr = permute(&block, &IP);
+-        let (mut l, mut r) = ([0_u8; 32], [0_u8; 32]);
+-        l.copy_from_slice(&lr[..32]);
+-        r.copy_from_slice(&lr[32..]);
+-        for subkey in &subkeys {
+-            let mut x = permute(&r, &e);
+-            for (b, k) in x.iter_mut().zip(subkey) {
+-                *b ^= k;
+-            }
+-            let mut f_in = [0_u8; 32];
+-            for (s, chunk) in x.chunks(6).enumerate() {
+-                let row = (chunk[0] << 1 | chunk[5]) as usize;
+-                let col = (chunk[1] << 3 | chunk[2] << 2 | chunk[3] << 1 | chunk[4]) as usize;
+-                let v = S[s][row * 16 + col];
+-                for k in 0..4 {
+-                    f_in[s * 4 + k] = (v >> (3 - k)) & 1;
+-                }
+-            }
+-            let f = permute(&f_in, &P);
+-            let mut new_r = [0_u8; 32];
+-            for k in 0..32 {
+-                new_r[k] = l[k] ^ f[k];
+-            }
+-            l = r;
+-            r = new_r;
+-        }
+-        // The halves are swapped before the final permutation.
+-        let mut rl = [0_u8; 64];
+-        rl[..32].copy_from_slice(&r);
+-        rl[32..].copy_from_slice(&l);
+-        block = permute(&rl, &FP);
++        block = des_block(&block, &subkeys, &e, false);
+     }
+ 
+     let mut out = String::with_capacity(13);
+@@ -169,3 +191,19 @@ pub fn crypt_des(key: &[u8], setting: &str) -> Option<String> {
+     }
+     Some(out)
+ }
++
++/// The key of setkey, for encrypt.
++static SETKEY: spin::Mutex<[[u8; 48]; 16]> = spin::Mutex::new([[0; 48]; 16]);
++
++/// setkey: `key` is 64 bytes of one bit each (every 8th, parity, is unused).
++pub fn set_key(key: &[u8; 64]) {
++    let bits = key.map(|b| b & 1);
++    *SETKEY.lock() = key_schedule(&bits);
++}
++
++/// encrypt: `block` (64 bytes of one bit each) encrypted, or decrypted,
++/// in place with the key of setkey.
++pub fn encrypt_block(block: &mut [u8; 64], decrypt: bool) {
++    let bits = block.map(|b| b & 1);
++    *block = des_block(&bits, &SETKEY.lock(), &EXPANSION, decrypt);
++}
+diff --git a/src/header/crypt/mod.rs b/src/header/crypt/mod.rs
+index a34071af847b87cc58e4429e0d869e1119d7debe..4423c3ff0ba22578a76ce76d8f81317bf1a54128 100644
+--- a/src/header/crypt/mod.rs
++++ b/src/header/crypt/mod.rs
+@@ -19,7 +19,7 @@ use crate::{
+     },
+ };
+ 
+-mod des;
++pub(crate) mod des;
+ mod argon2;
+ mod blowfish;
+ mod md5;
+diff --git a/src/header/stdlib/mod.rs b/src/header/stdlib/mod.rs
+index 29b0ebfcfb1fa1580ea960443f2660f976b613ae..8c06d4f56eb4cca87bb43d603c9b125c56c530fa 100644
+--- a/src/header/stdlib/mod.rs
++++ b/src/header/stdlib/mod.rs
+@@ -1469,10 +1469,10 @@ pub unsafe extern "C" fn setenv(
+ /// The `setkey()` function was marked as obsolescent in the Open Group Base
+ /// Specifications Issue 8.
+ #[deprecated]
+-// #[unsafe(no_mangle)]
+-#[expect(unused_variables, reason = "function not yet implemented")]
++#[unsafe(no_mangle)]
+ pub unsafe extern "C" fn setkey(key: *const c_char) {
+-    unimplemented!();
++    let key = unsafe { &*key.cast::<[u8; 64]>() };
++    crate::header::crypt::des::set_key(key);
+ }
+ 
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/initstate.html>.
+diff --git a/src/header/unistd/mod.rs b/src/header/unistd/mod.rs
+index 48b4750b8fff0237501fa6d04ba7c696940b355d..e56f81271869ea37c37ede9db04edcd3c91b11b5 100644
+--- a/src/header/unistd/mod.rs
++++ b/src/header/unistd/mod.rs
+@@ -327,15 +327,19 @@ pub extern "C" fn dup3(fildes: c_int, fildes2: c_int, flag: c_int) -> c_int {
+     .or_minus_one_errno()
+ }
+ 
+-// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/encrypt.html>.
+-//
+-// # Deprecation
+-// The `encrypt()` function was marked obsolescent in the Open Group Base Specifications Issue 8.
+-//#[deprecated]
+-// #[unsafe(no_mangle)]
+-//pub extern "C" fn encrypt(block: [c_char; 64], edflag: c_int) {
+-//    unimplemented!();
+-//}
++/// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/encrypt.html>.
++///
++/// DES with the key of `setkey`: `block` is 64 bytes of one bit each,
++/// encrypted (`edflag` 0) or decrypted in place.
++///
++/// # Deprecation
++/// The `encrypt()` function was marked obsolescent in the Open Group Base Specifications Issue 8.
++#[deprecated]
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn encrypt(block: *mut c_char, edflag: c_int) {
++    let block = unsafe { &mut *block.cast::<[u8; 64]>() };
++    crate::header::crypt::des::encrypt_block(block, edflag != 0);
++}
+ 
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/exec.html>.
+ #[unsafe(no_mangle)]

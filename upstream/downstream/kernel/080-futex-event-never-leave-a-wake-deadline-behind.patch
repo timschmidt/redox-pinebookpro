@@ -1,0 +1,81 @@
+diff --git a/src/event.rs b/src/event.rs
+index 7a7566fcc4536cb1890d708f96b6dffbca9f4c49..8ef7c4e6ddd4a5622eff9efb558e86b58213b465 100644
+--- a/src/event.rs
++++ b/src/event.rs
+@@ -90,7 +90,14 @@ impl EventQueue {
+             (Err(Error { errno: EAGAIN }), false) => {
+                 // proceed writing timeout
+             }
+-            (err, _) => return err,
++            (err, block) => {
++                // Do not leave the deadline behind: it would interrupt
++                // whatever this context blocks in next.
++                if block {
++                    context::current().write(token.token()).wake = None;
++                }
++                return err;
++            }
+         };
+ 
+         // TODO: let the scheduler write this for us?
+diff --git a/src/syscall/futex.rs b/src/syscall/futex.rs
+index 04556d00afc1385d1f9bfd2b2060b7791e1af336..ea08869d9e95401bb24a3fc4d913749bc1c337d2 100644
+--- a/src/syscall/futex.rs
++++ b/src/syscall/futex.rs
+@@ -162,12 +162,19 @@ pub fn futex(
+                 {
+                     let mut context = context_lock.write(token.token());
+ 
+-                    context.wake = timeout_opt.map(|time| time.to_nanos());
+                     if let Some((tctl, pctl, _)) = context.sigcontrol()
+                         && tctl.currently_pending_unblocked(pctl) != 0
+                     {
+                         return Err(Error::new(EINTR));
+                     }
++                    // Every way out of this wait clears `wake` again. A
++                    // deadline left behind fired later in whatever the
++                    // context blocked in next: a scheme call taken for
++                    // interrupted is cancelled (EINTR). CPython's GIL waits
++                    // (5 ms) left one on nearly every handoff, so blocking
++                    // connect/accept/recv in its threads never completed and
++                    // spun, and threads starved (test_socket hangs).
++                    context.wake = timeout_opt.map(|time| time.to_nanos());
+                     context.block("futex");
+                     // Do not return early until rollback handled
+                 }
+@@ -236,14 +243,18 @@ pub fn futex(
+                 {
+                     // The value or physical address is changed before switching, rollback
+                     // TODO: Changing physical address should still be allowed, but our futex can't handle remap
+-                    if let Entry::Occupied(futexes_entry) = futexes.entry(key) {
+-                        if let Some(futex) = remove_futex_entry(futexes_entry) {
+-                            drop(futexes);
+-                            if let Some(ctx) = futex.context_lock.upgrade() {
+-                                unblock_context(&ctx, &mut token.token().downgrade());
++                    {
++                        let mut futexes = futexes;
++                        if let Entry::Occupied(futexes_entry) = futexes.entry(key) {
++                            if let Some(futex) = remove_futex_entry(futexes_entry) {
++                                drop(futexes);
++                                if let Some(ctx) = futex.context_lock.upgrade() {
++                                    unblock_context(&ctx, &mut token.token().downgrade());
++                                }
+                             }
+                         }
+                     }
++                    context_lock.write(token.token()).wake = None;
+ 
+                     return Err(Error::new(EAGAIN));
+                 }
+@@ -252,8 +263,9 @@ pub fn futex(
+             context::switch(token);
+ 
+             // The scheduler clears `wake` on timeout. Hence if a timeout was
+-            // set and `wake` is now `None`, we timed out.
+-            if timeout_opt.is_some() && context::current().read(token.token()).wake.is_none() {
++            // set and `wake` is now `None`, we timed out. Otherwise clear it.
++            let wake_left = context::current().write(token.token()).wake.take();
++            if timeout_opt.is_some() && wake_left.is_none() {
+                 // Take our entry off the queue. Left there, a later
+                 // FUTEX_WAKE on this address unblocks this context in
+                 // whatever it waits for by then (an event queue, a read),

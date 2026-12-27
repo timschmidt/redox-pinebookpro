@@ -1,0 +1,15 @@
+diff --git a/src/platform/redox/mod.rs b/src/platform/redox/mod.rs
+index 4ffb1e43fdeff0b9c99e2c92fa5f5356eb0f5d87..55fcbdd66e5d849d3289f7733c17cf81c3ae61cf 100644
+--- a/src/platform/redox/mod.rs
++++ b/src/platform/redox/mod.rs
+@@ -302,6 +302,10 @@ impl Pal for Sys {
+     }
+ 
+     fn dup2(fd1: c_int, fd2: c_int) -> Result<c_int> {
++        // A negative fd would become a huge table index in redox-rt.
++        if fd1 < 0 || fd2 < 0 {
++            return Err(Errno(EBADF));
++        }
+         let r = redox_rt::sys::dup2(fd1 as usize, fd2 as usize);
+         trace_log!("dup2({fd1}, {fd2}) = {:?}", r);
+         Ok(r? as c_int)

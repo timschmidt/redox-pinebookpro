@@ -1,0 +1,17 @@
+diff --git a/bootstrap/src/procmgr.rs b/bootstrap/src/procmgr.rs
+index 2fe0645a1b716dc0927426d19830b3d60a0fb1b1..d66fce2d6b470948554187903c9ad0059fc2b1d7 100644
+--- a/bootstrap/src/procmgr.rs
++++ b/bootstrap/src/procmgr.rs
+@@ -2509,6 +2509,12 @@ impl<'a> ProcScheme<'a> {
+             if match_grp.is_some_and(|g| proc_rc.borrow().pgid != g) {
+                 continue;
+             }
++            // kill(-1): every process but init and the caller, as on Linux
++            // (POSIX lets "system processes" be left out); signalling init
++            // would take the whole system down.
++            if match_grp.is_none() && (*pid == INIT_PID || *pid == caller_pid) {
++                continue;
++            }
+             let res = self.on_send_sig(
+                 caller_pid,
+                 KillTarget::Proc(*pid),

@@ -1,0 +1,159 @@
+diff --git a/include/ucontext.h b/include/ucontext.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..5cdfb8786357ef2f61c2921bc9adef21d7a33f2d
+--- /dev/null
++++ b/include/ucontext.h
+@@ -0,0 +1,9 @@
++#ifndef _RELIBC_UCONTEXT_H
++#define _RELIBC_UCONTEXT_H
++
++/* ucontext_t and mcontext_t, which <signal.h> defines. There is no
++ * getcontext(), makecontext(), setcontext() or swapcontext() (removed from
++ * POSIX in Issue 7). */
++#include <signal.h>
++
++#endif /* _RELIBC_UCONTEXT_H */
+diff --git a/redox-rt/src/proc.rs b/redox-rt/src/proc.rs
+index bdb07a760a33724f151e4492e3cb5daeef3cdd7b..b4fcc740b66f19598d3de60dd07710a63a04828a 100644
+--- a/redox-rt/src/proc.rs
++++ b/redox-rt/src/proc.rs
+@@ -429,6 +429,8 @@ pub fn fexec_impl(
+             .map_or(header.e_phentsize as usize, |o| o.at_phent),
+     )?;
+     push(AT_PHENT)?;
++    push(PAGE_SIZE)?;
++    push(AT_PAGESZ)?;
+ 
+     let total_args_envs_auxvpointee_size = args.iter().map(|arg| arg.len() + 1).sum::<usize>()
+         + envs.iter().map(|env| env.len() + 1).sum::<usize>()
+diff --git a/src/header/sys_auxv/mod.rs b/src/header/sys_auxv/mod.rs
+index 3ddee4176957b77fc2a1d17199e4cdcddea804dd..4b10052f1caedacf7343fa6fb8fb23dd4e252bb7 100644
+--- a/src/header/sys_auxv/mod.rs
++++ b/src/header/sys_auxv/mod.rs
+@@ -34,7 +34,10 @@ pub(crate) unsafe fn init(auxv: *const usize) {
+ #[unsafe(no_mangle)]
+ pub extern "C" fn getauxval(t: c_ulong) -> c_ulong {
+     let auxv = AUXV.call_once(|| Box::new([]));
+-    match platform::get_auxv(auxv, t as usize) {
++    let value = platform::get_auxv(auxv, t as usize);
++    #[cfg(all(target_os = "redox", target_arch = "aarch64"))]
++    let value = value.or_else(|| (t as usize == AT_HWCAP).then(kernel_hwcap).flatten());
++    match value {
+         Some(value) => value as c_ulong,
+         None => {
+             platform::ERRNO.set(ENOENT);
+@@ -43,6 +46,27 @@ pub extern "C" fn getauxval(t: c_ulong) -> c_ulong {
+     }
+ }
+ 
++/// `AT_HWCAP`, which Redox's exec does not put in the auxiliary vector: the
++/// CPU features the kernel reports in `/scheme/sys/hwcap` (user code cannot
++/// read the ID registers itself), read the first time it is asked for.
++#[cfg(all(target_os = "redox", target_arch = "aarch64"))]
++fn kernel_hwcap() -> Option<usize> {
++    use crate::{
++        fs::File,
++        header::fcntl::{O_CLOEXEC, O_RDONLY},
++        io::Read,
++    };
++
++    static HWCAP: Once<Option<usize>> = Once::new();
++    *HWCAP.call_once(|| {
++        let mut file = File::open(c"/scheme/sys/hwcap".into(), O_RDONLY | O_CLOEXEC).ok()?;
++        let mut buf = [0_u8; 32];
++        let len = file.read(&mut buf).ok()?;
++        let text = core::str::from_utf8(&buf[..len]).ok()?.trim();
++        usize::from_str_radix(text.strip_prefix("0x")?, 16).ok()
++    })
++}
++
+ // Bits of AT_HWCAP on aarch64, with the values of Linux's <asm/hwcap.h>.
+ #[cfg(target_arch = "aarch64")]
+ pub const HWCAP_FP: c_ulong = 0x1;
+diff --git a/tests/Makefile.tests.mk b/tests/Makefile.tests.mk
+index 671d8e448cd2f5231470da3509d12d395145013c..55a14e05128c34ce6d67fe6974eeaf4c06cfb7a7 100644
+--- a/tests/Makefile.tests.mk
++++ b/tests/Makefile.tests.mk
+@@ -296,6 +296,7 @@ VARIED_NAMES=\
+ 	signals/sigset-5 \
+ 	signals/sigset-9 \
+ 	signals/stackoverflow \
++	signals/ucontext-pc \
+ 	stdio/ctermid \
+ 	stdio/tempnam \
+ 	stdio/tmpnam \
+diff --git a/tests/signals/ucontext-pc.c b/tests/signals/ucontext-pc.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..5e4232b78652298451986e2a067b651abcd9acce
+--- /dev/null
++++ b/tests/signals/ucontext-pc.c
+@@ -0,0 +1,46 @@
++// A SIGSEGV handler can change where the interrupted code resumes through
++// uc_mcontext (as JITs and emulators do), and <ucontext.h> declares it.
++#include <signal.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <ucontext.h>
++
++#if defined(__aarch64__)
++static volatile sig_atomic_t faults;
++
++static void handler(int sig, siginfo_t *info, void *context) {
++    (void)sig;
++    (void)info;
++    ucontext_t *uc = context;
++    faults++;
++    // Resume after the faulting 4-byte load.
++    uc->uc_mcontext.pc += 4;
++}
++
++int main(void) {
++    struct sigaction sa;
++    memset(&sa, 0, sizeof(sa));
++    sa.sa_sigaction = handler;
++    sa.sa_flags = SA_SIGINFO;
++    if (sigaction(SIGSEGV, &sa, NULL) != 0) {
++        perror("sigaction");
++        return EXIT_FAILURE;
++    }
++
++    volatile int *bad = (int *)8;
++    int value = 42;
++    __asm__ volatile("ldr %w0, [%1]" : "+r"(value) : "r"(bad) : "memory");
++
++    if (faults != 1 || value != 42) {
++        fprintf(stderr, "faults = %d, value = %d\n", (int)faults, value);
++        return EXIT_FAILURE;
++    }
++    return EXIT_SUCCESS;
++}
++#else
++int main(void) {
++    // The register names in mcontext_t differ between architectures.
++    return EXIT_SUCCESS;
++}
++#endif
+diff --git a/tests/sys_auxv/getauxval.c b/tests/sys_auxv/getauxval.c
+index 3af68351e381fc8eed68d1a2f168a0a75885c625..cdc70d55e397f29b46ee74408991e66792ce66b1 100644
+--- a/tests/sys_auxv/getauxval.c
++++ b/tests/sys_auxv/getauxval.c
+@@ -30,10 +30,17 @@ int main(void) {
+ #ifdef __aarch64__
+     // The AT_HWCAP bits are defined on aarch64.
+     unsigned long known = HWCAP_FP | HWCAP_ASIMD | HWCAP_AES | HWCAP_CRC32 | HWCAP_PACG;
+-    if (known != 0x800000cbUL) {
++    if (known != 0x8000008bUL) {
+         fprintf(stderr, "HWCAP_* bits: %#lx\n", known);
+         exit(EXIT_FAILURE);
+     }
++
++    // Every aarch64 CPU Redox (and Linux) runs on has FP and Advanced SIMD.
++    unsigned long hwcap = getauxval(AT_HWCAP);
++    if ((hwcap & (HWCAP_FP | HWCAP_ASIMD)) != (HWCAP_FP | HWCAP_ASIMD)) {
++        fprintf(stderr, "getauxval(AT_HWCAP) = %#lx\n", hwcap);
++        exit(EXIT_FAILURE);
++    }
+ #endif
+ 
+     return EXIT_SUCCESS;

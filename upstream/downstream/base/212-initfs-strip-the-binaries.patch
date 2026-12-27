@@ -1,0 +1,22 @@
+diff --git a/Makefile b/Makefile
+index f0338513cbee98f776660f600616c1bdcc484c46..5c2cf9fd117fa6b421a81461c4a2dbef27d33af3 100644
+--- a/Makefile
++++ b/Makefile
+@@ -1,5 +1,6 @@
+ TARGET ?= x86_64-unknown-redox
+ LINKER ?= $(shell redoxer env which $(shell redoxer env printenv LD))
++STRIP ?= $(patsubst %-ld,%-strip,$(LINKER))
+ BUILD_TYPE ?= release
+ BUILD_FLAGS ?= --release
+ CARGO ?= redoxer
+@@ -198,6 +199,10 @@ install-base: base $(SYSROOT)/bin/redoxfs
+ 	for bin in $(INITFS_DRIVERS_BINS); do \
+ 		cp -v "$(TARGET_DIR)/$$bin" "$(BUILD_DIR)/initfs/lib/drivers"; \
+ 	done
++# Strip them, as the cookbook strips the rootfs binaries: a third of the
++# initfs, which the bootloader reads through the firmware (redoxfs comes
++# stripped from its recipe).
++	"$(STRIP)" "$(BUILD_DIR)"/initfs/bin/* "$(BUILD_DIR)"/initfs/lib/drivers/*
+ 	cp "$(SYSROOT)/bin/redoxfs" "$(BUILD_DIR)/initfs/bin"
+ # Copy initfs config files
+ 	@mkdir -p "$(BUILD_DIR)/initfs/lib/init.d" "$(BUILD_DIR)/initfs/lib/pcid.d"

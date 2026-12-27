@@ -1,0 +1,145 @@
+diff --git a/drivers/power/rk3399-powerd/src/dt.rs b/drivers/power/rk3399-powerd/src/dt.rs
+index 25bbe4bde9de82bf5c50e51fcae0f90a1ad47835..82a4a114b04407ceeb166ca2aca5a25d3ba0b509 100644
+--- a/drivers/power/rk3399-powerd/src/dt.rs
++++ b/drivers/power/rk3399-powerd/src/dt.rs
+@@ -293,6 +293,24 @@ pub fn find_reg_by_compatible(fdt: &Fdt<'_>, compatible: &str) -> Option<usize>
+         .find_map(|n| top_level_reg_addr(&n))
+ }
+ 
++/// `/scheme/irq/phandle-<controller>/<cells>` for the interrupt of the GPIO
++/// bank at `base` (a "rockchip,gpio-bank" node under the pin controller).
++pub fn gpio_bank_irq_path(fdt: &Fdt<'_>, base: usize) -> Option<String> {
++    let node = fdt.all_compatible(&["rockchip,gpio-bank"]).find(|n| {
++        let reg = prop_u32s(n, "reg");
++        reg.len() >= 2 && ((u64::from(reg[0]) << 32) | u64::from(reg[1])) == base as u64
++    })?;
++    let cells = prop_u32s(&node, "interrupts");
++    let parent = prop_u32(&node, "interrupt-parent")
++        .or_else(|| fdt.find_node("/").and_then(|r| prop_u32(&r, "interrupt-parent")))?;
++    let ncells = prop_u32(&find_by_phandle(fdt, parent)?, "#interrupt-cells")? as usize;
++    if ncells == 0 || cells.len() < ncells {
++        return None;
++    }
++    let addr: Vec<String> = cells[..ncells].iter().map(u32::to_string).collect();
++    Some(format!("/scheme/irq/phandle-{parent}/{}", addr.join(",")))
++}
++
+ /// Does the root node carry one of the given compatibles?
+ pub fn machine_is(fdt: &Fdt<'_>, compatible: &[&str]) -> bool {
+     fdt.find_node("/")
+diff --git a/drivers/power/rk3399-powerd/src/main.rs b/drivers/power/rk3399-powerd/src/main.rs
+index 603de828eaa642a5a934dcada4c23f3de6d8f6af..b1fa29816889c4a4d0709a33708f7cac186efa61 100644
+--- a/drivers/power/rk3399-powerd/src/main.rs
++++ b/drivers/power/rk3399-powerd/src/main.rs
+@@ -267,7 +267,9 @@ fn daemon_main(daemon: daemon::Daemon) -> ! {
+             display::Display::new()
+                 .inspect_err(|err| warn!("display: {err}"))
+                 .ok(),
+-            wake::Wake::new().inspect_err(|err| warn!("wake: {err}")).ok(),
++            wake::Wake::new(dt::gpio_bank_irq_path(&fdt, wake::GPIO0_BASE))
++                .inspect_err(|err| warn!("wake: {err}"))
++                .ok(),
+         );
+     }
+     power.init_lid(keys.lid_closed());
+diff --git a/drivers/power/rk3399-powerd/src/scheme.rs b/drivers/power/rk3399-powerd/src/scheme.rs
+index 332f0e4b6081c05bb53da5c66cd2d889aef540fb..3d98c203e81e4a62750b8fad80ed2b26b6a8d355 100644
+--- a/drivers/power/rk3399-powerd/src/scheme.rs
++++ b/drivers/power/rk3399-powerd/src/scheme.rs
+@@ -290,7 +290,7 @@ impl Hw {
+         info!("suspending");
+         let result = crate::kernel_suspend(arg);
+         crate::note_resume();
+-        if let Some(wake) = self.wake.as_ref() {
++        if let Some(wake) = self.wake.as_mut() {
+             wake.disarm();
+         }
+         if let Some(display) = self.display.as_ref() {
+diff --git a/drivers/power/rk3399-powerd/src/wake.rs b/drivers/power/rk3399-powerd/src/wake.rs
+index 1bae778025d4ce977f12d2e77bfa5633786bbbbb..5debcaab9d9223dde9503550f939d2e59a35c26f 100644
+--- a/drivers/power/rk3399-powerd/src/wake.rs
++++ b/drivers/power/rk3399-powerd/src/wake.rs
+@@ -5,9 +5,14 @@
+ //! Linux does: with it on the board does not wake. The red half (GPIO0_A2)
+ //! stays on, so the LED shows red while asleep.
+ 
++use std::fs::File;
++use std::io::{Read, Write};
++
++use log::{info, warn};
++
+ use crate::mmio::Mmio;
+ 
+-const GPIO0_BASE: usize = 0xff72_0000;
++pub const GPIO0_BASE: usize = 0xff72_0000;
+ const SWPORTA_DR: usize = 0x00;
+ const INTEN: usize = 0x30;
+ const INTMASK: usize = 0x34;
+@@ -51,16 +56,45 @@ impl KeyMode {
+ pub struct Wake {
+     gpio0: Mmio,
+     saved: [u32; 5],
++    /// The GPIO0 bank interrupt, held open so the kernel enables it in the
++    /// GIC: TF-A wakes the system through the GIC (cluster wake-up), so a
++    /// key interrupt that the GIC ignores cannot wake it. Linux does the
++    /// same through gpio-keys' wakeup-source.
++    irq: Option<File>,
+ }
+ 
+ impl Wake {
+-    pub fn new() -> Result<Self, String> {
++    /// `irq_path` is GPIO0's interrupt (from the device tree); it must be
++    /// opened before powerd enters the null namespace.
++    pub fn new(irq_path: Option<String>) -> Result<Self, String> {
++        let irq = irq_path.and_then(|path| {
++            use std::os::unix::fs::OpenOptionsExt;
++            std::fs::OpenOptions::new()
++                .read(true)
++                .write(true)
++                .custom_flags(libc::O_NONBLOCK)
++                .open(&path)
++                .inspect(|_| info!("wake: holding GPIO0 interrupt {path}"))
++                .inspect_err(|err| warn!("wake: cannot open {path}: {err}"))
++                .ok()
++        });
+         Ok(Self {
+             gpio0: Mmio::map(GPIO0_BASE, 0x100, true)?,
+             saved: [0; 5],
++            irq,
+         })
+     }
+ 
++    /// Acknowledge a pending GPIO0 interrupt, so the kernel unmasks it.
++    fn ack_irq(&mut self) {
++        if let Some(f) = self.irq.as_mut() {
++            let mut count = [0u8; size_of::<usize>()];
++            if f.read(&mut count).unwrap_or(0) == count.len() {
++                let _ = f.write(&count);
++            }
++        }
++    }
++
+     fn update(&self, off: usize, clear: u32, set: u32) {
+         self.gpio0.w32(off, (self.gpio0.r32(off) & !clear) | set);
+     }
+@@ -78,11 +112,12 @@ impl Wake {
+         g.w32(PORTA_EOI, POWER_KEY);
+         self.update(INTMASK, POWER_KEY, 0);
+         self.update(INTEN, 0, POWER_KEY);
++        self.ack_irq();
+         self.update(SWPORTA_DR, LED_GREEN, 0);
+     }
+ 
+     /// Undo [`Wake::arm`].
+-    pub fn disarm(&self) {
++    pub fn disarm(&mut self) {
+         let g = &self.gpio0;
+         self.update(INTEN, POWER_KEY, 0);
+         g.w32(PORTA_EOI, POWER_KEY);
+@@ -93,5 +128,6 @@ impl Wake {
+             self.update(off, POWER_KEY, val & POWER_KEY);
+         }
+         self.update(SWPORTA_DR, 0, LED_GREEN);
++        self.ack_irq();
+     }
+ }

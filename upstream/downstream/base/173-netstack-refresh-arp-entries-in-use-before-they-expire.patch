@@ -1,0 +1,105 @@
+diff --git a/netstack/src/link/ethernet.rs b/netstack/src/link/ethernet.rs
+index 103b6f7fa0ee3b0beacfa163d02910406ec2df02..bb43686e36f906fd5e4deae3140c67467b525c82 100644
+--- a/netstack/src/link/ethernet.rs
++++ b/netstack/src/link/ethernet.rs
+@@ -16,6 +16,8 @@ use super::LinkDevice;
+ struct Neighbor {
+     hardware_address: EthernetAddress,
+     expires_at: Instant,
++    /// When a refresh request was last sent for this entry.
++    refreshed_at: Instant,
+ }
+ 
+ #[derive(Debug, Default)]
+@@ -56,6 +58,10 @@ impl EthernetLink {
+     const WAITING_PACKET_BUFFER_SIZE: usize = Self::MTU * Self::MAX_WAITING_PACKET_COUNT;
+ 
+     const NEIGHBOR_LIVE_TIME: Duration = Duration::from_secs(60);
++    /// An entry in use is refreshed (a unicast ARP request to the cached
++    /// address) during its last seconds, so that traffic to a busy
++    /// neighbor does not stall behind a new resolution every minute.
++    const NEIGHBOR_REFRESH_TIME: Duration = Duration::from_secs(10);
+     const ARP_SILENCE_TIME: Duration = Duration::from_secs(1);
+ 
+     pub fn new(name: &str, network_file: File) -> Self {
+@@ -171,6 +177,7 @@ impl EthernetLink {
+                     Neighbor {
+                         hardware_address: source_hardware_addr,
+                         expires_at: now + Self::NEIGHBOR_LIVE_TIME,
++                        refreshed_at: Instant::ZERO,
+                     },
+                 );
+ 
+@@ -280,6 +287,26 @@ impl EthernetLink {
+         }
+     }
+ 
++    fn send_arp_refresh(&mut self, target: Ipv4Address, mac: EthernetAddress) {
++        let (Some(hardware_address), Some(ip_address)) = (self.hardware_address, self.ip_address)
++        else {
++            return;
++        };
++        let arp_repr = ArpRepr::EthernetIpv4 {
++            operation: ArpOperation::Request,
++            source_hardware_addr: hardware_address,
++            source_protocol_addr: ip_address.address(),
++            target_hardware_addr: mac,
++            target_protocol_addr: target,
++        };
++        self.send_to(
++            mac,
++            arp_repr.buffer_len(),
++            |buf| arp_repr.emit(&mut ArpPacket::new_unchecked(buf)),
++            EthernetProtocol::Arp,
++        );
++    }
++
+     fn send_arp(&mut self, now: Instant) {
+         let Some(hardware_address) = self.hardware_address else {
+             return;
+@@ -343,22 +370,31 @@ impl LinkDevice for EthernetLink {
+             return;
+         }
+ 
+-        match self.neighbor_cache.entry(next_hop) {
+-            Entry::Vacant(_) => self.handle_missing_neighbor(next_hop, packet, now),
+-            Entry::Occupied(e) => {
+-                if e.get().expires_at < now {
+-                    e.remove();
+-                    self.handle_missing_neighbor(next_hop, packet, now)
+-                } else {
+-                    let mac = e.get().hardware_address;
+-                    self.send_to(
+-                        mac,
+-                        packet.len(),
+-                        |buf| buf.copy_from_slice(packet),
+-                        EthernetProtocol::Ipv4,
+-                    )
++        let (mac, refresh) = match self.neighbor_cache.entry(next_hop) {
++            Entry::Vacant(_) => return self.handle_missing_neighbor(next_hop, packet, now),
++            Entry::Occupied(e) if e.get().expires_at < now => {
++                e.remove();
++                return self.handle_missing_neighbor(next_hop, packet, now);
++            }
++            Entry::Occupied(mut e) => {
++                let neighbor = e.get_mut();
++                let refresh = neighbor.expires_at < now + Self::NEIGHBOR_REFRESH_TIME
++                    && neighbor.refreshed_at + Self::ARP_SILENCE_TIME <= now;
++                if refresh {
++                    neighbor.refreshed_at = now;
+                 }
++                (neighbor.hardware_address, refresh)
+             }
++        };
++        self.send_to(
++            mac,
++            packet.len(),
++            |buf| buf.copy_from_slice(packet),
++            EthernetProtocol::Ipv4,
++        );
++        if refresh {
++            let IpAddress::Ipv4(target) = next_hop;
++            self.send_arp_refresh(target, mac);
+         }
+     }
+ 

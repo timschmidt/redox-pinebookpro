@@ -1,0 +1,55 @@
+diff --git a/redox-rt/src/arch/aarch64.rs b/redox-rt/src/arch/aarch64.rs
+index bbdd5d16ffc66390664fe6bc6351d47fb6cf9bfd..fb0d148d3910a7371451cc21ff148a385ef5bdd1 100644
+--- a/redox-rt/src/arch/aarch64.rs
++++ b/redox-rt/src/arch/aarch64.rs
+@@ -5,7 +5,7 @@ use syscall::{data::*, error::*};
+ use crate::{
+     Tcb,
+     proc::{FdGuard, FdGuardUpper, ForkArgs, fork_inner},
+-    signal::{PosixStackt, RtSigarea, SigStack, inner_c, inner_excp_c},
++    signal::{PosixStackt, RtSigarea, SigStack, get_sigaltstack, inner_c, inner_excp_c},
+ };
+ use redox_protocols::protocol::{ProcCall, RtSigInfo};
+ 
+@@ -308,15 +308,23 @@ asmfunction!(__relibc_internal_sigentry: ["
+     ldxp x2, x3, [x2]
+     clrex
+ 
+-    // Calculate new sp wrt redzone and alignment
++    // Switch to the alternate signal stack if the handler asked for it
++    // (SA_ONSTACK, in the action's first word) and we are not on it already.
++    // With no alternate stack, top is usize::MAX and bottom 0: sp stays.
+     mov x4, sp
++    tbz x2, #{SA_ONSTACK_BIT}, 4f
++    ldr x5, [x0, #{tcb_sa_off} + {sa_altstack_top}]
++    ldr x6, [x0, #{tcb_sa_off} + {sa_altstack_bottom}]
++    cmp x4, x5
++    csel x4, x5, x4, hi // above the alternate stack: go to its top
++    cmp x4, x6
++    csel x4, x5, x4, ls // below it: go to its top
++4:
++    // Calculate new sp wrt redzone and alignment
+     sub x4, x4, {REDZONE_SIZE}
+     and x4, x4, -{STACK_ALIGN}
+     mov sp, x4
+ 
+-    // skip sigaltstack step if SA_ONSTACK is clear
+-    // tbz x2, #{SA_ONSTACK_BIT}, 2f
+-
+     // Save the FP/SIMD registers, FPCR and FPSR: the handler (and the Rust
+     // code that calls it) may use any of them. They sit above the frame
+     // that SigStack describes, so its layout (ucontext_t) is unchanged.
+@@ -681,11 +689,8 @@ pub unsafe fn manually_enter_trampoline() {
+ 
+ #[expect(unused_variables, reason = "function not yet fully implemented")]
+ pub unsafe fn arch_pre(stack: &mut SigStack, os: &mut SigArea) -> PosixStackt {
+-    PosixStackt {
+-        sp: core::ptr::null_mut(), // TODO
+-        size: 0,                   // TODO
+-        flags: 0,                  // TODO
+-    }
++    // uc_stack: the alternate stack and whether the interrupted code was on it.
++    get_sigaltstack(os, stack.regs.sp).into()
+ }
+ /// map to `si_signo` and `si_code`, from the exception class (ESR_EL1.EC)
+ pub(crate) fn map_err_code(excp: &syscall::Exception) -> (usize, usize) {

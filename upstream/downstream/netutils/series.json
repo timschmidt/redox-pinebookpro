@@ -1,0 +1,30 @@
+{
+  "base": "4900bdc333e291abc61ac8790908a295ec92cd0b",
+  "tree": "2e53056518a24d6fb95af4f713fd5837aea9c66d",
+  "patches": [
+    {
+      "file": "001-host-and-nslookup-dns-src-host-dns-rs.patch",
+      "source": [
+        "47631c12c61e053243f7e041ed10d719686ff479"
+      ]
+    },
+    {
+      "file": "002-host-and-nslookup-dns-src-host-main-rs.patch",
+      "source": [
+        "47631c12c61e053243f7e041ed10d719686ff479"
+      ]
+    },
+    {
+      "file": "003-host-and-nslookup-dns-usage-and-errors-instead-of-a-panic.patch",
+      "source": [
+        "47631c12c61e053243f7e041ed10d719686ff479"
+      ]
+    },
+    {
+      "file": "004-traceroute.patch",
+      "source": [
+        "5756c81e76ac5c8156ba13cd89d8973b20b45c56"
+      ]
+    }
+  ]
+}

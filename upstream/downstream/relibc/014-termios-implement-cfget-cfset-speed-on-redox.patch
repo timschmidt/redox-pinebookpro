@@ -1,0 +1,93 @@
+diff --git a/src/header/termios/mod.rs b/src/header/termios/mod.rs
+index 5b2b324f32bf632690c62be5178fadeeaeed9477..b7073381c4afb630d078d8c7098323f0ed8c33e1 100644
+--- a/src/header/termios/mod.rs
++++ b/src/header/termios/mod.rs
+@@ -171,10 +171,9 @@ pub unsafe extern "C" fn cfgetispeed(termios_p: *const termios) -> speed_t {
+     }
+     #[cfg(target_os = "redox")]
+     {
+-        //TODO
+-        // used to suppress unused_variables lint, remove when redox implemented
+-        let _not_used_yet_redox = termios_p;
+-        0
++        // Redox's termios has no speed fields; the speed lives in the low
++        // bits of c_cflag (the classic CBAUD layout, see REDOX_CBAUD).
++        unsafe { ((*termios_p).c_cflag as usize & REDOX_CBAUD) as speed_t }
+     }
+ }
+ 
+@@ -195,10 +194,22 @@ pub unsafe extern "C" fn cfgetospeed(termios_p: *const termios) -> speed_t {
+     }
+     #[cfg(target_os = "redox")]
+     {
+-        //TODO
+-        // used to suppress unused_variables lint, remove when redox implemented
+-        let _not_used_yet_redox = termios_p;
+-        0
++        // Redox's termios has no speed fields; the speed lives in the low
++        // bits of c_cflag (the classic CBAUD layout, see REDOX_CBAUD).
++        unsafe { ((*termios_p).c_cflag as usize & REDOX_CBAUD) as speed_t }
++    }
++}
++
++/// Mask of the baud rate bits in `c_cflag` on Redox (B0 to B4000000 are
++/// 0o0 to 0o36; the lowest other c_cflag bit is CS6 = 0o400).
++#[cfg(target_os = "redox")]
++const REDOX_CBAUD: usize = 0o37;
++
++#[cfg(target_os = "redox")]
++unsafe fn set_redox_speed(termios_p: *mut termios, speed: speed_t) {
++    unsafe {
++        (*termios_p).c_cflag =
++            ((*termios_p).c_cflag & !(REDOX_CBAUD as tcflag_t)) | speed as tcflag_t;
+     }
+ }
+ 
+@@ -212,15 +223,21 @@ pub unsafe extern "C" fn cfgetospeed(termios_p: *const termios) -> speed_t {
+ #[unsafe(no_mangle)]
+ pub unsafe extern "C" fn cfsetispeed(termios_p: *mut termios, speed: speed_t) -> c_int {
+     match speed as usize {
+-        // TODO redox impl
+         #[cfg(target_os = "linux")]
+         B0..=B38400 | B57600..=B4000000 => {
+             unsafe { (*termios_p).__c_ispeed = speed };
+             0
+         }
++        // One speed for both directions; an input speed of 0 means "same as
++        // the output speed" (POSIX), so it leaves c_cflag alone.
++        #[cfg(target_os = "redox")]
++        B0..=B4000000 => {
++            if speed != 0 {
++                unsafe { set_redox_speed(termios_p, speed) };
++            }
++            0
++        }
+         _ => {
+-            // used to suppress unused_variables lint, remove when redox implemented
+-            let _not_used_yet_redox = termios_p;
+             platform::ERRNO.set(errno::EINVAL);
+             -1
+         }
+@@ -237,15 +254,19 @@ pub unsafe extern "C" fn cfsetispeed(termios_p: *mut termios, speed: speed_t) ->
+ #[unsafe(no_mangle)]
+ pub unsafe extern "C" fn cfsetospeed(termios_p: *mut termios, speed: speed_t) -> c_int {
+     match speed as usize {
+-        // TODO redox impl
+         #[cfg(target_os = "linux")]
+         B0..=B38400 | B57600..=B4000000 => {
+             unsafe { (*termios_p).__c_ospeed = speed };
+             0
+         }
++        // One speed for both directions; an input speed of 0 means "same as
++        // the output speed" (POSIX), so it leaves c_cflag alone.
++        #[cfg(target_os = "redox")]
++        B0..=B4000000 => {
++            unsafe { set_redox_speed(termios_p, speed) };
++            0
++        }
+         _ => {
+-            // used to suppress unused_variables lint, remove when redox implemented
+-            let _not_used_yet_redox = termios_p;
+             platform::ERRNO.set(errno::EINVAL);
+             -1
+         }

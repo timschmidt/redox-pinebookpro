@@ -1,0 +1,84 @@
+diff --git a/netstack/src/scheme/udp.rs b/netstack/src/scheme/udp.rs
+index 7c551b3c89f1ef3c1c6ad2226592c0937f8d0c31..7607c590602d98151cbb0ff323748daf0ba9200d 100644
+--- a/netstack/src/scheme/udp.rs
++++ b/netstack/src/scheme/udp.rs
+@@ -119,6 +119,53 @@ impl<'a> SchemeSocket for UdpSocket<'a> {
+         self.set_hop_limit(Some(hop_limit));
+     }
+ 
++    /// "bind-source", which relibc's connect() sends after connecting: a
++    /// socket bound to the unspecified address is bound to the source
++    /// address of the route to its peer, as on Linux, so that getsockname()
++    /// reports the address datagrams go out from (programs learn their own
++    /// address this way). sendto() connects a copy for each datagram and
++    /// does not send it. Not for broadcast or multicast peers (a DHCP
++    /// client must keep receiving broadcasts), and not with datagrams
++    /// queued: rebinding a smoltcp socket drops them.
++    fn connect_bound(
++        &mut self,
++        data: &mut Self::DataT,
++        _port_set: &mut PortSet,
++        path: &str,
++        context: &Context,
++    ) -> SyscallResult<bool> {
++        if path != "bind-source" {
++            return Ok(false);
++        }
++        let remote = *data;
++        let Some(remote_addr) = remote.addr.filter(|_| remote.is_specified()) else {
++            return Ok(false);
++        };
++        let smoltcp::wire::IpAddress::Ipv4(remote_v4) = remote_addr;
++        if remote_v4.is_broadcast() || remote_v4.is_multicast() {
++            return Ok(false);
++        }
++        let local = self.endpoint();
++        if local.addr.is_some() || local.port == 0 || udp::Socket::can_recv(self) {
++            return Ok(false);
++        }
++        let Some(src) = context
++            .route_table
++            .borrow()
++            .lookup_src_addr(&remote_addr)
++            .filter(|src| !src.is_unspecified())
++        else {
++            return Ok(false);
++        };
++        self.close();
++        self.bind(IpListenEndpoint {
++            addr: Some(src),
++            port: local.port,
++        })
++        .map_err(|_| SyscallError::new(syscall::EINVAL))?;
++        Ok(true)
++    }
++
+     fn get_setting(
+         _file: &SocketFile<Self::DataT>,
+         _setting: Self::SettingT,
+@@ -175,8 +222,8 @@ impl<'a> SchemeSocket for UdpSocket<'a> {
+ 
+         if remote_endpoint.is_specified() {
+             let local_endpoint_addr = match local_endpoint.addr {
+-                Some(addr) if addr.is_unspecified() => Some(addr),
+-                _ => {
++                Some(addr) => Some(addr),
++                None => {
+                     // local ip is 0.0.0.0, resolve it
+                     let route_table = context.route_table.borrow();
+                     let addr = route_table
+@@ -284,6 +331,14 @@ impl<'a> SchemeSocket for UdpSocket<'a> {
+                 // there's no accept() for UDP
+                 return Err(SyscallError::new(syscall::EOPNOTSUPP));
+             }
++            "bind-source" => {
++                // Handled by connect_bound(); the copy stays connected.
++                if let SchemeFile::Socket(ref udp_handle) = *file {
++                    SchemeFile::Socket(udp_handle.clone_with_data(udp_handle.data))
++                } else {
++                    return Err(SyscallError::new(syscall::EBADF));
++                }
++            }
+             "disconnect" => {
+                 let remote_endpoint = IpListenEndpoint {
+                     addr: None,

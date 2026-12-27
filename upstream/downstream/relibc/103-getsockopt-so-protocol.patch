@@ -1,0 +1,31 @@
+diff --git a/src/platform/redox/socket.rs b/src/platform/redox/socket.rs
+index ad8553f54cd6db95acbd469402e65a5fd110aaeb..c6cc94b98703c13c576faac9245a373e1a5d201d 100644
+--- a/src/platform/redox/socket.rs
++++ b/src/platform/redox/socket.rs
+@@ -24,7 +24,7 @@ use crate::{
+             ENOTSOCK, EOPNOTSUPP, EPIPE, EPROTONOSUPPORT,
+         },
+         fcntl,
+-        netinet_in::{IP_TTL, IPPROTO_IP, IPPROTO_TCP, in_addr, in_addr_t, in_port_t, sockaddr_in},
++        netinet_in::{IP_TTL, IPPROTO_IP, IPPROTO_TCP, IPPROTO_UDP, in_addr, in_addr_t, in_port_t, sockaddr_in},
+         netinet_tcp::{TCP_KEEPCNT, TCP_KEEPIDLE, TCP_KEEPINTVL, TCP_NODELAY},
+         signal::SIGPIPE,
+         sys_select::timeval,
+@@ -795,6 +795,17 @@ impl PalSocket for Sys {
+                     *option = socket_domain_type(socket)?.1;
+                     return Ok(size_of::<c_int>() as socklen_t);
+                 }
++                // CPython's socket(fileno=fd) asks for it (it went to
++                // netstack, which answered ENOPROTOOPT).
++                SO_PROTOCOL => {
++                    let option = option_c_int(option_value)?;
++                    *option = match socket_domain_type(socket)? {
++                        (AF_INET, SOCK_STREAM) => c_int::from(IPPROTO_TCP),
++                        (AF_INET, SOCK_DGRAM) => c_int::from(IPPROTO_UDP),
++                        _ => 0,
++                    };
++                    return Ok(size_of::<c_int>() as socklen_t);
++                }
+                 _ => {
+                     let metadata = [SocketCall::GetSockOpt as u64, option_name as u64];
+                     let true_len = redox_rt::sys::sys_call_ro(

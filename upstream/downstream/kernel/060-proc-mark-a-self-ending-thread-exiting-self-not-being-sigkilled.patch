@@ -1,0 +1,58 @@
+diff --git a/src/context/context.rs b/src/context/context.rs
+index defd65515455f038795a41dc310e7dd14c6db1e3..05f6091953324b726641a79d44a814659e909502 100644
+--- a/src/context/context.rs
++++ b/src/context/context.rs
+@@ -167,6 +167,10 @@ pub struct Context {
+     /// interrupts or syscalls occur. This flag is set for all contexts but kmain.
+     pub userspace: bool,
+     pub being_sigkilled: bool,
++    /// The context ended itself (a thread exiting): it exits at the end of
++    /// its current system call. Not `being_sigkilled`, which procmgr reads
++    /// back as "killed by SIGKILL".
++    pub exiting_self: bool,
+     /// A file to close when the context exits at the end of its current
+     /// system call (the status handle a thread ends itself through).
+     pub close_on_exit: Option<FileHandle>,
+@@ -258,6 +262,7 @@ impl Context {
+             is_active: false,
+             queue_key: None,
+             being_sigkilled: false,
++            exiting_self: false,
+             close_on_exit: None,
+             owner_proc_id,
+ 
+diff --git a/src/context/switch.rs b/src/context/switch.rs
+index 3122f3823e95e9ef1db9f1d55353358c1775a9ab..88e70d6396d5bebd552ec8d09289d665ac51c13c 100644
+--- a/src/context/switch.rs
++++ b/src/context/switch.rs
+@@ -1363,7 +1363,7 @@ unsafe fn switch_to(
+     percpu
+         .switch_internals
+         .being_sigkilled
+-        .set(next_context.being_sigkilled);
++        .set(next_context.being_sigkilled || next_context.exiting_self);
+ 
+     unsafe {
+         percpu.new_addrsp_guard.set(addr_space_guard);
+diff --git a/src/scheme/proc.rs b/src/scheme/proc.rs
+index 780fca772af9e23ff9fa528bf286d253ebc8f779..631a5162db049feefbac60be32438888a38b6e67 100644
+--- a/src/scheme/proc.rs
++++ b/src/scheme/proc.rs
+@@ -1466,7 +1466,7 @@ impl ContextHandle {
+                             {
+                                 let mut ctxt = context.write(token.token());
+                                 ctxt.close_on_exit = close;
+-                                ctxt.being_sigkilled = true;
++                                ctxt.exiting_self = true;
+                             }
+                             crate::percpu::PercpuBlock::current()
+                                 .switch_internals
+@@ -1570,7 +1570,7 @@ impl ContextHandle {
+                             {
+                                 let mut ctxt = context.write(token.token());
+                                 ctxt.close_on_exit = close;
+-                                ctxt.being_sigkilled = true;
++                                ctxt.exiting_self = true;
+                             }
+                             crate::percpu::PercpuBlock::current()
+                                 .switch_internals

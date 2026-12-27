@@ -1,0 +1,68 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 1b74f69b941788932eaaa5306121ffb7ae24443b..11c6b385a2fa4c016b659eb8e1d8f7b94fbb8c58 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -99,6 +99,8 @@ numa = ["multi_core"]
+ profiling = []
+ drop_panic = []
+ busy_panic = []
++# /scheme/sys/uregs: the saved user PC, LR and SP of each context (debugging).
++sys_uregs = []
+ qemu_debug = []
+ serial_debug = []
+ system76_ec_debug = []
+diff --git a/src/scheme/sys/context.rs b/src/scheme/sys/context.rs
+index 65d09bddfdeb7e32e5ecc0c577e0c8ba2c16fe89..a2008eaa0638e07851de2dac3e1a1bc4d491799a 100644
+--- a/src/scheme/sys/context.rs
++++ b/src/scheme/sys/context.rs
+@@ -205,3 +205,37 @@ fn format_bytes_inner(memory: usize, divisor: usize, suffix: &'static str) -> St
+     let _ = write!(s, " {suffix}");
+     s
+ }
++
++/// One line per userspace context: its user PC, LR and SP as saved at its
++/// last entry into the kernel. For a context spinning in userspace this
++/// samples where it spins (each timer interrupt saves a new frame).
++#[cfg(all(feature = "sys_uregs", target_arch = "aarch64"))]
++pub fn uregs(token: &mut CleanLockToken) -> Result<Vec<u8>> {
++    let mut string = String::from("ID     PID   STAT  PC               LR               SP               NAME\n");
++    let mut contexts = contexts(token.downgrade());
++    let (contexts, mut token) = contexts.token_split();
++    for context_ref in contexts.iter() {
++        let context = context_ref.read(token.token());
++        let Some(regs) = context.regs() else {
++            continue;
++        };
++        let status = match context.status {
++            context::Status::Runnable => 'R',
++            context::Status::Blocked | context::Status::HardBlocked { .. } => 'B',
++            context::Status::Dead { .. } => 'Z',
++        };
++        let _ = writeln!(
++            string,
++            "{:<7}{:<6}{}{}    {:016x} {:016x} {:016x} {}",
++            context.debug_id,
++            context.pid,
++            status,
++            if context.running { '+' } else { ' ' },
++            { regs.iret.elr_el1 },
++            { regs.preserved.x30 },
++            { regs.iret.sp_el0 },
++            context.name,
++        );
++    }
++    Ok(string.into_bytes())
++}
+diff --git a/src/scheme/sys/mod.rs b/src/scheme/sys/mod.rs
+index e35a0cf5faed974583d588d5ecfc40f91e3d6261..c63cd60237c8bb796259f6b121e880c7ac4cd636 100644
+--- a/src/scheme/sys/mod.rs
++++ b/src/scheme/sys/mod.rs
+@@ -71,6 +71,8 @@ static HANDLES: RwLock<L1, HandleMap<Handle>> = RwLock::new(HandleMap::new());
+ const FILES: &[(&str, Kind)] = &[
+     ("block", Rd(block::resource)),
+     ("context", Rd(context::resource)),
++    #[cfg(all(feature = "sys_uregs", target_arch = "aarch64"))]
++    ("uregs", Rd(context::uregs)),
+     ("cpu", Rd(cpu::resource)),
+     #[cfg(feature = "sys_fdstat")]
+     ("fdstat", Rd(fdstat::resource)),

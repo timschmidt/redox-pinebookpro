@@ -1,0 +1,169 @@
+diff --git a/src/header/dl-tls/mod.rs b/src/header/dl-tls/mod.rs
+index eab935d7ab2f0860aa70b34eecbb36fa3a7a1336..69d71a1931860bbf089d70ea77db78e4860c1ba4 100644
+--- a/src/header/dl-tls/mod.rs
++++ b/src/header/dl-tls/mod.rs
+@@ -22,6 +22,10 @@ pub struct dl_tls_index {
+ pub unsafe extern "C" fn __tls_get_addr(ti: *mut dl_tls_index) -> *mut c_void {
+     let tcb = unsafe { Tcb::current().unwrap() };
+     let ti = unsafe { &*ti };
++    if ti.ti_module > tcb.masters().map_or(0, |masters| masters.len()) {
++        // A module dlopen()ed by another thread after this one started.
++        tcb.refresh_masters();
++    }
+     let masters = tcb.masters().unwrap();
+ 
+     #[cfg(feature = "trace_tls")]
+diff --git a/src/ld_so/tcb.rs b/src/ld_so/tcb.rs
+index d430a36eb5b6e73957cb2f34266fc433b66106e4..793266ec3ab6b529a9a27b9b82a67695db359fa4 100644
+--- a/src/ld_so/tcb.rs
++++ b/src/ld_so/tcb.rs
+@@ -73,6 +73,10 @@ const _: () = {
+     }
+ };
+ 
++/// The process-wide TLS masters (address, count), indexed by module id - 1; see
++/// [`Tcb::append_masters`].
++static MASTERS: Mutex<(usize, usize)> = Mutex::new((0, 0));
++
+ impl Tcb {
+     /// Create a new TCB
+     ///
+@@ -197,20 +201,33 @@ impl Tcb {
+     }
+ 
+     /// The initial images for TLS
+-    pub unsafe fn append_masters(&mut self, mut new_masters: Vec<Master>) {
+-        if self.masters_ptr.is_null() {
+-            self.masters_ptr = new_masters.as_mut_ptr();
+-            self.masters_len = new_masters.len() * mem::size_of::<Master>();
+-            mem::forget(new_masters);
++    pub unsafe fn append_masters(&mut self, new_masters: Vec<Master>) {
++        // Module ids come from the linker, in load order across all threads, so append to
++        // the process-wide list: this thread's own copy can be older (another thread may
++        // have dlopen()ed since this one started).
++        let mut global = MASTERS.lock();
++        // XXX: [`Vec::from_raw_parts`] cannot be used here as the masters were originally
++        // allocated by the ld.so allocator and that would violate that function's invariants.
++        // The old lists are leaked: other threads may still be reading them.
++        let mut masters = if global.0 != 0 {
++            unsafe { slice::from_raw_parts(global.0 as *const Master, global.1) }.to_vec()
+         } else {
+-            // XXX: [`Vec::from_raw_parts`] cannot be used here as the masters were originally
+-            // allocated by the ld.so allocator and that would violate that function's invariants.
+-            let mut masters = self.masters().unwrap().to_vec();
+-            masters.extend(new_masters);
+-
+-            self.masters_ptr = masters.as_mut_ptr();
+-            self.masters_len = masters.len() * mem::size_of::<Master>();
+-            mem::forget(masters);
++            self.masters().map(|masters| masters.to_vec()).unwrap_or_default()
++        };
++        masters.extend(new_masters);
++
++        self.masters_ptr = masters.as_mut_ptr();
++        self.masters_len = masters.len() * mem::size_of::<Master>();
++        *global = (masters.as_mut_ptr() as usize, masters.len());
++        mem::forget(masters);
++    }
++
++    /// Picks up TLS masters appended by other threads (dlopen() after this thread started).
++    pub fn refresh_masters(&mut self) {
++        let global = MASTERS.lock();
++        if global.0 != 0 && global.1 * mem::size_of::<Master>() > self.masters_len {
++            self.masters_ptr = global.0 as *mut Master;
++            self.masters_len = global.1 * mem::size_of::<Master>();
+         }
+     }
+ 
+diff --git a/tests/dlopen_tls_thread.c b/tests/dlopen_tls_thread.c
+index 0fb3e6c60e3c38777af06290c757e01d8a9965f5..3bf6acc9ebe7839cbec7e96e5df6646e1178b2f2 100644
+--- a/tests/dlopen_tls_thread.c
++++ b/tests/dlopen_tls_thread.c
+@@ -1,13 +1,33 @@
+-// Thread-local data of a dlopen()ed library, read first from a thread
+-// created after dlopen() (whose DTV is still empty) and then from main.
++// Thread-local data of a dlopen()ed library, read first from threads
++// created after dlopen() (whose DTV is still empty), then from a thread
++// created before dlopen(), and then from main.
+ #include <dlfcn.h>
+ #include <pthread.h>
+ #include <stdio.h>
+ #include <stdlib.h>
++#include <unistd.h>
+ 
+ static int (*tls_get)(void);
+ static void (*tls_set)(int);
+ 
++static int ready[2], go[2];
++
++// Started before dlopen(): waits until main has loaded the library.
++static void *early_thread_main(void *arg) {
++    (void)arg;
++    char c;
++    if (write(ready[1], "r", 1) != 1) {
++        return NULL;
++    }
++    if (read(go[0], &c, 1) != 1) {
++        return NULL;
++    }
++    int first = tls_get();
++    tls_set(6);
++    printf("early thread: first %d, after set %d\n", first, tls_get());
++    return NULL;
++}
++
+ static void *thread_main(void *arg) {
+     (void)arg;
+     int first = tls_get();
+@@ -17,13 +37,26 @@ static void *thread_main(void *arg) {
+ }
+ 
+ int main(void) {
++    pthread_t early;
++    char c;
++    if (pipe(ready) != 0 || pipe(go) != 0 ||
++        pthread_create(&early, NULL, early_thread_main, NULL) != 0) {
++        printf("setup failed\n");
++        return EXIT_FAILURE;
++    }
++    if (read(ready[0], &c, 1) != 1) {
++        printf("setup failed\n");
++        return EXIT_FAILURE;
++    }
++
+     void *handle = dlopen("libtlsthread.so", RTLD_NOW | RTLD_LOCAL);
+     if (!handle) {
+         printf("dlopen(libtlsthread.so): %s\n", dlerror());
+         return EXIT_FAILURE;
+     }
+-    tls_get = (int (*)(void))dlsym(handle, "tls_get");
+-    tls_set = (void (*)(int))dlsym(handle, "tls_set");
++    // POSIX allows this conversion; ISO C (-pedantic) does not, hence the cast through void **.
++    *(void **)&tls_get = dlsym(handle, "tls_get");
++    *(void **)&tls_set = dlsym(handle, "tls_set");
+     if (!tls_get || !tls_set) {
+         printf("dlsym failed\n");
+         return EXIT_FAILURE;
+@@ -39,6 +72,12 @@ int main(void) {
+         pthread_join(t, NULL);
+     }
+ 
++    if (write(go[1], "g", 1) != 1) {
++        printf("write failed\n");
++        return EXIT_FAILURE;
++    }
++    pthread_join(early, NULL);
++
+     printf("main: %d\n", tls_get());
+     tls_set(9);
+     printf("main: after set %d\n", tls_get());
+diff --git a/tests/expected/dlopen_tls_thread.stdout b/tests/expected/dlopen_tls_thread.stdout
+index 2cd421213db0857ae2c27504136c4b985d82c8bf..59e5338a2740b7e891893d7649fe68e27863f057 100644
+--- a/tests/expected/dlopen_tls_thread.stdout
++++ b/tests/expected/dlopen_tls_thread.stdout
+@@ -1,4 +1,5 @@
+ thread: first 21, after set 5
+ thread: first 21, after set 5
++early thread: first 21, after set 6
+ main: 21
+ main: after set 9

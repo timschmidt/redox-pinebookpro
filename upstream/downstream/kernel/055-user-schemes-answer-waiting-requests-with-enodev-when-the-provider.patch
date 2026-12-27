@@ -1,0 +1,127 @@
+diff --git a/src/scheme/mod.rs b/src/scheme/mod.rs
+index 95f59c7760d7729b51b9e6d989e50c446ee34c99..e2471611c87efa4daa43815da0a5f635174e3e94 100644
+--- a/src/scheme/mod.rs
++++ b/src/scheme/mod.rs
+@@ -268,10 +268,12 @@ impl SchemeList {
+         let scheme = handles().write(token.token()).remove(&SchemeId(id));
+ 
+         assert!(scheme.is_some());
+-        if let Some(Handle::Scheme(KernelSchemes::User(user))) = scheme
+-            && let Some(user) = Arc::into_inner(user.inner)
+-        {
+-            user.into_drop(token);
++        if let Some(Handle::Scheme(KernelSchemes::User(user))) = scheme {
++            // Callers still waiting in its requests hold references.
++            user.inner.provider_gone(token);
++            if let Some(user) = Arc::into_inner(user.inner) {
++                user.into_drop(token);
++            }
+         }
+     }
+ }
+diff --git a/src/scheme/user.rs b/src/scheme/user.rs
+index e02f8da496aa9024260e80964a4be6f9b0f0e450..c434dcff6d6beb8260fdff1ec1ae92e58b747db5 100644
+--- a/src/scheme/user.rs
++++ b/src/scheme/user.rs
+@@ -5,6 +5,7 @@ use alloc::{
+ use core::{
+     mem::{self, size_of, ManuallyDrop},
+     num::NonZeroUsize,
++    sync::atomic::{AtomicBool, Ordering},
+ };
+ use slab::Slab;
+ use syscall::{
+@@ -46,6 +47,10 @@ pub struct UserInner {
+ 
+     // TODO: custom packed radix tree data structure
+     states: Mutex<L1, Slab<State>>,
++
++    /// The provider closed its socket: no request will ever be answered.
++    /// Set and read with `states` locked.
++    dead: AtomicBool,
+ }
+ 
+ enum State {
+@@ -179,6 +184,69 @@ impl UserInner {
+             context,
+             todo: WaitQueue::new(),
+             states: Mutex::new(Slab::with_capacity(32)),
++            dead: AtomicBool::new(false),
++        }
++    }
++
++    /// The provider closed its socket. Callers blocked in its requests
++    /// (each holds a reference to this, so it is not dropped while they
++    /// wait) used to wait forever: only SIGKILL got them out, and other
++    /// signals only queued a cancelation nobody would read. Answer them
++    /// all with ENODEV, as calls to a gone scheme get, and refuse new ones.
++    pub fn provider_gone(&self, token: &mut CleanLockToken) {
++        let mut to_close = Vec::new();
++        {
++            let mut states_lock = self.states.lock(token.token());
++            let (states, mut lock_token) = states_lock.token_split();
++            self.dead.store(true, Ordering::SeqCst);
++            for (_, o) in states.iter_mut() {
++                match mem::replace(o, State::Placeholder) {
++                    State::Waiting { context, fds, .. } => {
++                        to_close.extend(
++                            fds.into_iter()
++                                .filter_map(|f| Arc::try_unwrap(f).ok())
++                                .map(RwLock::into_inner),
++                        );
++                        // The caller removes the entry once it sees the
++                        // response; a caller that is gone leaves a
++                        // placeholder, which costs only its slot.
++                        if let Some(context) = context.upgrade() {
++                            *o = State::Responded(Response::Regular(
++                                Err(Error::new(ENODEV)),
++                                0,
++                                false,
++                            ));
++                            unblock_context(&context, &mut lock_token.token().downgrade());
++                        }
++                    }
++                    State::Fmap(context) => {
++                        // A page fault waiting for the provider: wake it
++                        // without a frame (the fault then fails).
++                        if let Some(context) = context.upgrade() {
++                            let mut wake = (false, None);
++                            let mut l1_token = lock_token.token();
++                            let mut ctx_token = l1_token.downgrade();
++                            {
++                                let mut guard = context.write(ctx_token.token());
++                                if let Status::HardBlocked {
++                                    reason: HardBlockedReason::AwaitingMmap { .. },
++                                } = guard.status
++                                {
++                                    guard.status = Status::Runnable;
++                                    wake = (true, guard.cpu_id);
++                                }
++                            }
++                            if wake.0 {
++                                wakeup_context(&context, wake.1, &mut ctx_token);
++                            }
++                        }
++                    }
++                    other => *o = other,
++                }
++            }
++        }
++        for fd in to_close {
++            let _ = fd.try_close(token);
+         }
+     }
+ 
+@@ -237,6 +305,12 @@ impl UserInner {
+                 .block("UserInner::call");
+             {
+                 let mut states = self.states.lock(token.token());
++                if self.dead.load(Ordering::SeqCst) {
++                    states.remove(sqe.tag as usize);
++                    drop(states);
++                    current_context.write(token.token()).unblock_no_ipi();
++                    return Err(Error::new(ENODEV));
++                }
+                 states[sqe.tag as usize] = State::Waiting {
+                     context: Arc::downgrade(&current_context),
+                     fds,

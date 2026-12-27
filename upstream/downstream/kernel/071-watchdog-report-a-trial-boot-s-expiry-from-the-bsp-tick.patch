@@ -1,0 +1,27 @@
+diff --git a/src/arch/aarch64/device/watchdog.rs b/src/arch/aarch64/device/watchdog.rs
+index b3796f5c81d4e6cd9fdcd7ed9484e9c0e86e4779..e6690a692e6d0ba5fef92c8b5a6ce91e86017574 100644
+--- a/src/arch/aarch64/device/watchdog.rs
++++ b/src/arch/aarch64/device/watchdog.rs
+@@ -123,14 +123,20 @@ fn trial_allows_pet() -> bool {
+                 return true;
+             }
+             // Expired unless confirmed meanwhile.
+-            TRIAL
++            let expired = TRIAL
+                 .compare_exchange(
+                     TRIAL_RUNNING,
+                     TRIAL_EXPIRED,
+                     Ordering::AcqRel,
+                     Ordering::Relaxed,
+                 )
+-                .is_err()
++                .is_ok();
++            if expired {
++                // From this (BSP) tick too: the watchdog interrupt goes to
++                // CPU 1, which may be the CPU that hangs with interrupts off.
++                super::hangdiag::report("trial boot not confirmed (BSP)");
++            }
++            !expired
+         }
+         TRIAL_EXPIRED => false,
+         _ => true,

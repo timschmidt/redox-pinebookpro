@@ -1,0 +1,29 @@
+diff --git a/src/platform/redox/mod.rs b/src/platform/redox/mod.rs
+index 0cb972d3f7f84725a8db1b092f466c986a996f0a..0bb3143f272eec4c81fe2ec6702a8be2099bb79d 100644
+--- a/src/platform/redox/mod.rs
++++ b/src/platform/redox/mod.rs
+@@ -1149,6 +1149,24 @@ impl Pal for Sys {
+     }
+ 
+     unsafe fn madvise(addr: *mut c_void, len: usize, flags: c_int) -> Result<()> {
++        use crate::header::sys_mman::{
++            MADV_DODUMP, MADV_DONTDUMP, MADV_NORMAL, MADV_RANDOM, MADV_SEQUENTIAL, MADV_WILLNEED,
++        };
++        // Hints that change nothing a program can see: accepted quietly
++        // (sshd marks its key memory MADV_DONTDUMP; Redox writes no core
++        // dumps). MADV_DONTNEED zeroes anonymous memory on Linux, which is
++        // not done here: still logged.
++        if matches!(
++            flags,
++            MADV_NORMAL
++                | MADV_RANDOM
++                | MADV_SEQUENTIAL
++                | MADV_WILLNEED
++                | MADV_DONTDUMP
++                | MADV_DODUMP
++        ) {
++            return Ok(());
++        }
+         todo_skip!(
+             0,
+             "madvise({:p}, 0x{:x}, 0x{:x}): not implemented",

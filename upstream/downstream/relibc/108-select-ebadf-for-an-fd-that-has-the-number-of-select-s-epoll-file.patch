@@ -1,0 +1,17 @@
+diff --git a/src/header/sys_select/mod.rs b/src/header/sys_select/mod.rs
+index 46659ef7d8129dbff55729f709b710ce075d4710..106f49d30f249cde3e89d16d8a79bb722302bbd5 100644
+--- a/src/header/sys_select/mod.rs
++++ b/src/header/sys_select/mod.rs
+@@ -88,6 +88,12 @@ pub unsafe fn select_epoll(
+         }
+ 
+         if events > 0 {
++            if fd == *ep {
++                // The epoll file took a free number: the caller's fd was
++                // not open (it was closed before the call).
++                crate::platform::ERRNO.set(errno::EBADF);
++                return -1;
++            }
+             let mut event = epoll_event::new(events, epoll_data { fd });
+             if unsafe { epoll_ctl(*ep, EPOLL_CTL_ADD, fd, &raw mut event) } < 0 {
+                 if crate::platform::ERRNO.get() == errno::EPERM {

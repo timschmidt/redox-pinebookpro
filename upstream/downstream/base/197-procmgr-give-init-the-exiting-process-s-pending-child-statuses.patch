@@ -1,0 +1,27 @@
+diff --git a/bootstrap/src/procmgr.rs b/bootstrap/src/procmgr.rs
+index 8940e5764146adf206c816f91697ad015bd9fe89..f28bf0941bc32ab645a6aacb97ae9dffd35fcebd 100644
+--- a/bootstrap/src/procmgr.rs
++++ b/bootstrap/src/procmgr.rs
+@@ -2217,9 +2217,21 @@ impl<'a> ProcScheme<'a> {
+                                     INIT_PID
+                                 );
+                                 child.ppid = INIT_PID;
+-                                init_rc.borrow_mut().waitpid.append(&mut child.waitpid);
++                                // The child's own waitpid entries (its
++                                // children's statuses) stay with it: it is
++                                // alive and may still wait for them.
+                                 drop(child);
+                             }
++                            // Children that already exited left their
++                            // statuses with the exiting process; init
++                            // adopts those zombies, so it must get the
++                            // statuses too, or it can never reap them.
++                            if let Some(exiting_rc) = self.processes.get(&current_pid)
++                                && !Rc::ptr_eq(exiting_rc, init_rc)
++                            {
++                                let mut pending = core::mem::take(&mut exiting_rc.borrow_mut().waitpid);
++                                init_rc.borrow_mut().waitpid.append(&mut pending);
++                            }
+                             // Check if any process group ID would become orphaned as a result of
+                             // this exit.
+                             for (affected_pgid, was_orphaned) in affected_pgids {

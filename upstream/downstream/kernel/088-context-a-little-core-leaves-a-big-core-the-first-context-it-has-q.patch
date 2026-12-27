@@ -1,0 +1,31 @@
+diff --git a/src/context/switch.rs b/src/context/switch.rs
+index 440f8a958c11a106ec98dc88a0aecf96be417aad..54e200a116955da9c908bb29ce04221fbf42ad08 100644
+--- a/src/context/switch.rs
++++ b/src/context/switch.rs
+@@ -1006,6 +1006,15 @@ fn select_next_context(
+                 let mut stolen = percpu.switch_internals.tmp_steal.borrow_mut();
+                 stolen.clear();
+ 
++                // A slower core leaves a faster one the first context it
++                // has queued: that core runs it as soon as the current one
++                // yields (often a daemon woken there briefly). Taking it
++                // moved busy loops back to a little core many times a
++                // second, right after they had moved to an idle big one.
++                let mut leave = usize::from(
++                    context::cpu_capacity(percpu) < context::cpu_capacity(target_percpu),
++                );
++
+                 for (
+                     key,
+                     ContextQueueValue {
+@@ -1034,6 +1043,10 @@ fn select_next_context(
+                     {
+                         continue;
+                     }
++                    if leave > 0 {
++                        leave -= 1;
++                        continue;
++                    }
+ 
+                     let mut best_addr_space = None;
+                     if let Some(addr_space) = &guard.addr_space {

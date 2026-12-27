@@ -1,0 +1,116 @@
+diff --git a/netstack/src/scheme/socket.rs b/netstack/src/scheme/socket.rs
+index 29c378f914211f8f241a18f8eaec42ba8dabbd54..8836bffc535d174eff8e1faca5115b7f51484d28 100644
+--- a/netstack/src/scheme/socket.rs
++++ b/netstack/src/scheme/socket.rs
+@@ -43,6 +43,22 @@ fn bool_opt_bit(name: usize) -> Option<u32> {
+     }
+ }
+ 
++/// TCP_NODELAY, kept in `bool_opts` with the socket-level options (no SO_
++/// option uses this bit) and applied to the TCP socket (Nagle off).
++pub const TCP_NODELAY_BIT: u32 = 1 << 31;
++
++/// The `bool_opts` bit of the option a sockopt call names: relibc passes the
++/// level as a third word for options of other levels than SOL_SOCKET.
++fn opt_bit(metadata: &[u64]) -> Result<Option<u32>, SyscallError> {
++    const IPPROTO_TCP: u64 = 6;
++    const TCP_NODELAY: u64 = 1;
++    match metadata.get(2) {
++        None => Ok(bool_opt_bit(metadata[1] as usize)),
++        Some(&IPPROTO_TCP) if metadata[1] == TCP_NODELAY => Ok(Some(TCP_NODELAY_BIT)),
++        Some(_) => Err(SyscallError::new(syscall::ENOPROTOOPT)),
++    }
++}
++
+ /// Connections a listening socket keeps for accept() at most. Past this,
+ /// further connections are refused until one is accepted.
+ const MAX_BACKLOG: usize = 8;
+@@ -245,6 +261,10 @@ where
+     fn hop_limit(&self) -> u8;
+     fn set_hop_limit(&mut self, hop_limit: u8);
+ 
++    /// Act on the on/off options of `bool_opts` that this kind of socket
++    /// implements.
++    fn apply_bool_opts(&mut self, _bool_opts: u32) {}
++
+     fn get_setting(
+         file: &SocketFile<Self::DataT>,
+         setting: Self::SettingT,
+@@ -721,7 +741,7 @@ where
+             // SocketCall::Bind => self.handle_bind(id, &payload),
+             // SocketCall::Connect => self.handle_connect(id, &payload),
+             SocketCall::SetSockOpt => {
+-                let Some(bit) = bool_opt_bit(metadata[1] as usize) else {
++                let Some(bit) = opt_bit(metadata)? else {
+                     // Others are accepted and ignored.
+                     return Ok(0);
+                 };
+@@ -730,20 +750,28 @@ where
+                     .ok_or(SyscallError::new(EINVAL))?
+                     .iter()
+                     .any(|&b| b != 0);
+-                let bool_opts = match self.handles.get_mut(fd)? {
+-                    Handle::Null(null) => &mut null.bool_opts,
+-                    Handle::File(SchemeFile::Socket(file)) => &mut file.bool_opts,
+-                    _ => return Err(SyscallError::new(syscall::EBADF)),
++                let set = |bool_opts: &mut u32| {
++                    if value {
++                        *bool_opts |= bit;
++                    } else {
++                        *bool_opts &= !bit;
++                    }
+                 };
+-                if value {
+-                    *bool_opts |= bit;
+-                } else {
+-                    *bool_opts &= !bit;
++                match self.handles.get_mut(fd)? {
++                    Handle::Null(null) => set(&mut null.bool_opts),
++                    Handle::File(SchemeFile::Socket(file)) => {
++                        set(&mut file.bool_opts);
++                        self.socket_set
++                            .borrow_mut()
++                            .get_mut::<SocketT>(file.socket_handle)
++                            .apply_bool_opts(file.bool_opts);
++                    }
++                    _ => return Err(SyscallError::new(syscall::EBADF)),
+                 }
+                 Ok(0)
+             }
+             SocketCall::GetSockOpt => {
+-                if let Some(bit) = bool_opt_bit(metadata[1] as usize) {
++                if let Some(bit) = opt_bit(metadata)? {
+                     let bool_opts = match self.handles.get(fd)? {
+                         Handle::Null(null) => null.bool_opts,
+                         Handle::File(SchemeFile::Socket(file)) => file.bool_opts,
+@@ -1150,11 +1178,11 @@ where
+                             file.read_timeout = read_timeout;
+                             file.write_timeout = write_timeout;
+                             file.bool_opts = bool_opts;
++                            let mut socket_set = self.socket_set.borrow_mut();
++                            let socket = socket_set.get_mut::<SocketT>(file.socket_handle);
++                            socket.apply_bool_opts(bool_opts);
+                             if let Some(hop_limit) = hop_limit {
+-                                let mut socket_set = self.socket_set.borrow_mut();
+-                                socket_set
+-                                    .get_mut::<SocketT>(file.socket_handle)
+-                                    .set_hop_limit(hop_limit);
++                                socket.set_hop_limit(hop_limit);
+                             }
+                         }
+                         if autobind {
+diff --git a/netstack/src/scheme/tcp.rs b/netstack/src/scheme/tcp.rs
+index e314ef237294095c7e000ed9a6f760684dc2d045..b54135b6e076432e4d8c7a3d65dff55e7de4aa26 100644
+--- a/netstack/src/scheme/tcp.rs
++++ b/netstack/src/scheme/tcp.rs
+@@ -86,6 +86,10 @@ impl<'a> SchemeSocket for TcpSocket<'a> {
+         self.set_hop_limit(Some(hop_limit));
+     }
+ 
++    fn apply_bool_opts(&mut self, bool_opts: u32) {
++        self.set_nagle_enabled(bool_opts & super::socket::TCP_NODELAY_BIT == 0);
++    }
++
+     fn get_setting(
+         _file: &SocketFile<Self::DataT>,
+         _setting: Self::SettingT,

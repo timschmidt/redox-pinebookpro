@@ -1,0 +1,21 @@
+diff --git a/bootstrap/src/procmgr.rs b/bootstrap/src/procmgr.rs
+index f28bf0941bc32ab645a6aacb97ae9dffd35fcebd..7c895bbfd80f8410e821c7d52e8ccd22c2bd0831 100644
+--- a/bootstrap/src/procmgr.rs
++++ b/bootstrap/src/procmgr.rs
+@@ -274,6 +274,16 @@ fn handle_scheme<'a>(
+                     buf[..scheme_bytes].copy_from_slice(&scheme_path[..scheme_bytes]);
+                     Response::ready_ok(scheme_bytes, op)
+                 }
++                // Flag changes (fcntl F_SETFL) and fsync on the text files
++                // (ps, fds/PID): nothing to do. Answering ENOSYS made
++                // gawk and cat fail to read them.
++                Op::Fcntl { req, fd, .. } | Op::Fsync { req, fd } => {
++                    if let Handle::Ps(_) = &scheme.handles[fd] {
++                        Response::ready_ok(0, req)
++                    } else {
++                        Response::ready_err(ENOSYS, req)
++                    }
++                }
+                 Op::Fsize { req, fd } => {
+                     if let Handle::Ps(b) = &scheme.handles[fd] {
+                         Response::ready_ok(b.len(), req)

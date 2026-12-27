@@ -1,0 +1,35 @@
+diff --git a/bootstrap/src/procmgr.rs b/bootstrap/src/procmgr.rs
+index c39e30bc4d9c35c0b229a68143fc71580df44601..cb9bd4416451451fc5fd9079f1c74b3c99aaa4d8 100644
+--- a/bootstrap/src/procmgr.rs
++++ b/bootstrap/src/procmgr.rs
+@@ -1005,10 +1005,18 @@ impl<'a> ProcScheme<'a> {
+                     // (the kernel's proc `trace`: syscall stops and events),
+                     // for strace. Root, or the process's own user (Linux's
+                     // ptrace rule without the setuid and capability cases).
++                    // trace/PID/regs/int, regs/float and debug-regs are that
++                    // thread's registers, for debuggers.
+                     _ if path.starts_with("trace/") => {
+-                        let pid = path["trace/".len()..]
+-                            .parse::<usize>()
+-                            .map_err(|_| Error::new(ENOENT))?;
++                        let rest = &path["trace/".len()..];
++                        let (pid, what) = match rest.split_once('/') {
++                            Some((pid, "regs/int")) => (pid, &b"regs/int"[..]),
++                            Some((pid, "regs/float")) => (pid, &b"regs/float"[..]),
++                            Some((pid, "debug-regs")) => (pid, &b"debug-regs"[..]),
++                            Some(_) => return Err(Error::new(ENOENT)),
++                            None => (rest, &b"trace"[..]),
++                        };
++                        let pid = pid.parse::<usize>().map_err(|_| Error::new(ENOENT))?;
+                         let process = self
+                             .processes
+                             .get(&ProcessId(pid))
+@@ -1024,7 +1032,7 @@ impl<'a> ProcScheme<'a> {
+                         if ctx.uid != 0 && (ctx.uid != ruid || ctx.uid != euid) {
+                             return Err(Error::new(EPERM));
+                         }
+-                        let fd = thread.borrow().fd.dup(b"trace")?;
++                        let fd = thread.borrow().fd.dup(what)?;
+                         Ok(OpenResult::OtherScheme { fd: fd.take() })
+                     }
+                     // fds/PID lists a process's file descriptors; fds/PID/N is

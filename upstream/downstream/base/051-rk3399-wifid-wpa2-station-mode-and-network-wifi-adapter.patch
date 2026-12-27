@@ -1,0 +1,970 @@
+diff --git a/Makefile b/Makefile
+index 7ba7369f5fc3ca63703d4126d7c5a244da41e1d4..f16a4cf3f798646bcffd078f1c444b0aad017077 100644
+--- a/Makefile
++++ b/Makefile
+@@ -50,6 +50,8 @@ ifeq ($(TARGET),aarch64-unknown-redox)
+ 	DRIVERS_BINS += rk3399-powerd
+ # Pinebook Pro audio (ES8316, I2S1, PL330); init.d/15_rk3399-audiod.service.
+ 	DRIVERS_BINS += rk3399-audiod
++# Pinebook Pro Wi-Fi (BCM43456 SDIO); init.d/09_rk3399-wifid.service.
++	DRIVERS_BINS += rk3399-wifid
+ endif
+ 
+ # For testing/benchmarking only
+diff --git a/drivers/net/rk3399-wifid/src/backplane.rs b/drivers/net/rk3399-wifid/src/backplane.rs
+index 6821904c4b7fcd3ad75873548077d5bed4bedb8b..2d22e5fea40196af5df30f89614dbd5a59395eed 100644
+--- a/drivers/net/rk3399-wifid/src/backplane.rs
++++ b/drivers/net/rk3399-wifid/src/backplane.rs
+@@ -99,7 +99,8 @@ impl Backplane {
+             let n = self.chunk(addr, buf.len() - done);
+             self.set_window(addr)?;
+             let off = (addr & SB_OFT_ADDR_MASK) | SB_ACCESS_2_4B_FLAG;
+-            self.sdio.write_ext(FUNC1, off, true, &buf[done..done + n])?;
++            self.sdio
++                .write_ext(FUNC1, off, true, &buf[done..done + n])?;
+             done += n;
+             addr += n as u32;
+         }
+diff --git a/drivers/net/rk3399-wifid/src/board.rs b/drivers/net/rk3399-wifid/src/board.rs
+index 4f1929422b4e2931b88b1e786540ca5527c0e037..369203b01e5d1bac0080bb21814d40631e324d4c 100644
+--- a/drivers/net/rk3399-wifid/src/board.rs
++++ b/drivers/net/rk3399-wifid/src/board.rs
+@@ -106,6 +106,22 @@ fn find_by_phandle<'a>(fdt: &Fdt<'a>, phandle: u32) -> Option<DtNode<'a>> {
+         .find(|n| prop_u32(n, "phandle") == Some(phandle))
+ }
+ 
++/// `/scheme/irq/phandle-<controller>/<cells>` for a node's first
++/// interrupt (the interrupt parent may be inherited from the root).
++fn irq_path(fdt: &Fdt<'_>, node: &DtNode<'_>) -> Option<String> {
++    let cells = prop_u32s(node, "interrupts");
++    let parent = prop_u32(node, "interrupt-parent").or_else(|| {
++        fdt.find_node("/")
++            .and_then(|r| prop_u32(&r, "interrupt-parent"))
++    })?;
++    let ncells = prop_u32(&find_by_phandle(fdt, parent)?, "#interrupt-cells")? as usize;
++    if ncells == 0 || cells.len() < ncells {
++        return None;
++    }
++    let addr: Vec<String> = cells[..ncells].iter().map(u32::to_string).collect();
++    Some(format!("/scheme/irq/phandle-{parent}/{}", addr.join(",")))
++}
++
+ #[derive(Clone, Copy, Debug)]
+ pub struct PinMux {
+     pub bank: u32,
+@@ -146,8 +162,8 @@ pub struct WifiNode {
+     pub fifo_depth: usize,
+     pub bus_width: u32,
+     pub high_speed: bool,
+-    /// GIC SPI number of the controller interrupt.
+-    pub irq_spi: Option<u32>,
++    /// Kernel interrupt file of the controller interrupt.
++    pub irq: Option<String>,
+     pub pins: Vec<PinMux>,
+     pub reset: Option<Gpio>,
+     pub reset_pins: Vec<PinMux>,
+@@ -169,10 +185,7 @@ pub fn find_wifi(fdt: &Fdt<'_>) -> Option<WifiNode> {
+         fifo_depth: prop_u32(&node, "fifo-depth").map_or(0x100, |d| d as usize),
+         bus_width: prop_u32(&node, "bus-width").unwrap_or(1),
+         high_speed: node.raw_property("cap-sd-highspeed").is_some(),
+-        irq_spi: {
+-            let c = prop_u32s(&node, "interrupts");
+-            (c.len() >= 3 && c[0] == 0).then(|| c[1])
+-        },
++        irq: irq_path(fdt, &node),
+         pins: pinctrl_pins(fdt, &node),
+         reset: None,
+         reset_pins: Vec::new(),
+diff --git a/drivers/net/rk3399-wifid/src/bus.rs b/drivers/net/rk3399-wifid/src/bus.rs
+index 02994314bf38d9e31a574d73c61b2bd41d0b04b0..156e9e2987641ebe4c01531403b8f4d4f49b2054 100644
+--- a/drivers/net/rk3399-wifid/src/bus.rs
++++ b/drivers/net/rk3399-wifid/src/bus.rs
+@@ -99,6 +99,7 @@ pub const C_GET_VAR: u32 = 262;
+ pub const C_SET_VAR: u32 = 263;
+ 
+ #[derive(Debug)]
++#[allow(dead_code, reason = "payloads are reported through Debug")]
+ pub enum BusError {
+     Sdio(SdioError),
+     /// Firmware returned an error status (negative BCME code).
+@@ -120,12 +121,14 @@ pub struct Bus {
+     pub bp: Backplane,
+     pub chip: Chip,
+     sdio_base: u32,
+-    sr: bool,
+     tx_seq: u8,
+     tx_max: u8,
+     rx_seq: u8,
+     fc_state: bool,
+     rx_skip: bool,
++    /// The last poll stopped at its frame limit with frames possibly left:
++    /// the device will not interrupt again for those.
++    pub rx_more: bool,
+     reqid: u16,
+     ctl: VecDeque<Vec<u8>>,
+     /// Ethernet frames carried on the event channel or with the BRCM
+@@ -134,6 +137,25 @@ pub struct Bus {
+     /// Received Ethernet frames (BDC header stripped).
+     pub rx: VecDeque<Vec<u8>>,
+     pub dead: bool,
++    pub stats: Stats,
++}
++
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub struct Stats {
++    pub tx_data: u64,
++    pub rx_data: u64,
++    pub rx_event: u64,
++    pub rx_ctl: u64,
++    pub rx_other: u64,
++    pub rx_errors: u64,
++    /// Card interrupts serviced.
++    pub irqs: u64,
++    /// Timer ticks that found frames the interrupt had not delivered.
++    pub missed: u64,
++    /// Microseconds spent servicing the device (receive path).
++    pub rx_us: u64,
++    /// Microseconds spent in transmit (including credit waits).
++    pub tx_us: u64,
+ }
+ 
+ /// `map_err` helper: prefix an error with what was being done.
+@@ -187,7 +209,11 @@ impl Bus {
+     ) -> Result<Self, String> {
+         // buscoreprep: ALP with hardware clock requests off.
+         bp.sdio
+-            .write8(FUNC1, SBSDIO_FUNC1_CHIPCLKCSR, FORCE_HW_CLKREQ_OFF | ALP_AVAIL_REQ)
++            .write8(
++                FUNC1,
++                SBSDIO_FUNC1_CHIPCLKCSR,
++                FORCE_HW_CLKREQ_OFF | ALP_AVAIL_REQ,
++            )
+             .map_err(ctx("CHIPCLKCSR"))?;
+         if !poll_until(Duration::from_secs(1), || {
+             bp.sdio
+@@ -197,7 +223,11 @@ impl Bus {
+             return Err("ALP clock not available".into());
+         }
+         bp.sdio
+-            .write8(FUNC1, SBSDIO_FUNC1_CHIPCLKCSR, FORCE_HW_CLKREQ_OFF | FORCE_ALP)
++            .write8(
++                FUNC1,
++                SBSDIO_FUNC1_CHIPCLKCSR,
++                FORCE_HW_CLKREQ_OFF | FORCE_ALP,
++            )
+             .map_err(ctx("CHIPCLKCSR"))?;
+         bp.sdio
+             .write8(FUNC1, SBSDIO_FUNC1_SDIOPULLUP, 0)
+@@ -209,17 +239,18 @@ impl Bus {
+             bp,
+             chip,
+             sdio_base: sdio_core.base,
+-            sr: false,
+             tx_seq: 255,
+             tx_max: 0,
+             rx_seq: 0,
+             fc_state: false,
+             rx_skip: false,
++            rx_more: false,
+             reqid: 0,
+             ctl: VecDeque::new(),
+             events: VecDeque::new(),
+             rx: VecDeque::new(),
+             dead: false,
++            stats: Stats::default(),
+         };
+         let bp = &mut bus.bp;
+ 
+@@ -258,7 +289,8 @@ impl Bus {
+ 
+         // Download with the ALP clock.
+         bus.csr_write(ALP_AVAIL_REQ).map_err(ctx("CHIPCLKCSR"))?;
+-        bus.wait_clock(ALP_AVAIL, "ALP").map_err(ctx("download clock"))?;
++        bus.wait_clock(ALP_AVAIL, "ALP")
++            .map_err(ctx("download clock"))?;
+         crate::fw::download(&mut bus.bp, &bus.chip, image, nvram)?;
+         bus.csr_write(0).map_err(ctx("CHIPCLKCSR"))?;
+ 
+@@ -267,7 +299,8 @@ impl Bus {
+         bus.wait_clock(ALP_AVAIL | HT_AVAIL, "HT")
+             .map_err(ctx("after firmware start"))?;
+         let saveclk = bus.csr_read().map_err(ctx("CHIPCLKCSR"))?;
+-        bus.csr_write(saveclk | FORCE_HT).map_err(ctx("CHIPCLKCSR"))?;
++        bus.csr_write(saveclk | FORCE_HT)
++            .map_err(ctx("CHIPCLKCSR"))?;
+ 
+         let base = bus.sdio_base;
+         bus.bp
+@@ -317,10 +350,13 @@ impl Bus {
+                 .map_err(ctx("WAKEUPCTRL"))?;
+             sdio.write8(FUNC1, SBSDIO_FUNC1_WAKEUPCTRL, v | 0x02)
+                 .map_err(ctx("WAKEUPCTRL"))?;
+-            sdio.write8(0, SDIO_CCCR_BRCM_CARDCAP, CARDCAP_CMD14_SUPPORT | CARDCAP_CMD14_EXT)
+-                .map_err(ctx("CARDCAP"))?;
++            sdio.write8(
++                0,
++                SDIO_CCCR_BRCM_CARDCAP,
++                CARDCAP_CMD14_SUPPORT | CARDCAP_CMD14_EXT,
++            )
++            .map_err(ctx("CARDCAP"))?;
+             bus.csr_write(FORCE_HT).map_err(ctx("CHIPCLKCSR"))?;
+-            bus.sr = true;
+             info!("save/restore enabled; keeping KSO set");
+         } else {
+             bus.csr_write(saveclk).map_err(ctx("CHIPCLKCSR"))?;
+@@ -330,13 +366,17 @@ impl Bus {
+ 
+     /// Service pending device interrupts: mailbox, flow control and frames.
+     /// Returns true if anything was received.
++    /// Frames read per poll before giving the caller a turn (to deliver
++    /// them and send pending frames).
++    pub const RX_BURST: usize = 64;
++
+     pub fn poll(&mut self) -> BusResult<bool> {
+         let base = self.sdio_base;
+         let status = self.bp.read32(base + SD_INTSTATUS)? & HOSTINTMASK;
+         if status != 0 {
+             self.bp.write32(base + SD_INTSTATUS, status)?;
+         }
+-        let mut frames = status & I_HMB_FRAME_IND != 0;
++        let mut frames = status & I_HMB_FRAME_IND != 0 || self.rx_more;
+         if status & I_HMB_FC_CHANGE != 0 {
+             self.bp.write32(base + SD_INTSTATUS, I_HMB_FC_CHANGE)?;
+             let now = self.bp.read32(base + SD_INTSTATUS)?;
+@@ -366,18 +406,23 @@ impl Bus {
+             }
+         }
+         let mut got = false;
++        self.rx_more = false;
+         if frames && !self.rx_skip {
+-            for _ in 0..50 {
+-                if !self.read_frame()? {
++            let mut n = 0;
++            while self.read_frame()? {
++                got = true;
++                n += 1;
++                if n == Self::RX_BURST {
++                    self.rx_more = true;
+                     break;
+                 }
+-                got = true;
+             }
+         }
+         Ok(got)
+     }
+ 
+     fn rx_fail(&mut self, abort: bool, rtx: bool) -> BusResult<()> {
++        self.stats.rx_errors += 1;
+         warn!("rx error: terminating frame (abort {abort}, nak {rtx})");
+         if abort {
+             let _ = self.bp.sdio.write8(0, sdio::CCCR_ABORT, FUNC2 as u8);
+@@ -468,11 +513,20 @@ impl Bus {
+             frame.extend_from_slice(&rest[..left]);
+         }
+         let payload = frame[doff..len].to_vec();
++        match chan {
++            CHAN_CONTROL => self.stats.rx_ctl += 1,
++            CHAN_EVENT => self.stats.rx_event += 1,
++            CHAN_DATA => self.stats.rx_data += 1,
++            _ => self.stats.rx_other += 1,
++        }
+         match chan {
+             CHAN_CONTROL => self.ctl.push_back(payload),
+             CHAN_EVENT | CHAN_DATA => {
+                 if payload.len() <= BDC_HDRLEN || payload[0] >> 4 != BDC_PROTO_VER {
+-                    debug!("rx: dropping frame without BDC header on channel {chan}");
++                    debug!(
++                        "rx: dropping frame without BDC header on channel {chan}: {:02x?}",
++                        &payload[..payload.len().min(16)]
++                    );
+                     return Ok(true);
+                 }
+                 let skip = BDC_HDRLEN + 4 * payload[3] as usize;
+@@ -549,12 +603,20 @@ impl Bus {
+         let mut p = Vec::with_capacity(BDC_HDRLEN + eth.len());
+         p.extend_from_slice(&[BDC_PROTO_VER << 4, 0, 0, 0]);
+         p.extend_from_slice(eth);
+-        self.send(CHAN_DATA, &p)
++        self.send(CHAN_DATA, &p)?;
++        self.stats.tx_data += 1;
++        Ok(())
+     }
+ 
+     /// BCDC command: `data` is the request payload; the response payload
+     /// (at most `resp_len` bytes) is returned.
+-    pub fn dcmd(&mut self, cmd: u32, set: bool, data: &[u8], resp_len: usize) -> BusResult<Vec<u8>> {
++    pub fn dcmd(
++        &mut self,
++        cmd: u32,
++        set: bool,
++        data: &[u8],
++        resp_len: usize,
++    ) -> BusResult<Vec<u8>> {
+         if self.dead {
+             return Err(BusError::Protocol("firmware halted".into()));
+         }
+@@ -642,7 +704,17 @@ impl Bus {
+         self.dcmd(cmd, true, data, 0).map(|_| ())
+     }
+ 
+-    pub fn sr_enabled(&self) -> bool {
+-        self.sr
++    /// Let the card signal interrupts (F1 and F2, like Linux's in-band
++    /// SDIO interrupt) and route them to the host controller's IRQ.
++    pub fn enable_irq(&mut self) -> BusResult<()> {
++        self.bp.sdio.write8(0, sdio::CCCR_IENX, 0x07)?;
++        self.bp.sdio.enable_card_irq();
++        Ok(())
++    }
++
++    /// Acknowledge the controller's record of the card interrupt after
++    /// servicing the device.
++    pub fn ack_irq(&mut self) {
++        self.bp.sdio.clear_card_irq();
+     }
+ }
+diff --git a/drivers/net/rk3399-wifid/src/chip.rs b/drivers/net/rk3399-wifid/src/chip.rs
+index 07c67208e17822f4e55d1c60e6307534fbb5b041..0d2025a81bf020acc27c588ab89662e32ef4fe45 100644
+--- a/drivers/net/rk3399-wifid/src/chip.rs
++++ b/drivers/net/rk3399-wifid/src/chip.rs
+@@ -74,8 +74,6 @@ pub struct Core {
+ }
+ 
+ pub struct Chip {
+-    pub id: u16,
+-    pub rev: u8,
+     pub cores: Vec<Core>,
+     pub pmu_base: u32,
+     pub pmu_rev: u32,
+@@ -210,16 +208,12 @@ fn erom_scan(bp: &mut Backplane) -> Result<Vec<Core>, String> {
+     Err("EROM has no end marker".into())
+ }
+ 
+-pub fn core_is_up(bp: &mut Backplane, c: &Core) -> SdioResult<bool> {
+-    let ioctl = bp.read32(c.wrap + BCMA_IOCTL)?;
+-    let reset = bp.read32(c.wrap + BCMA_RESET_CTL)?;
+-    Ok(ioctl & (BCMA_IOCTL_FGC | BCMA_IOCTL_CLK) == BCMA_IOCTL_CLK
+-        && reset & BCMA_RESET_CTL_RESET == 0)
+-}
+-
+ fn core_disable(bp: &mut Backplane, c: &Core, prereset: u32, reset: u32) -> SdioResult<()> {
+     if bp.read32(c.wrap + BCMA_RESET_CTL)? & BCMA_RESET_CTL_RESET == 0 {
+-        bp.write32(c.wrap + BCMA_IOCTL, prereset | BCMA_IOCTL_FGC | BCMA_IOCTL_CLK)?;
++        bp.write32(
++            c.wrap + BCMA_IOCTL,
++            prereset | BCMA_IOCTL_FGC | BCMA_IOCTL_CLK,
++        )?;
+         bp.read32(c.wrap + BCMA_IOCTL)?;
+         bp.write32(c.wrap + BCMA_RESET_CTL, BCMA_RESET_CTL_RESET)?;
+         let mut ok = true;
+@@ -274,8 +268,6 @@ pub fn attach(bp: &mut Backplane, ram_base: u32) -> Result<Chip, String> {
+         );
+     }
+     let mut chip = Chip {
+-        id: chipid as u16,
+-        rev: ((chipid >> 16) & 0xf) as u8,
+         cores,
+         pmu_base: SI_ENUM_BASE,
+         pmu_rev: 0,
+diff --git a/drivers/net/rk3399-wifid/src/crypto.rs b/drivers/net/rk3399-wifid/src/crypto.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..76275df27ee6cecfa79a7455f821ef851dc8b909
+--- /dev/null
++++ b/drivers/net/rk3399-wifid/src/crypto.rs
+@@ -0,0 +1,121 @@
++//! WPA2 passphrase to PMK: PBKDF2-HMAC-SHA1(passphrase, SSID, 4096, 32)
++//! (IEEE 802.11i-2004 H.4). SHA-1 per FIPS 180-4, HMAC per RFC 2104.
++
++fn sha1(chunks: &[&[u8]]) -> [u8; 20] {
++    let mut h: [u32; 5] = [
++        0x6745_2301,
++        0xefcd_ab89,
++        0x98ba_dcfe,
++        0x1032_5476,
++        0xc3d2_e1f0,
++    ];
++    let total: usize = chunks.iter().map(|c| c.len()).sum();
++    let mut msg = Vec::with_capacity(total + 72);
++    for c in chunks {
++        msg.extend_from_slice(c);
++    }
++    msg.push(0x80);
++    while msg.len() % 64 != 56 {
++        msg.push(0);
++    }
++    msg.extend_from_slice(&((total as u64) * 8).to_be_bytes());
++    for block in msg.chunks_exact(64) {
++        let mut w = [0u32; 80];
++        for (i, word) in block.chunks_exact(4).enumerate() {
++            w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
++        }
++        for i in 16..80 {
++            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
++        }
++        let [mut a, mut b, mut c, mut d, mut e] = h;
++        for (i, wi) in w.iter().enumerate() {
++            let (f, k) = match i {
++                0..=19 => ((b & c) | (!b & d), 0x5a82_7999),
++                20..=39 => (b ^ c ^ d, 0x6ed9_eba1),
++                40..=59 => ((b & c) | (b & d) | (c & d), 0x8f1b_bcdc),
++                _ => (b ^ c ^ d, 0xca62_c1d6),
++            };
++            let t = a
++                .rotate_left(5)
++                .wrapping_add(f)
++                .wrapping_add(e)
++                .wrapping_add(k)
++                .wrapping_add(*wi);
++            e = d;
++            d = c;
++            c = b.rotate_left(30);
++            b = a;
++            a = t;
++        }
++        for (hv, v) in h.iter_mut().zip([a, b, c, d, e]) {
++            *hv = hv.wrapping_add(v);
++        }
++    }
++    let mut out = [0u8; 20];
++    for (o, v) in out.chunks_exact_mut(4).zip(h) {
++        o.copy_from_slice(&v.to_be_bytes());
++    }
++    out
++}
++
++fn hmac_sha1(key: &[u8], msg: &[&[u8]]) -> [u8; 20] {
++    let mut k = [0u8; 64];
++    if key.len() > 64 {
++        k[..20].copy_from_slice(&sha1(&[key]));
++    } else {
++        k[..key.len()].copy_from_slice(key);
++    }
++    let ipad: Vec<u8> = k.iter().map(|b| b ^ 0x36).collect();
++    let opad: Vec<u8> = k.iter().map(|b| b ^ 0x5c).collect();
++    let mut inner_parts: Vec<&[u8]> = vec![&ipad];
++    inner_parts.extend_from_slice(msg);
++    let inner = sha1(&inner_parts);
++    sha1(&[&opad, &inner])
++}
++
++/// The 32-byte pairwise master key for a WPA/WPA2-Personal passphrase.
++pub fn wpa_pmk(passphrase: &[u8], ssid: &[u8]) -> [u8; 32] {
++    let mut out = [0u8; 32];
++    for (block, chunk) in out.chunks_mut(20).enumerate() {
++        let idx = (block as u32 + 1).to_be_bytes();
++        let mut u = hmac_sha1(passphrase, &[ssid, &idx]);
++        let mut t = u;
++        for _ in 1..4096 {
++            u = hmac_sha1(passphrase, &[&u]);
++            for (tv, uv) in t.iter_mut().zip(u) {
++                *tv ^= uv;
++            }
++        }
++        chunk.copy_from_slice(&t[..chunk.len()]);
++    }
++    out
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn hex(b: &[u8]) -> String {
++        b.iter().map(|x| format!("{x:02x}")).collect()
++    }
++
++    #[test]
++    fn sha1_abc() {
++        assert_eq!(
++            hex(&sha1(&[b"abc"])),
++            "a9993e364706816aba3e25717850c26c9cd0d89d"
++        );
++    }
++
++    #[test]
++    fn ieee_802_11i_vectors() {
++        assert_eq!(
++            hex(&wpa_pmk(b"password", b"IEEE")),
++            "f42c6fc52df0ebef9ebb4b90b38a5f902e83fe1b135a70e23aed762e9710a12e"
++        );
++        assert_eq!(
++            hex(&wpa_pmk(b"ThisIsAPassword", b"ThisIsASSID")),
++            "0dc0d6eb90555ed6419756b9a15ec3e3209b63df707dd508d14581f8982721af"
++        );
++    }
++}
+diff --git a/drivers/net/rk3399-wifid/src/fw.rs b/drivers/net/rk3399-wifid/src/fw.rs
+index 415bd7452af3a5de8e693d0253d8d900127618b2..e9bc4d58e08579200b606d24e7604075350d7257 100644
+--- a/drivers/net/rk3399-wifid/src/fw.rs
++++ b/drivers/net/rk3399-wifid/src/fw.rs
+@@ -100,12 +100,7 @@ pub fn nvram_blob(text: &[u8]) -> Result<Vec<u8>, String> {
+ 
+ /// Write the firmware image and NVRAM into RAM, verify them, and start the
+ /// CR4. The caller must hold the ALP clock.
+-pub fn download(
+-    bp: &mut Backplane,
+-    chip: &Chip,
+-    image: &[u8],
+-    nvram: &[u8],
+-) -> Result<(), String> {
++pub fn download(bp: &mut Backplane, chip: &Chip, image: &[u8], nvram: &[u8]) -> Result<(), String> {
+     if image.len() < 4 || image.len() as u32 > chip.ram_size {
+         return Err(format!("firmware size {} does not fit", image.len()));
+     }
+@@ -124,7 +119,11 @@ pub fn download(
+     bp.ram_read(chip.ram_base, &mut check)
+         .map_err(e("firmware read-back failed"))?;
+     if check != img {
+-        let at = check.iter().zip(&img).position(|(a, b)| a != b).unwrap_or(0);
++        let at = check
++            .iter()
++            .zip(&img)
++            .position(|(a, b)| a != b)
++            .unwrap_or(0);
+         return Err(format!("firmware verify failed at offset {at:#x}"));
+     }
+     let mut check = vec![0u8; nvram.len()];
+diff --git a/drivers/net/rk3399-wifid/src/hw.rs b/drivers/net/rk3399-wifid/src/hw.rs
+index bdaa457a7453be4152606b69cb3375f0e05ee601..51a24e71a9984e8d0f014933d48bd35914774cd0 100644
+--- a/drivers/net/rk3399-wifid/src/hw.rs
++++ b/drivers/net/rk3399-wifid/src/hw.rs
+@@ -1,8 +1,7 @@
+ //! MMIO and timing helpers (copied from rk3399-mmcd).
+ 
+-use std::ptr;
+-use std::thread;
+ use std::time::{Duration, Instant};
++use std::{ptr, thread};
+ 
+ const PAGE_SIZE: usize = 4096;
+ 
+@@ -30,10 +29,9 @@ impl Mmio {
+         } else {
+             common::Prot::RO
+         };
+-        let virt = unsafe {
+-            common::physmap(page_base, map_len, prot, common::MemoryType::DeviceMemory)
+-        }
+-        .map_err(|err| format!("failed to map {phys:#x}+{len:#x}: {err}"))?;
++        let virt =
++            unsafe { common::physmap(page_base, map_len, prot, common::MemoryType::DeviceMemory) }
++                .map_err(|err| format!("failed to map {phys:#x}+{len:#x}: {err}"))?;
+         Ok(Self {
+             base: unsafe { (virt as *mut u8).add(offset) },
+             len,
+@@ -60,30 +58,6 @@ impl Mmio {
+         self.check(off, 4);
+         unsafe { ptr::write_volatile(self.base.add(off) as *mut u32, val) }
+     }
+-
+-    #[inline]
+-    pub fn r16(&self, off: usize) -> u16 {
+-        self.check(off, 2);
+-        unsafe { ptr::read_volatile(self.base.add(off) as *const u16) }
+-    }
+-
+-    #[inline]
+-    pub fn w16(&self, off: usize, val: u16) {
+-        self.check(off, 2);
+-        unsafe { ptr::write_volatile(self.base.add(off) as *mut u16, val) }
+-    }
+-
+-    #[inline]
+-    pub fn r8(&self, off: usize) -> u8 {
+-        self.check(off, 1);
+-        unsafe { ptr::read_volatile(self.base.add(off)) }
+-    }
+-
+-    #[inline]
+-    pub fn w8(&self, off: usize, val: u8) {
+-        self.check(off, 1);
+-        unsafe { ptr::write_volatile(self.base.add(off), val) }
+-    }
+ }
+ 
+ /// Sleep for at least `ms` milliseconds.
+@@ -91,15 +65,6 @@ pub fn sleep_ms(ms: u64) {
+     thread::sleep(Duration::from_millis(ms));
+ }
+ 
+-/// Busy-wait for at least `us` microseconds (for short controller delays).
+-pub fn delay_us(us: u64) {
+-    let start = Instant::now();
+-    let dur = Duration::from_micros(us);
+-    while start.elapsed() < dur {
+-        std::hint::spin_loop();
+-    }
+-}
+-
+ /// Poll `cond` until it returns true or `timeout` elapses.
+ ///
+ /// The condition is always evaluated once more after the deadline, so a
+diff --git a/drivers/net/rk3399-wifid/src/net.rs b/drivers/net/rk3399-wifid/src/net.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..3df435ec91e38be8b175a55e0bde6e9ac8f8bd98
+--- /dev/null
++++ b/drivers/net/rk3399-wifid/src/net.rs
+@@ -0,0 +1,258 @@
++//! `network.wifi` scheme for the network stack, and the driver's event
++//! loop: scheme requests plus a periodic tick that services the SDIO bus.
++
++use std::process;
++use std::time::{Duration, Instant};
++
++use driver_network::{NetworkAdapter, NetworkScheme};
++use event::{EventFlags, RawEventQueue};
++use log::{error, warn};
++use syscall::Result;
++
++use crate::bus::BusError;
++use crate::wl::Wl;
++
++/// Bus poll interval without an interrupt.
++const POLL_TICK_MS: i64 = 5;
++/// Timer interval with the card interrupt (timeouts and a safety net).
++const IRQ_TICK_MS: i64 = 100;
++/// Received frames kept while nobody reads them.
++const RX_QUEUE_MAX: usize = 256;
++
++/// One-line summary of an Ethernet frame (for tracing).
++fn describe(f: &[u8]) -> String {
++    let mut s = format!(
++        "{} bytes {} -> {} type {:02x}{:02x}",
++        f.len(),
++        crate::wl::mac_str(&f[6..12]),
++        crate::wl::mac_str(&f[0..6]),
++        f[12],
++        f[13]
++    );
++    if f.len() >= 34 && f[12..14] == [0x08, 0x00] {
++        let ip = &f[14..];
++        let ihl = usize::from(ip[0] & 0xf) * 4;
++        s += &format!(
++            " {}.{}.{}.{} -> {}.{}.{}.{} proto {}",
++            ip[12], ip[13], ip[14], ip[15], ip[16], ip[17], ip[18], ip[19], ip[9]
++        );
++        if ip[9] == 17 && ip.len() >= ihl + 4 {
++            let u = &ip[ihl..];
++            s += &format!(
++                " udp {} -> {}",
++                u16::from_be_bytes([u[0], u[1]]),
++                u16::from_be_bytes([u[2], u[3]])
++            );
++        }
++    }
++    s
++}
++
++struct Adapter {
++    wl: Wl,
++    logged: crate::bus::Stats,
++    last_log: Instant,
++}
++
++impl Adapter {
++    fn service(&mut self) {
++        let t0 = Instant::now();
++        let res = self.wl.poll();
++        self.wl.bus.stats.rx_us += t0.elapsed().as_micros() as u64;
++        if let Err(err) = res {
++            if matches!(err, BusError::Protocol(_)) || self.wl.bus.dead {
++                error!("device failure: {err:?}");
++                process::exit(1);
++            }
++            warn!("poll: {err:?}");
++        }
++        let up = self.wl.link_is_up();
++        let rx = &mut self.wl.bus.rx;
++        if !up {
++            rx.clear();
++        }
++        while rx.len() > RX_QUEUE_MAX {
++            rx.pop_front();
++        }
++        if self.last_log.elapsed() > Duration::from_secs(10) && self.wl.bus.stats != self.logged {
++            self.logged = self.wl.bus.stats;
++            self.last_log = Instant::now();
++            log::debug!("{:?}, link {:?}", self.logged, self.wl.link);
++        }
++    }
++}
++
++impl NetworkAdapter for Adapter {
++    fn mac_address(&mut self) -> [u8; 6] {
++        self.wl.mac
++    }
++
++    fn available_for_read(&mut self) -> usize {
++        self.wl.bus.rx.len()
++    }
++
++    fn read_packet(&mut self, buf: &mut [u8]) -> Result<Option<usize>> {
++        let Some(frame) = self.wl.bus.rx.pop_front() else {
++            return Ok(None);
++        };
++        if frame.len() >= 14 {
++            log::trace!("rx {}", describe(&frame));
++        }
++        let n = frame.len().min(buf.len());
++        buf[..n].copy_from_slice(&frame[..n]);
++        Ok(Some(n))
++    }
++
++    fn write_packet(&mut self, buf: &[u8]) -> Result<usize> {
++        if !self.wl.link_is_up() || buf.len() < 14 {
++            return Ok(buf.len());
++        }
++        log::trace!("tx {}", describe(buf));
++        // Wait briefly for a credit; drop the frame if none comes.
++        let start = Instant::now();
++        loop {
++            match self.wl.bus.send_data(buf) {
++                Ok(()) => break,
++                Err(BusError::NoCredit) if start.elapsed() < Duration::from_millis(100) => {
++                    self.service();
++                    std::thread::yield_now();
++                }
++                Err(err) => {
++                    warn!("dropping {}-byte frame: {err:?}", buf.len());
++                    break;
++                }
++            }
++        }
++        self.wl.bus.stats.tx_us += start.elapsed().as_micros() as u64;
++        Ok(buf.len())
++    }
++}
++
++pub fn run(daemon: daemon::Daemon, mut wl: Wl, irq: Option<String>) -> ! {
++    use std::io::{Read, Write};
++    let mut irq_file = irq.as_ref().and_then(|path| {
++        std::fs::OpenOptions::new()
++            .read(true)
++            .write(true)
++            .create(true)
++            .open(path)
++            .inspect(|_| log::info!("using interrupt {path}"))
++            .inspect_err(|err| warn!("cannot open interrupt {path}: {err}; polling"))
++            .ok()
++    });
++    if irq_file.is_some() {
++        if let Err(err) = wl.bus.enable_irq() {
++            warn!("cannot enable the card interrupt: {err:?}; polling");
++            irq_file = None;
++        }
++    }
++    let tick_ms = if irq_file.is_some() {
++        IRQ_TICK_MS
++    } else {
++        POLL_TICK_MS
++    };
++    let mut scheme = NetworkScheme::new(
++        move || Adapter {
++            wl,
++            logged: Default::default(),
++            last_log: Instant::now(),
++        },
++        daemon,
++        "network.wifi".into(),
++    );
++
++    let timer = libredox::Fd::open(
++        &format!("/scheme/time/{}", syscall::CLOCK_MONOTONIC),
++        libredox::flag::O_CLOEXEC | libredox::flag::O_RDWR | libredox::flag::O_NONBLOCK,
++        0,
++    )
++    .unwrap_or_else(|err| {
++        error!("cannot open timer: {err}");
++        process::exit(1);
++    });
++    let queue = RawEventQueue::new().unwrap_or_else(|err| {
++        error!("cannot create event queue: {err}");
++        process::exit(1);
++    });
++    if let Err(err) = queue
++        .subscribe(scheme.event_handle().raw(), 0, EventFlags::READ)
++        .and_then(|()| queue.subscribe(timer.raw(), 1, EventFlags::READ))
++        .and_then(|()| match irq_file.as_ref() {
++            Some(f) => {
++                use std::os::fd::AsRawFd;
++                queue.subscribe(f.as_raw_fd() as usize, 2, EventFlags::READ)
++            }
++            None => Ok(()),
++        })
++    {
++        error!("cannot subscribe to events: {err}");
++        process::exit(1);
++    }
++    if let Err(err) = libredox::call::setrens(0, 0) {
++        warn!("cannot enter the null namespace: {err}");
++    }
++
++    let arm = |fd: &libredox::Fd| {
++        let mut now = syscall::data::TimeSpec::default();
++        if fd.read(&mut now).is_ok() {
++            let nsec = i64::from(now.tv_nsec) + tick_ms * 1_000_000;
++            now.tv_sec += nsec / 1_000_000_000;
++            now.tv_nsec = (nsec % 1_000_000_000) as i32;
++            let _ = fd.write(&now);
++        }
++    };
++    arm(&timer);
++    if let Err(err) = scheme.tick() {
++        error!("scheme: {err}");
++        process::exit(1);
++    }
++    for event in queue {
++        let event = event.unwrap_or_else(|err| {
++            error!("event queue: {err}");
++            process::exit(1);
++        });
++        if event.user_data == 1 {
++            arm(&timer);
++        }
++        if event.user_data == 2 {
++            if let Some(f) = irq_file.as_mut() {
++                let mut count = [0u8; size_of::<usize>()];
++                if f.read(&mut count).unwrap_or(0) == count.len() {
++                    let a = scheme.adapter_mut();
++                    a.wl.bus.stats.irqs += 1;
++                    // Acknowledge the controller's latched card interrupt
++                    // before servicing, so one raised meanwhile is kept.
++                    a.wl.bus.ack_irq();
++                    let _ = f.write(&count);
++                    a.service();
++                }
++            }
++        } else {
++            let a = scheme.adapter_mut();
++            let before = a.wl.bus.stats.rx_data;
++            a.service();
++            if event.user_data == 1 && irq_file.is_some() && a.wl.bus.stats.rx_data != before {
++                a.wl.bus.stats.missed += 1;
++            }
++        }
++        loop {
++            if let Err(err) = scheme.tick() {
++                error!("scheme: {err}");
++                process::exit(1);
++            }
++            if !scheme.adapter().wl.bus.rx.is_empty() {
++                if let Err(err) = scheme.notify_readers() {
++                    error!("scheme: {err}");
++                    process::exit(1);
++                }
++            }
++            // A burst stopped at its limit: the device will not interrupt
++            // again for the frames left, so keep reading.
++            if !scheme.adapter().wl.bus.rx_more {
++                break;
++            }
++            scheme.adapter_mut().service();
++        }
++    }
++    process::exit(0);
++}
+diff --git a/drivers/net/rk3399-wifid/src/sdio.rs b/drivers/net/rk3399-wifid/src/sdio.rs
+index 8965c855172602ab614d277936e998b41ddf8248..7f9cf730346ed760ee69ba8b069b6e18ed52261d 100644
+--- a/drivers/net/rk3399-wifid/src/sdio.rs
++++ b/drivers/net/rk3399-wifid/src/sdio.rs
+@@ -49,8 +49,9 @@ const CTRL_ALL_RESET: u32 = CTRL_RESET | CTRL_FIFO_RESET | CTRL_DMA_RESET;
+ const CLKEN_ENABLE: u32 = 1 << 0;
+ const CTYPE_4BIT: u32 = 1 << 0;
+ 
+-/// SDIO interrupt of slot 0 (SDMMC_INT_SDIO(0)).
+-pub const INT_SDIO: u32 = 1 << 16;
++/// SDIO card interrupt. Rockchip's dw_mshc numbers SDIO interrupts from
++/// bit 24 (Linux: `sdio_id0 = 8` in dw_mmc-rockchip), not bit 16.
++pub const INT_SDIO: u32 = 1 << 24;
+ const INT_EBE: u32 = 1 << 15;
+ const INT_SBE: u32 = 1 << 13;
+ const INT_HLE: u32 = 1 << 12;
+@@ -108,7 +109,6 @@ pub const CCCR_CCCR: u32 = 0x00;
+ pub const CCCR_IOEX: u32 = 0x02;
+ pub const CCCR_IORX: u32 = 0x03;
+ pub const CCCR_IENX: u32 = 0x04;
+-pub const CCCR_INTX: u32 = 0x05;
+ pub const CCCR_ABORT: u32 = 0x06;
+ pub const CCCR_IF: u32 = 0x07;
+ pub const CCCR_CAPS: u32 = 0x08;
+@@ -227,8 +227,7 @@ impl SdioHost {
+         self.regs.w32(RINTSTS, 0xffff_ffff);
+         self.regs.w32(TMOUT, 0xffff_ffff);
+         let half = ((self.fifo_depth / 2) as u32).max(1);
+-        self.regs
+-            .w32(FIFOTH, (2 << 28) | ((half - 1) << 16) | half);
++        self.regs.w32(FIFOTH, (2 << 28) | ((half - 1) << 16) | half);
+         self.regs.w32(CTYPE, 0);
+         let uhs = self.regs.r32(UHS_REG);
+         if uhs & (1 << 16) != 0 {
+@@ -381,7 +380,11 @@ impl SdioHost {
+         let functions = (ocr >> 28) & 7;
+         info!(
+             "sdio: CMD5 OCR {ocr:#010x}: {functions} I/O functions{}",
+-            if ocr & (1 << 27) != 0 { ", memory present" } else { "" }
++            if ocr & (1 << 27) != 0 {
++                ", memory present"
++            } else {
++                ""
++            }
+         );
+         let want = if ocr & 0x00ff_8000 != 0 {
+             ocr & 0x00ff_8000
+@@ -425,8 +428,12 @@ impl SdioHost {
+         // Bus width: full-speed cards always do 4-bit; low-speed only if 4BLS.
+         if bus_width >= 4 && (caps & CCCR_CAP_LSC == 0 || caps & CCCR_CAP_4BLS != 0) {
+             let ifr = rd(self, CCCR_IF)?;
+-            self.write8(0, CCCR_IF, (ifr & !CCCR_IF_BUS_WIDTH_MASK) | CCCR_IF_BUS_WIDTH_4)
+-                .map_err(|e| format!("setting 4-bit bus failed: {e:?}"))?;
++            self.write8(
++                0,
++                CCCR_IF,
++                (ifr & !CCCR_IF_BUS_WIDTH_MASK) | CCCR_IF_BUS_WIDTH_4,
++            )
++            .map_err(|e| format!("setting 4-bit bus failed: {e:?}"))?;
+             self.regs.w32(CTYPE, CTYPE_4BIT);
+             info!("sdio: bus width 4 bit");
+         }
+@@ -689,14 +696,17 @@ impl SdioHost {
+         let _ = self.wait_not_busy(Duration::from_millis(100));
+     }
+ 
+-    /// Whether the card is asserting its interrupt (raw status, also when
+-    /// masked). Cleared by the caller after handling the card's source.
+-    pub fn card_irq_pending(&self) -> bool {
+-        self.regs.r32(RINTSTS) & INT_SDIO != 0
++    pub fn clear_card_irq(&self) {
++        self.regs.w32(RINTSTS, INT_SDIO);
+     }
+ 
+-    pub fn clear_card_irq(&self) {
++    /// Route the card interrupt (and nothing else) to the controller's
++    /// interrupt line.
++    pub fn enable_card_irq(&self) {
+         self.regs.w32(RINTSTS, INT_SDIO);
++        self.regs.w32(INTMASK, INT_SDIO);
++        let ctrl = self.regs.r32(CTRL);
++        self.regs.w32(CTRL, ctrl | CTRL_INT_ENABLE);
+     }
+ }
+ 
+diff --git a/init.d/09_rk3399-wifid.service b/init.d/09_rk3399-wifid.service
+new file mode 100644
+index 0000000000000000000000000000000000000000..a5c1c44b9739268bda0fc4e855b4b006296fc96c
+--- /dev/null
++++ b/init.d/09_rk3399-wifid.service
+@@ -0,0 +1,14 @@
++# Pinebook Pro Wi-Fi (BCM43456 on SDIO0). Registers network.wifi before the
++# network stack starts and joins the network in /etc/net/wifi.conf
++# (ssid=NAME, psk=PASSPHRASE; omit psk for an open network; optional
++# power_save=off for low incoming latency at some battery cost). Needs the
++# brcmfmac43456 firmware in /usr/lib/firmware/brcm. Exits quietly on
++# machines without the SDIO Wi-Fi controller.
++[unit]
++description = "RK3399 SDIO Wi-Fi (BCM43456)"
++condition_architecture = ["aarch64"]
++requires_weak = ["00_devoverlay.service"]
++
++[service]
++cmd = "/usr/lib/drivers/rk3399-wifid"
++type = "notify"

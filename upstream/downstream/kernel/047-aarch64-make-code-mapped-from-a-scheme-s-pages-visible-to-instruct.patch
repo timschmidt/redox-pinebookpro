@@ -1,0 +1,28 @@
+diff --git a/src/context/memory.rs b/src/context/memory.rs
+index 7ded24de1011b57a5375705edb681d549c9b7dac..c78cb9d1f0ab06810b3e99432548c3872aedac42 100644
+--- a/src/context/memory.rs
++++ b/src/context/memory.rs
+@@ -1565,6 +1565,10 @@ impl Grant {
+             let mut src_flusher_state =
+                 Flusher::with_cpu_set(&src.addr_space_lock.used_by, &src.addr_space_lock.tlb_ack)
+                     .detach();
++            // The scheme wrote these pages through the data cache; code
++            // mapped from them (exec mapping a program's text from its
++            // file) must be visible to instruction fetches.
++            let sync_code = new_flags.has_execute();
+             for dst_page in span.pages() {
+                 let src_page = src.src_base.next_by(dst_page.offset_from(span.base));
+ 
+@@ -1704,6 +1708,12 @@ impl Grant {
+ 
+                     flusher.queue(frame, None, TlbShootdownActions::NEW_MAPPING);
+                 }
++                if sync_code {
++                    clean_dcache_to_pou(frame.base(), PAGE_SIZE);
++                }
++            }
++            if sync_code {
++                invalidate_icache_all();
+             }
+         }
+ 

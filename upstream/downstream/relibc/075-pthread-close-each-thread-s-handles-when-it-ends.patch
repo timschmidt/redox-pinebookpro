@@ -1,0 +1,43 @@
+diff --git a/redox-rt/src/thread.rs b/redox-rt/src/thread.rs
+index 853d8d61145470d9a104050f62b109bb6b1a2e57..a4ee93e5a3675c46b51a0d3e9d0dc25b6815e9e4 100644
+--- a/redox-rt/src/thread.rs
++++ b/redox-rt/src/thread.rs
+@@ -66,10 +66,16 @@ pub unsafe fn exit_this_thread_inner(
+     stack_size: usize,
+     status_fd: FdGuard<true>,
+ ) -> ! {
+-    let mut buf = [0; size_of::<usize>() * 3];
+-    plain::slice_from_mut_bytes(&mut buf)
+-        .unwrap()
+-        .copy_from_slice(&[usize::MAX, stack_base as usize, stack_size]);
++    // The last word names this handle, for the kernel to close once the
++    // thread is gone (it cannot close it itself; kernels that predate this
++    // ignore it).
++    let mut buf = [0; size_of::<usize>() * 4];
++    plain::slice_from_mut_bytes(&mut buf).unwrap().copy_from_slice(&[
++        usize::MAX,
++        stack_base as usize,
++        stack_size,
++        status_fd.as_raw_fd(),
++    ]);
+     // TODO: SYS_CALL w/CONSUME
+     status_fd.write(&buf).unwrap();
+     unreachable!()
+diff --git a/src/pthread/mod.rs b/src/pthread/mod.rs
+index 27d2c2c6425515d803129e176074ec9b794eb91f..b68f37eb591fa4cff8dc74ad4d2d4f5b8937e2a5 100644
+--- a/src/pthread/mod.rs
++++ b/src/pthread/mod.rs
+@@ -356,6 +356,13 @@ unsafe fn dealloc_thread(thread: &Pthread) {
+     unsafe {
+         let tcb = thread.tcb_selfref.get().read();
+         if !tcb.is_null() {
++            // The thread's own handle lives in its TCB, which is unmapped
++            // below without running destructors: close it first. Every
++            // thread used to leave it open in the process's file table (and
++            // its state in procmgr), making each later thread creation and
++            // fork slower until the system crawled.
++            let tcb_ref: &Tcb = &*tcb;
++            drop(tcb_ref.os_specific.thr_fd.get().replace(None));
+             loop {
+                 match syscall::funmap(tcb as usize, syscall::PAGE_SIZE) {
+                     Ok(_) => break,

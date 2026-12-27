@@ -1,0 +1,123 @@
+diff --git a/netstack/src/link/ethernet.rs b/netstack/src/link/ethernet.rs
+index 477bec6685c04243418a584db22c3f0af5d14853..103b6f7fa0ee3b0beacfa163d02910406ec2df02 100644
+--- a/netstack/src/link/ethernet.rs
++++ b/netstack/src/link/ethernet.rs
+@@ -43,6 +43,10 @@ pub struct EthernetLink {
+     network_file: File,
+     hardware_address: Option<EthernetAddress>,
+     ip_address: Option<Ipv4Cidr>,
++    /// Set when the network file fails other than with EAGAIN: the
++    /// adapter's driver is gone (e.g. a USB adapter was unplugged, or
++    /// replugged, which starts a new driver under the same scheme name).
++    dead: bool,
+ }
+ 
+ impl EthernetLink {
+@@ -70,6 +74,14 @@ impl EthernetLink {
+             output_buffer: Vec::with_capacity(Self::MTU),
+             arp_state: Default::default(),
+             neighbor_cache: Default::default(),
++            dead: false,
++        }
++    }
++
++    fn fail(&mut self, what: &str, err: std::io::Error) {
++        if !self.dead {
++            error!("{} failed ({what}: {err}); dropping the adapter", self.name);
++            self.dead = true;
+         }
+     }
+ 
+@@ -94,11 +106,15 @@ impl EthernetLink {
+ 
+         f(frame.payload_mut());
+ 
+-        if self.network_file.write_all(&self.output_buffer).is_err() {
+-            error!(
+-                "Dropped outboud packet on {} (failed to write to network file)",
+-                self.name
+-            )
++        if self.dead {
++            return;
++        }
++        if let Err(err) = self.network_file.write_all(&self.output_buffer) {
++            if err.kind() == ErrorKind::WouldBlock {
++                debug!("Dropped outbound packet on {} (adapter busy)", self.name);
++            } else {
++                self.fail("write", err);
++            }
+         }
+     }
+ 
+@@ -307,6 +323,10 @@ impl EthernetLink {
+ }
+ 
+ impl LinkDevice for EthernetLink {
++    fn is_dead(&self) -> bool {
++        self.dead
++    }
++
+     fn send(&mut self, next_hop: IpAddress, packet: &[u8], now: Instant) {
+         let local_broadcast = match self.ip_address.and_then(|cidr| cidr.broadcast()) {
+             Some(addr) => IpAddress::Ipv4(addr) == next_hop,
+@@ -344,12 +364,15 @@ impl LinkDevice for EthernetLink {
+ 
+     fn recv(&mut self, now: Instant) -> Option<&[u8]> {
+         let hardware_address = self.hardware_address?;
++        if self.dead {
++            return None;
++        }
+ 
+         let mut input_buffer = std::mem::take(&mut self.input_buffer);
+         loop {
+             if let Err(e) = self.network_file.read(&mut input_buffer) {
+                 if e.kind() != ErrorKind::WouldBlock {
+-                    error!("Failed to read ethernet device on link {}", self.name);
++                    self.fail("read", e);
+                 } else {
+                     // No packet to read but we check if we have arp to send
+                     self.send_arp(now);
+diff --git a/netstack/src/link/mod.rs b/netstack/src/link/mod.rs
+index f8366f749155c264a9757c0e1219c9d4edf48d47..c47f209b82793b819ee3d0513f1c1e335f1b37ae 100644
+--- a/netstack/src/link/mod.rs
++++ b/netstack/src/link/mod.rs
+@@ -29,6 +29,12 @@ pub trait LinkDevice {
+ 
+     fn ip_address(&self) -> Option<IpCidr>;
+     fn set_ip_address(&mut self, addr: IpCidr);
++
++    /// Whether the device failed for good (its driver went away), so that
++    /// it should be removed.
++    fn is_dead(&self) -> bool {
++        false
++    }
+ }
+ 
+ #[derive(Default)]
+diff --git a/netstack/src/scheme/mod.rs b/netstack/src/scheme/mod.rs
+index 0dc2207d1b28f89ad61fc27005c2920ffc82f903..4ca8401ee11a91bff3b89a3278994399dea998c9 100644
+--- a/netstack/src/scheme/mod.rs
++++ b/netstack/src/scheme/mod.rs
+@@ -279,9 +279,19 @@ impl Smolnetd {
+         };
+         self.listing_failed = false;
+ 
+-        let gone: Vec<usize> = (0..self.adapters.len())
+-            .filter(|&i| !present.contains(&self.adapters[i].scheme))
+-            .collect();
++        // Gone from the namespace, or failed: a replugged USB adapter gets a
++        // new driver under the same scheme name, which is opened again below.
++        let gone: Vec<usize> = {
++            let devices = self.devices.borrow();
++            (0..self.adapters.len())
++                .filter(|&i| {
++                    !present.contains(&self.adapters[i].scheme)
++                        || devices
++                            .get(self.adapters[i].link)
++                            .is_some_and(|dev| dev.is_dead())
++                })
++                .collect()
++        };
+         for i in gone.into_iter().rev() {
+             self.remove_adapter(i);
+         }

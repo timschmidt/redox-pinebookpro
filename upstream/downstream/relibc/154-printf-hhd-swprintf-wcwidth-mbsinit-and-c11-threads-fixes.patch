@@ -1,0 +1,161 @@
+diff --git a/src/header/stdio/printf.rs b/src/header/stdio/printf.rs
+index bfc71f5c400d9813aedcc9dff3b996786178093b..b45c0458469dfbbd8cc5c58c4ebe90000e8642fe 100644
+--- a/src/header/stdio/printf.rs
++++ b/src/header/stdio/printf.rs
+@@ -1000,7 +1000,9 @@ pub(crate) unsafe fn inner_printf<T: c_str::Kind>(
+                 let string = match unsafe {
+                     varargs.get(index, &mut ap, Some((arg.fmtkind, arg.intkind)))
+                 } {
+-                    VaArg::c_char(i) => i.to_string(),
++                    // char is unsigned on aarch64; %hhd is signed everywhere.
++                    #[expect(clippy::cast_possible_wrap, reason = "wanted")]
++                    VaArg::c_char(i) => (i as i8).to_string(),
+                     VaArg::c_double(_) => panic!("this should not be possible"),
+                     VaArg::c_longdouble(_) => panic!("this should not be possible"),
+                     VaArg::c_int(i) => i.to_string(),
+diff --git a/src/header/threads/mod.rs b/src/header/threads/mod.rs
+index 927a4d8153b9dac88ad3ba657646f08b462dae6d..aeb46f7c35ffb7af775a1f4d64494fa405b87481 100644
+--- a/src/header/threads/mod.rs
++++ b/src/header/threads/mod.rs
+@@ -108,7 +108,7 @@ pub unsafe extern "C" fn cnd_timedwait(
+     let new_errno = ERRNO.get();
+     match ret {
+         0 => thrd_success,
+-        _ if new_errno == ETIMEDOUT => thrd_timedout,
++        e if e == ETIMEDOUT || new_errno == ETIMEDOUT => thrd_timedout,
+         _ => thrd_error,
+     }
+ }
+@@ -177,7 +177,7 @@ pub unsafe extern "C" fn mtx_timedlock(mtx: *mut mtx_t, timeout: &timespec) -> c
+     let new_errno = ERRNO.get();
+     match ret {
+         0 => thrd_success,
+-        _ if new_errno == ETIMEDOUT => thrd_timedout,
++        e if e == ETIMEDOUT || new_errno == ETIMEDOUT => thrd_timedout,
+         _ => thrd_error,
+     }
+ }
+@@ -190,7 +190,7 @@ pub unsafe extern "C" fn mtx_trylock(mtx: *mut mtx_t) -> c_int {
+     let new_errno = ERRNO.get();
+     match ret {
+         0 => thrd_success,
+-        _ if new_errno == EBUSY => thrd_busy,
++        e if e == EBUSY || new_errno == EBUSY => thrd_busy,
+         _ => thrd_error,
+     }
+ }
+@@ -225,7 +225,7 @@ pub unsafe extern "C" fn thrd_create(
+     let new_errno = ERRNO.get();
+     match ret {
+         0 => thrd_success,
+-        _ if new_errno == ENOMEM => thrd_nomem,
++        e if e == ENOMEM || new_errno == ENOMEM => thrd_nomem,
+         _ => thrd_error,
+     }
+ }
+@@ -261,11 +261,18 @@ pub unsafe extern "C" fn thrd_exit(ret: c_int) -> ! {
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/thrd_join.html>.
+ #[unsafe(no_mangle)]
+ pub unsafe extern "C" fn thrd_join(thrd: thrd_t, retval: *mut c_int) -> c_int {
+-    if unsafe { pthread_join(thrd, retval.cast::<*mut c_void>()) } == 0 {
+-        thrd_success
+-    } else {
+-        thrd_error
++    // pthread_join stores a pointer-sized value; retval holds an int.
++    let mut ret: *mut c_void = core::ptr::null_mut();
++    if unsafe { pthread_join(thrd, &raw mut ret) } != 0 {
++        return thrd_error;
+     }
++    if !retval.is_null() {
++        #[expect(clippy::cast_possible_truncation, reason = "thrd_exit's int")]
++        unsafe {
++            *retval = ret as usize as c_int;
++        }
++    }
++    thrd_success
+ }
+ 
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/thrd_sleep.html>.
+diff --git a/src/header/wchar/mod.rs b/src/header/wchar/mod.rs
+index 352f500fd79b3cdca7eae5a7df3e4c93404e994f..745d5d61b83e7136cfba34240627f816ab74b910 100644
+--- a/src/header/wchar/mod.rs
++++ b/src/header/wchar/mod.rs
+@@ -207,8 +207,10 @@ pub unsafe extern "C" fn getwchar() -> wint_t {
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/mbsinit.html>.
+ #[unsafe(no_mangle)]
+ pub unsafe extern "C" fn mbsinit(ps: *const mbstate_t) -> c_int {
+-    //Add a check for the state maybe
+-    if ps.is_null() { 1 } else { 0 }
++    // mbstate_t keeps no state (conversions take whole characters), so
++    // every state is the initial one.
++    let _ = ps;
++    1
+ }
+ 
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/mbrlen.html>.
+@@ -417,17 +419,37 @@ pub unsafe extern "C" fn wprintf(format: *const wchar_t, __valist: ...) -> c_int
+ 
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/vfwprintf.html>.
+ #[unsafe(no_mangle)]
+-#[expect(unused_variables, reason = "function not yet implemented")]
+ pub unsafe extern "C" fn vswprintf(
+     s: *mut wchar_t,
+     n: size_t,
+     format: *const wchar_t,
+     arg: va_list,
+ ) -> c_int {
+-    //TODO: implement vswprintf. This is not as simple as wprintf, since the output is not UTF-8
+-    // but instead is a wchar array.
+-    todo_skip!(0, "vswprintf not implemented");
+-    -1
++    // Format as UTF-8 (what wprintf writes), then widen.
++    let mut out = alloc::vec::Vec::new();
++    if unsafe { wprintf::wprintf(&mut out, WStr::from_ptr(format), arg) } < 0 {
++        return -1;
++    }
++    let mut count = 0;
++    let mut put = |wc: wchar_t| {
++        if count + 1 < n {
++            unsafe { *s.add(count) = wc };
++        }
++        count += 1;
++    };
++    for chunk in out.utf8_chunks() {
++        chunk.valid().chars().for_each(|c| put(c as wchar_t));
++        chunk.invalid().iter().for_each(|&b| put(wchar_t::from(b)));
++    }
++    if n > 0 {
++        unsafe { *s.add(count.min(n - 1)) = 0 };
++    }
++    if count >= n {
++        // It didn't fit, null included.
++        platform::ERRNO.set(crate::header::errno::EOVERFLOW);
++        return -1;
++    }
++    c_int::try_from(count).unwrap_or(-1)
+ }
+ 
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/fwprintf.html>.
+@@ -987,7 +1009,11 @@ pub unsafe extern "C" fn wcswcs(ws1: *const wchar_t, ws2: *const wchar_t) -> *mu
+ pub unsafe extern "C" fn wcswidth(pwcs: *const wchar_t, n: size_t) -> c_int {
+     let mut total_width = 0;
+     for i in 0..n {
+-        let wc_width = wcwidth(unsafe { *pwcs.add(i) });
++        let wc = unsafe { *pwcs.add(i) };
++        if wc == 0 {
++            break;
++        }
++        let wc_width = wcwidth(wc);
+         if wc_width < 0 {
+             return -1;
+         }
+@@ -1019,6 +1045,9 @@ pub extern "C" fn wctob(c: wint_t) -> c_int {
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/wcwidth.html>.
+ #[unsafe(no_mangle)]
+ pub extern "C" fn wcwidth(wc: wchar_t) -> c_int {
++    if wc == 0 {
++        return 0;
++    }
+     match char::from_u32(wc as u32) {
+         Some(c) => match unicode_width::UnicodeWidthChar::width(c) {
+             Some(width) => {

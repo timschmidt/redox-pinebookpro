@@ -1,0 +1,409 @@
+diff --git a/drivers/power/rk3399-powerd/src/main.rs b/drivers/power/rk3399-powerd/src/main.rs
+index b1fa29816889c4a4d0709a33708f7cac186efa61..1b10391bb645f8a13b8dea157df20abeab284183 100644
+--- a/drivers/power/rk3399-powerd/src/main.rs
++++ b/drivers/power/rk3399-powerd/src/main.rs
+@@ -44,6 +44,7 @@ mod scheme;
+ mod soc;
+ mod thermal;
+ mod time;
++mod typec;
+ mod wake;
+ 
+ use dt::Fdt;
+@@ -258,6 +259,21 @@ fn daemon_main(daemon: daemon::Daemon) -> ! {
+         }
+     });
+ 
++    // USB-C port (FUSB302 and the port's VBUS switch).
++    let typec = if is_pbp {
++        locate(&fdt, "FUSB302", &["fcs,fusb302"], Some((soc::I2C4.base, typec::FUSB302_ADDR)))
++            .and_then(|(bus, _)| {
++                soc.prepare_gpio_clock(1);
++                if soc.iomux_get(1, 3) != Some(0) {
++                    soc.apply_pinmux("USB-C VBUS", &[dt::PinMux { bank: 1, pin: 3, func: 0 }]);
++                }
++                let i2c = setup_bus(&soc, &bus)?;
++                typec::TypeC::new(i2c).inspect_err(|err| warn!("USB-C: {err}")).ok()
++            })
++    } else {
++        None
++    };
++
+     // Lid switch and power key.
+     let mut keys = keys::Keys::new(dt::find_gpio_keys(&fdt), &soc);
+ 
+@@ -273,6 +289,7 @@ fn daemon_main(daemon: daemon::Daemon) -> ! {
+         );
+     }
+     power.init_lid(keys.lid_closed());
++    power.set_typec(typec);
+     power.log_summary();
+ 
+     let socket = match Socket::nonblock() {
+@@ -403,6 +420,7 @@ fn daemon_main(daemon: daemon::Daemon) -> ! {
+                 power.thermal_check();
+             }
+             power.cpufreq_tick();
++            power.typec_tick();
+             for ev in keys.poll() {
+                 match ev {
+                     keys::Event::LidClosed => power.set_lid(true),
+@@ -444,6 +462,7 @@ fn daemon_main(daemon: daemon::Daemon) -> ! {
+                 .is_ok_and(|v| v != 0);
+             if stopping {
+                 info!("rk3399-powerd: kernel is shutting down");
++                power.typec_stop();
+                 power.power_off_now();
+             }
+             continue;
+diff --git a/drivers/power/rk3399-powerd/src/scheme.rs b/drivers/power/rk3399-powerd/src/scheme.rs
+index 4bce8d4a218976441cf8757156639a3146272046..03afc04c7b8fe0486cd13b7c59cc2fb7933b8f68 100644
+--- a/drivers/power/rk3399-powerd/src/scheme.rs
++++ b/drivers/power/rk3399-powerd/src/scheme.rs
+@@ -77,6 +77,7 @@ pub struct Hw {
+     pub tsadc: Option<Tsadc>,
+     pub cpufreq: Option<CpuFreq>,
+     pub backlight: Option<Backlight>,
++    pub typec: Option<crate::typec::TypeC>,
+     display: Option<crate::display::Display>,
+     wake: Option<crate::wake::Wake>,
+     /// Lid switch state (`None` without a lid switch) and the brightness
+@@ -108,6 +109,7 @@ impl Hw {
+             tsadc,
+             cpufreq,
+             backlight,
++            typec: None,
+             display: None,
+             wake: None,
+             lid_closed: None,
+@@ -282,6 +284,10 @@ impl Hw {
+             error!("suspend: PMIC preparation failed: {err}");
+             Error::new(EIO)
+         })?;
++        // vbus_5vout is off in suspend (device tree regulator-state-mem).
++        if let Some(typec) = self.typec.as_mut() {
++            typec.stop();
++        }
+         if let Some(display) = self.display.as_mut() {
+             display.save();
+         }
+@@ -379,6 +385,7 @@ enum Kind {
+     Pmic,
+     Poweroff,
+     Suspend,
++    Typec,
+ }
+ 
+ const FILES: &[(&str, Kind)] = &[
+@@ -391,6 +398,7 @@ const FILES: &[(&str, Kind)] = &[
+     ("rtc", Kind::Rtc),
+     ("suspend", Kind::Suspend),
+     ("thermal", Kind::Thermal),
++    ("typec", Kind::Typec),
+ ];
+ 
+ struct Handle {
+@@ -418,6 +426,10 @@ impl PowerScheme {
+         let text = match kind {
+             Kind::Battery => self.hw.battery_text()?,
+             Kind::Ac => self.hw.ac_text()?,
++            Kind::Typec => match self.hw.typec.as_ref() {
++                Some(t) => t.text(),
++                None => return Err(Error::new(ENODEV)),
++            },
+             Kind::Rtc => self.hw.rtc_text()?,
+             Kind::Thermal => self.hw.thermal_text()?,
+             Kind::Backlight => match self.hw.backlight.as_ref() {
+@@ -445,6 +457,23 @@ impl PowerScheme {
+         self.hw.thermal_check();
+     }
+ 
++    pub fn set_typec(&mut self, typec: Option<crate::typec::TypeC>) {
++        self.hw.typec = typec;
++    }
++
++    /// USB-C attach/detach handling (every tick).
++    pub fn typec_tick(&mut self) {
++        if let Some(typec) = self.hw.typec.as_mut() {
++            typec.tick();
++        }
++    }
++
++    pub fn typec_stop(&mut self) {
++        if let Some(typec) = self.hw.typec.as_mut() {
++            typec.stop();
++        }
++    }
++
+     /// The CPU frequency governor (every tick).
+     pub fn cpufreq_tick(&mut self) {
+         if let (Some(cpufreq), Some(pmic)) = (self.hw.cpufreq.as_mut(), self.hw.pmic.as_ref()) {
+diff --git a/drivers/power/rk3399-powerd/src/typec.rs b/drivers/power/rk3399-powerd/src/typec.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..7bd34fd77831d30c2c55a318531a21f8b540a81f
+--- /dev/null
++++ b/drivers/power/rk3399-powerd/src/typec.rs
+@@ -0,0 +1,263 @@
++//! USB-C port of the Pinebook Pro: FUSB302 CC controller plus the port's
++//! VBUS switch (`vbus_5vout`, GPIO1_A3).
++//!
++//! The FUSB302 toggles between source and sink by itself (DRP). When it
++//! settles as a sink a charger or host is attached and nothing more is done
++//! (the charger hardware takes VBUS as it comes). When it settles as a
++//! source, VBUS is switched on only if
++//!   - a measurement confirms a sink's Rd on that CC line (above the Ra
++//!     level of a cable or accessory, below the vRd limit), and
++//!   - nothing else drives VBUS already (VBUSOK clear),
++//! so that 5 V is never pushed into a charger. VBUS goes off again as soon
++//! as the sink's Rd disappears. Polled from the daemon's tick.
++//!
++//! USB data then runs at high speed through the DWC3 at fe800000 (xhcid);
++//! SuperSpeed needs the Type-C PHY set up for the plug orientation, which
++//! is not done here.
++
++use std::fmt::Write as _;
++use std::thread::sleep;
++use std::time::Duration;
++
++use log::{info, warn};
++
++use crate::i2c::I2c;
++use crate::mmio::Mmio;
++
++pub const FUSB302_ADDR: u8 = 0x22;
++
++const DEVICE_ID: u8 = 0x01;
++const SWITCHES0: u8 = 0x02;
++const MEASURE: u8 = 0x04;
++const CONTROL0: u8 = 0x06;
++const CONTROL2: u8 = 0x08;
++const MASK: u8 = 0x0a;
++const POWER: u8 = 0x0b;
++const RESET: u8 = 0x0c;
++const MASKA: u8 = 0x0e;
++const MASKB: u8 = 0x0f;
++const STATUS1A: u8 = 0x3d;
++const STATUS0: u8 = 0x40;
++
++const SW0_PDWN1: u8 = 1 << 0;
++const SW0_PDWN2: u8 = 1 << 1;
++const SW0_MEAS_CC1: u8 = 1 << 2;
++const SW0_MEAS_CC2: u8 = 1 << 3;
++const SW0_PU_EN1: u8 = 1 << 6;
++const SW0_PU_EN2: u8 = 1 << 7;
++
++const STATUS0_VBUSOK: u8 = 1 << 7;
++const STATUS0_COMP: u8 = 1 << 5;
++
++/// Comparator thresholds (MEASURE.MDAC, 42 mV steps) for a default-current
++/// source: below ~1.6 V is Rd (or Ra), below ~0.2 V is Ra.
++const MDAC_RD: u8 = 38;
++const MDAC_RA: u8 = 4;
++
++/// GPIO1, pin A3: the port's 5 V output switch (active high).
++const GPIO1_BASE: usize = 0xff73_0000;
++const VBUS_PIN: u32 = 3;
++const GPIO_DR: usize = 0x00;
++const GPIO_DDR: usize = 0x04;
++
++const POLL_TICKS: u32 = 5;
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum State {
++    /// Toggling between source and sink, nothing attached.
++    Toggling,
++    /// Supplying VBUS to a sink on CC1 (false) or CC2 (true).
++    Source { cc2: bool },
++    /// A source (charger, host) is attached.
++    Sink { cc2: bool, missing: u8 },
++}
++
++pub struct TypeC {
++    i2c: I2c,
++    gpio: Mmio,
++    state: State,
++    ticks: u32,
++    /// Consecutive source detections that did not check out (accessories,
++    /// a charger's VBUS): back off so the log is not flooded.
++    rejects: u32,
++    device_id: u8,
++}
++
++impl TypeC {
++    pub fn new(i2c: I2c) -> Result<Self, String> {
++        let device_id = i2c
++            .read_reg(FUSB302_ADDR, DEVICE_ID)
++            .map_err(|err| format!("FUSB302 not answering: {err}"))?;
++        if device_id >> 4 != 0x8 && device_id >> 4 != 0x9 {
++            return Err(format!("unexpected FUSB302 device id {device_id:#04x}"));
++        }
++        let gpio = Mmio::map(GPIO1_BASE, 0x100, true)?;
++        let mut this = Self { i2c, gpio, state: State::Toggling, ticks: 0, rejects: 0, device_id };
++        this.vbus(false);
++        this.w(RESET, 0x01)?; // software reset: registers to defaults
++        this.w(POWER, 0x07)?; // bandgap, receiver, measure block
++        this.w(CONTROL0, 0x24)?; // default USB current, interrupts masked (polled)
++        this.w(MASK, 0xff)?;
++        this.w(MASKA, 0xff)?;
++        this.w(MASKB, 0x01)?;
++        this.start_toggling()?;
++        info!("USB-C: FUSB302 (id {device_id:#04x}) toggling between source and sink");
++        Ok(this)
++    }
++
++    fn w(&self, reg: u8, val: u8) -> Result<(), String> {
++        self.i2c
++            .write(FUSB302_ADDR, &[reg, val])
++            .map_err(|err| format!("FUSB302 write {reg:#04x}: {err}"))
++    }
++
++    fn r(&self, reg: u8) -> Result<u8, String> {
++        self.i2c
++            .read_reg(FUSB302_ADDR, reg)
++            .map_err(|err| format!("FUSB302 read {reg:#04x}: {err}"))
++    }
++
++    fn vbus(&self, on: bool) {
++        let bit = 1 << VBUS_PIN;
++        self.gpio
++            .w32(GPIO_DR, if on { self.gpio.r32(GPIO_DR) | bit } else { self.gpio.r32(GPIO_DR) & !bit });
++        self.gpio.w32(GPIO_DDR, self.gpio.r32(GPIO_DDR) | bit);
++    }
++
++    fn vbus_on(&self) -> bool {
++        self.gpio.r32(GPIO_DDR) & self.gpio.r32(GPIO_DR) & (1 << VBUS_PIN) != 0
++    }
++
++    fn start_toggling(&mut self) -> Result<(), String> {
++        self.w(CONTROL2, 0x00)?;
++        // The toggle state machine drives the pulls itself.
++        self.w(SWITCHES0, 0x00)?;
++        self.w(CONTROL2, 0x03)?; // DRP, toggle on
++        self.state = State::Toggling;
++        Ok(())
++    }
++
++    /// Comparator result on the measured CC line against `mdac`: true when
++    /// the line is above the threshold.
++    fn above(&self, mdac: u8) -> Result<bool, String> {
++        self.w(MEASURE, mdac)?;
++        sleep(Duration::from_micros(500));
++        Ok(self.r(STATUS0)? & STATUS0_COMP != 0)
++    }
++
++    pub fn tick(&mut self) {
++        self.ticks = self.ticks.wrapping_add(1);
++        if self.ticks % POLL_TICKS != 0 {
++            return;
++        }
++        if let Err(err) = self.poll() {
++            warn!("USB-C: {err}; VBUS off, restarting detection");
++            self.vbus(false);
++            let _ = self.start_toggling();
++        }
++    }
++
++    fn poll(&mut self) -> Result<(), String> {
++        match self.state {
++            State::Toggling => {
++                if self.rejects > 3 && self.ticks % (POLL_TICKS * 20) != 0 {
++                    return Ok(());
++                }
++                let togss = (self.r(STATUS1A)? >> 3) & 7;
++                match togss {
++                    1 | 2 => self.try_source(togss == 2),
++                    5 | 6 => {
++                        let cc2 = togss == 6;
++                        self.w(CONTROL2, 0x00)?;
++                        let meas = if cc2 { SW0_MEAS_CC2 } else { SW0_MEAS_CC1 };
++                        self.w(SWITCHES0, SW0_PDWN1 | SW0_PDWN2 | meas)?;
++                        info!("USB-C: power source attached (CC{})", if cc2 { 2 } else { 1 });
++                        self.state = State::Sink { cc2, missing: 0 };
++                        self.rejects = 0;
++                        Ok(())
++                    }
++                    7 => {
++                        self.rejects += 1;
++                        self.start_toggling()
++                    }
++                    _ => Ok(()),
++                }
++            }
++            State::Source { .. } => {
++                // A sink's Rd keeps the line below the vRd limit.
++                if self.above(MDAC_RD)? {
++                    self.vbus(false);
++                    info!("USB-C: device removed, VBUS off");
++                    self.start_toggling()?;
++                }
++                Ok(())
++            }
++            State::Sink { cc2, missing } => {
++                if self.r(STATUS0)? & STATUS0_VBUSOK != 0 {
++                    self.state = State::Sink { cc2, missing: 0 };
++                } else if missing >= 2 {
++                    info!("USB-C: power source removed");
++                    self.start_toggling()?;
++                } else {
++                    self.state = State::Sink { cc2, missing: missing + 1 };
++                }
++                Ok(())
++            }
++        }
++    }
++
++    /// The toggle logic saw a pull-down while sourcing: check it, then
++    /// switch VBUS on.
++    fn try_source(&mut self, cc2: bool) -> Result<(), String> {
++        self.w(CONTROL2, 0x00)?;
++        let sw = if cc2 { SW0_PU_EN2 | SW0_MEAS_CC2 } else { SW0_PU_EN1 | SW0_MEAS_CC1 };
++        self.w(SWITCHES0, sw)?;
++        sleep(Duration::from_millis(2));
++        let below_rd = !self.above(MDAC_RD)?;
++        let above_ra = self.above(MDAC_RA)?;
++        let vbus_present = self.r(STATUS0)? & STATUS0_VBUSOK != 0;
++        let cc = if cc2 { 2 } else { 1 };
++        if below_rd && above_ra && !vbus_present {
++            self.vbus(true);
++            info!("USB-C: device attached (CC{cc}), VBUS on");
++            self.state = State::Source { cc2 };
++            self.rejects = 0;
++            return Ok(());
++        }
++        if self.rejects < 3 {
++            info!(
++                "USB-C: not powering the port (CC{cc}: Rd {below_rd}, above Ra {above_ra}, VBUS already present {vbus_present})"
++            );
++        }
++        self.rejects += 1;
++        self.start_toggling()
++    }
++
++    /// Switch VBUS off (shutdown, suspend).
++    pub fn stop(&mut self) {
++        if self.vbus_on() {
++            info!("USB-C: VBUS off");
++        }
++        self.vbus(false);
++    }
++
++    pub fn text(&self) -> String {
++        let mut s = String::new();
++        let state = match self.state {
++            State::Toggling => "nothing attached".to_string(),
++            State::Source { cc2 } => format!("device attached (CC{}), supplying VBUS", if cc2 { 2 } else { 1 }),
++            State::Sink { cc2, .. } => format!("power source attached (CC{})", if cc2 { 2 } else { 1 }),
++        };
++        let _ = writeln!(s, "state={state}");
++        // CC1 is the plug's normal orientation (Linux TYPEC_ORIENTATION_NORMAL).
++        if let State::Source { cc2 } | State::Sink { cc2, .. } = self.state {
++            let _ = writeln!(s, "orientation={}", if cc2 { "reverse" } else { "normal" });
++        }
++        let _ = writeln!(s, "vbus_out={}", if self.vbus_on() { 1 } else { 0 });
++        if let Ok(st) = self.r(STATUS0) {
++            let _ = writeln!(s, "vbus_present={}", if st & STATUS0_VBUSOK != 0 { 1 } else { 0 });
++        }
++        let _ = writeln!(s, "fusb302_id={:#04x}", self.device_id);
++        s
++    }
++}

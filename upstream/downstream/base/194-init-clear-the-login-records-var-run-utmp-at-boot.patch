@@ -1,0 +1,10 @@
+diff --git a/init.d/00_tmp b/init.d/00_tmp
+index f3e7a33ffba3970fc8c3840a8fdf331b77eb1dd0..9e7c6b5a41a7a750157fec6bc062488e7d778e94 100644
+--- a/init.d/00_tmp
++++ b/init.d/00_tmp
+@@ -2,3 +2,5 @@
+ # clear and recreate tmpdir with 0o1777 permission
+ rm -rf /tmp
+ mkdir -m a=rwxt /tmp
++# who is logged in (utmpx) starts empty at each boot
++rm -f /var/run/utmp

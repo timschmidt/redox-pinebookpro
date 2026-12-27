@@ -1,0 +1,19 @@
+diff --git a/src/header/pthread/mod.rs b/src/header/pthread/mod.rs
+index ed1bc2a54d1d360573ed23cc8938ab7470c5d6a7..e1877a0037576824159baf28dfd2594481117875 100644
+--- a/src/header/pthread/mod.rs
++++ b/src/header/pthread/mod.rs
+@@ -146,9 +146,13 @@ pub extern "C" fn pthread_atfork(
+     parent: Option<extern "C" fn()>,
+     child: Option<extern "C" fn()>,
+ ) -> c_int {
++    // POSIX: prepare handlers run in the reverse order of registration,
++    // parent and child handlers in the order of registration. A later
++    // handler's lock is so taken before an earlier one's (the allocator's,
++    // registered first), which it may need while held.
+     if let Some(prepare) = prepare {
+         unsafe {
+-            fork_hooks[0].push_back(prepare);
++            fork_hooks[0].push_front(prepare);
+         }
+     }
+     if let Some(parent) = parent {

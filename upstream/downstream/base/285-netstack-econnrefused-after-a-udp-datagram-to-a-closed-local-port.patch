@@ -1,0 +1,185 @@
+diff --git a/netstack/src/port_set.rs b/netstack/src/port_set.rs
+index 9c49cc8954c203d722ae172050d7678b44838724..01626b55181c384dff0127034841dfb55d2eb37a 100644
+--- a/netstack/src/port_set.rs
++++ b/netstack/src/port_set.rs
+@@ -55,6 +55,11 @@ impl PortSet {
+         }
+     }
+ 
++    /// Whether some socket holds the port.
++    pub fn is_claimed(&self, port: u16) -> bool {
++        self.ports.contains_key(&port)
++    }
++
+     pub fn acquire_port(&mut self, port: u16) {
+         *self.ports.entry(port).or_insert(0) += 1;
+     }
+diff --git a/netstack/src/router/route_table.rs b/netstack/src/router/route_table.rs
+index b88a74f724b9a11a2923ea431099e763aefa0ba3..fdca2849ca7ea25f3961c93dfd17f8a1256e1f03 100644
+--- a/netstack/src/router/route_table.rs
++++ b/netstack/src/router/route_table.rs
+@@ -58,6 +58,13 @@ impl RouteTable {
+         Some(self.lookup_rule(dst)?.src)
+     }
+ 
++    /// Whether `addr` is a unicast address of this host: a loopback
++    /// address or the address of an interface.
++    pub fn is_host_addr(&self, addr: &IpAddress) -> bool {
++        matches!(addr, IpAddress::Ipv4(v4) if v4.is_loopback())
++            || (!addr.is_unspecified() && self.rules.iter().any(|rule| rule.src == *addr))
++    }
++
+     /// Whether a socket may bind to `addr`: the unspecified address, a
+     /// loopback or multicast address, an address of an interface (the
+     /// source of some route), or the broadcast address of an interface's
+diff --git a/netstack/src/scheme/socket.rs b/netstack/src/scheme/socket.rs
+index b2cba8a3a46963528a2fe0f9140cedaa53c1dba5..09a8da65d5c3983592d4d458fa6953353b7699c9 100644
+--- a/netstack/src/scheme/socket.rs
++++ b/netstack/src/scheme/socket.rs
+@@ -27,6 +27,7 @@ use crate::scheme::smoltcp::iface::SocketHandle;
+ use crate::scheme::Router;
+ use crate::Smolnetd;
+ 
++const SO_ERROR: usize = 4;
+ const SO_RCVBUF: usize = 8;
+ const SO_SNDBUF: usize = 7;
+ 
+@@ -116,6 +117,9 @@ pub struct SocketFile<DataT> {
+     write_timeout: Option<TimeSpec>,
+     pub read_enabled: bool,
+     pub write_enabled: bool,
++    /// An error for the next send, receive or SO_ERROR, reported once
++    /// (ECONNREFUSED: a datagram went to a closed port of this host).
++    pub pending_error: Option<usize>,
+ }
+ 
+ impl<DataT> SocketFile<DataT> {
+@@ -131,6 +135,7 @@ impl<DataT> SocketFile<DataT> {
+             read_enabled: self.read_enabled,
+             write_enabled: self.write_enabled,
+             bool_opts: self.bool_opts,
++            pending_error: None,
+             data,
+         }
+     }
+@@ -146,6 +151,7 @@ impl<DataT> SocketFile<DataT> {
+             read_enabled: true,
+             write_enabled: true,
+             bool_opts: 0,
++            pending_error: None,
+             socket_handle,
+             data,
+         }
+@@ -304,6 +310,18 @@ where
+         Ok(false)
+     }
+ 
++    /// Whether this host refuses what `file` just sent (a datagram to a
++    /// port of this host that no socket has): the next send, receive or
++    /// SO_ERROR reports ECONNREFUSED, as when the ICMP port unreachable
++    /// comes back on Linux.
++    fn refused_by_host(
++        _file: &SocketFile<Self::DataT>,
++        _scheme_data: &Self::SchemeDataT,
++        _context: &Context,
++    ) -> bool {
++        false
++    }
++
+     fn close_file(
+         &self,
+         file: &SchemeFile<Self>,
+@@ -778,6 +796,18 @@ where
+                 Ok(0)
+             }
+             SocketCall::GetSockOpt => {
++                if metadata.get(1) == Some(&(SO_ERROR as u64)) {
++                    let errno = match self.handles.get_mut(fd)? {
++                        Handle::File(SchemeFile::Socket(file)) => file.pending_error.take(),
++                        _ => None,
++                    };
++                    let bytes = (errno.unwrap_or(0) as i32).to_ne_bytes();
++                    payload
++                        .get_mut(..bytes.len())
++                        .ok_or(SyscallError::new(EINVAL))?
++                        .copy_from_slice(&bytes);
++                    return Ok(bytes.len());
++                }
+                 if let Some(bit) = opt_bit(metadata)? {
+                     let bool_opts = match self.handles.get(fd)? {
+                         Handle::Null(null) => null.bool_opts,
+@@ -847,6 +877,11 @@ where
+ 
+                 match *handle {
+                     Handle::File(ref mut file) => {
++                        if let SchemeFile::Socket(SocketFile { pending_error, .. }) = file {
++                            if let Some(errno) = pending_error.take() {
++                                return Err(SyscallError::new(errno as i32));
++                            }
++                        }
+                         let mut socket_set = self.socket_set.borrow_mut();
+                         let socket = socket_set.get_mut::<SocketT>(file.socket_handle());
+ 
+@@ -953,6 +988,7 @@ where
+                 read_enabled,
+                 write_enabled,
+                 bool_opts: 0,
++                pending_error: None,
+                 data,
+             });
+ 
+@@ -1080,9 +1116,15 @@ where
+                 }
+                 Handle::NullSetting { fd, setting } => (fd, setting),
+                 Handle::File(SchemeFile::Socket(ref mut file)) => {
++                    if let Some(errno) = file.pending_error.take() {
++                        return Err(SyscallError::new(errno as i32));
++                    }
+                     let mut socket_set = self.socket_set.borrow_mut();
+                     let socket = socket_set.get_mut::<SocketT>(file.socket_handle);
+                     let ret = SocketT::write_buf(socket, file, buf);
++                    if ret.is_ok() && SocketT::refused_by_host(file, &self.scheme_data, &self.context) {
++                        file.pending_error = Some(syscall::ECONNREFUSED as usize);
++                    }
+                     // A writer waits for EVENT_WRITE after EAGAIN or a short
+                     // write, when the buffer is full: its drain must be
+                     // reported even if no notify saw it full (loopback can
+@@ -1123,6 +1165,9 @@ where
+                 }
+                 Handle::NullSetting { fd, setting } => (fd, setting),
+                 Handle::File(SchemeFile::Socket(ref mut file)) => {
++                    if let Some(errno) = file.pending_error.take() {
++                        return Err(SyscallError::new(errno as i32));
++                    }
+                     let mut socket_set = self.socket_set.borrow_mut();
+                     let socket = socket_set.get_mut::<SocketT>(file.socket_handle);
+ 
+diff --git a/netstack/src/scheme/udp.rs b/netstack/src/scheme/udp.rs
+index 5f96a39dd955c3ed4a0d715cc202b1a70d2ed789..9b76431a9ca3d73bd87f7ea88f6c64478bd0151c 100644
+--- a/netstack/src/scheme/udp.rs
++++ b/netstack/src/scheme/udp.rs
+@@ -254,6 +254,24 @@ impl<'a> SchemeSocket for UdpSocket<'a> {
+         Ok((socket_handle, remote_endpoint))
+     }
+ 
++    /// A connected socket's datagram to a port of this host that no UDP
++    /// socket holds (Linux reports the ICMP port unreachable only to
++    /// connected sockets).
++    fn refused_by_host(
++        file: &SocketFile<Self::DataT>,
++        port_set: &Self::SchemeDataT,
++        context: &Context,
++    ) -> bool {
++        let peer = file.data;
++        match peer.addr {
++            Some(addr) if peer.port != 0 => {
++                !port_set.is_claimed(peer.port)
++                    && context.route_table.borrow().is_host_addr(&addr)
++            }
++            _ => false,
++        }
++    }
++
+     fn close_file(
+         &self,
+         file: &SchemeFile<Self>,

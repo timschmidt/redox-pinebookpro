@@ -1,0 +1,350 @@
+diff --git a/drivers/power/rk3399-powerd/src/main.rs b/drivers/power/rk3399-powerd/src/main.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..bf293f21a0e7105758389ff1dcae476643113df5
+--- /dev/null
++++ b/drivers/power/rk3399-powerd/src/main.rs
+@@ -0,0 +1,344 @@
++//! Pinebook Pro (Rockchip RK3399) power daemon.
++//!
++//! `rk3399-powerd [--no-set-clock]`
++//!
++//! - Drives the rk3x I2C controllers by polling.
++//! - Reads the RK808 PMIC RTC at startup and sets the system clock from it
++//!   (unless `--no-set-clock`, or the RTC time is invalid/unset).
++//! - Reads the CW2015 fuel gauge (waking it from sleep if needed).
++//! - Reads the DC-in detect GPIO (`gpio-charger`).
++//! - Serves `/scheme/power/{battery,ac,rtc,poweroff}`.
++//!
++//! Hardware is located through `/scheme/kernel.dtb`, with hardcoded
++//! Pinebook Pro fallbacks only when the machine is a Pinebook Pro. Missing
++//! hardware is logged and never blocks boot: readiness is always signalled.
++
++use std::process;
++
++use log::{error, info, warn};
++use redox_scheme::scheme::register_sync_scheme;
++use redox_scheme::Socket;
++use scheme_utils::Blocking;
++
++mod charger;
++mod cw2015;
++mod dt;
++mod i2c;
++mod mmio;
++mod rk808;
++mod scheme;
++mod soc;
++mod time;
++
++use dt::Fdt;
++
++const RK808_COMPATIBLE: &[&str] = &["rockchip,rk808"];
++const CW2015_COMPATIBLE: &[&str] = &["cellwise,cw2015"];
++const PBP_COMPATIBLE: &[&str] = &["pine64,pinebook-pro"];
++const RK3399_COMPATIBLE: &[&str] = &["rockchip,rk3399"];
++
++/// Pinebook Pro fallbacks (rk3399-pinebook-pro.dts).
++const PBP_RK808: (usize, u8) = (soc::I2C0.base, 0x1b);
++const PBP_CW2015: (usize, u8) = (soc::I2C4.base, 0x62);
++/// dc-charger: gpios = <&gpio4 RK_PD0 GPIO_ACTIVE_LOW>
++const PBP_DC_DET: dt::GpioLine = dt::GpioLine {
++    bank: 4,
++    base: dt::RK3399_GPIO_BASES[4],
++    pin: 24,
++    active_low: true,
++};
++
++/// Target SCL rate. Both PMU-domain buses are run at standard mode.
++const BUS_HZ: u64 = 100_000;
++
++fn main() {
++    daemon::Daemon::new(daemon_main);
++}
++
++fn exit_quietly(daemon: daemon::Daemon) -> ! {
++    daemon.ready();
++    process::exit(0);
++}
++
++fn daemon_main(daemon: daemon::Daemon) -> ! {
++    common::setup_logging(
++        "misc",
++        "power",
++        "rk3399-powerd",
++        common::output_level(),
++        common::file_level(),
++    );
++
++    let mut set_clock = true;
++    for arg in std::env::args().skip(1) {
++        match arg.as_str() {
++            "--no-set-clock" => set_clock = false,
++            other => warn!("rk3399-powerd: ignoring unknown argument {other}"),
++        }
++    }
++
++    let Some(dtb) = dt::read_dtb() else {
++        info!("rk3399-powerd: no device tree, exiting");
++        exit_quietly(daemon);
++    };
++    let fdt = match Fdt::new_unaligned(&dtb) {
++        Ok(fdt) => fdt,
++        Err(err) => {
++            error!("rk3399-powerd: failed to parse device tree: {err}");
++            exit_quietly(daemon);
++        }
++    };
++    if !dt::machine_is(&fdt, RK3399_COMPATIBLE) {
++        info!("rk3399-powerd: not an RK3399 machine, exiting");
++        exit_quietly(daemon);
++    }
++    let is_pbp = dt::machine_is(&fdt, PBP_COMPATIBLE);
++    info!(
++        "rk3399-powerd: RK3399 machine{}",
++        if is_pbp { " (Pinebook Pro)" } else { "" }
++    );
++
++    common::init();
++
++    let soc = soc::Soc::new(
++        dt::find_reg_by_compatible(&fdt, "rockchip,rk3399-pmucru")
++            .unwrap_or(soc::PMUCRU_DEFAULT_BASE),
++        dt::find_reg_by_compatible(&fdt, "rockchip,rk3399-cru").unwrap_or(soc::CRU_DEFAULT_BASE),
++        dt::find_reg_by_compatible(&fdt, "rockchip,rk3399-pmugrf")
++            .unwrap_or(soc::PMUGRF_DEFAULT_BASE),
++        dt::find_reg_by_compatible(&fdt, "rockchip,rk3399-grf").unwrap_or(soc::GRF_DEFAULT_BASE),
++    );
++
++    // RK808 PMIC (RTC, power off)
++    let pmic = locate(&fdt, "RK808", RK808_COMPATIBLE, is_pbp.then_some(PBP_RK808)).and_then(
++        |(bus, addr)| {
++            let i2c = setup_bus(&soc, &bus)?;
++            let chip = rk808::Rk808::new(addr);
++            chip.log_state(&i2c);
++            Some(scheme::Pmic { i2c, chip })
++        },
++    );
++
++    if let Some(pmic) = pmic.as_ref() {
++        match pmic.chip.read_time(&pmic.i2c) {
++            Ok((dt, epoch)) => {
++                info!("RK808 RTC: {dt} (epoch {epoch})");
++                if set_clock {
++                    set_system_time(epoch);
++                } else {
++                    info!("--no-set-clock: leaving the system clock alone");
++                }
++            }
++            Err(err) => {
++                warn!("RK808 RTC: {err}; leaving the system clock alone");
++                if let rk808::RtcError::I2c(_) = err {
++                    pmic.i2c.dump();
++                }
++            }
++        }
++    }
++
++    // CW2015 fuel gauge
++    let gauge = locate(
++        &fdt,
++        "CW2015",
++        CW2015_COMPATIBLE,
++        is_pbp.then_some(PBP_CW2015),
++    )
++    .and_then(|(bus, addr)| {
++        let i2c = setup_bus(&soc, &bus)?;
++        let chip = cw2015::Cw2015::new(addr);
++        match chip.init(&i2c) {
++            Ok(()) => Some(scheme::Gauge { i2c, chip }),
++            Err(err) => {
++                warn!("CW2015 at {}:{addr:#04x}: {err}", i2c.name());
++                i2c.dump();
++                None
++            }
++        }
++    });
++
++    // DC-in detect
++    let dc_line = match dt::find_dc_charger(&fdt) {
++        Some(line) => Some(line),
++        None if is_pbp => {
++            warn!("no usable gpio-charger node in the device tree, using the Pinebook Pro default GPIO4_D0 (active low)");
++            Some(PBP_DC_DET)
++        }
++        None => {
++            info!("no gpio-charger node in the device tree");
++            None
++        }
++    };
++    let dc = dc_line.and_then(|line| {
++        soc.prepare_gpio_clock(line.bank);
++        if let Some(func) = soc.iomux_get(line.bank as u32, line.pin) {
++            if func != 0 {
++                warn!(
++                    "DC-in GPIO{} pin {} iomux function is {func}, not GPIO; reading anyway",
++                    line.bank, line.pin
++                );
++            }
++        }
++        match charger::DcCharger::new(line) {
++            Ok(dc) => Some(dc),
++            Err(err) => {
++                warn!("DC-in detect: {err}");
++                None
++            }
++        }
++    });
++
++    let mut power = scheme::PowerScheme::new(scheme::Hw::new(pmic, gauge, dc));
++    power.log_summary();
++
++    let socket = match Socket::create() {
++        Ok(s) => s,
++        Err(err) => {
++            error!("rk3399-powerd: failed to create scheme socket: {err}");
++            exit_quietly(daemon);
++        }
++    };
++    if let Err(err) = register_sync_scheme(&socket, "power", &mut power) {
++        error!("rk3399-powerd: failed to register the power scheme: {err}");
++        exit_quietly(daemon);
++    }
++    info!("rk3399-powerd: registered scheme power");
++    daemon.ready();
++
++    if let Err(err) = libredox::call::setrens(0, 0) {
++        warn!("rk3399-powerd: failed to enter null namespace: {err}");
++    }
++
++    let handler = Blocking::new(&socket, 16);
++    let Err(err) = handler.process_requests_blocking(power);
++    error!("rk3399-powerd: scheme error: {err}");
++    process::exit(0);
++}
++
++/// Find an I2C device in the device tree, or use the fallback location.
++fn locate(
++    fdt: &Fdt<'_>,
++    what: &str,
++    compatible: &[&str],
++    fallback: Option<(usize, u8)>,
++) -> Option<(dt::I2cBus, u8)> {
++    if let Some(dev) = dt::find_i2c_device(fdt, compatible) {
++        info!(
++            "{what}: device tree: {} ({:#x}) address {:#04x}{}{}",
++            dev.bus.name,
++            dev.bus.base,
++            dev.addr,
++            if dev.okay { "" } else { ", device disabled" },
++            if dev.bus.okay { "" } else { ", bus disabled" },
++        );
++        if !dev.okay || !dev.bus.okay {
++            info!("{what}: disabled in the device tree, not using it");
++            return None;
++        }
++        return Some((dev.bus, dev.addr));
++    }
++    let (base, addr) = match fallback {
++        Some(f) => f,
++        None => {
++            info!("{what}: not in the device tree");
++            return None;
++        }
++    };
++    warn!("{what}: not in the device tree, using the Pinebook Pro default {base:#x} address {addr:#04x}");
++    let bus = dt::find_i2c_bus(fdt, base).unwrap_or(dt::I2cBus {
++        name: format!("i2c@{base:x}"),
++        base,
++        okay: true,
++        bus_hz: None,
++        rise_ns: None,
++        fall_ns: None,
++        pins: None,
++    });
++    Some((bus, addr))
++}
++
++/// Pin mux, clocks and SCL timing for one controller.
++fn setup_bus(soc: &soc::Soc, bus: &dt::I2cBus) -> Option<i2c::I2c> {
++    let clocks = soc::i2c_clocks_for(bus.base);
++    let name = clocks.map_or(bus.name.clone(), |c| c.name.to_string());
++    match (&bus.pins, clocks) {
++        (Some(pins), _) => soc.apply_pinmux(&name, pins),
++        (None, Some(c)) => {
++            warn!(
++                "{name}: pinctrl not resolvable from the device tree, using rk3399.dtsi defaults"
++            );
++            soc.apply_pinmux(&name, c.default_pins);
++        }
++        (None, None) => warn!("{name}: unknown pin mux, relying on the firmware"),
++    }
++    let rate = match clocks.and_then(|c| soc.prepare_i2c_clocks(&c)) {
++        Some(rate) if (1_000_000..=800_000_000).contains(&rate) => rate,
++        other => {
++            if let Some(rate) = other {
++                warn!("{name}: implausible input clock {rate} Hz");
++            }
++            warn!(
++                "{name}: input clock unknown, assuming the worst case {} Hz (SCL may end up slower than {BUS_HZ} Hz)",
++                soc::PPLL_NOMINAL_HZ
++            );
++            soc::PPLL_NOMINAL_HZ
++        }
++    };
++    if let Some(hz) = bus.bus_hz {
++        info!("{name}: device tree clock-frequency {hz} Hz, using {BUS_HZ} Hz");
++    }
++    let i2c = match i2c::I2c::new(&name, bus.base) {
++        Ok(i2c) => i2c,
++        Err(err) => {
++            warn!("{name}: {err}");
++            return None;
++        }
++    };
++    // Defaults as in Linux i2c_parse_fw_timings() for standard mode.
++    let timings = i2c::Timings {
++        bus_hz: BUS_HZ,
++        scl_rise_ns: bus.rise_ns.map_or(1000, u64::from),
++        scl_fall_ns: bus.fall_ns.map_or(300, u64::from),
++    };
++    i2c.set_timings(rate, &timings);
++    Some(i2c)
++}
++
++fn clock_ns(clock: libc::clockid_t) -> Option<u128> {
++    let mut ts = libc::timespec {
++        tv_sec: 0,
++        tv_nsec: 0,
++    };
++    if unsafe { libc::clock_gettime(clock, &mut ts) } != 0 {
++        return None;
++    }
++    Some(u128::try_from(ts.tv_sec).ok()? * 1_000_000_000 + u128::try_from(ts.tv_nsec).ok()?)
++}
++
++/// Set the realtime clock. The kernel computes realtime as
++/// `START + monotonic`, and `/scheme/sys/update_time_offset` sets START
++/// (nanoseconds since the epoch at monotonic time zero).
++fn set_system_time(epoch: i64) {
++    let Ok(epoch) = u128::try_from(epoch) else {
++        warn!("refusing to set a negative time");
++        return;
++    };
++    let Some(mono) = clock_ns(libc::CLOCK_MONOTONIC) else {
++        warn!("clock_gettime(CLOCK_MONOTONIC) failed, not setting the clock");
++        return;
++    };
++    let before = clock_ns(libc::CLOCK_REALTIME);
++    let start = (epoch * 1_000_000_000).saturating_sub(mono);
++    match std::fs::write("/scheme/sys/update_time_offset", start.to_ne_bytes()) {
++        Ok(()) => {
++            let after = clock_ns(libc::CLOCK_REALTIME);
++            info!(
++                "system clock set from RTC: realtime {} s -> {} s",
++                before.map_or("?".to_string(), |t| (t / 1_000_000_000).to_string()),
++                after.map_or("?".to_string(), |t| (t / 1_000_000_000).to_string()),
++            );
++        }
++        Err(err) => warn!("failed to write /scheme/sys/update_time_offset: {err}"),
++    }
++}

@@ -1,0 +1,55 @@
+diff --git a/drivers/graphics/rk3399-gpud/src/main.rs b/drivers/graphics/rk3399-gpud/src/main.rs
+index e2d4eb09111fdb26ebe7b1816103e6ec6c064ad2..1189b5470e6f338c0e016bc36e630c8568cdbe5f 100644
+--- a/drivers/graphics/rk3399-gpud/src/main.rs
++++ b/drivers/graphics/rk3399-gpud/src/main.rs
+@@ -228,7 +228,8 @@ fn park() -> Result<(), String> {
+ }
+ 
+ /// `ready` tells init the scheme exists (`--serve`), or does nothing
+-/// (`--serve-fg`, for starting it by hand).
++/// (`--serve-fg [trace]`, for starting it by hand; `trace` prints every
++/// request).
+ fn serve(ready: impl FnOnce(), trace: bool) -> ! {
+     use redox_scheme::scheme::register_sync_scheme;
+     use redox_scheme::Socket;
+@@ -403,7 +404,7 @@ fn main() {
+     common::init();
+     match std::env::args().nth(1).as_deref() {
+         Some("--serve") => daemon::Daemon::new(|daemon| serve(|| daemon.ready(), false)),
+-        Some("--serve-fg") => serve(|| (), true),
++        Some("--serve-fg") => serve(|| (), std::env::args().nth(2).as_deref() == Some("trace")),
+         Some("--client-test") => {
+             if let Err(err) = client::client_test() {
+                 println!("FAIL: {err}");
+diff --git a/drivers/graphics/rk3399-gpud/src/mali.rs b/drivers/graphics/rk3399-gpud/src/mali.rs
+index 889b06acba9f47ab34ce951375ce3d205b60b9ca..2586ec67fce55237ead7e4531bda26aae3644447 100644
+--- a/drivers/graphics/rk3399-gpud/src/mali.rs
++++ b/drivers/graphics/rk3399-gpud/src/mali.rs
+@@ -165,16 +165,25 @@ pub struct Mali {
+     pub features: Features,
+ }
+ 
++/// Polls `done` until it returns true or `timeout` passes. Spins for the
++/// first 2 ms: most GPU work and register handshakes finish in
++/// microseconds, and a sleep costs at least a scheduler tick.
+ fn poll(timeout: Duration, mut done: impl FnMut() -> bool) -> bool {
++    const SPIN: Duration = Duration::from_millis(2);
+     let start = Instant::now();
+     loop {
+         if done() {
+             return true;
+         }
+-        if start.elapsed() >= timeout {
++        let elapsed = start.elapsed();
++        if elapsed >= timeout {
+             return false;
+         }
+-        thread::sleep(Duration::from_micros(50));
++        if elapsed < SPIN {
++            std::hint::spin_loop();
++        } else {
++            thread::sleep(Duration::from_micros(50));
++        }
+     }
+ }
+ 

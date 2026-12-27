@@ -1,0 +1,40 @@
+diff --git a/src/platform/redox/poll.rs b/src/platform/redox/poll.rs
+index e8566114f5f181ba24c58431bc907cc66287844c..b6955f4cdf152ac9670907fb9a75f525805d16df 100644
+--- a/src/platform/redox/poll.rs
++++ b/src/platform/redox/poll.rs
+@@ -9,8 +9,13 @@ use redox_protocols::protocol::O_CLOEXEC;
+ use syscall::{Event, EventFlags, O_NONBLOCK};
+ 
+ // TODO: close on thread exit?
++// The cached event queue and the pid that opened it. A forked child
++// inherits both the value and the fd, which still names the PARENT's
++// queue: parent and child would then read (and drop) each other's events
++// (sshd's session process never saw its client's data). A child opens
++// its own queue instead.
+ #[thread_local]
+-static CACHED_EVENT_FD: Cell<Option<usize>> = Cell::new(None);
++static CACHED_EVENT_FD: Cell<Option<(usize, u32)>> = Cell::new(None);
+ 
+ impl Sys {
+     /// Wrapper to use epoll for poll
+@@ -29,12 +34,17 @@ impl Sys {
+             // TODO: 5 remaining poll flags...
+         ];
+ 
++        let pid = redox_rt::sys::posix_getpid();
+         let ep_fd = match CACHED_EVENT_FD.get() {
+-            Some(fd) => fd,
+-            None => {
++            Some((fd, owner)) if owner == pid => fd,
++            inherited => {
++                if let Some((fd, _)) = inherited {
++                    // The parent's queue: drop this process's reference.
++                    let _ = redox_rt::sys::close(fd);
++                }
+                 let ep =
+                     redox_rt::sys::open_into_upper("/scheme/event", syscall::O_RDWR | O_CLOEXEC)?;
+-                CACHED_EVENT_FD.set(Some(ep));
++                CACHED_EVENT_FD.set(Some((ep, pid)));
+                 ep
+             }
+         };

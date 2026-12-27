@@ -1,0 +1,42 @@
+diff --git a/drivers/storage/usbscsid/src/main.rs b/drivers/storage/usbscsid/src/main.rs
+index c3640876607b2bcc7eae137cc1eab9bdc100fb1c..c1c186e13e3487cbe0f3ca8bd62a00c913e754f5 100644
+--- a/drivers/storage/usbscsid/src/main.rs
++++ b/drivers/storage/usbscsid/src/main.rs
+@@ -113,6 +113,11 @@ fn main() {
+             UsbDisk {
+                 scsi: &mut scsi,
+                 protocol: &mut *protocol,
++                max_transfer: if desc.usb >= 0x300 {
++                    MAX_TRANSFER_BYTES_SS
++                } else {
++                    MAX_TRANSFER_BYTES
++                },
+             },
+         )]),
+         &driver_block::FuturesExecutor,
+@@ -142,12 +147,16 @@ fn main() {
+ struct UsbDisk<'a> {
+     scsi: &'a mut Scsi,
+     protocol: &'a mut dyn Protocol,
++    max_transfer: usize,
+ }
+ 
+ /// Largest transfer per SCSI command, as Linux usb-storage's default
+ /// max_sectors (240 x 512 bytes): many USB flash drives stall on larger
+ /// READ/WRITE commands.
+ const MAX_TRANSFER_BYTES: usize = 240 * 512;
++/// For devices connected at SuperSpeed (bcdUSB >= 3.0), Linux uses 2048
++/// sectors.
++const MAX_TRANSFER_BYTES_SS: usize = 2048 * 512;
+ 
+ impl UsbDisk<'_> {
+     /// Run a command, retrying a few times after reading the sense data
+@@ -173,7 +182,7 @@ impl UsbDisk<'_> {
+     /// Whole blocks per command, at least one.
+     fn max_transfer_bytes(&self) -> usize {
+         let block_size = (self.scsi.block_size as usize).max(1);
+-        (MAX_TRANSFER_BYTES / block_size).max(1) * block_size
++        (self.max_transfer / block_size).max(1) * block_size
+     }
+ }
+ 

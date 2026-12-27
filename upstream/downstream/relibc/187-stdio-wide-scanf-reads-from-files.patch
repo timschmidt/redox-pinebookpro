@@ -1,0 +1,89 @@
+diff --git a/src/c_str.rs b/src/c_str.rs
+index b0fe196fb527ded6d2353279e4847a843e85c4d7..0942c1a96cb6b5149f71b6424b4e9084bef8956e 100644
+--- a/src/c_str.rs
++++ b/src/c_str.rs
+@@ -32,6 +32,8 @@ pub trait Kind: private::Sealed + Copy + 'static {
+     fn c2r(c: Self::C) -> Self::Char;
+ 
+     fn chars_from_bytes(b: &[u8]) -> Option<&[Self::Char]>;
++    /// The character with code `c`, if this kind can hold it.
++    fn char_from_u32(c: u32) -> Option<Self::Char>;
+     fn chars_to_bytes(c: &[Self::Char]) -> Option<&[u8]>;
+ 
+     unsafe fn strlen(s: *const Self::C) -> usize;
+@@ -71,6 +73,9 @@ impl Kind for Thin {
+     fn chars_from_bytes(b: &[u8]) -> Option<&[Self::Char]> {
+         Some(b)
+     }
++    fn char_from_u32(c: u32) -> Option<Self::Char> {
++        u8::try_from(c).ok()
++    }
+     fn chars_to_bytes(c: &[Self::Char]) -> Option<&[u8]> {
+         Some(c)
+     }
+@@ -110,6 +115,9 @@ impl Kind for Wide {
+     fn chars_from_bytes(_: &[u8]) -> Option<&[Self::Char]> {
+         None
+     }
++    fn char_from_u32(c: u32) -> Option<Self::Char> {
++        Some(c)
++    }
+     fn chars_to_bytes(_: &[Self::Char]) -> Option<&[u8]> {
+         None
+     }
+diff --git a/src/header/stdio/reader.rs b/src/header/stdio/reader.rs
+index d3c6d9c422734810c164b72f82131761019b8fda..d7158879ba1fcb23add3a35334d99fa54eb98b80 100644
+--- a/src/header/stdio/reader.rs
++++ b/src/header/stdio/reader.rs
+@@ -5,7 +5,6 @@ use crate::{
+         errno::EILSEQ,
+         stdlib::MB_CUR_MAX,
+         wchar::{get_char_encoded_length, mbrtowc},
+-        wctype::WEOF,
+     },
+     io::Read,
+     platform::{
+@@ -100,7 +99,7 @@ impl<'a, T: Kind> FileReader<'a, T> {
+                         el
+                     } else {
+                         ERRNO.set(EILSEQ);
+-                        return Self::get_char_from_wint(WEOF).map(|c| Some((c, 0)));
++                        return Err(-1);
+                     };
+                 }
+ 
+@@ -111,13 +110,17 @@ impl<'a, T: Kind> FileReader<'a, T> {
+ 
+             self.last[..encoded_length].copy_from_slice(&buf[..encoded_length]);
+             let mut wc: wchar_t = 0;
+-            unsafe {
++            let n = unsafe {
+                 mbrtowc(
+                     &raw mut wc,
+                     buf.as_ptr().cast::<c_char>(),
+                     encoded_length,
+                     ptr::null_mut(),
+-                );
++                )
++            };
++            if n == usize::MAX || n == usize::MAX - 1 {
++                ERRNO.set(EILSEQ);
++                return Err(-1);
+             }
+ 
+             Self::get_char_from_wint(wc as wint_t).map(|c| Some((c, encoded_length)))
+@@ -125,13 +128,7 @@ impl<'a, T: Kind> FileReader<'a, T> {
+     }
+ 
+     fn get_char_from_wint(wc: wint_t) -> Result<T::Char, i32> {
+-        if let Some(wc_char) = T::chars_from_bytes(&wc.to_be_bytes())
+-            && wc_char.len() == 1
+-        {
+-            Ok(wc_char[0])
+-        } else {
+-            Err(-1)
+-        }
++        T::char_from_u32(wc).ok_or(-1)
+     }
+ }
+ 

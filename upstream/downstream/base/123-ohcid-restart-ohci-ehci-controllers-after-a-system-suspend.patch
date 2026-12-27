@@ -1,0 +1,109 @@
+diff --git a/drivers/usb/ohcid/src/ehci.rs b/drivers/usb/ohcid/src/ehci.rs
+index 90e8dd1d2c78412560c21d41ba41715a3ef39608..690085a795bc5bedee2f9f2b9f043554403d9802 100644
+--- a/drivers/usb/ohcid/src/ehci.rs
++++ b/drivers/usb/ohcid/src/ehci.rs
+@@ -1025,6 +1025,11 @@ impl HostController for Hc {
+         }
+     }
+ 
++    fn restart(&mut self) -> Result<()> {
++        self.stopped = false;
++        self.start()
++    }
++
+     fn check_health(&mut self) -> bool {
+         let sts = self.op.read(USBSTS);
+         if sts & STS_HSE != 0 {
+diff --git a/drivers/usb/ohcid/src/hc.rs b/drivers/usb/ohcid/src/hc.rs
+index cc1b0c634c5a03914c79b9287d90e45f80c1756b..5b301cd378e1dcc1ca8e3379c15306af9d6df54a 100644
+--- a/drivers/usb/ohcid/src/hc.rs
++++ b/drivers/usb/ohcid/src/hc.rs
+@@ -1115,6 +1115,11 @@ impl crate::hcd::HostController for Hc {
+         Hc::check_health(self)
+     }
+ 
++    fn restart(&mut self) -> Result<()> {
++        self.stopped = false;
++        self.start()
++    }
++
+     fn create_endpoint(
+         &mut self,
+         kind: EpKind,
+diff --git a/drivers/usb/ohcid/src/hcd.rs b/drivers/usb/ohcid/src/hcd.rs
+index 2e170378c6ff338de2b834f78806e7b05574f1f3..bb0568e17d51006b466dacdf54a57ecdf5c12b05 100644
+--- a/drivers/usb/ohcid/src/hcd.rs
++++ b/drivers/usb/ohcid/src/hcd.rs
+@@ -161,6 +161,9 @@ pub trait HostController {
+     /// Logs (and acknowledges) controller error conditions. Returns false if the controller
+     /// stopped working.
+     fn check_health(&mut self) -> bool;
++    /// Resets and restarts the controller after its registers were lost (system suspend).
++    /// All endpoints must have been destroyed first.
++    fn restart(&mut self) -> Result<()>;
+ 
+     /// Creates an endpoint and links it into the schedule. `interval` is the raw
+     /// `bInterval` of the endpoint descriptor.
+diff --git a/drivers/usb/ohcid/src/main.rs b/drivers/usb/ohcid/src/main.rs
+index 200a1e88851fe25fce60e3d6b0a746bd2e0904a5..eb070eb782017a2ee9aa569a4da7426fcb1c85a2 100644
+--- a/drivers/usb/ohcid/src/main.rs
++++ b/drivers/usb/ohcid/src/main.rs
+@@ -470,6 +470,9 @@ fn serve<H: hcd::HostController>(
+ 
+     daemon.ready();
+ 
++    let mut resume = common::resume::ResumeWatch::open()
++        .inspect_err(|err| info!("no resume notification: {err}"))
++        .ok();
+     let mut next_root_poll = Instant::now();
+     timer.arm(Duration::ZERO);
+     loop {
+@@ -496,6 +499,16 @@ fn serve<H: hcd::HostController>(
+             .expect("ohcid: failed to process scheme requests");
+ 
+         if Instant::now() >= next_root_poll {
++            if resume.as_mut().is_some_and(|r| r.resumed() > 0) {
++                match scheme.ohci.restart_after_resume() {
++                    Ok(()) => {
++                        if irq_file.is_some() {
++                            scheme.ohci.hc.enable_completion_interrupt();
++                        }
++                    }
++                    Err(err) => error!("restart after resume failed: {err}"),
++                }
++            }
+             scheme.ohci.poll_root_ports();
+             scheme.ohci.reap_drivers();
+             next_root_poll = Instant::now() + ROOT_POLL_INTERVAL;
+diff --git a/drivers/usb/ohcid/src/ohci.rs b/drivers/usb/ohcid/src/ohci.rs
+index 10ee0819b625bfed6cdab8d70b9101bac6098f16..f991f64c52d1474f58089e62dd9712248dcebef6 100644
+--- a/drivers/usb/ohcid/src/ohci.rs
++++ b/drivers/usb/ohcid/src/ohci.rs
+@@ -773,6 +773,27 @@ impl<H: HostController> Ohci<H> {
+         })
+     }
+ 
++    /// After a system suspend the controller has lost its registers and the devices their
++    /// configuration: detach everything (killing the class drivers), restart the controller
++    /// and let root port polling enumerate the devices again.
++    pub fn restart_after_resume(&mut self) -> Result<()> {
++        let roots: Vec<PortId> = self
++            .devices
++            .keys()
++            .filter(|p| p.route_string == 0)
++            .copied()
++            .collect();
++        info!("system resumed: detaching {} root devices and restarting", roots.len());
++        for port in roots {
++            self.detach(port);
++        }
++        for port in self.root_ports.iter_mut() {
++            port.connected_since = None;
++            port.failures = 0;
++        }
++        self.hc.restart()
++    }
++
+     // --- detach ---
+ 
+     /// Detaches a device and everything behind it. Returns whether something was attached.

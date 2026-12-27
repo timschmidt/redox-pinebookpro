@@ -1,0 +1,37 @@
+diff --git a/netstack/src/scheme/socket.rs b/netstack/src/scheme/socket.rs
+index 09a8da65d5c3983592d4d458fa6953353b7699c9..b7771126fa10832855c3568a5d676fee3747e657 100644
+--- a/netstack/src/scheme/socket.rs
++++ b/netstack/src/scheme/socket.rs
+@@ -14,7 +14,7 @@ use redox_scheme::{CallerCtx, OpenResult, Socket};
+ use scheme_utils::HandleMap;
+ use smoltcp::socket::AnySocket;
+ use syscall::data::TimeSpec;
+-use syscall::flag::{EVENT_READ, EVENT_WRITE};
++use syscall::flag::{EVENT_ERR, EVENT_READ, EVENT_WRITE};
+ use syscall::schemev2::NewFdFlags;
+ use syscall::{
+     Error as SyscallError, EventFlags as SyscallEventFlags, Result as SyscallResult, EINVAL,
+@@ -206,13 +206,22 @@ where
+             ref mut read_notified,
+             ref mut write_notified,
+             ref data,
++            pending_error,
++            read_enabled,
+             ..
+         }) = self
+         {
++            // POLLERR while an error is pending, until something takes it
++            // (level-triggered, as on Linux).
++            if pending_error.is_some() {
++                ready |= EVENT_ERR.bits();
++                revents |= EVENT_ERR.bits();
++            }
+             let socket = socket_set.get_mut::<SocketT>(socket_handle);
+ 
+             if events & syscall::EVENT_READ.bits() == syscall::EVENT_READ.bits()
+-                && (backlog_ready || socket.can_recv(data) || !socket.may_recv())
++                // After shutdown(SHUT_RD) a receive ends at once.
++                && (backlog_ready || !read_enabled || socket.can_recv(data) || !socket.may_recv())
+             {
+                 ready |= EVENT_READ.bits();
+                 if !*read_notified {

@@ -1,0 +1,87 @@
+diff --git a/redox-rt/src/arch/aarch64.rs b/redox-rt/src/arch/aarch64.rs
+index d816b7167bb61c1cfc7f23c9593550d945243cc7..a40d146158a0f37d289080f65c8dfafbf4c2c250 100644
+--- a/redox-rt/src/arch/aarch64.rs
++++ b/redox-rt/src/arch/aarch64.rs
+@@ -324,6 +324,31 @@ asmfunction!(__relibc_internal_sigentry: ["
+     // skip sigaltstack step if SA_ONSTACK is clear
+     // tbz x2, #{SA_ONSTACK_BIT}, 2f
+ 
++    // Save the FP/SIMD registers, FPCR and FPSR: the handler (and the Rust
++    // code that calls it) may use any of them. They sit above the frame
++    // that SigStack describes, so its layout (ucontext_t) is unchanged.
++    sub sp, sp, #{FP_AREA}
++    stp q0, q1, [sp, #0]
++    stp q2, q3, [sp, #32]
++    stp q4, q5, [sp, #64]
++    stp q6, q7, [sp, #96]
++    stp q8, q9, [sp, #128]
++    stp q10, q11, [sp, #160]
++    stp q12, q13, [sp, #192]
++    stp q14, q15, [sp, #224]
++    stp q16, q17, [sp, #256]
++    stp q18, q19, [sp, #288]
++    stp q20, q21, [sp, #320]
++    stp q22, q23, [sp, #352]
++    stp q24, q25, [sp, #384]
++    stp q26, q27, [sp, #416]
++    stp q28, q29, [sp, #448]
++    stp q30, q31, [sp, #480]
++    mrs x2, fpcr
++    mrs x3, fpsr
++    str x2, [sp, #512]
++    str x3, [sp, #520]
++
+     ldr x2, [x0, #{tcb_sc_off} + {sc_saved_pc}]
+     ldr x3, [x0, #{tcb_sc_off} + {sc_saved_x0}]
+     stp x2, x3, [sp, #-16]!
+@@ -384,6 +409,29 @@ asmfunction!(__relibc_internal_sigentry: ["
+ 8:
+     // x18 is reserved by ABI as 'platform register', so clobbering it should be safe.
+     mov x18, sp
++
++    // Restore the FP/SIMD state saved above the sp, nzcv, pc and x0 words.
++    ldp q0, q1, [x18, #32 + 0]
++    ldp q2, q3, [x18, #32 + 32]
++    ldp q4, q5, [x18, #32 + 64]
++    ldp q6, q7, [x18, #32 + 96]
++    ldp q8, q9, [x18, #32 + 128]
++    ldp q10, q11, [x18, #32 + 160]
++    ldp q12, q13, [x18, #32 + 192]
++    ldp q14, q15, [x18, #32 + 224]
++    ldp q16, q17, [x18, #32 + 256]
++    ldp q18, q19, [x18, #32 + 288]
++    ldp q20, q21, [x18, #32 + 320]
++    ldp q22, q23, [x18, #32 + 352]
++    ldp q24, q25, [x18, #32 + 384]
++    ldp q26, q27, [x18, #32 + 416]
++    ldp q28, q29, [x18, #32 + 448]
++    ldp q30, q31, [x18, #32 + 480]
++    ldr x0, [x18, #32 + 512]
++    msr fpcr, x0
++    ldr x0, [x18, #32 + 520]
++    msr fpsr, x0
++
+     ldr x0, [x18]
+     mov sp, x0
+ 
+@@ -433,6 +481,7 @@ asmfunction!(__relibc_internal_sigentry: ["
+     STACK_ALIGN = const 16,
+     REDZONE_SIZE = const 128,
+     RTINF_SIZE = const size_of::<RtSigInfo>(),
++    FP_AREA = const 32 * 16 + 16, // q0-q31, fpcr, fpsr
+ ]);
+ 
+ asmfunction!(__relibc_internal_rlct_clone_ret: ["
+diff --git a/redox-rt/src/signal.rs b/redox-rt/src/signal.rs
+index dec340a5c75a2102f1153799373b2eae7d4555c1..64497101241c1b9a7b641b6a9c3c55c0a968459a 100644
+--- a/redox-rt/src/signal.rs
++++ b/redox-rt/src/signal.rs
+@@ -59,7 +59,7 @@ pub struct SigStack {
+ 
+     // x86_64: 864 bytes
+     // i686: 512 bytes
+-    // aarch64: 272 bytes (SIMD TODO)
++    // aarch64: 272 bytes (the FP/SIMD state is saved separately, above it)
+     // riscv64: 520 bytes (vector extensions TODO)
+     pub regs: ArchIntRegs,
+ }

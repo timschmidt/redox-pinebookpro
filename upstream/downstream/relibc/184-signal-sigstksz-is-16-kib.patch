@@ -1,0 +1,17 @@
+diff --git a/src/header/signal/constants.rs b/src/header/signal/constants.rs
+index e20c7ab9626e655a4178b728f19e5b9ba00bdc7a..af522ab2f65b6f0b24b642db7da45da2ddae7242 100644
+--- a/src/header/signal/constants.rs
++++ b/src/header/signal/constants.rs
+@@ -141,8 +141,10 @@ pub const SS_DISABLE: usize = 2;
+ pub const MINSIGSTKSZ: usize = 2048;
+ /// Room for any name sig2str gives, with its NUL.
+ pub const SIG2STR_MAX: usize = 16;
+-/// Default size in bytes for the alternate signal stack.
+-pub const SIGSTKSZ: usize = 8096;
++/// Default size in bytes for the alternate signal stack. Room for exec()
++/// from a handler, which runs in user space here and needs more than 8 KiB
++/// (Linux's aarch64 value).
++pub const SIGSTKSZ: usize = 16384;
+ 
+ /// Signal sent by `sigqueue()`.
+ pub const SI_QUEUE: i32 = -1;

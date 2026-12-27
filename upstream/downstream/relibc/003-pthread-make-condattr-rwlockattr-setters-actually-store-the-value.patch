@@ -1,0 +1,35 @@
+diff --git a/src/header/pthread/cond.rs b/src/header/pthread/cond.rs
+index 11c522e713abe06684d379717ccecd34ef1a01a0..ca15ac264400954907d7187fd37e7ea0c88de1e5 100644
+--- a/src/header/pthread/cond.rs
++++ b/src/header/pthread/cond.rs
+@@ -293,7 +293,7 @@ pub unsafe extern "C" fn pthread_condattr_setclock(
+     clock_id: clockid_t,
+ ) -> c_int {
+     // TODO return EINVAL if clock_id is invalid or a CPU-time clock
+-    (unsafe { *attr.cast::<RlctCondAttr>() }).clock = clock_id;
++    unsafe { (*attr.cast::<RlctCondAttr>()).clock = clock_id };
+     0
+ }
+ 
+@@ -314,7 +314,7 @@ pub unsafe extern "C" fn pthread_condattr_setpshared(
+ ) -> c_int {
+     match pshared {
+         PTHREAD_PROCESS_SHARED | PTHREAD_PROCESS_PRIVATE => {
+-            (unsafe { *attr.cast::<RlctCondAttr>() }).pshared = pshared;
++            unsafe { (*attr.cast::<RlctCondAttr>()).pshared = pshared };
+             0
+         }
+         _ => crate::header::errno::EINVAL,
+diff --git a/src/header/pthread/rwlock.rs b/src/header/pthread/rwlock.rs
+index a9e53bba50ba4f66ef86954a64cee3dd642f9385..e1a2d87ffd55b2fce3ab73f3d50f3b0dadbfcbed 100644
+--- a/src/header/pthread/rwlock.rs
++++ b/src/header/pthread/rwlock.rs
+@@ -140,7 +140,7 @@ pub unsafe extern "C" fn pthread_rwlockattr_setpshared(
+         return EINVAL;
+     };
+ 
+-    (unsafe { *attr.cast::<RlctRwlockAttr>() }).pshared = pshared;
++    unsafe { (*attr.cast::<RlctRwlockAttr>()).pshared = pshared };
+     0
+ }
+ 

@@ -1,0 +1,115 @@
+diff --git a/netstack/src/scheme/tcp.rs b/netstack/src/scheme/tcp.rs
+index 4addef601c498347a25bb142cbed30b59405a8c4..2e7298ae7dc755e0fec89543c66125010400d92c 100644
+--- a/netstack/src/scheme/tcp.rs
++++ b/netstack/src/scheme/tcp.rs
+@@ -65,6 +65,9 @@ pub struct TcpData {
+     /// When this handle started connecting, to tell a connect that timed
+     /// out (ETIMEDOUT) from one the peer refused.
+     pub connecting_since: Option<Instant>,
++    /// A bound handle takes connections (listen() was called, or the
++    /// binder asked for the old listen-at-bind behaviour).
++    pub listening: bool,
+ }
+ 
+ impl TcpData {
+@@ -75,6 +78,7 @@ impl TcpData {
+             connected,
+             reset_reported: false,
+             connecting_since: None,
++            listening: true,
+         }
+     }
+ 
+@@ -181,6 +185,10 @@ impl<'a> SchemeSocket for TcpSocket<'a> {
+         let mut parts = path.split('/');
+         let remote_endpoint = parse_endpoint(parts.next().unwrap_or(""));
+         let mut local_endpoint = parse_endpoint(parts.next().unwrap_or(""));
++        // relibc binds with "/unlistened": connections are refused until
++        // listen() ("listen-start"), as on other systems. Without it (older
++        // programs) a bound socket listens at once.
++        let unlistened = parts.next() == Some("unlistened");
+ 
+         if local_endpoint.port > 0 && local_endpoint.port <= 1024 && uid != 0 {
+             return Err(SyscallError::new(syscall::EACCES));
+@@ -245,14 +253,17 @@ impl<'a> SchemeSocket for TcpSocket<'a> {
+             tcp_socket.set_timeout(Some(CONNECT_TIMEOUT));
+             None
+         } else {
+-            trace!("Listening tcp {}", local_endpoint);
+-            tcp_socket
+-                .listen(local_endpoint)
+-                .expect("Can't listen on local endpoint");
++            if !unlistened {
++                trace!("Listening tcp {}", local_endpoint);
++                tcp_socket
++                    .listen(local_endpoint)
++                    .expect("Can't listen on local endpoint");
++            }
+             Some(local_endpoint)
+         };
+ 
+         let mut data = TcpData::new(listen_enpoint, local_endpoint.port, false);
++        data.listening = !unlistened;
+         if listen_enpoint.is_none() {
+             data.connecting_since = Some(Instant::now());
+         }
+@@ -274,7 +285,8 @@ impl<'a> SchemeSocket for TcpSocket<'a> {
+             return Ok(false);
+         };
+         let remote = parse_endpoint(path);
+-        if self.state() != TcpState::Listen || !remote.is_specified() {
++        let unlistened = !data.listening && self.state() == TcpState::Closed;
++        if (self.state() != TcpState::Listen && !unlistened) || !remote.is_specified() {
+             return Ok(false);
+         }
+         let remote_addr = remote.addr.expect("checked by is_specified");
+@@ -354,6 +366,11 @@ impl<'a> SchemeSocket for TcpSocket<'a> {
+         if self.state() == TcpState::Listen {
+             return None;
+         }
++        // Bound but not listening yet (a copy of the handle made before
++        // listen() has the flag unset, but its socket is not Closed then).
++        if !data.listening && self.state() == TcpState::Closed {
++            return None;
++        }
+         let rx_buffer = TcpSocketBuffer::new(vec![0; TCP_RX_BUFFER_SIZE]);
+         let tx_buffer = TcpSocketBuffer::new(vec![0; 0xffff]);
+         let mut socket = TcpSocket::new(rx_buffer, tx_buffer);
+@@ -459,6 +476,12 @@ impl<'a> SchemeSocket for TcpSocket<'a> {
+                         // This socket is not listening so we can't accept a connection
+                         return Err(SyscallError::new(syscall::EINVAL));
+                     };
++                    if !tcp_handle.data.listening
++                        && socket_set.get::<TcpSocket>(socket_handle).state() == TcpState::Closed
++                    {
++                        // Bound, but listen() was not called.
++                        return Err(SyscallError::new(syscall::EINVAL));
++                    }
+ 
+                     if !is_active || !handshake_done(socket_set.get::<TcpSocket>(socket_handle)) {
+                         // Socket listening but no connection received, or
+@@ -500,6 +523,24 @@ impl<'a> SchemeSocket for TcpSocket<'a> {
+                     return Err(SyscallError::new(syscall::EBADF));
+                 }
+             }
++            "listen-start" => {
++                // listen() on a bound socket: start taking connections.
++                let SchemeFile::Socket(ref mut tcp_handle) = *file else {
++                    return Err(SyscallError::new(syscall::EBADF));
++                };
++                let Some(endpoint) = tcp_handle.data.listen else {
++                    // Connected (or connecting): not a socket to listen on.
++                    return Err(SyscallError::new(syscall::EINVAL));
++                };
++                let socket = socket_set.get_mut::<TcpSocket>(socket_handle);
++                if !tcp_handle.data.listening && socket.state() == TcpState::Closed {
++                    socket
++                        .listen(endpoint)
++                        .map_err(|_| SyscallError::new(syscall::EINVAL))?;
++                }
++                tcp_handle.data.listening = true;
++                SchemeFile::Socket(tcp_handle.clone_with_data(tcp_handle.data))
++            }
+             "connected" => {
+                 // Asked by a blocking connect(): wait for the handshake
+                 // that opening the socket started, and fail if it did.

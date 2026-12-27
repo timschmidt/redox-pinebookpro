@@ -1,0 +1,50 @@
+diff --git a/redox-rt/src/proc.rs b/redox-rt/src/proc.rs
+index 79084665226f1cf914ae43552de1647d4b6f6ccb..22e3a055c76cc436e8dceff94fbf7d9fde862794 100644
+--- a/redox-rt/src/proc.rs
++++ b/redox-rt/src/proc.rs
+@@ -448,23 +448,16 @@ pub fn fexec_impl(
+ 
+     let mut argc = 0;
+ 
++    // The strings are laid out here and copied to the new address space in
++    // one mapping afterwards. (Mapping the target pages for each string
++    // separately cost a map and an unmap of another address space per
++    // argument and environment variable.)
++    let mut strings = alloc::vec![0_u8; total_args_envs_auxvpointee_size];
++
+     {
+         let mut append = |source_slice: &[u8]| -> Result<usize> {
+-            // TODO
+             let address = target_args_env_address + offset;
+-
+-            if !source_slice.is_empty() {
+-                let containing_page = address.div_floor(PAGE_SIZE) * PAGE_SIZE;
+-                let displacement = address - containing_page;
+-                let size = source_slice.len() + displacement;
+-                let aligned_size = size.next_multiple_of(PAGE_SIZE);
+-
+-                let (_guard, memory) = unsafe {
+-                    MmapGuard::map_mut_anywhere(&grants_fd, containing_page, aligned_size)?
+-                };
+-                memory[displacement..][..source_slice.len()].copy_from_slice(source_slice);
+-            }
+-
++            strings[offset..][..source_slice.len()].copy_from_slice(source_slice);
+             offset += source_slice.len() + 1;
+             Ok(address)
+         };
+@@ -529,6 +522,14 @@ pub fn fexec_impl(
+ 
+     push(argc)?;
+ 
++    if !strings.is_empty() {
++        let (_guard, memory) = unsafe {
++            MmapGuard::map_mut_anywhere(&grants_fd, target_args_env_address, args_envs_size_aligned)?
++        };
++        memory[..strings.len()].copy_from_slice(&strings);
++    }
++    drop(strings);
++
+     if let Ok(sighandler_fd) = thread_fd.dup_into_upper(b"sighandler") {
+         let _ = sighandler_fd.write(&SetSighandlerData {
+             user_handler: 0,

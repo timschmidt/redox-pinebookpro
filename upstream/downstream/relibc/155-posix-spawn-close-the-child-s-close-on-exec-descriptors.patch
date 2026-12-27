@@ -1,0 +1,121 @@
+diff --git a/src/platform/redox/mod.rs b/src/platform/redox/mod.rs
+index 7343e88b3b8179ae9eed3fe5939e3a52d47095bb..4984c259ce66873b5cf53a41c6018494cfe870b1 100644
+--- a/src/platform/redox/mod.rs
++++ b/src/platform/redox/mod.rs
+@@ -1638,6 +1638,17 @@ impl Pal for Sys {
+         let _curr_proc_fd = redox_rt::current_proc_fd(); // TODO use this variable?
+         let cur_filetable_fd = RtTcb::current().thread_fd().dup_into_upper(b"filetable")?;
+         let file_table = cur_filetable_fd.dup_into_upper(b"copy")?;
++        // The child's table is a copy of ours as it is now; these of its
++        // descriptors close on exec. The file actions below change that.
++        let mut cloexec: alloc::collections::BTreeSet<usize> = redox_rt::current_filetable()
++            .inner
++            .lock()
++            .iter()
++            .filter(|&(_, flags)| {
++                flags & redox_protocols::protocol::O_CLOEXEC == redox_protocols::protocol::O_CLOEXEC
++            })
++            .map(|(fd, _)| fd)
++            .collect();
+ 
+         {
+             let new_file_table = child.thr_fd.dup_into_upper(b"current-filetable")?;
+@@ -1686,6 +1697,11 @@ impl Pal for Sys {
+                             syscall::CallFlags::FD,
+                             &[u64::try_from(fd).map_err(|_| Errno(EBADFD))?],
+                         )?;
++                        if flag & fcntl::O_CLOEXEC != 0 {
++                            cloexec.insert(fd as usize);
++                        } else {
++                            cloexec.remove(&(fd as usize));
++                        }
+                     }
+                     crate::header::spawn::Action::Close(fd) => {
+                         new_file_table.call_wo(
+@@ -1693,11 +1709,18 @@ impl Pal for Sys {
+                             syscall::CallFlags::empty(),
+                             &[syscall::flag::FileTableVerb::Close as u64],
+                         )?;
++                        cloexec.remove(&(fd as usize));
+                     }
+                     crate::header::spawn::Action::Chdir(path) => {
+-                        let cwd_str =
++                        let path_str =
+                             core::str::from_utf8(path.as_bytes()).map_err(|_| Errno(EINVAL))?;
+-                        cwd = to_cwd_path(cwd_str)?;
++                        // Relative to the working directory so far.
++                        let absolute = redox_path::canonicalize_using_cwd(
++                            Some(cwd.as_str()),
++                            path_str,
++                        )
++                        .ok_or(Errno(ENOENT))?;
++                        cwd = to_cwd_path(&absolute)?;
+                         let fd = FdGuard::open_into_upper(cwd.as_str(), syscall::O_STAT)?;
+                         cwd_fd = fd;
+                     }
+@@ -1722,6 +1745,9 @@ impl Pal for Sys {
+                             syscall::CallFlags::empty(),
+                             &[syscall::flag::FileTableVerb::Dup2 as u64],
+                         )?;
++                        // The new descriptor doesn't close on exec, even
++                        // when it's old itself (POSIX says so for that case).
++                        cloexec.remove(&(new as usize));
+                     }
+                 }
+             }
+@@ -1760,22 +1786,10 @@ impl Pal for Sys {
+         )?;
+ 
+         {
+-            let fds_to_close = {
+-                let guard = redox_rt::current_filetable().inner.lock();
+-                let mut fds = alloc::vec::Vec::new();
+-                for (fd, flags) in guard.iter() {
+-                    if flags & redox_protocols::protocol::O_CLOEXEC
+-                        == redox_protocols::protocol::O_CLOEXEC
+-                        || fd == executable.as_raw_fd()
+-                    {
+-                        fds.push(fd);
+-                    }
+-                }
+-
+-                fds.push(cur_filetable_fd.as_raw_fd());
+-
+-                fds
+-            };
++            // Only descriptors the child has: the whole close fails if
++            // one is missing (the executable, opened since, never is).
++            let mut fds_to_close: alloc::vec::Vec<usize> = cloexec.into_iter().collect();
++            fds_to_close.push(cur_filetable_fd.as_raw_fd());
+ 
+             let fds_to_close_bytes: &[u8] = unsafe {
+                 core::slice::from_raw_parts(
+@@ -1784,11 +1798,23 @@ impl Pal for Sys {
+                 )
+             };
+ 
+-            let _ = new_file_table.call_wo(
+-                fds_to_close_bytes,
+-                syscall::CallFlags::empty(),
+-                &[syscall::FileTableVerb::Close as u64],
+-            );
++            if new_file_table
++                .call_wo(
++                    fds_to_close_bytes,
++                    syscall::CallFlags::empty(),
++                    &[syscall::FileTableVerb::Close as u64],
++                )
++                .is_err()
++            {
++                // One at a time, then, so the rest still close.
++                for fd in &fds_to_close {
++                    let _ = new_file_table.call_wo(
++                        &fd.to_ne_bytes(),
++                        syscall::CallFlags::empty(),
++                        &[syscall::FileTableVerb::Close as u64],
++                    );
++                }
++            }
+         }
+ 
+         new_file_table.call_wo(

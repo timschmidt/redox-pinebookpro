@@ -1,0 +1,102 @@
+diff --git a/src/platform/redox/epoll.rs b/src/platform/redox/epoll.rs
+index 34d70ea5f4b309b3dae9beca05e39e68cb5d4e74..13edd35149fbd3e6583d4381deafe6211d8bd91e 100644
+--- a/src/platform/redox/epoll.rs
++++ b/src/platform/redox/epoll.rs
+@@ -15,15 +15,22 @@ use alloc::collections::BTreeMap;
+ use core::{mem, ptr, slice};
+ use syscall::{data::Event, flag::EVENT_READ};
+ 
+-/// Level-triggered registrations, (epoll fd, fd) -> (events, data).
++/// Level-triggered registrations: (epoll fd, fd) -> registration.
+ ///
+ /// The event queue reports a file's readiness when it is registered and
+ /// then only on changes (edge-triggered). epoll is level-triggered unless
+ /// EPOLLET or EPOLLONESHOT is given: a file that is still ready must be
+-/// reported again by the next wait. After a wait returns an event for such
+-/// a file, it is registered again, which makes the kernel check its
+-/// readiness and queue a new event if it is still ready.
+-static LEVEL: Mutex<BTreeMap<(usize, c_int), (c_uint, usize)>> = Mutex::new(BTreeMap::new());
++/// reported by the next wait too. So a wait that reported such a file marks
++/// it, and the next wait registers it again before blocking, which makes
++/// the kernel queue an event if the file is still ready at that point.
++static LEVEL: Mutex<BTreeMap<(usize, c_int), Level>> = Mutex::new(BTreeMap::new());
++
++struct Level {
++    events: c_uint,
++    data: usize,
++    /// Reported by the last wait: check its readiness again.
++    rearm: bool,
++}
+ 
+ fn epoll_to_event_flags(epoll: c_uint) -> syscall::EventFlags {
+     let mut event_flags = syscall::EventFlags::empty();
+@@ -97,7 +104,14 @@ impl Sys {
+                 )?;
+                 let mut level = LEVEL.lock();
+                 if event.events & (EPOLLET | EPOLLONESHOT) == 0 {
+-                    level.insert((epfd, fd), (event.events, event.data.into()));
++                    level.insert(
++                        (epfd, fd),
++                        Level {
++                            events: event.events,
++                            data: event.data.into(),
++                            rearm: false,
++                        },
++                    );
+                 } else {
+                     level.remove(&(epfd, fd));
+                 }
+@@ -127,6 +141,25 @@ impl Sys {
+     ) -> Result<usize, Errno> {
+         const { assert!(mem::size_of::<epoll_event>() == mem::size_of::<Event>()) }
+ 
++        {
++            let mut level = LEVEL.lock();
++            for (&(_, fd), registration) in level
++                .range_mut((epfd, c_int::MIN)..=(epfd, c_int::MAX))
++                .filter(|(_, registration)| registration.rearm)
++            {
++                registration.rearm = false;
++                // A failure (the file was closed meanwhile) only means there
++                // is nothing to report for it.
++                let _ = redox_rt::sys::posix_write(
++                    epfd,
++                    &Event {
++                        id: fd as usize,
++                        flags: epoll_to_event_flags(registration.events),
++                        data: registration.data,
++                    },
++                );
++            }
++        }
+         if timeout != -1 {
+             register_timeout(epfd, timeout)?;
+         }
+@@ -176,23 +209,14 @@ impl Sys {
+             }
+         }
+ 
+-        // Re-arm the level-triggered files that were just reported.
+-        let level = LEVEL.lock();
++        // Level-triggered files that were reported: check them again next time.
++        let mut level = LEVEL.lock();
+         for id in reported {
+             let Ok(fd) = c_int::try_from(id) else {
+                 continue;
+             };
+-            if let Some(&(events, data)) = level.get(&(epfd, fd)) {
+-                // A failure (the file was closed meanwhile) only means
+-                // there is nothing left to report for it.
+-                let _ = redox_rt::sys::posix_write(
+-                    epfd,
+-                    &Event {
+-                        id,
+-                        flags: epoll_to_event_flags(events),
+-                        data,
+-                    },
+-                );
++            if let Some(registration) = level.get_mut(&(epfd, fd)) {
++                registration.rearm = true;
+             }
+         }
+         drop(level);

@@ -1,0 +1,19 @@
+diff --git a/getty/src/main.rs b/getty/src/main.rs
+index d8c49a77756988f884274aa6dfae5839094ce348..62785ca5770bd119265599d2c880388272870f11 100644
+--- a/getty/src/main.rs
++++ b/getty/src/main.rs
+@@ -293,11 +293,9 @@ fn daemon(tty: &mut File, clear: bool, contain: bool, stderr: &mut Stderr) {
+                     return Err(io::Error::last_os_error());
+                 }
+ 
+-                // FIXME enable this once redox supports controlling ttys
+-                #[cfg(not(target_os = "redox"))]
+-                if libc::ioctl(slave_stdin.as_raw_fd(), libc::TIOCSCTTY, 1) != 0 {
+-                    return Err(io::Error::last_os_error());
+-                }
++                // Not fatal: login works without a controlling terminal, only
++                // job control (tcsetpgrp) does not.
++                let _ = libc::ioctl(slave_stdin.as_raw_fd(), libc::TIOCSCTTY, 1);
+ 
+                 Ok(())
+             });

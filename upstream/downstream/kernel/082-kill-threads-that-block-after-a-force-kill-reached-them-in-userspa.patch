@@ -1,0 +1,118 @@
+diff --git a/src/context/context.rs b/src/context/context.rs
+index 9e5dc3adbb13d3408cbc8f97f8a3b0e787204b10..23e30029f91686a060a011a163f3cb100824bc3e 100644
+--- a/src/context/context.rs
++++ b/src/context/context.rs
+@@ -473,6 +473,15 @@ impl Context {
+                 .cast()
+         })
+     }
++    /// Whether a blocking wait must not start: a signal is pending, or the context is being
++    /// killed. A kill that comes while the context runs in userspace finds nothing to wake; it
++    /// is only seen here, and the context then slept for good (its process stuck exiting).
++    pub fn wait_interrupted(&self) -> bool {
++        self.being_sigkilled
++            || self
++                .sigcontrol()
++                .is_some_and(|(tctl, pctl, _)| tctl.currently_pending_unblocked(pctl) != 0)
++    }
+     pub fn sigcontrol(&self) -> Option<(&Sigcontrol, &SigProcControl, &SignalState)> {
+         let (for_thread, for_proc) = Self::sigcontrol_raw(self.sig.as_ref()?);
+         Some((for_thread, for_proc, self.sig.as_ref()?))
+diff --git a/src/scheme/user.rs b/src/scheme/user.rs
+index 2205384a6f37c5cd7e2c71d90f542a1f7386c64b..74bf88450036dca350cc9a8362df39560d06f593 100644
+--- a/src/scheme/user.rs
++++ b/src/scheme/user.rs
+@@ -300,9 +300,16 @@ impl UserInner {
+     ) -> Result<Response> {
+         {
+             let current_context = context::current();
+-            current_context
+-                .write(token.token())
+-                .block("UserInner::call");
++            {
++                let mut context = current_context.write(token.token());
++                // Killed while it ran: nothing would wake it from this wait.
++                if context.being_sigkilled {
++                    drop(context);
++                    self.states.lock(token.token()).remove(sqe.tag as usize);
++                    return Err(Error::new(EINTR));
++                }
++                context.block("UserInner::call");
++            }
+             {
+                 let mut states = self.states.lock(token.token());
+                 if self.dead.load(Ordering::SeqCst) {
+diff --git a/src/sync/wait_condition.rs b/src/sync/wait_condition.rs
+index f1f889ca6961acd9e57225e3ae29b16b649e35de..375bd7ed63f810a15c11ab1646ea2248446b1ab3 100644
+--- a/src/sync/wait_condition.rs
++++ b/src/sync/wait_condition.rs
+@@ -80,9 +80,7 @@ impl WaitCondition {
+             let mut token = token.token();
+             {
+                 let context = current_context_ref.upgradeable_read(token.token());
+-                if let Some((control, pctl, _)) = context.sigcontrol()
+-                    && control.currently_pending_unblocked(pctl) != 0
+-                {
++                if context.wait_interrupted() {
+                     return false;
+                 }
+                 context.upgrade().block(reason);
+diff --git a/src/syscall/futex.rs b/src/syscall/futex.rs
+index ea08869d9e95401bb24a3fc4d913749bc1c337d2..3c63e17f09abd215a741b1c8e533499c95b1e3f6 100644
+--- a/src/syscall/futex.rs
++++ b/src/syscall/futex.rs
+@@ -162,9 +162,7 @@ pub fn futex(
+                 {
+                     let mut context = context_lock.write(token.token());
+ 
+-                    if let Some((tctl, pctl, _)) = context.sigcontrol()
+-                        && tctl.currently_pending_unblocked(pctl) != 0
+-                    {
++                    if context.wait_interrupted() {
+                         return Err(Error::new(EINTR));
+                     }
+                     // Every way out of this wait clears `wake` again. A
+diff --git a/src/syscall/mod.rs b/src/syscall/mod.rs
+index a35aac8b426862d01203eada29ca2e0228fc79ca..d9cd009064b574faa9205745ee62fc2e47f55e29 100644
+--- a/src/syscall/mod.rs
++++ b/src/syscall/mod.rs
+@@ -15,7 +15,7 @@ pub use self::{fs::*, futex::futex, process::*, time::*, usercopy::validate_regi
+ use self::{
+     data::{Map, TimeSpec},
+     debug::{debug_end, debug_start},
+-    error::{Error, Result, EINVAL, ENOSYS},
++    error::{Error, Result, EINTR, EINVAL, ENOSYS},
+     flag::{CallFlags, EventFlags, MapFlags, RwFlags},
+     number::*,
+     usercopy::UserSlice,
+@@ -276,7 +276,14 @@ pub fn syscall(
+     let percpu = PercpuBlock::current();
+     percpu.inside_syscall.set(false);
+ 
+-    if percpu.switch_internals.being_sigkilled.get() {
++    // The per-CPU flag is set when a context is switched to. A kill that came
++    // while it ran is on the context only; its waits now fail with EINTR.
++    if percpu.switch_internals.being_sigkilled.get()
++        || (matches!(result, Err(Error { errno: EINTR }))
++            && crate::context::current()
++                .read(token.token())
++                .being_sigkilled)
++    {
+         let close = crate::context::current()
+             .write(token.token())
+             .close_on_exit
+diff --git a/src/syscall/time.rs b/src/syscall/time.rs
+index 908c0861cdfa81e37dca1e437201ae7136a5a9a0..43d47cb862c3e18b7aacd27ea09cca770abdf2f0 100644
+--- a/src/syscall/time.rs
++++ b/src/syscall/time.rs
+@@ -73,9 +73,7 @@ pub fn nanosleep(
+         let context_lock = context::current();
+         let context = context_lock.upgradeable_read(token.token());
+ 
+-        if let Some((tctl, pctl, _)) = context.sigcontrol()
+-            && tctl.currently_pending_unblocked(pctl) != 0
+-        {
++        if context.wait_interrupted() {
+             return Err(Error::new(EINTR));
+         }
+         let mut context = context.upgrade();

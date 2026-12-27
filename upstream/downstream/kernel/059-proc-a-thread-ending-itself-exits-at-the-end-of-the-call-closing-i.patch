@@ -1,0 +1,108 @@
+diff --git a/src/context/context.rs b/src/context/context.rs
+index 95388c00a9d33ab5527badb6f494807933f25631..defd65515455f038795a41dc310e7dd14c6db1e3 100644
+--- a/src/context/context.rs
++++ b/src/context/context.rs
+@@ -167,6 +167,9 @@ pub struct Context {
+     /// interrupts or syscalls occur. This flag is set for all contexts but kmain.
+     pub userspace: bool,
+     pub being_sigkilled: bool,
++    /// A file to close when the context exits at the end of its current
++    /// system call (the status handle a thread ends itself through).
++    pub close_on_exit: Option<FileHandle>,
+     pub fmap_ret: Option<Frame>,
+     /// Priority
+     pub prio: usize,
+@@ -255,6 +258,7 @@ impl Context {
+             is_active: false,
+             queue_key: None,
+             being_sigkilled: false,
++            close_on_exit: None,
+             owner_proc_id,
+ 
+             euid: 0,
+diff --git a/src/scheme/proc.rs b/src/scheme/proc.rs
+index c2f02b9cffa63d7d505a3981cff95bf35d82447c..780fca772af9e23ff9fa528bf286d253ebc8f779 100644
+--- a/src/scheme/proc.rs
++++ b/src/scheme/proc.rs
+@@ -1450,8 +1450,29 @@ impl ContextHandle {
+                                     handle_notify_files(res, token);
+                                 }
+                             }
+-                            drop(context);
+-                            crate::syscall::exit_this_context(None, token);
++                            // Exit at the end of this system call instead of
++                            // here, so the call's own references (this
++                            // handle's file description, and through it the
++                            // context) are dropped first: exiting from
++                            // inside the call leaked them for every thread.
++                            // The caller can pass the handle it wrote this
++                            // through, to be closed then (a thread cannot
++                            // close it itself any more; each thread used to
++                            // leave one in the process's file table).
++                            let close = match args.next() {
++                                Some(fd) => Some(FileHandle::from(fd?)),
++                                None => None,
++                            };
++                            {
++                                let mut ctxt = context.write(token.token());
++                                ctxt.close_on_exit = close;
++                                ctxt.being_sigkilled = true;
++                            }
++                            crate::percpu::PercpuBlock::current()
++                                .switch_internals
++                                .being_sigkilled
++                                .set(true);
++                            Ok(size_of::<usize>())
+                         } else {
+                             let cpu_id = {
+                                 let mut ctxt = context.write(token.token());
+@@ -1533,8 +1554,29 @@ impl ContextHandle {
+                                     handle_notify_files(res, token);
+                                 }
+                             }
+-                            drop(context);
+-                            crate::syscall::exit_this_context(None, token);
++                            // Exit at the end of this system call instead of
++                            // here, so the call's own references (this
++                            // handle's file description, and through it the
++                            // context) are dropped first: exiting from
++                            // inside the call leaked them for every thread.
++                            // The caller can pass the handle it wrote this
++                            // through, to be closed then (a thread cannot
++                            // close it itself any more; each thread used to
++                            // leave one in the process's file table).
++                            let close = match args.next() {
++                                Some(fd) => Some(FileHandle::from(fd?)),
++                                None => None,
++                            };
++                            {
++                                let mut ctxt = context.write(token.token());
++                                ctxt.close_on_exit = close;
++                                ctxt.being_sigkilled = true;
++                            }
++                            crate::percpu::PercpuBlock::current()
++                                .switch_internals
++                                .being_sigkilled
++                                .set(true);
++                            Ok(size_of::<usize>())
+                         } else {
+                             Err(Error::new(EPERM))
+                         }
+diff --git a/src/syscall/mod.rs b/src/syscall/mod.rs
+index 5e896017b1c67d6abaa80b77620940777066f0ff..a35aac8b426862d01203eada29ca2e0228fc79ca 100644
+--- a/src/syscall/mod.rs
++++ b/src/syscall/mod.rs
+@@ -277,6 +277,13 @@ pub fn syscall(
+     percpu.inside_syscall.set(false);
+ 
+     if percpu.switch_internals.being_sigkilled.get() {
++        let close = crate::context::current()
++            .write(token.token())
++            .close_on_exit
++            .take();
++        if let Some(fd) = close {
++            let _ = fs::close(fd, token);
++        }
+         exit_this_context(None, token);
+     }
+ 

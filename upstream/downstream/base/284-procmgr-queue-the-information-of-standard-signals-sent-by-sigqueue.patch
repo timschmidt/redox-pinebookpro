@@ -1,0 +1,92 @@
+diff --git a/bootstrap/src/procmgr.rs b/bootstrap/src/procmgr.rs
+index 3fd34f6884dfa029c399cdc4528b9289e768e2c6..f2e6dd064ae5369746ac0f96d0205c3f34a8cd64 100644
+--- a/bootstrap/src/procmgr.rs
++++ b/bootstrap/src/procmgr.rs
+@@ -480,9 +480,16 @@ struct Process {
+ 
+     sig_pctl: Option<Page<SigProcControl>>,
+     rtqs: Vec<VecDeque<RtSigInfo>>,
++    /// The information of a standard signal sent by sigqueue while it is
++    /// pending (its sender info's pid then has QUEUED_SENDER set).
++    std_queued: [Option<RtSigInfo>; 32],
+ 
+     rlim: [Rlimit; 16],
+ }
++/// Marks the pid of a standard signal's sender info when its information
++/// waits in std_queued (redox-rt then dequeues it with Sigdeq 32 + n).
++const QUEUED_SENDER: u32 = 1 << 31;
++
+ #[derive(Copy, Clone, Debug)]
+ struct WaitpidKey {
+     pid: Option<ProcessId>,
+@@ -749,6 +756,7 @@ impl<'a> ProcScheme<'a> {
+ 
+                     sig_pctl: None,
+                     rtqs: Vec::new(),
++                    std_queued: [None; 32],
+ 
+                     rlim: [Rlimit::const_default(); 16],
+                 }));
+@@ -909,6 +917,7 @@ impl<'a> ProcScheme<'a> {
+ 
+             sig_pctl: None,
+             rtqs: Vec::new(),
++            std_queued: [None; 32],
+         }));
+         if let Err(err) = new_process.borrow_mut().sync_kernel_attrs(&self.auth) {
+             log::warn!("Failed to set kernel attrs when forking: {err}");
+@@ -2841,6 +2850,20 @@ impl<'a> ProcScheme<'a> {
+                     }
+                     KillTarget::Proc(_) => {
+                         match mode {
++                            KillMode::Queued(arg) if sig_group == 0 => {
++                                // A standard signal: one instance, as Linux;
++                                // a second while it is pending is dropped.
++                                if sig_pctl.pending.load(Ordering::Acquire) & sig_bit(sig) != 0 {
++                                    return SendResult::Succeeded;
++                                }
++                                target_proc.std_queued[sig_idx] = Some(arg);
++                                let marked = SenderInfo {
++                                    pid: sender.pid | QUEUED_SENDER,
++                                    ruid: sender.ruid,
++                                };
++                                sig_pctl.sender_infos[sig_idx]
++                                    .store(marked.raw(), Ordering::Relaxed);
++                            }
+                             KillMode::Queued(arg) => {
+                                 if sig_group != 1 {
+                                     log::trace!("Out of range");
+@@ -2879,6 +2902,7 @@ impl<'a> ProcScheme<'a> {
+                                 }
+                                 sig_pctl.sender_infos[sig_idx]
+                                     .store(sender.raw(), Ordering::Relaxed);
++                                target_proc.std_queued[sig_idx] = None;
+                             }
+                         }
+ 
+@@ -3112,7 +3136,7 @@ impl<'a> ProcScheme<'a> {
+         let dst = payload
+             .get_mut(..size_of::<RtSigInfo>())
+             .ok_or(Error::new(EINVAL))?;
+-        if sig_idx >= 32 {
++        if sig_idx >= 64 {
+             return Err(Error::new(EINVAL));
+         }
+         let mut proc = self
+@@ -3122,6 +3146,16 @@ impl<'a> ProcScheme<'a> {
+             .borrow_mut();
+         let proc = &mut *proc;
+ 
++        // 32 + n: the information of standard signal n sent by sigqueue (its
++        // pending bit is cleared by whoever claimed the signal).
++        if sig_idx >= 32 {
++            let info = proc.std_queued[sig_idx as usize - 32]
++                .take()
++                .ok_or(Error::new(EAGAIN))?;
++            dst.copy_from_slice(unsafe { plain::as_bytes(&info) });
++            return Ok(());
++        }
++
+         let pctl = proc.sig_pctl.as_ref().ok_or(Error::new(EBADF))?;
+ 
+         let q = proc

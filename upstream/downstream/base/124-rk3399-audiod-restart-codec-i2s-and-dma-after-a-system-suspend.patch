@@ -1,0 +1,70 @@
+diff --git a/drivers/audio/rk3399-audiod/src/main.rs b/drivers/audio/rk3399-audiod/src/main.rs
+index 4c4cfebd04948c19de85cc86d4c8fa4b2fca7771..be23954f777a109ee5b05bc39b34f204a83a508f 100644
+--- a/drivers/audio/rk3399-audiod/src/main.rs
++++ b/drivers/audio/rk3399-audiod/src/main.rs
+@@ -166,6 +166,45 @@ fn capture_setup() -> std::result::Result<Capture, String> {
+ }
+ 
+ impl Audio {
++    /// The I2S controller (SDIOAUDIO power domain) lost its registers while
++    /// the system was suspended, and the codec may have lost power: set
++    /// both up again and restart the DMA channels, keeping the buffers.
++    fn restart_after_resume(&mut self) {
++        info!("system resumed: restarting codec, I2S and DMA");
++        let _ = self.dma.stop();
++        if let Some(capture) = &self.capture {
++            let _ = capture.dma.stop();
++        }
++        if let Err(err) = self.hw.codec_init() {
++            error!("codec init after resume failed: {err}");
++        }
++        self.hw.i2s_init();
++        self.ring.fill(0);
++        if let Err(err) = self.dma.start(self._prog.physical() as u32) {
++            error!("restarting playback DMA failed: {err}");
++        }
++        // A new capture ring starts counting from zero again.
++        self.capture = capture_setup()
++            .map_err(|err| warn!("capture unavailable after resume: {err}"))
++            .ok();
++        for pos in self.capture_handles.values_mut() {
++            *pos = 0;
++        }
++        if !self.capture_handles.is_empty() {
++            if let Err(err) = self.hw.set_capture_enabled(true) {
++                warn!("re-enabling capture failed: {err}");
++            }
++        }
++        self.hw.i2s_start();
++        self.queued = 0;
++        self.dma_fault_reported = false;
++        self.last_play = self.play_block();
++        self.write = (self.last_play + 1) % BLOCKS;
++        self.outputs_on = false;
++        self.hw.set_outputs_enabled(false);
++        self.hw.update_outputs();
++    }
++
+     fn play_block(&self) -> usize {
+         let sa = self.dma.source_addr() as usize;
+         let base = self.ring.physical();
+@@ -520,6 +559,9 @@ fn daemon(daemon: daemon::Daemon) -> ! {
+ 
+     daemon.ready();
+     info!("rk3399-audiod: serving /scheme/audiohw");
++    let mut resume = common::resume::ResumeWatch::open()
++        .inspect_err(|err| info!("no resume notification: {err}"))
++        .ok();
+ 
+     let mut ticks: u64 = 0;
+     for event in event_queue {
+@@ -532,6 +574,9 @@ fn daemon(daemon: daemon::Daemon) -> ! {
+         };
+         if event.user_data == 1 {
+             arm(&timer);
++            if resume.as_mut().is_some_and(|r| r.resumed() > 0) {
++                audio.restart_after_resume();
++            }
+             audio.poll();
+             if let Some(capture) = audio.capture.as_mut() {
+                 capture.poll();

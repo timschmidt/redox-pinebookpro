@@ -1,0 +1,109 @@
+diff --git a/rmm/src/arch/aarch64.rs b/rmm/src/arch/aarch64.rs
+index 7b75624ff0b5fb5946e320b8b1d4f0afe4208e35..d66f1afc7c49ca21a3b05cd498ccf6fa905cd577 100644
+--- a/rmm/src/arch/aarch64.rs
++++ b/rmm/src/arch/aarch64.rs
+@@ -81,18 +81,36 @@ impl Arch for AArch64Arch {
+         PhysicalAddress::new(address)
+     }
+ 
++    /// Switch this CPU's translation table.
++    ///
++    /// All address spaces share ASID 0, so this CPU's TLB must be emptied of
++    /// the previous table's entries. The TTBR write only takes effect at a
++    /// context synchronization event: without the ISB before the TLBI, a
++    /// core that speculates (Cortex-A72: the predicted ERET target, i.e.
++    /// the instruction after SVC) can keep walking the *previous* table
++    /// after the TLBI completes, and then fetch user code through another
++    /// address space's mapping (undefined instruction exceptions on RK3399
++    /// big cores). Other CPUs are not affected by this CPU's TTBR, so a
++    /// local flush is enough.
+     #[inline(always)]
+     unsafe fn set_table(table_kind: TableKind, address: PhysicalAddress) {
+         unsafe {
+             match table_kind {
+                 TableKind::User => {
+-                    asm!("msr ttbr0_el1, {0}", in(reg) address.data());
++                    asm!("msr ttbr0_el1, {0}", "isb", in(reg) address.data());
+                 }
+                 TableKind::Kernel => {
+-                    asm!("msr ttbr1_el1, {0}", in(reg) address.data());
++                    asm!("msr ttbr1_el1, {0}", "isb", in(reg) address.data());
+                 }
+             }
+-            Self::invalidate_all();
++            asm!(
++                "
++            dsb nshst
++            tlbi vmalle1
++            dsb nsh
++            isb
++        "
++            );
+         }
+     }
+ 
+diff --git a/src/arch/aarch64/interrupt/exception.rs b/src/arch/aarch64/interrupt/exception.rs
+index 70f0faaf1939dd9d82b8ab162818b5e0201cd875..8336ae1e7e05927828b4d2848eba862294c96659 100644
+--- a/src/arch/aarch64/interrupt/exception.rs
++++ b/src/arch/aarch64/interrupt/exception.rs
+@@ -258,6 +258,37 @@ fn report_undefined_instruction(elr: usize) {
+             par = out(reg) par,
+         );
+     }
++    let ttbr0: usize;
++    unsafe { core::arch::asm!("mrs {}, ttbr0_el1", out(reg) ttbr0) };
++    let percpu = crate::percpu::PercpuBlock::current();
++    let addrsp_table = percpu
++        .current_addrsp
++        .try_borrow()
++        .ok()
++        .map(|a| a.as_ref().map(|a| a.table_phys));
++    println!(
++        "CPU {:?}: TTBR0_EL1 {:#x}, current address space table {:x?}",
++        percpu.cpu_id, ttbr0, addrsp_table
++    );
++    // Walk the table TTBR0 points at (4 KiB granule, 4 levels).
++    let mut table = ttbr0 & 0x0000_ffff_ffff_f000;
++    for level in 0..4 {
++        let index = (elr >> (39 - 9 * level)) & 0x1ff;
++        let entry = unsafe {
++            core::ptr::read_volatile(
++                (<crate::memory::RmmA as rmm::Arch>::phys_to_virt(rmm::PhysicalAddress::new(
++                    table,
++                ))
++                .data() as *const u64)
++                    .add(index),
++            )
++        };
++        println!("  L{} [{}] = {:#018x}", level, index, entry);
++        if entry & 0b11 != 0b11 || level == 3 {
++            break;
++        }
++        table = entry as usize & 0x0000_ffff_ffff_f000;
++    }
+     if par & 1 != 0 {
+         println!("ELR {:#x}: no EL0 read translation (PAR {:#x})", elr, par);
+         return;
+diff --git a/src/context/memory.rs b/src/context/memory.rs
+index fa7999b40f89a2afc536c02ce83bc24ed5cd2573..fc2a9bc998de5cfae9efd9cf17cc7aa19135b507 100644
+--- a/src/context/memory.rs
++++ b/src/context/memory.rs
+@@ -96,11 +96,17 @@ pub struct AddrSpaceWrapper {
+     pub inner: RwLock<L5, AddrSpace>,
+     pub tlb_ack: AtomicU32,
+     pub used_by: LogicalCpuSet,
++    /// Physical address of the user page table root (fixed for the
++    /// address space's lifetime), readable without taking the lock.
++    pub table_phys: usize,
+ }
+ impl AddrSpaceWrapper {
+     pub fn new() -> Result<Arc<Self>> {
++        let addrsp = AddrSpace::new()?;
++        let table_phys = addrsp.table.utable.table().phys().data();
+         Ok(Arc::new(Self {
+-            inner: RwLock::new(AddrSpace::new()?),
++            table_phys,
++            inner: RwLock::new(addrsp),
+             tlb_ack: AtomicU32::new(0),
+             used_by: LogicalCpuSet::empty(),
+         }))

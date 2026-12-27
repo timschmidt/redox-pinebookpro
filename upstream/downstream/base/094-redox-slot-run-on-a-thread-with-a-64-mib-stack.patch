@@ -1,0 +1,24 @@
+diff --git a/redox-slot/src/main.rs b/redox-slot/src/main.rs
+index 9060e03531ffbc944516e21402762c6ed1d3d101..d98137568100372e16f02e10a289609adb4fa6d1 100644
+--- a/redox-slot/src/main.rs
++++ b/redox-slot/src/main.rs
+@@ -80,6 +80,19 @@ unsafe extern "Rust" fn __getrandom_v03_custom(dest: *mut u8, len: usize) -> std
+ }
+ 
+ fn main() {
++    // redoxfs's async state machines are large and copying directory
++    // trees nests them per directory level: more than the main thread's
++    // stack holds on Redox.
++    let worker = std::thread::Builder::new()
++        .stack_size(64 << 20)
++        .spawn(run)
++        .unwrap_or_else(|e| die(&format!("cannot start: {e}")));
++    if worker.join().is_err() {
++        process::exit(1);
++    }
++}
++
++fn run() {
+     let mut args: Vec<String> = std::env::args().skip(1).collect();
+     let mut disk = None;
+     if let Some(i) = args.iter().position(|a| a == "--disk") {

@@ -1,0 +1,55 @@
+diff --git a/redox-rt/src/proc.rs b/redox-rt/src/proc.rs
+index 3fb375f3e16e347479a88b5aa09153cf9b01ea17..63b59259fd9449180c5af58b2b6bf2dd75683af0 100644
+--- a/redox-rt/src/proc.rs
++++ b/redox-rt/src/proc.rs
+@@ -132,10 +132,14 @@ pub fn fexec_impl(
+     pread_all(&image_file, header_e_phoff, phs).map_err(|_| Error::new(EIO))?;
+ 
+     let mut span: Option<Range<usize>> = None;
++    let mut has_interp = false;
+     for ph_idx in 0..phnum {
+         let ph_bytes = &phs[ph_idx * phentsize..(ph_idx + 1) * phentsize];
+         let segment: &ProgramHeader =
+             plain::from_bytes(ph_bytes).map_err(|_| Error::new(EINVAL))?;
++        if segment.p_type == PT_INTERP {
++            has_interp = true;
++        }
+         if segment.p_type != PT_LOAD {
+             continue;
+         }
+@@ -155,8 +159,33 @@ pub fn fexec_impl(
+     let span_size = (span.end - span.start).next_multiple_of(PAGE_SIZE);
+ 
+     let base_addr = if header.e_type == ET_DYN {
+-        // PIE
+-        let addr = mmap_anon_remote(&grants_fd, 0, 0, span_size, MapFlags::PROT_NONE)?;
++        // PIE. A position-independent program without an interpreter (the
++        // dynamic linker run as a command, `ld.so.1 PROGRAM`, or a static
++        // PIE) goes high, as on Linux: at the lowest free address it took
++        // the fixed addresses that the ordinary executables ld.so then loads
++        // need (0x200000 for lld, 0x400000 for GNU ld), and loading them
++        // failed with EEXIST.
++        #[cfg(target_pointer_width = "64")]
++        const HIGH_DYN_BASE: usize = 0x10_0000_0000;
++        #[cfg(target_pointer_width = "64")]
++        let high = if interp_override.is_none() && !has_interp {
++            mmap_anon_remote(
++                &grants_fd,
++                0,
++                HIGH_DYN_BASE,
++                span_size,
++                MapFlags::MAP_FIXED_NOREPLACE,
++            )
++            .ok()
++        } else {
++            None
++        };
++        #[cfg(not(target_pointer_width = "64"))]
++        let high = None;
++        let addr = match high {
++            Some(addr) => addr,
++            None => mmap_anon_remote(&grants_fd, 0, 0, span_size, MapFlags::PROT_NONE)?,
++        };
+         update_min_mmap_addr(addr, span_size);
+         addr
+     } else {

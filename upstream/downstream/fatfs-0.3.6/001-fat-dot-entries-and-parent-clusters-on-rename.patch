@@ -1,0 +1,75 @@
+diff --git a/src/dir.rs b/src/dir.rs
+index 051f11c..b3cb8d7 100644
+--- a/src/dir.rs
++++ b/src/dir.rs
+@@ -249,7 +249,7 @@ impl<'a, T: ReadWriteSeek + 'a> Dir<'a, T> {
+                 dir.write_entry(".", sfn_entry)?;
+                 let dotdot_sfn = ShortNameGenerator::generate_dotdot();
+                 let sfn_entry =
+-                    self.create_sfn_entry(dotdot_sfn, FileAttributes::DIRECTORY, self.stream.first_cluster());
++                    self.create_sfn_entry(dotdot_sfn, FileAttributes::DIRECTORY, self.dotdot_cluster());
+                 dir.write_entry("..", sfn_entry)?;
+                 Ok(dir)
+             },
+@@ -362,7 +362,35 @@ impl<'a, T: ReadWriteSeek + 'a> Dir<'a, T> {
+         }
+         // save new directory entry
+         let sfn_entry = e.data.renamed(short_name);
+-        dst_dir.write_entry(dst_name, sfn_entry)?;
++        let new_e = dst_dir.write_entry(dst_name, sfn_entry)?;
++        // a directory moved to another parent must have its ".." follow
++        if new_e.is_dir() && dst_dir.stream.first_cluster() != self.stream.first_cluster() {
++            new_e.to_dir().set_dotdot_cluster(dst_dir.dotdot_cluster())?;
++        }
++        Ok(())
++    }
++
++    /// The cluster a subdirectory's ".." entry refers to for this directory:
++    /// its first cluster, or 0 (None) for the root directory, also on FAT32
++    /// where the root has a cluster of its own.
++    fn dotdot_cluster(&self) -> Option<u32> {
++        match self.stream.first_cluster() {
++            Some(c) if c == self.fs.bpb.root_dir_first_cluster => None,
++            other => other,
++        }
++    }
++
++    /// Points this directory's ".." entry (its second entry) at `cluster`.
++    fn set_dotdot_cluster(&self, cluster: Option<u32>) -> io::Result<()> {
++        let mut stream = self.stream.clone();
++        stream.seek(SeekFrom::Start(DIR_ENTRY_SIZE as u64))?;
++        if let DirEntryData::File(mut data) = DirEntryData::deserialize(&mut stream)? {
++            if data.name() == &ShortNameGenerator::generate_dotdot() {
++                data.set_first_cluster(cluster, self.fs.fat_type());
++                stream.seek(SeekFrom::Start(DIR_ENTRY_SIZE as u64))?;
++                DirEntryData::File(data).serialize(&mut stream)?;
++            }
++        }
+         Ok(())
+     }
+ 
+@@ -416,6 +444,11 @@ impl<'a, T: ReadWriteSeek + 'a> Dir<'a, T> {
+ 
+     #[cfg(feature = "alloc")]
+     fn encode_lfn_utf16(name: &str) -> Vec<u16> {
++        // "." and ".." are plain short entries: a long name in front of them
++        // makes the directory look corrupt to other implementations.
++        if name == "." || name == ".." {
++            return Vec::new();
++        }
+         name.encode_utf16().collect::<Vec<u16>>()
+     }
+     #[cfg(not(feature = "alloc"))]
+diff --git a/src/fs.rs b/src/fs.rs
+index cd51c4c..ce081eb 100644
+--- a/src/fs.rs
++++ b/src/fs.rs
+@@ -288,7 +288,7 @@ pub struct FileSystem<T: ReadWriteSeek> {
+     pub(crate) disk: RefCell<T>,
+     pub(crate) options: FsOptions,
+     fat_type: FatType,
+-    bpb: BiosParameterBlock,
++    pub(crate) bpb: BiosParameterBlock,
+     first_data_sector: u32,
+     root_dir_sectors: u32,
+     total_clusters: u32,

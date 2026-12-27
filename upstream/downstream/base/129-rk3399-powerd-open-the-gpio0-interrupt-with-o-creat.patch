@@ -1,0 +1,12 @@
+diff --git a/drivers/power/rk3399-powerd/src/wake.rs b/drivers/power/rk3399-powerd/src/wake.rs
+index 5debcaab9d9223dde9503550f939d2e59a35c26f..99e3efd027b2ea411e556f8a94e1a45a3e35c36c 100644
+--- a/drivers/power/rk3399-powerd/src/wake.rs
++++ b/drivers/power/rk3399-powerd/src/wake.rs
+@@ -72,6 +72,7 @@ impl Wake {
+             std::fs::OpenOptions::new()
+                 .read(true)
+                 .write(true)
++                .create(true) // the irq scheme hands out interrupts on O_CREAT
+                 .custom_flags(libc::O_NONBLOCK)
+                 .open(&path)
+                 .inspect(|_| info!("wake: holding GPIO0 interrupt {path}"))

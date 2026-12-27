@@ -1,0 +1,22 @@
+diff --git a/src/platform/redox/socket.rs b/src/platform/redox/socket.rs
+index 245371477f7f4e6480e699d29d65c72422977634..c70995fdb5bb0fe1901e8db81122a658e7b599c2 100644
+--- a/src/platform/redox/socket.rs
++++ b/src/platform/redox/socket.rs
+@@ -136,6 +136,17 @@ fn inner_af_unix(buf: &[u8], address_dst: &mut [u8]) -> socklen_t {
+ 
+     src.sun_family = AF_UNIX as c_ushort;
+ 
++    // An unbound socket's path is empty ("/" once the scheme prefix is cut
++    // off before its slash): an unnamed address is the family alone, as on
++    // Linux. It read as the name "/".
++    let path = buf.split(|&b| b == 0).next().unwrap_or(&[]);
++    if path.is_empty() || path == b"/" {
++        let family_len = mem::offset_of!(sockaddr_un, sun_path);
++        let dst_to_copy = address_dst.len().min(family_len);
++        address_dst[..dst_to_copy].copy_from_slice(&src_bytes[..dst_to_copy]);
++        return family_len as socklen_t;
++    }
++
+     let src_to_copy = buf.len().min(src.sun_path.len());
+     // (assumes c_char is layout compatible with u8)
+     src.sun_path[..src_to_copy]

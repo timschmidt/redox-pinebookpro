@@ -1,0 +1,109 @@
+diff --git a/drivers/redoxerd/src/main.rs b/drivers/redoxerd/src/main.rs
+index bbef8ca176ee2286a32b998ea8d8b821b1ef7dc0..2294ace5025a568009be68d227b9db1316bdcd4b 100644
+--- a/drivers/redoxerd/src/main.rs
++++ b/drivers/redoxerd/src/main.rs
+@@ -33,6 +33,8 @@ fn handle(
+                         Ok(0) => return Ok(false),
+                         Ok(count) => count,
+                         Err(ref err) if err.errno() == libredox::errno::EAGAIN => return Ok(true),
++                        // Hang-up: every slave handle is closed.
++                        Err(ref err) if err.errno() == libredox::errno::EIO => return Ok(false),
+                         Err(err) => return Err(err.into()),
+                     };
+ 
+diff --git a/getty/src/main.rs b/getty/src/main.rs
+index 820367abf82414c64237db5d0ce77a0711f8319b..d8c49a77756988f884274aa6dfae5839094ce348 100644
+--- a/getty/src/main.rs
++++ b/getty/src/main.rs
+@@ -9,7 +9,7 @@ use std::process::{Child, Command};
+ use std::str;
+ use std::time::{Duration, Instant};
+ 
+-use libc::{EAGAIN, O_NOCTTY, O_NONBLOCK, grantpt, ptsname, unlockpt};
++use libc::{EAGAIN, EIO, O_NOCTTY, O_NONBLOCK, grantpt, ptsname, unlockpt};
+ 
+ const _MAN_PAGE: &str = /* @MANSTART{getty} */
+     r#"
+@@ -80,6 +80,9 @@ pub fn handle(event_queue: &mut mio::Poll, tty: &mut File, master: &mut File, pr
+                     Ok(0) => return,
+                     Ok(count) => count,
+                     Err(ref err) if err.raw_os_error() == Some(EAGAIN) => break,
++                    // Hang-up: login and everything it started closed the
++                    // terminal. The loop below sees the process exit.
++                    Err(ref err) if err.raw_os_error() == Some(EIO) => break,
+                     Err(_) => panic!("getty: failed to read from master TTY"),
+                 };
+ 
+diff --git a/ptyd/src/controlterm.rs b/ptyd/src/controlterm.rs
+index 3c66015cdfcb22f895a37e0287577d44c96d319a..bef76d163f71f801be1708cc12a33385e31f60ff 100644
+--- a/ptyd/src/controlterm.rs
++++ b/ptyd/src/controlterm.rs
+@@ -3,7 +3,7 @@ use std::cell::RefCell;
+ use std::rc::{Rc, Weak};
+ 
+ use scheme_utils::FpathWriter;
+-use syscall::error::{Error, Result, EAGAIN, EINVAL, EWOULDBLOCK};
++use syscall::error::{Error, Result, EAGAIN, EINVAL, EIO, EWOULDBLOCK};
+ use syscall::flag::{EventFlags, F_GETFL, F_SETFL, O_ACCMODE, O_NONBLOCK};
+ 
+ use crate::pty::Pty;
+@@ -98,7 +98,10 @@ impl Resource for PtyControlTerm {
+             return Ok(i);
+         }
+ 
+-        if self.flags & O_NONBLOCK == O_NONBLOCK || Rc::weak_count(&self.pty) == 0 {
++        if pty.had_slave && Rc::weak_count(&self.pty) == 0 {
++            // Every slave-side handle is closed (hang-up).
++            Err(Error::new(EIO))
++        } else if self.flags & O_NONBLOCK == O_NONBLOCK || Rc::weak_count(&self.pty) == 0 {
+             Err(Error::new(EAGAIN))
+         } else {
+             Err(Error::new(EWOULDBLOCK))
+@@ -147,7 +150,8 @@ impl Resource for PtyControlTerm {
+         if pty.stopped {
+             return EventFlags::empty();
+         }
+-        if pty.miso.front().is_some() {
++        let hung_up = pty.had_slave && Rc::weak_count(&self.pty) == 0;
++        if pty.miso.front().is_some() || hung_up {
+             if !self.notified_read {
+                 self.notified_read = true;
+                 events |= syscall::EVENT_READ;
+diff --git a/ptyd/src/pty.rs b/ptyd/src/pty.rs
+index 02963290a6457d7d44e0fa978893c5bc128439a1..cd4448928f2b6dbc16ea6e96af5dc04caa51bf2d 100644
+--- a/ptyd/src/pty.rs
++++ b/ptyd/src/pty.rs
+@@ -30,6 +30,11 @@ pub struct Pty {
+     /// (getty, orbterm, redoxerd) expect it; relibc's posix_openpt turns it
+     /// off, so programs written for other systems read plain data.
+     pub packet: bool,
++    /// A slave (subterminal) was opened. Once every slave-side handle is
++    /// closed again the master reads EIO and polls readable, as on Linux:
++    /// programs such as CPython's pty.spawn wait for that to see the child
++    /// exit.
++    pub had_slave: bool,
+ }
+ 
+ impl Pty {
+@@ -51,6 +56,7 @@ impl Pty {
+             uid: 0,
+             gid: 0,
+             packet: true,
++            had_slave: false,
+         }
+     }
+ 
+diff --git a/ptyd/src/subterm.rs b/ptyd/src/subterm.rs
+index beda848fa3ecf347ec324ab8f672d6a679b42248..f33c749786bc1b6c64559514e8fa618016767040 100644
+--- a/ptyd/src/subterm.rs
++++ b/ptyd/src/subterm.rs
+@@ -17,6 +17,9 @@ pub struct PtySubTerm {
+ 
+ impl PtySubTerm {
+     pub fn new(pty: Weak<RefCell<Pty>>, flags: usize) -> Self {
++        if let Some(pty) = pty.upgrade() {
++            pty.borrow_mut().had_slave = true;
++        }
+         PtySubTerm {
+             pty,
+             flags,

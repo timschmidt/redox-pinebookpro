@@ -1,0 +1,36 @@
+diff --git a/bootstrap/src/procmgr.rs b/bootstrap/src/procmgr.rs
+index 126f91b39558810cae87b8564e7f6d50896eaaba..82e58eb2582de5288ae086170d72ad001724e6f7 100644
+--- a/bootstrap/src/procmgr.rs
++++ b/bootstrap/src/procmgr.rs
+@@ -1006,7 +1006,8 @@ impl<'a> ProcScheme<'a> {
+                     // for strace. Root, or the process's own user (Linux's
+                     // ptrace rule without the setuid and capability cases).
+                     // trace/PID/regs/int, regs/float and debug-regs are that
+-                    // thread's registers, for debuggers.
++                    // thread's registers, for debuggers. PID.N names the
++                    // process's thread N (0 is the main thread) instead.
+                     _ if path.starts_with("trace/") => {
+                         let rest = &path["trace/".len()..];
+                         let (pid, what) = match rest.split_once('/') {
+@@ -1016,6 +1017,12 @@ impl<'a> ProcScheme<'a> {
+                             Some(_) => return Err(Error::new(ENOENT)),
+                             None => (rest, &b"trace"[..]),
+                         };
++                        let (pid, index) = match pid.split_once('.') {
++                            Some((pid, index)) => {
++                                (pid, index.parse::<usize>().map_err(|_| Error::new(ENOENT))?)
++                            }
++                            None => (pid, 0),
++                        };
+                         let pid = pid.parse::<usize>().map_err(|_| Error::new(ENOENT))?;
+                         let process = self
+                             .processes
+@@ -1024,7 +1031,7 @@ impl<'a> ProcScheme<'a> {
+                         let (thread, ruid, euid) = {
+                             let process = process.borrow();
+                             (
+-                                process.threads.first().cloned().ok_or(Error::new(ENOENT))?,
++                                process.threads.get(index).cloned().ok_or(Error::new(ENOENT))?,
+                                 process.ruid,
+                                 process.euid,
+                             )

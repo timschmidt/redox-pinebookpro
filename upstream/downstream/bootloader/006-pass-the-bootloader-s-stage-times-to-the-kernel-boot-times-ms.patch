@@ -1,0 +1,69 @@
+diff --git a/src/main.rs b/src/main.rs
+index 16b5a73bf4a2d2cfaf088fca033ac1f6b68c7cf9..d6c081494aa63f31e3014aea009bce59af8aa803 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -503,7 +503,24 @@ fn elf_entry(data: &[u8]) -> (u64, bool) {
+ 
+ const BOOT_MENU_TIMEOUT_MS: u32 = 3000;
+ 
++/// Milliseconds since reset (the generic timer counts from reset), to show
++/// where boot time goes; 0 where unknown.
++fn ms_since_reset() -> u64 {
++    #[cfg(target_arch = "aarch64")]
++    {
++        let (ticks, freq): (u64, u64);
++        unsafe {
++            core::arch::asm!("isb", "mrs {}, cntpct_el0", out(reg) ticks);
++            core::arch::asm!("mrs {}, cntfrq_el0", out(reg) freq);
++        }
++        ticks / (freq / 1000).max(1)
++    }
++    #[cfg(not(target_arch = "aarch64"))]
++    0
++}
++
+ fn main(os: &impl Os) -> (usize, u64, KernelArgs) {
++    let t_entry = ms_since_reset();
+     println!(
+         "Redox OS Bootloader {} on {}",
+         env!("CARGO_PKG_VERSION"),
+@@ -562,7 +579,9 @@ fn main(os: &impl Os) -> (usize, u64, KernelArgs) {
+         }
+     }
+ 
++    let t_menu = ms_since_reset();
+     let (mut fs, password_opt) = redoxfs(os);
++    let t_fs = ms_since_reset();
+ 
+     print!("RedoxFS ");
+     for i in 0..fs.header.uuid().len() {
+@@ -651,6 +670,7 @@ fn main(os: &impl Os) -> (usize, u64, KernelArgs) {
+         }
+         (kernel, kernel_entry)
+     };
++    let t_kernel = ms_since_reset();
+ 
+     let (bootstrap_size, bootstrap_base) = {
+         let initfs_slice = os
+@@ -669,6 +689,7 @@ fn main(os: &impl Os) -> (usize, u64, KernelArgs) {
+ 
+         (memory.len() as u64, memory.as_mut_ptr() as u64)
+     };
++    let t_initfs = ms_since_reset();
+ 
+     let max_env_size = 64 * KIBI;
+     let mut env_size = max_env_size;
+@@ -723,6 +744,13 @@ fn main(os: &impl Os) -> (usize, u64, KernelArgs) {
+             write!(w, "{:>02x}", fs.header.uuid()[i]).unwrap();
+         }
+         writeln!(w).unwrap();
++        // Milliseconds since reset: bootloader entered, menu done, file
++        // system opened, kernel and initfs loaded.
++        writeln!(
++            w,
++            "BOOT_TIMES_MS={t_entry},{t_menu},{t_fs},{t_kernel},{t_initfs}"
++        )
++        .unwrap();
+         if let Some(slot) = unsafe { SLOT_BOOTED } {
+             writeln!(w, "REDOX_SLOT={}", slot.letter()).unwrap();
+             // A trial only counts if the trial slot is what booted (not

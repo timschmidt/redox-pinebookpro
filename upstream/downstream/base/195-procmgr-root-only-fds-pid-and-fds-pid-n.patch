@@ -1,0 +1,62 @@
+diff --git a/bootstrap/src/procmgr.rs b/bootstrap/src/procmgr.rs
+index fb02f2bf109170d432210c0cfbe789bef6885141..8940e5764146adf206c816f91697ad015bd9fe89 100644
+--- a/bootstrap/src/procmgr.rs
++++ b/bootstrap/src/procmgr.rs
+@@ -957,6 +957,57 @@ impl<'a> ProcScheme<'a> {
+                             flags: NewFdFlags::empty(),
+                         })
+                     }
++                    // fds/PID lists a process's file descriptors; fds/PID/N is
++                    // descriptor N itself (root only, like Linux's
++                    // /proc/PID/fd), for lsof and fuser.
++                    _ if path.starts_with("fds/") => {
++                        if ctx.uid != 0 {
++                            return Err(Error::new(EACCES));
++                        }
++                        let rest = &path["fds/".len()..];
++                        let (pid, number) = match rest.split_once('/') {
++                            Some((pid, number)) => (pid, Some(number)),
++                            None => (rest, None),
++                        };
++                        let pid = pid.parse::<usize>().map_err(|_| Error::new(ENOENT))?;
++                        let thread = self
++                            .processes
++                            .get(&ProcessId(pid))
++                            .and_then(|p| p.borrow().threads.first().cloned())
++                            .ok_or(Error::new(ENOENT))?;
++                        let filetable = thread.borrow().fd.dup(b"filetable")?;
++                        match number {
++                            None => {
++                                let mut data = Vec::new();
++                                let mut buf = [0_u8; 4096];
++                                loop {
++                                    let n = filetable.read(&mut buf)?;
++                                    if n == 0 {
++                                        break;
++                                    }
++                                    data.extend_from_slice(&buf[..n]);
++                                }
++                                Ok(OpenResult::ThisScheme {
++                                    number: self.handles.insert(Handle::Ps(data)),
++                                    flags: NewFdFlags::POSITIONED,
++                                })
++                            }
++                            Some(number) => {
++                                let number =
++                                    number.parse::<usize>().map_err(|_| Error::new(ENOENT))?;
++                                let fd = filetable
++                                    .dup(alloc::format!("fd-{}", number).as_bytes())
++                                    .map_err(|e| {
++                                        if e.errno == EBADF {
++                                            Error::new(ENOENT)
++                                        } else {
++                                            e
++                                        }
++                                    })?;
++                                Ok(OpenResult::OtherScheme { fd: fd.take() })
++                            }
++                        }
++                    }
+                     _ => Err(Error::new(ENOENT)),
+                 }
+             }

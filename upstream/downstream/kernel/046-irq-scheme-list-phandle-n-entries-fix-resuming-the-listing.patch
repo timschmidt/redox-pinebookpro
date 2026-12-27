@@ -1,0 +1,50 @@
+diff --git a/src/scheme/irq.rs b/src/scheme/irq.rs
+index daedb3744b881a4f57079ff6991e8be55229e9de..85aaa7a4d1e13f04bd2c484fb825b263a6b6dc39 100644
+--- a/src/scheme/irq.rs
++++ b/src/scheme/irq.rs
+@@ -387,26 +387,29 @@ impl crate::scheme::KernelScheme for IrqScheme {
+ 
+         match cpu_id_opt {
+             None => {
++                // One sequence, resumable at any index: bsp, every logical
++                // CPU, then (device tree) each interrupt controller.
+                 let cpus = CPUS.get().expect("IRQ scheme not initialized");
+-
+-                if opaque == 0 {
+-                    buf.entry(DirEntry {
+-                        inode: 0,
+-                        next_opaque_id: 1,
+-                        kind: DirentKind::CharDev,
+-                        name: "bsp",
+-                    })?;
++                let mut entries: Vec<(String, DirentKind)> =
++                    vec![("bsp".into(), DirentKind::CharDev)];
++                for cpu_id in cpus.iter() {
++                    entries.push((format!("cpu-{:02x}", cpu_id), DirentKind::Directory));
+                 }
+-
+-                // list every logical CPU in the format of e.g. `cpu-1b`
+-                for cpu_id in cpus.iter().filter(|i| opaque <= usize::from(**i)) {
+-                    intermediate.clear();
+-                    write!(&mut intermediate, "cpu-{:02x}", cpu_id).unwrap();
++                #[cfg(dtb)]
++                unsafe {
++                    for chip in &IRQ_CHIP.irq_chip_list.chips {
++                        entries.push((
++                            format!("phandle-{}", chip.phandle.as_u32()),
++                            DirentKind::Directory,
++                        ));
++                    }
++                }
++                for (index, (name, kind)) in entries.iter().enumerate().skip(opaque) {
+                     buf.entry(DirEntry {
+-                        kind: DirentKind::Directory,
+-                        name: &intermediate,
++                        kind: *kind,
++                        name,
+                         inode: 0,
+-                        next_opaque_id: u64::from(*cpu_id + 1),
++                        next_opaque_id: index as u64 + 1,
+                     })?;
+                 }
+             }

@@ -1,0 +1,20 @@
+diff --git a/src/platform/redox/socket.rs b/src/platform/redox/socket.rs
+index 039256f63de7d7f5f575006955ff3049d89e6514..281063f3f2aa0d9e46d05a00194243821d8db206 100644
+--- a/src/platform/redox/socket.rs
++++ b/src/platform/redox/socket.rs
+@@ -140,11 +140,12 @@ pub fn bind_or_connect_into(
+ ) -> Result<c_int, Errno> {
+     // Duplicate the socket, and then duplicate the copy back to the original fd
+     let fd = FdGuard::new(bind_or_connect(op, socket, address_raw)?);
+-    // dup2 clears FD_CLOEXEC on the target; keep the socket's flag.
++    // dup2 clears the fd flags of the target; keep the socket's
++    // (FD_CLOEXEC, FD_CLOFORK).
+     let fd_flags = Sys::fcntl(socket, fcntl::F_GETFD, 0)?;
+     redox_rt::sys::dup2(fd.as_raw_fd(), socket as usize)?;
+-    if fd_flags & fcntl::FD_CLOEXEC != 0 {
+-        Sys::fcntl(socket, fcntl::F_SETFD, fcntl::FD_CLOEXEC as u64)?;
++    if fd_flags != 0 {
++        Sys::fcntl(socket, fcntl::F_SETFD, fd_flags as u64)?;
+     }
+     // The fd now names another file: epoll sets watching it must watch the
+     // new one (an asyncio datagram transport registers its socket before

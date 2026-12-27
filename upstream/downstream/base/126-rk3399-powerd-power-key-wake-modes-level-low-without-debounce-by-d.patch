@@ -1,0 +1,89 @@
+diff --git a/drivers/power/rk3399-powerd/src/scheme.rs b/drivers/power/rk3399-powerd/src/scheme.rs
+index ad1dd4000b469a4a369a8e2d2fe2132372615a42..332f0e4b6081c05bb53da5c66cd2d889aef540fb 100644
+--- a/drivers/power/rk3399-powerd/src/scheme.rs
++++ b/drivers/power/rk3399-powerd/src/scheme.rs
+@@ -261,8 +261,8 @@ impl Hw {
+         Ok(())
+     }
+ 
+-    /// Suspend to RAM (`mem`, optionally followed by kernel options such as
+-    /// `led=...`): prepare the PMIC, suspend through the kernel, and set the
++    /// Suspend to RAM (`mem`, optionally followed by `edge` or `debounce`
++    /// for the power key interrupt and kernel options such as `led=...`): prepare the PMIC, suspend through the kernel, and set the
+     /// system clock from the RTC afterwards (the CPU counters stop while
+     /// suspended).
+     fn suspend(&mut self, arg: &[u8]) -> Result<()> {
+@@ -283,7 +283,9 @@ impl Hw {
+             level
+         });
+         if let Some(wake) = self.wake.as_mut() {
+-            wake.arm();
++            let mode = crate::wake::KeyMode::from_args(arg);
++            info!("power key wake: {mode:?}");
++            wake.arm(mode);
+         }
+         info!("suspending");
+         let result = crate::kernel_suspend(arg);
+diff --git a/drivers/power/rk3399-powerd/src/wake.rs b/drivers/power/rk3399-powerd/src/wake.rs
+index 76e1c7971e48cd32e28aff9b307f4654a91a1212..1bae778025d4ce977f12d2e77bfa5633786bbbbb 100644
+--- a/drivers/power/rk3399-powerd/src/wake.rs
++++ b/drivers/power/rk3399-powerd/src/wake.rs
+@@ -19,6 +19,35 @@ const PORTA_EOI: usize = 0x4c;
+ const POWER_KEY: u32 = 1 << 5;
+ const LED_GREEN: u32 = 1 << 11;
+ 
++/// How the power key interrupt is armed.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum KeyMode {
++    /// Level low: fires while the key is held. The default: powerd keeps
++    /// the key's supply on in sleep (see `Rk808::prepare_suspend`), so the
++    /// line stays high until pressed.
++    Level,
++    /// Level low with the GPIO debounce filter. Its clock seems to stop in
++    /// sleep: a press did not wake the board.
++    LevelDebounce,
++    /// Falling edge: wakes at once (the pads glitch when the PMU clamps
++    /// them), which makes a suspend/resume cycle without a key press.
++    Edge,
++}
++
++impl KeyMode {
++    /// From the words after `mem` written to /scheme/power/suspend.
++    pub fn from_args(arg: &[u8]) -> Self {
++        let words = || arg.split(|b| b.is_ascii_whitespace());
++        if words().any(|w| w == b"edge") {
++            KeyMode::Edge
++        } else if words().any(|w| w == b"debounce") {
++            KeyMode::LevelDebounce
++        } else {
++            KeyMode::Level
++        }
++    }
++}
++
+ pub struct Wake {
+     gpio0: Mmio,
+     saved: [u32; 5],
+@@ -36,16 +65,16 @@ impl Wake {
+         self.gpio0.w32(off, (self.gpio0.r32(off) & !clear) | set);
+     }
+ 
+-    /// Arm the power key as a debounced level-low interrupt (an edge or
+-    /// undebounced one fires as soon as the PMU clamps the pads) and turn
+-    /// the green LED off.
+-    pub fn arm(&mut self) {
++    /// Arm the power key interrupt (active low) and turn the green LED off.
++    pub fn arm(&mut self, mode: KeyMode) {
+         let g = &self.gpio0;
+         self.saved = [INTEN, INTMASK, INTTYPE_LEVEL, INT_POLARITY, DEBOUNCE].map(|o| g.r32(o));
+         self.update(INTEN, POWER_KEY, 0);
+-        self.update(INTTYPE_LEVEL, POWER_KEY, 0);
++        let edge = if mode == KeyMode::Edge { POWER_KEY } else { 0 };
++        self.update(INTTYPE_LEVEL, POWER_KEY, edge);
+         self.update(INT_POLARITY, POWER_KEY, 0);
+-        self.update(DEBOUNCE, 0, POWER_KEY);
++        let debounce = if mode == KeyMode::LevelDebounce { POWER_KEY } else { 0 };
++        self.update(DEBOUNCE, POWER_KEY, debounce);
+         g.w32(PORTA_EOI, POWER_KEY);
+         self.update(INTMASK, POWER_KEY, 0);
+         self.update(INTEN, 0, POWER_KEY);

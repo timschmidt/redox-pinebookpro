@@ -1,0 +1,75 @@
+diff --git a/src/platform/redox/epoll.rs b/src/platform/redox/epoll.rs
+index 13edd35149fbd3e6583d4381deafe6211d8bd91e..5740fab4eeaa25e6c613208914d1caca0c3303e3 100644
+--- a/src/platform/redox/epoll.rs
++++ b/src/platform/redox/epoll.rs
+@@ -12,7 +12,10 @@ use crate::{
+     sync::Mutex,
+ };
+ use alloc::collections::BTreeMap;
+-use core::{mem, ptr, slice};
++use core::{
++    mem, ptr, slice,
++    sync::atomic::{AtomicBool, Ordering},
++};
+ use syscall::{data::Event, flag::EVENT_READ};
+ 
+ /// Level-triggered registrations: (epoll fd, fd) -> registration.
+@@ -25,6 +28,28 @@ use syscall::{data::Event, flag::EVENT_READ};
+ /// the kernel queue an event if the file is still ready at that point.
+ static LEVEL: Mutex<BTreeMap<(usize, c_int), Level>> = Mutex::new(BTreeMap::new());
+ 
++/// Set once LEVEL has had an entry, so that close() of other files does
++/// not take the lock.
++static LEVEL_USED: AtomicBool = AtomicBool::new(false);
++
++/// Forgets the level-triggered registrations of `fd`, as an epoll file or
++/// as a watched file, when it is closed (or replaced by dup2). They stayed:
++/// a new epoll file and files that got the same numbers inherited them, so
++/// the next wait registered an old file's readiness and returned at once
++/// with an fd its caller never added (CPython test_selectors: select(1.5)
++/// returned after 0.1 ms following test_select).
++pub(crate) fn forget_fd(fd: c_int) {
++    if !LEVEL_USED.load(Ordering::Relaxed) {
++        return;
++    }
++    let Ok(epfd) = usize::try_from(fd) else {
++        return;
++    };
++    LEVEL
++        .lock()
++        .retain(|&(level_epfd, level_fd), _| level_epfd != epfd && level_fd != fd);
++}
++
+ struct Level {
+     events: c_uint,
+     data: usize,
+@@ -104,6 +129,7 @@ impl Sys {
+                 )?;
+                 let mut level = LEVEL.lock();
+                 if event.events & (EPOLLET | EPOLLONESHOT) == 0 {
++                    LEVEL_USED.store(true, Ordering::Relaxed);
+                     level.insert(
+                         (epfd, fd),
+                         Level {
+diff --git a/src/platform/redox/mod.rs b/src/platform/redox/mod.rs
+index a505b1e95e21548f39f7848961bcc3d8fff6ccc9..bc38fbab474ad5e3d8c60798ceb49a418a955a43 100644
+--- a/src/platform/redox/mod.rs
++++ b/src/platform/redox/mod.rs
+@@ -301,6 +301,7 @@ impl Pal for Sys {
+     }
+ 
+     fn close(fd: c_int) -> Result<()> {
++        epoll::forget_fd(fd);
+         let r = redox_rt::sys::close(fd as usize).map(|_| ());
+         trace_log!("close({fd}) = {:?}", r);
+         r.map_err(Errno::from)
+@@ -311,6 +312,9 @@ impl Pal for Sys {
+         if fd1 < 0 || fd2 < 0 {
+             return Err(Errno(EBADF));
+         }
++        if fd1 != fd2 {
++            epoll::forget_fd(fd2);
++        }
+         let r = redox_rt::sys::dup2(fd1 as usize, fd2 as usize);
+         trace_log!("dup2({fd1}, {fd2}) = {:?}", r);
+         Ok(r? as c_int)

@@ -1,0 +1,134 @@
+diff --git a/netstack/src/scheme/socket.rs b/netstack/src/scheme/socket.rs
+index b3d2171f413fb9bd915ab5be308d356bf4eb6664..924f6f7baf427fe4882dff246336cc67d7cf7d2f 100644
+--- a/netstack/src/scheme/socket.rs
++++ b/netstack/src/scheme/socket.rs
+@@ -30,6 +30,19 @@ use crate::Smolnetd;
+ const SO_RCVBUF: usize = 8;
+ const SO_SNDBUF: usize = 7;
+ 
++/// Socket-level on/off options that are kept so that getsockopt() reports
++/// what setsockopt() set, by their bit in `bool_opts`: SO_REUSEADDR,
++/// SO_BROADCAST, SO_KEEPALIVE, SO_OOBINLINE, SO_REUSEPORT. The stack does
++/// not act on them (a port can be bound again at once anyway). Getting
++/// SO_REUSEADDR failed, and CPython's test support binds every test
++/// socket after checking it.
++fn bool_opt_bit(name: usize) -> Option<u32> {
++    match name {
++        2 | 6 | 9 | 10 | 15 => Some(1 << name),
++        _ => None,
++    }
++}
++
+ /// Connections a listening socket keeps for accept() at most. Past this,
+ /// further connections are refused until one is accepted.
+ const MAX_BACKLOG: usize = 8;
+@@ -64,11 +77,13 @@ pub struct NullFile {
+     pub hop_limit: Option<u8>,
+     pub read_timeout: Option<TimeSpec>,
+     pub write_timeout: Option<TimeSpec>,
++    pub bool_opts: u32,
+ }
+ 
+ pub struct SocketFile<DataT> {
+     pub flags: usize,
+     pub data: DataT,
++    pub bool_opts: u32,
+ 
+     events: usize,
+     socket_handle: SocketHandle,
+@@ -92,6 +107,7 @@ impl<DataT> SocketFile<DataT> {
+             socket_handle: self.socket_handle,
+             read_enabled: self.read_enabled,
+             write_enabled: self.write_enabled,
++            bool_opts: self.bool_opts,
+             data,
+         }
+     }
+@@ -106,6 +122,7 @@ impl<DataT> SocketFile<DataT> {
+             write_timeout: None,
+             read_enabled: true,
+             write_enabled: true,
++            bool_opts: 0,
+             socket_handle,
+             data,
+         }
+@@ -671,12 +688,41 @@ where
+             // SocketCall::Bind => self.handle_bind(id, &payload),
+             // SocketCall::Connect => self.handle_connect(id, &payload),
+             SocketCall::SetSockOpt => {
+-                // currently not used
+-                // self.handle_setsockopt(id, metadata[1] as i32, &payload)
+-                // TODO: SO_REUSEADDR from null socket
++                let Some(bit) = bool_opt_bit(metadata[1] as usize) else {
++                    // Others are accepted and ignored.
++                    return Ok(0);
++                };
++                let value = payload
++                    .get(..4)
++                    .ok_or(SyscallError::new(EINVAL))?
++                    .iter()
++                    .any(|&b| b != 0);
++                let bool_opts = match self.handles.get_mut(fd)? {
++                    Handle::Null(null) => &mut null.bool_opts,
++                    Handle::File(SchemeFile::Socket(file)) => &mut file.bool_opts,
++                    _ => return Err(SyscallError::new(syscall::EBADF)),
++                };
++                if value {
++                    *bool_opts |= bit;
++                } else {
++                    *bool_opts &= !bit;
++                }
+                 Ok(0)
+             }
+             SocketCall::GetSockOpt => {
++                if let Some(bit) = bool_opt_bit(metadata[1] as usize) {
++                    let bool_opts = match self.handles.get(fd)? {
++                        Handle::Null(null) => null.bool_opts,
++                        Handle::File(SchemeFile::Socket(file)) => file.bool_opts,
++                        _ => return Err(SyscallError::new(syscall::EBADF)),
++                    };
++                    let bytes = i32::from(bool_opts & bit != 0).to_ne_bytes();
++                    payload
++                        .get_mut(..bytes.len())
++                        .ok_or(SyscallError::new(EINVAL))?
++                        .copy_from_slice(&bytes);
++                    return Ok(bytes.len());
++                }
+                 let handle = self.handles.get_mut(fd)?;
+ 
+                 match *handle {
+@@ -792,6 +838,7 @@ where
+                 hop_limit: None,
+                 read_timeout: None,
+                 write_timeout: None,
++                bool_opts: 0,
+             };
+ 
+             let id = self.handles.insert(Handle::Null(null));
+@@ -819,6 +866,7 @@ where
+                 read_timeout: None,
+                 read_enabled,
+                 write_enabled,
++                bool_opts: 0,
+                 data,
+             });
+ 
+@@ -1014,8 +1062,8 @@ where
+                         null.read_enabled,
+                         null.write_enabled,
+                     );
+-                    let (hop_limit, read_timeout, write_timeout) =
+-                        (null.hop_limit, null.read_timeout, null.write_timeout);
++                    let (hop_limit, read_timeout, write_timeout, bool_opts) =
++                        (null.hop_limit, null.read_timeout, null.write_timeout, null.bool_opts);
+ 
+                     let path =
+                         str::from_utf8(buf).map_err(|_| SyscallError::new(syscall::EINVAL))?;
+@@ -1046,6 +1094,7 @@ where
+                         {
+                             file.read_timeout = read_timeout;
+                             file.write_timeout = write_timeout;
++                            file.bool_opts = bool_opts;
+                             if let Some(hop_limit) = hop_limit {
+                                 let mut socket_set = self.socket_set.borrow_mut();
+                                 socket_set

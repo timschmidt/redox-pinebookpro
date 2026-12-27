@@ -1,0 +1,136 @@
+diff --git a/src/context/memory.rs b/src/context/memory.rs
+index 613c9ffb59044fac2407585ad5abdfc5e4a9f666..772d3b7cc29c4b8847afe95085f3325b213af974 100644
+--- a/src/context/memory.rs
++++ b/src/context/memory.rs
+@@ -1243,6 +1243,9 @@ pub enum Provider {
+     FmapBorrowed {
+         file_ref: GrantFileRef,
+         pin_refcount: usize,
++        /// MAP_PRIVATE: the scheme's pages are mapped read-only, and a write
++        /// fault gives this address space its own copy (see correct_inner).
++        private: bool,
+     },
+ }
+ 
+@@ -1494,6 +1497,7 @@ impl Grant {
+         span: PageSpan,
+         new_flags: PageFlags<RmmA>,
+         file_ref: GrantFileRef,
++        private: bool,
+         src: Option<BorrowedFmapSource<'_>>,
+         _lock: &AddrSpaceWrapper,
+         mapper: &mut PageMapper,
+@@ -1656,6 +1660,7 @@ impl Grant {
+                 provider: Provider::FmapBorrowed {
+                     file_ref,
+                     pin_refcount: 0,
++                    private,
+                 },
+             },
+         })
+@@ -2084,7 +2089,8 @@ impl Grant {
+             Provider::AllocatedShared { .. } => None,
+             Provider::External { .. } => None,
+             Provider::PhysBorrowed { .. } => None,
+-            Provider::FmapBorrowed { .. } => Some(true),
++            // A private mapping's writes are its own (copied on write).
++            Provider::FmapBorrowed { private, .. } => Some(!private),
+         };
+ 
+         if is_phys_contiguous {
+@@ -2217,9 +2223,14 @@ impl Grant {
+                         is_pinned_userscheme_borrow: false,
+                     },
+                     Provider::PhysBorrowed { base } => Provider::PhysBorrowed { base },
+-                    Provider::FmapBorrowed { ref file_ref, .. } => Provider::FmapBorrowed {
++                    Provider::FmapBorrowed {
++                        ref file_ref,
++                        private,
++                        ..
++                    } => Provider::FmapBorrowed {
+                         file_ref: file_ref.clone(),
+                         pin_refcount: 0,
++                        private,
+                     },
+                 },
+             },
+@@ -2282,12 +2293,17 @@ impl Grant {
+                     Provider::PhysBorrowed { base } => Provider::PhysBorrowed {
+                         base: base.next_by(this_span.count),
+                     },
+-                    Provider::FmapBorrowed { ref file_ref, .. } => Provider::FmapBorrowed {
++                    Provider::FmapBorrowed {
++                        ref file_ref,
++                        private,
++                        ..
++                    } => Provider::FmapBorrowed {
+                         file_ref: GrantFileRef {
+                             base_offset: file_ref.base_offset + this_span.count * PAGE_SIZE,
+                             description: Arc::clone(&file_ref.description),
+                         },
+                         pin_refcount: 0,
++                        private,
+                     },
+                 },
+             },
+@@ -2894,8 +2910,47 @@ fn correct_inner<'l>(
+                 }
+             }
+         }
++        // A write to a present page of a private (MAP_PRIVATE) file mapping:
++        // copy the scheme's page. Asking the scheme again (below) cannot give
++        // a private page, and redoxfs never answers that request at all, so
++        // e.g. Python's mmap ACCESS_COPY on a file opened O_RDWR hung forever
++        // at its first write.
++        Provider::FmapBorrowed { private: true, .. }
++            if access == AccessMode::Write && faulting_pageinfo_opt.is_some() =>
++        {
++            match faulting_pageinfo_opt {
++                Some((frame, Some(info))) => {
++                    let result = cow(frame, info, RefKind::Cow)?;
++                    if let Some(old_frame) = result.old_frame {
++                        flusher.queue(old_frame, None, TlbShootdownActions::FREE);
++                        sync_frames_for_mapping(result.new_frame, 1, grant_flags);
++                    }
++                    result.new_frame
++                }
++                // Not refcounted (physical memory a scheme lent): copy it and
++                // leave the original alone.
++                Some((frame, None)) => {
++                    let new_frame = init_frame(RefCount::One, false)?;
++                    unsafe {
++                        copy_frame_to_frame_directly(new_frame, frame);
++                    }
++                    sync_frames_for_mapping(new_frame, 1, grant_flags);
++                    new_frame
++                }
++                None => unreachable!("checked by the match guard"),
++            }
++        }
+         // TODO: NonfatalInternalError if !MAP_LAZY and this page fault occurs.
+-        Provider::FmapBorrowed { ref file_ref, .. } => {
++        Provider::FmapBorrowed {
++            ref file_ref,
++            private,
++            ..
++        } => {
++            // Map a private mapping's page read-only, even for a write: the
++            // write faults again and takes the copy path above.
++            if private {
++                allow_writable = false;
++            }
+             let file_ref = file_ref.clone();
+             let flags = map_flags(grant_info.flags());
+             drop(flusher);
+diff --git a/src/scheme/user.rs b/src/scheme/user.rs
+index 207b0f5898b2ea25042e60ee15828e8ad6bd7c24..e02f8da496aa9024260e80964a4be6f9b0f0e450 100644
+--- a/src/scheme/user.rs
++++ b/src/scheme/user.rs
+@@ -1136,6 +1136,7 @@ impl UserInner {
+                         PageSpan::new(dst_base, page_count),
+                         flags,
+                         file_ref,
++                        !map.flags.contains(MapFlags::MAP_SHARED),
+                         src,
+                         &dst_addr_space,
+                         mapper,

@@ -1,0 +1,29 @@
+diff --git a/src/syscall/futex.rs b/src/syscall/futex.rs
+index 4ad5680314f3b6d5fef4602eeec3c40cc4c05a9b..04556d00afc1385d1f9bfd2b2060b7791e1af336 100644
+--- a/src/syscall/futex.rs
++++ b/src/syscall/futex.rs
+@@ -254,7 +254,23 @@ pub fn futex(
+             // The scheduler clears `wake` on timeout. Hence if a timeout was
+             // set and `wake` is now `None`, we timed out.
+             if timeout_opt.is_some() && context::current().read(token.token()).wake.is_none() {
+-                return Err(Error::new(ETIMEDOUT));
++                // Take our entry off the queue. Left there, a later
++                // FUTEX_WAKE on this address unblocks this context in
++                // whatever it waits for by then (an event queue, a read),
++                // which fails with EINTR. If a FUTEX_WAKE already took the
++                // entry, that wake was meant for us: report it, so it is
++                // not lost.
++                let mut futexes_lock = FUTEXES.lock(token.token());
++                let (futexes_map, _) = futexes_lock.token_split();
++                let still_queued = match futexes_map.entry(key) {
++                    Entry::Occupied(futexes) => remove_futex_entry(futexes).is_some(),
++                    Entry::Vacant(_) => false,
++                };
++                return if still_queued {
++                    Err(Error::new(ETIMEDOUT))
++                } else {
++                    Ok(0)
++                };
+             }
+ 
+             // TODO: this doing a second search is not efficient. It probably best to have another

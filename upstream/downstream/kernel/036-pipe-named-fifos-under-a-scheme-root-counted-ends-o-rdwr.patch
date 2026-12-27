@@ -1,0 +1,558 @@
+diff --git a/src/scheme/pipe.rs b/src/scheme/pipe.rs
+index 3e80a6fd901056013c2a3eb99d45a2028bef02ba..37ba0ccebf9cebfdd4795843ad85d2a6922819c8 100644
+--- a/src/scheme/pipe.rs
++++ b/src/scheme/pipe.rs
+@@ -14,9 +14,10 @@ use crate::{
+     sync::{CleanLockToken, Mutex, RwLock, WaitCondition, L1},
+     syscall::{
+         data::Stat,
+-        error::{Error, Result, EAGAIN, EBADF, EINTR, EINVAL, ENOENT, EPIPE},
++        error::{Error, Result, EAGAIN, EBADF, EINTR, EINVAL, ENOENT, ENXIO, EPIPE},
+         flag::{
+-            EventFlags, EVENT_ERR, EVENT_HUP, EVENT_READ, EVENT_WRITE, MODE_FIFO, O_NONBLOCK, O_WRONLY,
++            EventFlags, EVENT_ERR, EVENT_HUP, EVENT_READ, EVENT_WRITE, MODE_FIFO, O_ACCMODE,
++            O_NONBLOCK, O_RDONLY, O_RDWR, O_WRONLY,
+         },
+         usercopy::{UserSliceRo, UserSliceRw, UserSliceWo},
+     },
+@@ -39,34 +40,160 @@ static PIPES: RwLock<L1, HashMap<usize, Handle>> =
+ 
+ const MAX_QUEUE_SIZE: usize = 65536;
+ 
+-// In almost all places where Rust (and LLVM) uses pointers, they are limited to nonnegative isize,
+-// so this is fine.
++// Handle ids are keys (multiples of 4) plus the kind of end in the low
++// bits: read end (0), write end (1), or both (2, a FIFO opened O_RDWR).
+ const WRITE_NOT_READ_BIT: usize = 1;
+-
+-fn from_raw_id(id: usize) -> (bool, usize) {
+-    (id & WRITE_NOT_READ_BIT != 0, id & !WRITE_NOT_READ_BIT)
++const READ_WRITE_BIT: usize = 2;
++const KIND_MASK: usize = 3;
++const ID_STEP: usize = 4;
++
++/// Returns (can read, can write, key).
++fn from_raw_id(id: usize) -> (bool, bool, usize) {
++    let key = id & !KIND_MASK;
++    match id & KIND_MASK {
++        0 => (true, false, key),
++        WRITE_NOT_READ_BIT => (false, true, key),
++        READ_WRITE_BIT => (true, true, key),
++        _ => (false, false, key),
++    }
+ }
+ 
+-pub fn pipe(token: &mut CleanLockToken) -> Result<(usize, usize)> {
+-    // Bit 0 is used for WRITE_NOT_READ_BIT
+-    let id = PIPE_NEXT_ID.fetch_add(2, Ordering::Relaxed);
+-
+-    PIPES.write(token.token()).insert(
+-        id,
+-        Handle::Pipe(Arc::new(Pipe {
++impl Pipe {
++    fn new(fifo: Option<FifoName>) -> Self {
++        // An anonymous pipe is born with both ends (the write end is
++        // reserved for the "write" dup). A FIFO starts with neither: its
++        // ends come from opens of its name.
++        let ends = usize::from(fifo.is_none());
++        Pipe {
+             queue: Mutex::new(VecDeque::new()),
+             read_condition: WaitCondition::new(),
+             write_condition: WaitCondition::new(),
+-            writer_is_alive: AtomicBool::new(true),
+-            reader_is_alive: AtomicBool::new(true),
+-            has_run_dup: AtomicBool::new(false),
++            readers: AtomicUsize::new(ends),
++            writers: AtomicUsize::new(ends),
++            had_reader: AtomicBool::new(fifo.is_none()),
++            had_writer: AtomicBool::new(fifo.is_none()),
++            has_run_dup: AtomicBool::new(fifo.is_some()),
+             fd_queue: Mutex::new(VecDeque::new()),
+-        })),
+-    );
++            fifo,
++        }
++    }
++    /// Every reader has gone: writes fail with EPIPE.
++    fn readers_gone(&self) -> bool {
++        self.readers.load(Ordering::SeqCst) == 0 && self.had_reader.load(Ordering::SeqCst)
++    }
++    /// Every writer has gone: reads of an empty pipe return end of file.
++    fn writers_gone(&self) -> bool {
++        self.writers.load(Ordering::SeqCst) == 0 && self.had_writer.load(Ordering::SeqCst)
++    }
++    /// Ids of handles that can read, for events: a FIFO also has O_RDWR ones.
++    fn read_ids(&self, key: usize) -> impl Iterator<Item = usize> {
++        core::iter::once(key).chain(self.fifo.as_ref().map(|_| key | READ_WRITE_BIT))
++    }
++    fn write_ids(&self, key: usize) -> impl Iterator<Item = usize> {
++        core::iter::once(key | WRITE_NOT_READ_BIT)
++            .chain(self.fifo.as_ref().map(|_| key | READ_WRITE_BIT))
++    }
++}
++
++pub fn pipe(token: &mut CleanLockToken) -> Result<(usize, usize)> {
++    // The low bits are used for the kind of end
++    let id = PIPE_NEXT_ID.fetch_add(ID_STEP, Ordering::Relaxed);
++
++    PIPES
++        .write(token.token())
++        .insert(id, Handle::Pipe(Arc::new(Pipe::new(None))));
+ 
+     Ok((id, id | WRITE_NOT_READ_BIT))
+ }
+ 
++/// Opens FIFO `name` of scheme root `root` (filesystems keep a root of
++/// their own, so their FIFOs are theirs alone). POSIX blocks an open until
++/// the other end is opened too; here the open returns at once and the
++/// first read waits for a writer and the first write for a reader instead,
++/// so a filesystem daemon can open FIFOs for its callers without blocking.
++fn open_fifo(
++    root: usize,
++    name: &[u8],
++    flags: usize,
++    token: &mut CleanLockToken,
++) -> Result<OpenResult> {
++    let (read, write, kind) = match flags & O_ACCMODE {
++        O_RDONLY => (true, false, 0),
++        O_WRONLY => (false, true, WRITE_NOT_READ_BIT),
++        O_RDWR => (true, true, READ_WRITE_BIT),
++        _ => return Err(Error::new(EINVAL)),
++    };
++    // POSIX: a non-blocking write-only open fails while there is no reader.
++    let need_reader = write && !read && flags & O_NONBLOCK != 0;
++
++    let (key, pipe) = {
++        let mut pipes = PIPES.write(token.token());
++        let found = pipes.iter().find_map(|(key, handle)| match handle {
++            Handle::Pipe(pipe)
++                if pipe
++                    .fifo
++                    .as_ref()
++                    .is_some_and(|fifo| fifo.root == root && fifo.name == name) =>
++            {
++                Some((*key, Arc::clone(pipe)))
++            }
++            _ => None,
++        });
++        let (key, pipe) = match found {
++            Some(found) => found,
++            None => {
++                if need_reader {
++                    return Err(Error::new(ENXIO));
++                }
++                let key = PIPE_NEXT_ID.fetch_add(ID_STEP, Ordering::Relaxed);
++                let pipe = Arc::new(Pipe::new(Some(FifoName {
++                    root,
++                    name: name.to_vec(),
++                })));
++                pipes.insert(key, Handle::Pipe(Arc::clone(&pipe)));
++                (key, pipe)
++            }
++        };
++        if need_reader && pipe.readers.load(Ordering::SeqCst) == 0 {
++            return Err(Error::new(ENXIO));
++        }
++        // Counted under the table lock: close removes a FIFO only when it
++        // sees no ends under the same lock.
++        if read {
++            pipe.readers.fetch_add(1, Ordering::SeqCst);
++            pipe.had_reader.store(true, Ordering::SeqCst);
++        }
++        if write {
++            pipe.writers.fetch_add(1, Ordering::SeqCst);
++            pipe.had_writer.store(true, Ordering::SeqCst);
++        }
++        (key, pipe)
++    };
++
++    // Wake ends waiting for this one (under the queue lock, so a waiter
++    // that just checked cannot miss it).
++    {
++        let queue = pipe.queue.lock(token.token());
++        let (_queue, mut token) = queue.into_split();
++        if read {
++            for id in pipe.write_ids(key) {
++                event::trigger_locked(
++                    GlobalSchemes::Pipe.scheme_id(),
++                    id,
++                    EVENT_WRITE,
++                    token.token(),
++                );
++            }
++            pipe.write_condition.notify_locked(token.token());
++        }
++        if write {
++            pipe.read_condition.notify_locked(token.token());
++        }
++    }
++
++    Ok(OpenResult::SchemeLocal(key | kind, InternalFlags::empty()))
++}
++
+ pub fn get_pipe_stat(token: &mut CleanLockToken) -> usize {
+     PIPES.read(token.token()).len()
+ }
+@@ -88,7 +215,7 @@ impl PipeScheme {
+ 
+ impl KernelScheme for PipeScheme {
+     fn scheme_root(&self, token: &mut CleanLockToken) -> Result<usize> {
+-        let id = PIPE_NEXT_ID.fetch_add(2, Ordering::Relaxed);
++        let id = PIPE_NEXT_ID.fetch_add(ID_STEP, Ordering::Relaxed);
+         PIPES.write(token.token()).insert(id, Handle::SchemeRoot);
+         Ok(id)
+     }
+@@ -98,29 +225,33 @@ impl KernelScheme for PipeScheme {
+         flags: EventFlags,
+         token: &mut CleanLockToken,
+     ) -> Result<EventFlags> {
+-        let (is_writer_not_reader, key) = from_raw_id(id);
++        let (can_read, can_write, key) = from_raw_id(id);
+         let pipe = Self::get_pipe(key, token)?;
+ 
+         let mut ready = EventFlags::empty();
+ 
+-        if is_writer_not_reader {
+-            let reader_alive = pipe.reader_is_alive.load(Ordering::Acquire);
++        if can_write {
++            let readers_gone = pipe.readers_gone();
++            // A FIFO nobody has opened for reading yet takes no data.
++            let has_reader = pipe.readers.load(Ordering::SeqCst) > 0;
+             if flags.contains(EVENT_WRITE)
+-                && (pipe.queue.lock(token.token()).len() < MAX_QUEUE_SIZE || !reader_alive)
++                && (readers_gone
++                    || (has_reader && pipe.queue.lock(token.token()).len() < MAX_QUEUE_SIZE))
+             {
+                 ready |= EVENT_WRITE;
+             }
+-            if !reader_alive {
++            if readers_gone {
+                 ready |= EVENT_ERR;
+             }
+-        } else {
+-            let writer_alive = pipe.writer_is_alive.load(Ordering::Acquire);
++        }
++        if can_read {
++            let writers_gone = pipe.writers_gone();
+             if flags.contains(EVENT_READ)
+-                && (!pipe.queue.lock(token.token()).is_empty() || !writer_alive)
++                && (!pipe.queue.lock(token.token()).is_empty() || writers_gone)
+             {
+                 ready |= EVENT_READ;
+             }
+-            if !writer_alive {
++            if writers_gone {
+                 ready |= EVENT_HUP;
+             }
+         }
+@@ -129,32 +260,49 @@ impl KernelScheme for PipeScheme {
+     }
+ 
+     fn close(&self, id: usize, token: &mut CleanLockToken) -> Result<()> {
+-        let (is_write_not_read, key) = from_raw_id(id);
++        let (can_read, can_write, key) = from_raw_id(id);
+ 
+-        let pipe = Self::get_pipe(key, token)?;
++        let pipe = match Self::get_pipe(key, token) {
++            Ok(pipe) => pipe,
++            Err(err) => {
++                let mut pipes = PIPES.write(token.token());
++                if let Some(Handle::SchemeRoot) = pipes.get(&key) {
++                    pipes.remove(&key);
++                    return Ok(());
++                }
++                return Err(err);
++            }
++        };
+         let scheme_id = GlobalSchemes::Pipe.scheme_id();
+ 
+-        let can_remove = if is_write_not_read {
+-            pipe.writer_is_alive.store(false, Ordering::SeqCst);
+-            event::trigger(scheme_id, key, EVENT_READ | EVENT_HUP, token);
++        if can_write && pipe.writers.fetch_sub(1, Ordering::SeqCst) == 1 {
++            for id in pipe.read_ids(key) {
++                event::trigger(scheme_id, id, EVENT_READ | EVENT_HUP, token);
++            }
+             pipe.read_condition.notify(token);
+-
+-            !pipe.reader_is_alive.load(Ordering::SeqCst)
+-        } else {
+-            pipe.reader_is_alive.store(false, Ordering::SeqCst);
+-            event::trigger(
+-                scheme_id,
+-                key | WRITE_NOT_READ_BIT,
+-                EVENT_WRITE | EVENT_ERR,
+-                token,
+-            );
++        }
++        if can_read && pipe.readers.fetch_sub(1, Ordering::SeqCst) == 1 {
++            for id in pipe.write_ids(key) {
++                event::trigger(scheme_id, id, EVENT_WRITE | EVENT_ERR, token);
++            }
+             pipe.write_condition.notify(token);
++        }
+ 
+-            !pipe.writer_is_alive.load(Ordering::SeqCst)
++        let no_ends = |pipe: &Pipe| {
++            pipe.readers.load(Ordering::SeqCst) == 0 && pipe.writers.load(Ordering::SeqCst) == 0
+         };
+ 
+-        if can_remove {
+-            let handle = PIPES.write(token.token()).remove(&key);
++        if no_ends(&pipe) {
++            // Checked again under the table lock: a FIFO open may have
++            // found this pipe and added an end meanwhile.
++            let handle = {
++                let mut pipes = PIPES.write(token.token());
++                if no_ends(&pipe) {
++                    pipes.remove(&key)
++                } else {
++                    None
++                }
++            };
+             if let Some(Handle::Pipe(pipe)) = handle
+                 && let Some(pipe) = Arc::into_inner(pipe)
+             {
+@@ -186,9 +334,9 @@ impl KernelScheme for PipeScheme {
+         _ctx: CallerCtx,
+         token: &mut CleanLockToken,
+     ) -> Result<OpenResult> {
+-        let (is_writer_not_reader, key) = from_raw_id(old_id);
++        let (can_read, can_write, key) = from_raw_id(old_id);
+ 
+-        if is_writer_not_reader {
++        if !can_read || can_write {
+             return Err(Error::new(EBADF));
+         }
+ 
+@@ -209,24 +357,26 @@ impl KernelScheme for PipeScheme {
+         // it forever (F_SETFL cannot change the access mode). libuv trusts
+         // F_GETFL and refuses to write to such a pipe (EPIPE). The caller
+         // (relibc's pipe2) sets O_NONBLOCK etc. with F_SETFL afterwards.
+-        Ok(OpenResult::External(Arc::new(RwLock::new(FileDescription {
+-            offset: 0,
+-            scheme_ref: KernelSchemeRef::Global(GlobalSchemes::Pipe),
+-            number: key | WRITE_NOT_READ_BIT,
+-            flags: O_WRONLY as u32,
+-            internal_flags: InternalFlags::empty(),
+-        }))))
++        Ok(OpenResult::External(Arc::new(RwLock::new(
++            FileDescription {
++                offset: 0,
++                scheme_ref: KernelSchemeRef::Global(GlobalSchemes::Pipe),
++                number: key | WRITE_NOT_READ_BIT,
++                flags: O_WRONLY as u32,
++                internal_flags: InternalFlags::empty(),
++            },
++        ))))
+     }
+     fn kopenat(
+         &self,
+         id: usize,
+         user_buf: StrOrBytes,
+-        _flags: usize,
++        flags: usize,
+         _fcntl_flags: u32,
+         _ctx: CallerCtx,
+         token: &mut CleanLockToken,
+     ) -> Result<OpenResult> {
+-        let (_, key) = from_raw_id(id);
++        let (_, _, key) = from_raw_id(id);
+ 
+         {
+             let guard = PIPES.read(token.token());
+@@ -255,8 +405,11 @@ impl KernelScheme for PipeScheme {
+         let path = user_buf.as_str().or(Err(Error::new(EINVAL)))?;
+         match path.trim_start_matches('/') {
+             "" => (),
++            fifo if fifo.starts_with("fifo/") && fifo.len() > 5 => {
++                return open_fifo(key, &fifo.as_bytes()[5..], flags, token);
++            }
+             "scheme-root" => {
+-                let id = PIPE_NEXT_ID.fetch_add(2, Ordering::Relaxed);
++                let id = PIPE_NEXT_ID.fetch_add(ID_STEP, Ordering::Relaxed);
+                 PIPES.write(token.token()).insert(id, Handle::SchemeRoot);
+                 return Ok(OpenResult::SchemeLocal(id, InternalFlags::empty()));
+             }
+@@ -276,9 +429,9 @@ impl KernelScheme for PipeScheme {
+         _stored_flags: u32,
+         token: &mut CleanLockToken,
+     ) -> Result<usize> {
+-        let (is_write_not_read, key) = from_raw_id(id);
++        let (can_read, _, key) = from_raw_id(id);
+ 
+-        if is_write_not_read {
++        if !can_read {
+             return Err(Error::new(EBADF));
+         }
+         let pipe = Self::get_pipe(key, token)?;
+@@ -305,12 +458,14 @@ impl KernelScheme for PipeScheme {
+             let _ = vec.drain(..bytes_read);
+ 
+             if bytes_read > 0 {
+-                event::trigger_locked(
+-                    GlobalSchemes::Pipe.scheme_id(),
+-                    key | WRITE_NOT_READ_BIT,
+-                    EVENT_WRITE,
+-                    token.token(),
+-                );
++                for id in pipe.write_ids(key) {
++                    event::trigger_locked(
++                        GlobalSchemes::Pipe.scheme_id(),
++                        id,
++                        EVENT_WRITE,
++                        token.token(),
++                    );
++                }
+                 pipe.write_condition.notify_locked(token.token());
+ 
+                 return Ok(bytes_read);
+@@ -318,9 +473,13 @@ impl KernelScheme for PipeScheme {
+                 return Ok(0);
+             }
+ 
+-            if !pipe.writer_is_alive.load(Ordering::SeqCst) {
++            let nonblock = fcntl_flags & O_NONBLOCK as u32 != 0;
++            // A FIFO no writer has opened yet: a blocking read waits for
++            // one (as a blocking open would), a non-blocking one sees end
++            // of file (as Linux).
++            if pipe.writers_gone() || (nonblock && pipe.writers.load(Ordering::SeqCst) == 0) {
+                 return Ok(0);
+-            } else if fcntl_flags & O_NONBLOCK as u32 != 0 {
++            } else if nonblock {
+                 return Err(Error::new(EAGAIN));
+             } else if !pipe.read_condition.wait(vec, "PipeRead::read", &mut token) {
+                 return Err(Error::new(EINTR));
+@@ -335,9 +494,9 @@ impl KernelScheme for PipeScheme {
+         _stored_flags: u32,
+         token: &mut CleanLockToken,
+     ) -> Result<usize> {
+-        let (is_write_not_read, key) = from_raw_id(id);
++        let (_, can_write, key) = from_raw_id(id);
+ 
+-        if !is_write_not_read {
++        if !can_write {
+             return Err(Error::new(EBADF));
+         }
+         let pipe = Self::get_pipe(key, token)?;
+@@ -346,9 +505,21 @@ impl KernelScheme for PipeScheme {
+             let vec = pipe.queue.lock(token.token());
+             let (mut vec, mut token) = vec.into_split();
+ 
+-            if !pipe.reader_is_alive.load(Ordering::Relaxed) {
++            if pipe.readers_gone() {
+                 return Err(Error::new(EPIPE));
+             }
++            if pipe.readers.load(Ordering::SeqCst) == 0 && !user_buf.is_empty() {
++                // A FIFO no reader has opened yet: wait for one.
++                if fcntl_flags & O_NONBLOCK as u32 != 0 {
++                    return Err(Error::new(EAGAIN));
++                } else if !pipe
++                    .write_condition
++                    .wait(vec, "PipeWrite::reader", &mut token)
++                {
++                    return Err(Error::new(EINTR));
++                }
++                continue;
++            }
+ 
+             let bytes_left = MAX_QUEUE_SIZE.saturating_sub(vec.len());
+             let bytes_to_write = core::cmp::min(bytes_left, user_buf.len());
+@@ -373,12 +544,14 @@ impl KernelScheme for PipeScheme {
+             }
+ 
+             if bytes_written > 0 {
+-                event::trigger_locked(
+-                    GlobalSchemes::Pipe.scheme_id(),
+-                    key,
+-                    EVENT_READ,
+-                    token.token(),
+-                );
++                for id in pipe.read_ids(key) {
++                    event::trigger_locked(
++                        GlobalSchemes::Pipe.scheme_id(),
++                        id,
++                        EVENT_READ,
++                        token.token(),
++                    );
++                }
+                 pipe.read_condition.notify_locked(token.token());
+ 
+                 return Ok(bytes_written);
+@@ -404,11 +577,11 @@ impl KernelScheme for PipeScheme {
+         // Each pipe its own inode number, the same for both ends (as Linux):
+         // with one for all, any two pipes looked like the same file, and
+         // `diff <(a) <(b)` reported them identical without reading them.
+-        let (_, key) = from_raw_id(id);
++        let (_, _, key) = from_raw_id(id);
+         buf.copy_exactly(&Stat {
+             st_mode: MODE_FIFO | 0o666,
+-            // Keys step by 2 from 0; inode 0 is often taken as "none".
+-            st_ino: (key / 2 + 1) as u64,
++            // Keys step by ID_STEP from 0; inode 0 is often taken as "none".
++            st_ino: (key / ID_STEP + 1) as u64,
+             ..Default::default()
+         })?;
+ 
+@@ -422,9 +595,9 @@ impl KernelScheme for PipeScheme {
+         _metadata: &[u64],
+         token: &mut CleanLockToken,
+     ) -> Result<usize> {
+-        let (is_write_not_read, key) = from_raw_id(id);
++        let (_, can_write, key) = from_raw_id(id);
+ 
+-        if !is_write_not_read {
++        if !can_write {
+             return Err(Error::new(EBADF));
+         }
+         let pipe = match Self::get_pipe(key, token) {
+@@ -438,7 +611,7 @@ impl KernelScheme for PipeScheme {
+             let vec = pipe.fd_queue.lock(token.token());
+             let (mut vec, mut token) = vec.into_split();
+ 
+-            if !pipe.reader_is_alive.load(Ordering::Relaxed) {
++            if pipe.readers.load(Ordering::SeqCst) == 0 {
+                 return Err(Error::new(EPIPE));
+             }
+             if descs.is_empty() {
+@@ -485,9 +658,9 @@ impl KernelScheme for PipeScheme {
+         _metadata: &[u64],
+         token: &mut CleanLockToken,
+     ) -> Result<usize> {
+-        let (is_write_not_read, key) = from_raw_id(id);
++        let (can_read, _, key) = from_raw_id(id);
+ 
+-        if is_write_not_read {
++        if !can_read {
+             return Err(Error::new(EBADF));
+         }
+         let pipe = match Self::get_pipe(key, token) {
+@@ -527,7 +700,7 @@ impl KernelScheme for PipeScheme {
+                 return Ok(fds_to_read);
+             }
+ 
+-            if !pipe.writer_is_alive.load(Ordering::SeqCst) {
++            if pipe.writers.load(Ordering::SeqCst) == 0 {
+                 return Ok(0);
+             } else if !pipe.read_condition.wait(vec, "PipeRead::read", &mut token) {
+                 return Err(Error::new(EINTR));
+@@ -540,8 +713,17 @@ pub struct Pipe {
+     read_condition: WaitCondition, // signals whether there are available bytes to read
+     write_condition: WaitCondition, // signals whether there is room for additional bytes
+     queue: Mutex<L1, VecDeque<u8>>,
+-    reader_is_alive: AtomicBool, // starts set, unset when reader closes
+-    writer_is_alive: AtomicBool, // starts set, unset when writer closes
++    readers: AtomicUsize, // open read ends (O_RDWR FIFO handles count on both sides)
++    writers: AtomicUsize, // open write ends
++    had_reader: AtomicBool, // a read end was ever opened (always, for anonymous pipes)
++    had_writer: AtomicBool,
+     has_run_dup: AtomicBool,
+     fd_queue: Mutex<L1, VecDeque<Arc<LockedFileDescription>>>,
++    fifo: Option<FifoName>,
++}
++
++/// A named pipe: a name under the scheme root it was opened from.
++struct FifoName {
++    root: usize,
++    name: Vec<u8>,
+ }

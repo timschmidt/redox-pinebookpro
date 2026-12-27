@@ -1,0 +1,87 @@
+diff --git a/src/platform/redox/socket.rs b/src/platform/redox/socket.rs
+index c6cc94b98703c13c576faac9245a373e1a5d201d..7bd9398173897ae39d22f57c6d3613cd9794ca66 100644
+--- a/src/platform/redox/socket.rs
++++ b/src/platform/redox/socket.rs
+@@ -841,7 +841,12 @@ impl PalSocket for Sys {
+ 
+     #[expect(unused_variables, reason = "Redox has no need to listen")]
+     fn listen(socket: c_int, backlog: c_int) -> Result<()> {
+-        Ok(())
++        // Sockets listen once bound (accept does the work), but the fd must
++        // be a stream socket: a closed fd gave success (test_socket).
++        match socket_domain_type(socket)? {
++            (_, SOCK_STREAM) => Ok(()),
++            _ => Err(Errno(EOPNOTSUPP)),
++        }
+     }
+ 
+     fn recvfrom(
+@@ -1040,6 +1045,30 @@ impl PalSocket for Sys {
+             Ok(len) => len,
+             Err(e) => {
+                 IPC_BUFFER.replace(msg_stream);
++                if e.errno == EOPNOTSUPP && mhdr.msg_controllen == 0 {
++                    // netstack (TCP, UDP) has no SendMsg call. Without
++                    // ancillary data a sendmsg is a sendto of the gathered
++                    // payload. Only MSG_NOSIGNAL is passed on: sendto turns
++                    // other flags back into a sendmsg.
++                    let mut payload = Vec::new();
++                    payload
++                        .try_reserve_exact(iovs_slice.iter().map(|iov| iov.iov_len).sum())
++                        .map_err(|_| Errno(ENOMEM))?;
++                    for iov in iovs_slice {
++                        if iov.iov_len > 0 {
++                            payload.extend_from_slice(unsafe {
++                                slice::from_raw_parts(iov.iov_base.cast::<u8>(), iov.iov_len)
++                            });
++                        }
++                    }
++                    let dest = (!mhdr.msg_name.is_null() && mhdr.msg_namelen > 0).then(|| unsafe {
++                        slice::from_raw_parts(
++                            mhdr.msg_name.cast::<u8>(),
++                            mhdr.msg_namelen as usize,
++                        )
++                    });
++                    return Self::sendto(socket, &payload, flags & MSG_NOSIGNAL, dest);
++                }
+                 return Err(Errno(e.errno));
+             }
+         };
+@@ -1233,6 +1262,7 @@ impl PalSocket for Sys {
+ 
+                 sv[0] = fd0.take() as c_int;
+                 sv[1] = fd1.take() as c_int;
++                socketpair_flags(sv, flags);
+                 Ok(())
+             }
+             (AF_UNIX, SOCK_DGRAM) => {
+@@ -1247,6 +1277,7 @@ impl PalSocket for Sys {
+ 
+                 sv[0] = fd0.take() as c_int;
+                 sv[1] = listener.take() as c_int;
++                socketpair_flags(sv, flags);
+                 Ok(())
+             }
+             _ => {
+@@ -1264,6 +1295,21 @@ impl PalSocket for Sys {
+     }
+ }
+ 
++/// SOCK_CLOEXEC and SOCK_NONBLOCK for both ends of a socketpair: the ends
++/// made by dup did not get them (only the scheme file opened with them).
++fn socketpair_flags(sv: &[c_int; 2], flags: usize) {
++    for &fd in sv {
++        if flags & O_CLOEXEC == O_CLOEXEC {
++            let _ = Sys::fcntl(fd, fcntl::F_SETFD, fcntl::FD_CLOEXEC as u64);
++        }
++        if flags & O_NONBLOCK == O_NONBLOCK
++            && let Ok(fl) = Sys::fcntl(fd, fcntl::F_GETFL, 0)
++        {
++            let _ = Sys::fcntl(fd, fcntl::F_SETFL, (fl | fcntl::O_NONBLOCK) as u64);
++        }
++    }
++}
++
+ fn read_num<T>(buffer: &[u8]) -> Result<T>
+ where
+     T: NumFromBytes,

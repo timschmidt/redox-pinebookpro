@@ -1,0 +1,377 @@
+diff --git a/src/acpi/madt/arch/aarch64.rs b/src/acpi/madt/arch/aarch64.rs
+index 2e45f28a74de842841321c1fc6a11e365f3ce317..016f9d4046cc0473364dfebf07ea64be0e61a929 100644
+--- a/src/acpi/madt/arch/aarch64.rs
++++ b/src/acpi/madt/arch/aarch64.rs
+@@ -5,7 +5,7 @@ use super::{Madt, MadtEntry};
+ use crate::{
+     arch::device::irqchip::{
+         gic::{GenericInterruptController, GicCpuIf, GicDistIf},
+-        gicv3::{GicV3, GicV3CpuIf},
++        gicv3::GicV3,
+     },
+     dtb::irqchip::{IrqChipItem, IRQ_CHIP},
+     memory::{map_device_memory, PhysicalAddress, PAGE_SIZE},
+@@ -14,6 +14,7 @@ use crate::{
+ pub(super) fn init(madt: Madt) {
+     let mut gicd_opt = None;
+     let mut giccs = Vec::new();
++    let mut gicrs = Vec::new();
+     for madt_entry in madt.iter() {
+         debug!("      {:#x?}", madt_entry);
+         match madt_entry {
+@@ -27,6 +28,7 @@ pub(super) fn init(madt: Madt) {
+                     gicd_opt = Some(gicd);
+                 }
+             }
++            MadtEntry::Gicr(gicr) => gicrs.push(gicr),
+             _ => {}
+         }
+     }
+@@ -34,15 +36,14 @@ pub(super) fn init(madt: Madt) {
+         warn!("No GICD found");
+         return;
+     };
+-    let mut gic_dist_if = GicDistIf::default();
+-    unsafe {
+-        let phys = PhysicalAddress::new(gicd.physical_base_address as usize);
+-        let virt = map_device_memory(phys, PAGE_SIZE);
+-        gic_dist_if.init(virt.data());
+-    };
+-    info!("{:#x?}", gic_dist_if);
+     match gicd.gic_version {
+         1 | 2 => {
++            let mut gic_dist_if = GicDistIf::default();
++            unsafe {
++                let phys = PhysicalAddress::new(gicd.physical_base_address as usize);
++                let virt = map_device_memory(phys, PAGE_SIZE);
++                gic_dist_if.init(virt.data());
++            }
+             #[allow(clippy::never_loop)]
+             for gicc in giccs {
+                 let mut gic_cpu_if = GicCpuIf::default();
+@@ -69,28 +70,42 @@ pub(super) fn init(madt: Madt) {
+             }
+         }
+         3 => {
+-            #[allow(clippy::never_loop)]
+-            for gicc in giccs {
+-                let mut gic_cpu_if = GicV3CpuIf;
+-                unsafe { gic_cpu_if.init() };
+-                info!("{:#x?}", gic_cpu_if);
+-                let gic = GicV3 {
+-                    gic_dist_if,
+-                    gic_cpu_if,
+-                    //TODO: get GICRs
+-                    gicrs: Vec::new(),
+-                    irq_range: (0, 0),
+-                };
+-                let chip = IrqChipItem {
+-                    phandle: PHandle::new(0),
+-                    parents: Vec::new(),
+-                    children: Vec::new(),
+-                    ic: Box::new(gic),
+-                };
+-                unsafe { IRQ_CHIP.irq_chip_list.chips.push(chip) };
+-                //TODO: support more GICCs
+-                break;
++            // GICv3 needs the complete 64 KiB distributor and both frames
++            // of each redistributor. Do not initialize it through GICv2.
++            let dist_phys = PhysicalAddress::new(gicd.physical_base_address as usize);
++            let distributor = unsafe { map_device_memory(dist_phys, 0x1_0000) };
++            let mut regions = Vec::new();
++            if !gicrs.is_empty() {
++                for gicr in gicrs {
++                    let address = gicr.discovery_range_base_address as usize;
++                    let size = gicr.discovery_range_length as usize;
++                    if address == 0 || size < 0x2_0000 || address.checked_add(size).is_none() {
++                        error!("invalid ACPI GIC redistributor range");
++                        return;
++                    }
++                    let virt = unsafe { map_device_memory(PhysicalAddress::new(address), size) };
++                    regions.push((virt.data(), size));
++                }
++            } else {
++                // Older firmware can describe a single redistributor per
++                // processor in GICC rather than using discovery ranges.
++                for gicc in giccs {
++                    if gicc.flags & 1 == 0 || gicc.gicr_base_address == 0 {
++                        continue;
++                    }
++                    let phys = PhysicalAddress::new(gicc.gicr_base_address as usize);
++                    let virt = unsafe { map_device_memory(phys, 0x2_0000) };
++                    regions.push((virt.data(), 0x2_0000));
++                }
+             }
++            let gic = GicV3::with_regions((distributor.data(), 0x1_0000), regions);
++            let chip = IrqChipItem {
++                phandle: PHandle::new(0),
++                parents: Vec::new(),
++                children: Vec::new(),
++                ic: Box::new(gic),
++            };
++            unsafe { IRQ_CHIP.irq_chip_list.chips.push(chip) };
+         }
+         _ => {
+             warn!("unsupported GIC version {}", gicd.gic_version);
+diff --git a/src/acpi/madt/mod.rs b/src/acpi/madt/mod.rs
+index 3159b9c4970e9f3bfcc44de12b0040ea1e14eb06..c5eab66367d24dba3f33eef8f43c38d6b398da4e 100644
+--- a/src/acpi/madt/mod.rs
++++ b/src/acpi/madt/mod.rs
+@@ -146,6 +146,15 @@ pub struct MadtGicd {
+     _reserved2: [u8; 3],
+ }
+ 
++/// MADT GIC redistributor discovery range (type 0xE).
++#[derive(Clone, Copy, Debug)]
++#[repr(C, packed)]
++pub struct MadtGicr {
++    _reserved: u16,
++    pub discovery_range_base_address: u64,
++    pub discovery_range_length: u32,
++}
++
+ /// MADT Entries
+ #[derive(Debug)]
+ #[allow(dead_code)]
+@@ -160,6 +169,8 @@ pub enum MadtEntry {
+     InvalidGicc(usize),
+     Gicd(&'static MadtGicd),
+     InvalidGicd(usize),
++    Gicr(&'static MadtGicr),
++    InvalidGicr(usize),
+     Unknown(u8),
+ }
+ 
+@@ -224,6 +235,15 @@ impl Iterator for MadtIter {
+                             MadtEntry::InvalidGicd(entry_len)
+                         }
+                     }
++                    0xE => {
++                        if entry_len >= size_of::<MadtGicr>() + 2 {
++                            MadtEntry::Gicr(unsafe {
++                                &*((self.sdt.data_address() + self.i + 2) as *const MadtGicr)
++                            })
++                        } else {
++                            MadtEntry::InvalidGicr(entry_len)
++                        }
++                    }
+                     _ => MadtEntry::Unknown(entry_type),
+                 };
+ 
+diff --git a/src/arch/aarch64/device/cpu/boot.rs b/src/arch/aarch64/device/cpu/boot.rs
+index becbb31c5027088887a167e4bdb4777b27abf771..d20d2343930b257f3591885fa7a5b14a79c9dc40 100644
+--- a/src/arch/aarch64/device/cpu/boot.rs
++++ b/src/arch/aarch64/device/cpu/boot.rs
+@@ -109,6 +109,17 @@ __aarch64_ap_trampoline_start:
+     msr cptr_el2, x12
+     msr hstr_el2, xzr
+     msr mdcr_el2, xzr
++    // A powered-on PE may not inherit the BSP's ICC_SRE_EL2 settings.
++    // Allow the EL1 system-register interface on CPUs which implement it.
++    mrs x13, id_aa64pfr0_el1
++    ubfx x13, x13, #24, #4
++    cbz x13, .Lap_el2_sre_done
++    mrs x13, icc_sre_el2
++    orr x13, x13, #1
++    orr x13, x13, #8
++    msr icc_sre_el2, x13
++    isb
++.Lap_el2_sre_done:
+     adr x12, .Lap_at_el1
+     msr elr_el2, x12
+     mov x12, #0x3c5
+@@ -198,12 +209,11 @@ impl PreparedBootSlot {
+         unsafe { &*(virt as *const BootArgs) }
+     }
+ 
+-    fn gic_target_mask(&self) -> u8 {
++    fn irq_target(&self) -> Option<crate::arch::device::irqchip::CpuTarget> {
+         let virt = RmmA::phys_to_virt(self.percpu.get().base()).data();
+-        unsafe { &*(virt as *const crate::percpu::PercpuBlock) }
+-            .misc_arch_info
+-            .gic_target_mask
+-            .load(Ordering::Acquire)
++        crate::arch::device::irqchip::target_for(unsafe {
++            &*(virt as *const crate::percpu::PercpuBlock)
++        })
+     }
+ }
+ 
+@@ -473,22 +483,15 @@ pub(super) fn start_secondaries() {
+     let Some(resources) = BOOT_RESOURCES.get() else {
+         return;
+     };
+-    let Some(gic_capacity) = crate::arch::device::irqchip::cpu_capacity() else {
+-        error!("CPU activation unavailable: PSCI secondary boot currently requires GICv2");
+-        return;
+-    };
+-    if resources.slots.len() + 1 > gic_capacity {
++    let cpus = core::iter::once(unsafe { control_regs::mpidr() })
++        .chain(resources.slots.iter().map(|slot| slot.mpidr));
++    if let Err(error) = crate::arch::device::irqchip::validate_cpus(cpus) {
+         error!(
+-            "CPU activation unavailable: topology requires {} CPUs but GICv2 exposes {} interfaces",
+-            resources.slots.len() + 1,
+-            gic_capacity
++            "CPU activation unavailable: interrupt-controller topology: {:?}",
++            error
+         );
+         return;
+     }
+-    if crate::arch::device::irqchip::current_cpu_target_mask().is_none() {
+-        error!("CPU activation unavailable: BSP has no directed-SGI target mask");
+-        return;
+-    }
+     if !crate::arch::device::generic_timer::ready() {
+         error!("CPU activation unavailable: architected timer is not initialized");
+         return;
+@@ -529,11 +532,16 @@ pub(super) fn start_secondaries() {
+             match args.state.load(Ordering::Acquire) {
+                 STATE_READY => break,
+                 STATE_LOCAL_READY if !self_test_sgi_sent => {
+-                    let target_mask = slot.gic_target_mask();
+-                    if let Err(error) = crate::arch::device::irqchip::send_sgi(
+-                        crate::arch::ipi::IpiKind::Wakeup as u8,
+-                        Some(target_mask),
+-                    ) {
++                    let result = slot
++                        .irq_target()
++                        .ok_or_else(|| syscall::Error::new(syscall::error::ENODEV))
++                        .and_then(|target| {
++                            crate::arch::device::irqchip::send_sgi(
++                                crate::arch::ipi::IpiKind::Wakeup as u8,
++                                Some(target),
++                            )
++                        });
++                    if let Err(error) = result {
+                         args.state.store(STATE_ABORTED, Ordering::Release);
+                         unsafe { asm!("sev", options(nostack)) };
+                         error!(
+diff --git a/src/arch/aarch64/device/generic_timer.rs b/src/arch/aarch64/device/generic_timer.rs
+index 4eeec257c8b18d3a806f55de89d374f038f26f4b..95b115df7ae11d4929b1e43d6d5909e16f3ccc86 100644
+--- a/src/arch/aarch64/device/generic_timer.rs
++++ b/src/arch/aarch64/device/generic_timer.rs
+@@ -51,13 +51,13 @@ pub unsafe fn init(fdt: &Fdt<'_>) {
+         return;
+     };
+     let irq_index = if use_virtual { 2 } else { 1 };
+-    let Some(irq) = get_interrupt(&node, irq_index) else {
++    let Some(irq) = get_interrupt(fdt, &node, irq_index) else {
+         error!("architected timer is missing interrupt index {}", irq_index);
+         return;
+     };
+     debug!("architected timer irq = {:?}", irq);
+ 
+-    let Some(ic_idx) = ic_for_chip(fdt, &node) else {
++    let Some(ic_idx) = ic_for_chip(fdt, &node, irq_index) else {
+         error!("failed to find interrupt parent for architected timer");
+         return;
+     };
+diff --git a/src/arch/aarch64/device/mod.rs b/src/arch/aarch64/device/mod.rs
+index cdaf24f606215a75384a0bdf9006e4edc888d106..d9305ffdbb4364464eb79169bbd3582d9dfbe0a6 100644
+--- a/src/arch/aarch64/device/mod.rs
++++ b/src/arch/aarch64/device/mod.rs
+@@ -1,4 +1,4 @@
+-use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
++use core::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
+ 
+ pub mod cpu;
+ pub mod generic_timer;
+@@ -59,12 +59,16 @@ pub unsafe fn init_devicetree(fdt: &Fdt) {
+ 
+ pub struct ArchPercpuMisc {
+     pub gic_target_mask: AtomicU8,
++    pub gic_affinity: AtomicU64,
++    pub gic_redistributor: AtomicUsize,
+ }
+ 
+ impl ArchPercpuMisc {
+     pub const fn default() -> Self {
+         Self {
+             gic_target_mask: AtomicU8::new(0),
++            gic_affinity: AtomicU64::new(0),
++            gic_redistributor: AtomicUsize::new(0),
+         }
+     }
+ }
+diff --git a/src/arch/aarch64/interrupt/exception.rs b/src/arch/aarch64/interrupt/exception.rs
+index 793a6191a9ccbb7a93a7078b870892126c8560fd..6d7ff78c85af753d9fdd1b3cb7c50d06471fb7cb 100644
+--- a/src/arch/aarch64/interrupt/exception.rs
++++ b/src/arch/aarch64/interrupt/exception.rs
+@@ -196,6 +196,10 @@ exception_stack!(synchronous_exception_at_el0, |stack| {
+                     scratch.x5, &mut token,
+                 );
+                 stack.scratch.x0 = ret;
++                // Signal delivery saves x0 for the userspace trampoline.
++                // It must see the completed syscall result, including when
++                // SYS_YIELD is used to notice pending/spurious signals.
++                crate::context::signal::signal_handler(&mut token);
+             }
+ 
+             ty => {
+diff --git a/src/arch/aarch64/ipi.rs b/src/arch/aarch64/ipi.rs
+index 1c3e7896ec6f668e6762efd0a8b670f27e26d285..4045e0cb8a62dd78f7add47b2239ec2482e7d0d7 100644
+--- a/src/arch/aarch64/ipi.rs
++++ b/src/arch/aarch64/ipi.rs
+@@ -1,5 +1,3 @@
+-use core::sync::atomic::Ordering;
+-
+ use crate::{
+     context::switch::drain_ipi_context_wakeups, percpu::PercpuBlock, sync::CleanLockToken,
+ };
+@@ -38,11 +36,10 @@ pub fn ipi_single(kind: IpiKind, target: &PercpuBlock) {
+         return;
+     }
+ 
+-    let target_mask = target
+-        .misc_arch_info
+-        .gic_target_mask
+-        .load(Ordering::Acquire);
+-    if let Err(error) = crate::arch::device::irqchip::send_sgi(kind as u8, Some(target_mask)) {
++    let result = crate::arch::device::irqchip::target_for(target)
++        .ok_or_else(|| syscall::Error::new(syscall::error::ENODEV))
++        .and_then(|target| crate::arch::device::irqchip::send_sgi(kind as u8, Some(target)));
++    if let Err(error) = result {
+         warn!(
+             "failed to send {:?} IPI to logical {}: {:?}",
+             kind, target.cpu_id, error
+diff --git a/src/arch/aarch64/start.rs b/src/arch/aarch64/start.rs
+index ee6f9cf07630684b42f81e8d76fa4846efecebe2..a890b05ec25a1433df0aff5285045b7f69f1a081 100644
+--- a/src/arch/aarch64/start.rs
++++ b/src/arch/aarch64/start.rs
+@@ -67,9 +67,6 @@ unsafe extern "C" fn start(args_ptr: *const KernelArgs) -> ! {
+         let bootstrap = {
+             let args = args_ptr.read();
+ 
+-            // Set up graphical debug
+-            graphical_debug::init(args.env());
+-
+             // Get hardware descriptor data
+             //TODO: use env {DTB,RSDT}_{BASE,SIZE}?
+             let hwdesc_data = if args.hwdesc_base != 0 {
+@@ -91,6 +88,10 @@ unsafe extern "C" fn start(args_ptr: *const KernelArgs) -> ! {
+             info!("Redox OS starting...");
+             args.print();
+ 
++            // Establish the firmware console before touching the display.
++            // A framebuffer fault must not hide all early boot diagnostics.
++            graphical_debug::init(args.env());
++
+             // Initialize RMM
+             let bump_allocator = crate::startup::memory::init(&args, None, None);
+ 
+diff --git a/src/syscall/time.rs b/src/syscall/time.rs
+index 690446384048e63ca52bddce81f0c6b522d462c9..63c9b2f2e17f6ac3844b724f57469c79bed8fd1c 100644
+--- a/src/syscall/time.rs
++++ b/src/syscall/time.rs
+@@ -81,6 +81,10 @@ pub fn nanosleep(
+ pub fn sched_yield(token: &mut CleanLockToken) -> Result<()> {
+     context::switch(token);
+     // TODO: Do this check in userspace
++    // AArch64 saves x0 in Sigcontrol when redirecting to a signal handler.
++    // Its exception return path must install the syscall result first, or
++    // sigreturn restores the syscall's old x0 over the successful result.
++    #[cfg(not(target_arch = "aarch64"))]
+     context::signal::signal_handler(token);
+     Ok(())
+ }

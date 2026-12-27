@@ -1,0 +1,236 @@
+diff --git a/src/main.rs b/src/main.rs
+index d6c081494aa63f31e3014aea009bce59af8aa803..1b7b7bc347ce74fb4497b0ed02ad27744acff342 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -83,6 +83,13 @@ pub static mut SLOT_WANTED: Option<slot::Slot> = None;
+ /// A/B slot actually booted (set by `Os::filesystem`).
+ pub static mut SLOT_BOOTED: Option<slot::Slot> = None;
+ 
++/// Disk reads so far: calls, bytes, timer ticks spent in them (for
++/// BOOT_READS in the kernel's environment).
++pub static mut DISK_READS: [u64; 3] = [0; 3];
++
++/// Milliseconds since reset when the disks were listed and RedoxFS opened.
++pub static mut FS_MARKS: [u64; 2] = [0; 2];
++
+ struct SliceWriter<'a> {
+     slice: &'a mut [u8],
+     i: usize,
+@@ -503,9 +510,8 @@ fn elf_entry(data: &[u8]) -> (u64, bool) {
+ 
+ const BOOT_MENU_TIMEOUT_MS: u32 = 3000;
+ 
+-/// Milliseconds since reset (the generic timer counts from reset), to show
+-/// where boot time goes; 0 where unknown.
+-fn ms_since_reset() -> u64 {
++/// Generic timer count and frequency (aarch64; (0, 1) elsewhere).
++pub fn timer_ticks() -> (u64, u64) {
+     #[cfg(target_arch = "aarch64")]
+     {
+         let (ticks, freq): (u64, u64);
+@@ -513,10 +519,21 @@ fn ms_since_reset() -> u64 {
+             core::arch::asm!("isb", "mrs {}, cntpct_el0", out(reg) ticks);
+             core::arch::asm!("mrs {}, cntfrq_el0", out(reg) freq);
+         }
+-        ticks / (freq / 1000).max(1)
++        (ticks, freq.max(1))
+     }
+     #[cfg(not(target_arch = "aarch64"))]
+-    0
++    (0, 1)
++}
++
++fn disk_reads() -> [u64; 3] {
++    unsafe { DISK_READS }
++}
++
++/// Milliseconds since reset (the generic timer counts from reset), to show
++/// where boot time goes; 0 where unknown.
++pub fn ms_since_reset() -> u64 {
++    let (ticks, freq) = timer_ticks();
++    ticks / (freq / 1000).max(1)
+ }
+ 
+ fn main(os: &impl Os) -> (usize, u64, KernelArgs) {
+@@ -580,8 +597,10 @@ fn main(os: &impl Os) -> (usize, u64, KernelArgs) {
+     }
+ 
+     let t_menu = ms_since_reset();
++    let r_menu = disk_reads();
+     let (mut fs, password_opt) = redoxfs(os);
+     let t_fs = ms_since_reset();
++    let r_fs = disk_reads();
+ 
+     print!("RedoxFS ");
+     for i in 0..fs.header.uuid().len() {
+@@ -671,6 +690,7 @@ fn main(os: &impl Os) -> (usize, u64, KernelArgs) {
+         (kernel, kernel_entry)
+     };
+     let t_kernel = ms_since_reset();
++    let r_kernel = disk_reads();
+ 
+     let (bootstrap_size, bootstrap_base) = {
+         let initfs_slice = os
+@@ -690,6 +710,7 @@ fn main(os: &impl Os) -> (usize, u64, KernelArgs) {
+         (memory.len() as u64, memory.as_mut_ptr() as u64)
+     };
+     let t_initfs = ms_since_reset();
++    let r_initfs = disk_reads();
+ 
+     let max_env_size = 64 * KIBI;
+     let mut env_size = max_env_size;
+@@ -751,6 +772,25 @@ fn main(os: &impl Os) -> (usize, u64, KernelArgs) {
+             "BOOT_TIMES_MS={t_entry},{t_menu},{t_fs},{t_kernel},{t_initfs}"
+         )
+         .unwrap();
++        let marks = unsafe { FS_MARKS };
++        writeln!(w, "BOOT_FS_MS={},{}", marks[0], marks[1]).unwrap();
++        // Disk reads of the same stages: calls/KiB/ms for opening the file
++        // system, loading the kernel and loading the initfs.
++        let freq = timer_ticks().1;
++        let stage = |a: [u64; 3], b: [u64; 3]| {
++            (b[0] - a[0], (b[1] - a[1]) / 1024, (b[2] - a[2]) * 1000 / freq)
++        };
++        let (f, k, i) = (
++            stage(r_menu, r_fs),
++            stage(r_fs, r_kernel),
++            stage(r_kernel, r_initfs),
++        );
++        writeln!(
++            w,
++            "BOOT_READS={}/{}/{},{}/{}/{},{}/{}/{}",
++            f.0, f.1, f.2, k.0, k.1, k.2, i.0, i.1, i.2
++        )
++        .unwrap();
+         if let Some(slot) = unsafe { SLOT_BOOTED } {
+             writeln!(w, "REDOX_SLOT={}", slot.letter()).unwrap();
+             // A trial only counts if the trial slot is what booted (not
+diff --git a/src/os/uefi/disk.rs b/src/os/uefi/disk.rs
+index 1de30627d2ade848c9264f7c70c09274f30a5e28..c1fdbddd6ebc0c3872d555b87bbd85fd824b237e 100644
+--- a/src/os/uefi/disk.rs
++++ b/src/os/uefi/disk.rs
+@@ -36,7 +36,25 @@ impl redoxfs::Disk for DiskOrFileEfi {
+     }
+ }
+ 
+-pub struct DiskEfi(pub &'static mut UefiBlockIo, &'static mut [u8]);
++/// Bytes read at once when single blocks are read one after another (the
++/// header ring): each firmware read costs milliseconds, whatever its size.
++const READ_AHEAD: usize = 256 * 1024;
++
++pub struct DiskEfi(
++    pub &'static mut UefiBlockIo,
++    &'static mut [u8],
++    ReadAhead,
++);
++
++#[derive(Default)]
++struct ReadAhead {
++    buf: Option<&'static mut [u8]>,
++    /// First block in buf and number of valid blocks.
++    start: u64,
++    blocks: u64,
++    /// Block after the last single-block read.
++    next: u64,
++}
+ 
+ impl Protocol<UefiBlockIo> for DiskEfi {
+     fn guid() -> Guid {
+@@ -50,7 +68,53 @@ impl Protocol<UefiBlockIo> for DiskEfi {
+             slice::from_raw_parts_mut(ptr, RECORD_SIZE as usize)
+         };
+ 
+-        Self(inner, block)
++        Self(inner, block, ReadAhead::default())
++    }
++}
++
++impl DiskEfi {
++    /// Read `len` bytes at `block` into `ptr` (aligned as the device needs).
++    unsafe fn read_raw(&mut self, block: u64, len: usize, ptr: *mut u8) -> uefi::status::Status {
++        let block_size = self.0.Media.BlockSize as u64;
++        let lba = block * BLOCK_SIZE / block_size;
++        let t0 = crate::timer_ticks().0;
++        let status = (self.0.ReadBlocks)(self.0, self.0.Media.MediaId, lba, len, ptr);
++        let reads = unsafe { &mut *(&raw mut crate::DISK_READS) };
++        reads[0] += 1;
++        reads[1] += len as u64;
++        reads[2] += crate::timer_ticks().0 - t0;
++        status
++    }
++
++    /// Serve a single-block read from the read-ahead buffer, filling it when
++    /// this read follows the previous one. False: read it directly.
++    unsafe fn read_ahead(&mut self, block: u64, buffer: &mut [u8]) -> bool {
++        let bs = BLOCK_SIZE as usize;
++        let ra = &self.2;
++        let hit = ra.buf.is_some() && block >= ra.start && block < ra.start + ra.blocks;
++        if !hit {
++            if block != self.2.next {
++                self.2.next = block + 1;
++                return false;
++            }
++            if self.2.buf.is_none() {
++                let ptr = super::alloc_zeroed_page_aligned(READ_AHEAD);
++                self.2.buf = Some(unsafe { slice::from_raw_parts_mut(ptr, READ_AHEAD) });
++            }
++            let ptr = self.2.buf.as_mut().unwrap().as_mut_ptr();
++            // Past the end of the device the read fails: read directly.
++            if !unsafe { self.read_raw(block, READ_AHEAD, ptr) }.is_success() {
++                self.2.blocks = 0;
++                self.2.next = block + 1;
++                return false;
++            }
++            self.2.start = block;
++            self.2.blocks = (READ_AHEAD / bs) as u64;
++        }
++        let off = (block - self.2.start) as usize * bs;
++        buffer.copy_from_slice(&self.2.buf.as_ref().unwrap()[off..off + buffer.len()]);
++        self.2.next = block + 1;
++        true
+     }
+ }
+ 
+@@ -69,6 +133,10 @@ impl Disk for DiskEfi {
+                 }
+             }
+ 
++            if buffer.len() <= BLOCK_SIZE as usize && self.read_ahead(block, buffer) {
++                return Ok(buffer.len());
++            }
++
+             // Use aligned buffer if necessary
+             let mut ptr = buffer.as_mut_ptr();
+             if self.0.Media.IoAlign != 0 {
+@@ -87,10 +155,7 @@ impl Disk for DiskEfi {
+                 }
+             }
+ 
+-            let block_size = self.0.Media.BlockSize as u64;
+-            let lba = block * BLOCK_SIZE / block_size;
+-
+-            match (self.0.ReadBlocks)(self.0, self.0.Media.MediaId, lba, buffer.len(), ptr) {
++            match self.read_raw(block, buffer.len(), ptr) {
+                 status if status.is_success() => {
+                     // Copy to original buffer if using aligned buffer
+                     if ptr != buffer.as_mut_ptr() {
+diff --git a/src/os/uefi/mod.rs b/src/os/uefi/mod.rs
+index c2add6ff3b4c14bdbf2509cf3e82f78bc15bbfd6..65afa95d4675259fac8b246f0964f791e815d1b8 100644
+--- a/src/os/uefi/mod.rs
++++ b/src/os/uefi/mod.rs
+@@ -212,6 +212,7 @@ impl Os for OsEfi {
+         // the wanted slot's partition first, then the other slot's.
+         println!("Looking for RedoxFS:");
+         let mut devices = disk_device_priority();
++        unsafe { crate::FS_MARKS[0] = crate::ms_since_reset() };
+         let wanted = unsafe { crate::SLOT_WANTED };
+         if let Some(wanted) = wanted {
+             devices.sort_by_key(|d| match d.boot_partition {
+@@ -238,6 +239,7 @@ impl Os for OsEfi {
+ 
+             match redoxfs::FileSystem::open(device.disk, password_opt, Some(block), false) {
+                 Ok(ok) => {
++                    unsafe { crate::FS_MARKS[1] = crate::ms_since_reset() };
+                     if let Some(wanted) = wanted {
+                         if slot != Some(wanted) {
+                             println!(

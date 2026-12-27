@@ -1,0 +1,19 @@
+diff --git a/src/event.rs b/src/event.rs
+index 8ec4c26d6285e515cb3a417008dc3acf8357b560..508b021bc29ef2a0ad53db7f20f79ebd004b6919 100644
+--- a/src/event.rs
++++ b/src/event.rs
+@@ -232,9 +232,11 @@ pub fn register(
+ 
+     let entry = registry.entry(reg_key).or_default();
+ 
+-    if flags.is_empty() {
+-        entry.remove(&queue_key);
+-    } else {
++    // QueueKey equality ignores `data`, and HashMap::insert keeps the key
++    // it already has: remove first, so that registering again also
++    // replaces the data the events carry (as epoll_ctl MOD does).
++    entry.remove(&queue_key);
++    if !flags.is_empty() {
+         entry.insert(queue_key, flags);
+     }
+ }

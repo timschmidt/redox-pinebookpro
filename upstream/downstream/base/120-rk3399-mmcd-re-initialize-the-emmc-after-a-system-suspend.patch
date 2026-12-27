@@ -1,0 +1,174 @@
+diff --git a/drivers/common/src/lib.rs b/drivers/common/src/lib.rs
+index a918dd1e1c506a94ca6e910d184b75472b19c34c..948020b9b80f26921dd1d610b2532514e4d67c6d 100644
+--- a/drivers/common/src/lib.rs
++++ b/drivers/common/src/lib.rs
+@@ -18,6 +18,7 @@ pub mod dma;
+ pub mod io;
+ mod logger;
+ /// The Scatter Gather List (SGL) API for drivers.
++pub mod resume;
+ pub mod sgl;
+ /// Low latency timeout for driver loops
+ pub mod timeout;
+diff --git a/drivers/common/src/resume.rs b/drivers/common/src/resume.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..3239405ce711c256f6c3bde32fe3ba27c0900bf7
+--- /dev/null
++++ b/drivers/common/src/resume.rs
+@@ -0,0 +1,49 @@
++//! Noticing a system suspend.
++//!
++//! On RK3399 the firmware powers most peripheral domains down during
++//! suspend-to-RAM, so a driver's hardware comes back at reset defaults. The
++//! kernel counts completed suspends in `/scheme/sys/resume_count`; a driver
++//! opens a [`ResumeWatch`] before entering the null namespace and asks it
++//! whether a suspend happened since the last check (one `pread`).
++
++use std::fs::File;
++use std::io;
++use std::os::unix::fs::FileExt;
++
++pub struct ResumeWatch {
++    file: File,
++    last: u64,
++}
++
++impl ResumeWatch {
++    pub const PATH: &'static str = "/scheme/sys/resume_count";
++
++    pub fn open() -> io::Result<Self> {
++        let file = File::open(Self::PATH)?;
++        let mut this = Self { file, last: 0 };
++        this.last = this.read()?;
++        Ok(this)
++    }
++
++    fn read(&self) -> io::Result<u64> {
++        let mut buf = [0u8; 24];
++        let n = self.file.read_at(&mut buf, 0)?;
++        std::str::from_utf8(&buf[..n])
++            .ok()
++            .and_then(|s| s.trim().parse().ok())
++            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bad resume_count"))
++    }
++
++    /// The number of suspends since the last call (0 if none, or if the
++    /// count cannot be read).
++    pub fn resumed(&mut self) -> u64 {
++        match self.read() {
++            Ok(now) if now != self.last => {
++                let n = now.wrapping_sub(self.last);
++                self.last = now;
++                n
++            }
++            _ => 0,
++        }
++    }
++}
+diff --git a/drivers/storage/rk3399-mmcd/src/main.rs b/drivers/storage/rk3399-mmcd/src/main.rs
+index 296c88f883efdaa590142fea9bc26bb27eb68347..cb72f2f7e4c9be749f48f90423163480f6c8367b 100644
+--- a/drivers/storage/rk3399-mmcd/src/main.rs
++++ b/drivers/storage/rk3399-mmcd/src/main.rs
+@@ -321,6 +321,10 @@ fn daemon_main(daemon: daemon::Daemon) -> ! {
+                             host.size(),
+                             host.clock_hz()
+                         );
++                        match common::resume::ResumeWatch::open() {
++                            Ok(watch) => host.set_resume_watch(watch),
++                            Err(err) => info!("{logname}: no resume notification: {err}"),
++                        }
+                         disks.push(host);
+                     }
+                     Err(err) => error!("{logname}: {desc}: initialization failed: {err}"),
+diff --git a/drivers/storage/rk3399-mmcd/src/sdhci.rs b/drivers/storage/rk3399-mmcd/src/sdhci.rs
+index 36bff6be46c6d2bab0751ca67cad4ee34d04f833..3539ccbd6511f513e71d76ca143e08722da0a150 100644
+--- a/drivers/storage/rk3399-mmcd/src/sdhci.rs
++++ b/drivers/storage/rk3399-mmcd/src/sdhci.rs
+@@ -348,6 +348,7 @@ impl EmmcPhy {
+ // Host controller
+ // ---------------------------------------------------------------------------
+ 
++#[derive(Clone, Copy)]
+ pub struct Options {
+     pub bus_width: u32,
+     pub max_hz: Option<u32>,
+@@ -373,6 +374,10 @@ pub struct Sdhci {
+     /// size.
+     hs200: bool,
+     bus_width: u32,
++    /// Kept for re-initializing after a system suspend.
++    opts: Options,
++    caps: u32,
++    resume: Option<common::resume::ResumeWatch>,
+ }
+ 
+ impl Sdhci {
+@@ -452,6 +457,9 @@ impl Sdhci {
+             irq: None,
+             hs200: false,
+             bus_width: 1,
++            opts: *opts,
++            caps,
++            resume: None,
+         };
+         if !opts.pio && caps & (1 << 19) != 0 {
+             match Adma::new() {
+@@ -870,6 +878,42 @@ impl Sdhci {
+         result.map(|()| r[0])
+     }
+ 
++    /// Re-initialize the controller and the device when a system suspend
++    /// (which powers the eMMC domain down) happened since the last request.
++    pub fn set_resume_watch(&mut self, watch: common::resume::ResumeWatch) {
++        self.resume = Some(watch);
++    }
++
++    fn check_resume(&mut self) -> Result<()> {
++        if self.resume.as_mut().is_none_or(|w| w.resumed() == 0) {
++            return Ok(());
++        }
++        warn!("{}: system resumed; re-initializing", self.name);
++        let (opts, caps) = (self.opts, self.caps);
++        let blocks = self.blocks;
++        if let Some(phy) = self.phy.as_mut() {
++            // The PHY lost power with the domain: force a full power-up.
++            phy.is_on = false;
++        }
++        self.clock_hz = 0;
++        let result = self.init_controller(caps).and_then(|()| self.init_card(&opts, caps));
++        match result {
++            Ok(()) if self.blocks == blocks => {
++                info!("{}: re-initialized after resume, clock {} Hz", self.name, self.clock_hz);
++                Ok(())
++            }
++            Ok(()) => {
++                error!("{}: a different device after resume ({} blocks, was {blocks})", self.name, self.blocks);
++                self.blocks = blocks;
++                Err(Error::new(EIO))
++            }
++            Err(err) => {
++                error!("{}: re-initialization after resume failed: {err}", self.name);
++                Err(Error::new(EIO))
++            }
++        }
++    }
++
+     /// Use the controller interrupt for DMA completion.
+     pub fn set_irq(&mut self, irq: IrqWaiter) {
+         self.irq = Some(irq);
+@@ -1383,6 +1427,7 @@ impl Disk for Sdhci {
+     }
+ 
+     async fn read(&mut self, block: u64, buffer: &mut [u8]) -> Result<usize> {
++        self.check_resume()?;
+         if !buffer.len().is_multiple_of(BLOCK_SIZE) {
+             return Err(Error::new(EINVAL));
+         }
+@@ -1415,6 +1460,7 @@ impl Disk for Sdhci {
+         if !self.writable || self.adma.is_none() {
+             return Err(Error::new(EROFS));
+         }
++        self.check_resume()?;
+         if !buffer.len().is_multiple_of(BLOCK_SIZE) {
+             return Err(Error::new(EINVAL));
+         }

@@ -1,0 +1,25 @@
+diff --git a/src/scheme/user.rs b/src/scheme/user.rs
+index 74bf88450036dca350cc9a8362df39560d06f593..b6ffca48436842a3a7d6f0a653dba6cc7ce66b06 100644
+--- a/src/scheme/user.rs
++++ b/src/scheme/user.rs
+@@ -2029,10 +2029,17 @@ impl KernelScheme for UserScheme {
+         let allow_direct_switch =
+             flags.contains(CallFlags::ALLOW_DIRECT_SWITCH) || DEF_ALLOW_DIRECT_SWITCH;
+ 
++        // Once a scheme asks to be told when the description is detached (it holds state for
++        // the caller, such as a POSIX record lock), keep the flag: a later reply without the
++        // request (fstat, F_GETLK, ...) cleared it, no Detach was ever sent, and the locks
++        // outlived the process. A descriptor shared by fork must notify on every close, as each
++        // process's locks are its own; an extra Detach only finds nothing to release.
+         let on_response = |notify_on_detach: bool, token: &mut CleanLockToken| {
+-            desc.write(token.token())
+-                .internal_flags
+-                .set(InternalFlags::NOTIFY_ON_NEXT_DETACH, notify_on_detach);
++            if notify_on_detach {
++                desc.write(token.token())
++                    .internal_flags
++                    .insert(InternalFlags::NOTIFY_ON_NEXT_DETACH);
++            }
+         };
+ 
+         if flags.contains(CallFlags::READ) {

@@ -1,0 +1,73 @@
+diff --git a/drivers/common/src/lib.rs b/drivers/common/src/lib.rs
+index 2c1404a649bd42f8064b756f244c3f64e925a171..a918dd1e1c506a94ca6e910d184b75472b19c34c 100644
+--- a/drivers/common/src/lib.rs
++++ b/drivers/common/src/lib.rs
+@@ -22,7 +22,7 @@ pub mod sgl;
+ /// Low latency timeout for driver loops
+ pub mod timeout;
+ 
+-pub use logger::{file_level, output_level, setup_logging};
++pub use logger::{bootloader_env, driver_disabled, file_level, output_level, setup_logging};
+ 
+ static MEMORY_ROOT_FD: OnceLock<libredox::Fd> = OnceLock::new();
+ 
+diff --git a/drivers/common/src/logger.rs b/drivers/common/src/logger.rs
+index bca5f3f8c82832fdb237fdff82dcad05d50d16ec..0988a0f01c76c4f043b078cbac24f3294ae1f6ed 100644
+--- a/drivers/common/src/logger.rs
++++ b/drivers/common/src/logger.rs
+@@ -106,3 +106,23 @@ fn read_bootloader_log_level_env(category: &str, subcategory: &str) -> Option<lo
+ 
+     None
+ }
++
++/// Look up `KEY` in the bootloader environment (`/scheme/sys/env`).
++pub fn bootloader_env(key: &str) -> Option<String> {
++    let mut env_bytes = [0_u8; 4096];
++    let fd = Fd::open("/scheme/sys/env", flag::O_RDONLY | flag::O_CLOEXEC, 0).ok()?;
++    let bytes_read = fd.read(&mut env_bytes).ok()?;
++    let text = std::str::from_utf8(&env_bytes[..bytes_read.min(env_bytes.len())]).ok()?;
++    text.lines()
++        .filter_map(|line| line.split_once('='))
++        .find(|(k, _)| *k == key)
++        .map(|(_, v)| v.trim().to_string())
++}
++
++/// True if the bootloader environment variable `DRIVER_DISABLE` (a comma
++/// separated list of driver names) contains `name`. Lets a broken driver be
++/// switched off from the boot partition without rebuilding the image.
++pub fn driver_disabled(name: &str) -> bool {
++    bootloader_env("DRIVER_DISABLE")
++        .is_some_and(|list| list.split(',').any(|item| item.trim() == name))
++}
+diff --git a/drivers/power/rk3399-powerd/src/main.rs b/drivers/power/rk3399-powerd/src/main.rs
+index bf293f21a0e7105758389ff1dcae476643113df5..93ce39f44bfcb48f83bde903c7fd90217b3bc784 100644
+--- a/drivers/power/rk3399-powerd/src/main.rs
++++ b/drivers/power/rk3399-powerd/src/main.rs
+@@ -61,6 +61,10 @@ fn exit_quietly(daemon: daemon::Daemon) -> ! {
+ }
+ 
+ fn daemon_main(daemon: daemon::Daemon) -> ! {
++    if common::driver_disabled("rk3399-powerd") {
++        println!("rk3399-powerd: disabled by DRIVER_DISABLE in the boot environment");
++        exit_quietly(daemon);
++    }
+     common::setup_logging(
+         "misc",
+         "power",
+diff --git a/drivers/usb/ohcid/src/main.rs b/drivers/usb/ohcid/src/main.rs
+index ec7aeed05b5974ecfa2e5ecf527719f53d3d620c..a53bc7d59c68e88b56adfa8ba7bdd75448e4f536 100644
+--- a/drivers/usb/ohcid/src/main.rs
++++ b/drivers/usb/ohcid/src/main.rs
+@@ -162,6 +162,12 @@ fn main() {
+ fn daemon_main(daemon: daemon::Daemon) -> ! {
+     common::init();
+ 
++    if common::driver_disabled("ohcid") {
++        println!("ohcid: disabled by DRIVER_DISABLE in the boot environment");
++        daemon.ready();
++        process::exit(0);
++    }
++
+     let arg = env::args().nth(1);
+     let controllers = match find_controllers() {
+         Ok(c) => c,

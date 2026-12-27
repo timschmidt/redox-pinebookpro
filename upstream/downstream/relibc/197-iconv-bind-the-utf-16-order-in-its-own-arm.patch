@@ -1,0 +1,21 @@
+diff --git a/src/header/iconv/mod.rs b/src/header/iconv/mod.rs
+index a16d068525649a79f21d74b89111e982ebf35ea3..51a1f031870b5f8006a4c0a3e05ab4b79c0bfa8d 100644
+--- a/src/header/iconv/mod.rs
++++ b/src/header/iconv/mod.rs
+@@ -176,13 +176,14 @@ fn decode(cs: Charset, order: Option<Endian>, b: &[u8]) -> Decoded {
+                 Err(_) => Decoded::Invalid,
+             }
+         }
+-        Charset::Utf16(fixed) | Charset::Ucs2(..) => {
++        Charset::Utf16(_) | Charset::Ucs2(_) => {
+             if b.len() < 2 {
+                 return Decoded::Incomplete;
+             }
+             let explicit = match cs {
+                 Charset::Ucs2(e) => Some(e),
+-                _ => fixed,
++                Charset::Utf16(fixed) => fixed,
++                _ => None,
+             };
+             let order = explicit.or(order);
+             if order.is_none() && explicit.is_none() {

@@ -1,0 +1,248 @@
+diff --git a/src/platform/redox/poll.rs b/src/platform/redox/poll.rs
+index b6955f4cdf152ac9670907fb9a75f525805d16df..5b834e4759900be43b1555426bb518b0d0b6a2c2 100644
+--- a/src/platform/redox/poll.rs
++++ b/src/platform/redox/poll.rs
+@@ -17,6 +17,14 @@ use syscall::{Event, EventFlags, O_NONBLOCK};
+ #[thread_local]
+ static CACHED_EVENT_FD: Cell<Option<(usize, u32)>> = Cell::new(None);
+ 
++// Event data of a poll registration: the registration's slot in the low
++// half, the call's generation in the high half.
++const SLOT_BITS: u32 = usize::BITS / 2;
++const SLOT_MASK: usize = (1 << SLOT_BITS) - 1;
++const GENERATION_MASK: usize = SLOT_MASK;
++#[thread_local]
++static POLL_GENERATION: Cell<usize> = Cell::new(0);
++
+ impl Sys {
+     /// Wrapper to use epoll for poll
+     pub(crate) fn redox_poll(
+@@ -49,6 +57,20 @@ impl Sys {
+             }
+         };
+ 
++        // One registration per distinct fd, with the union of the events
++        // asked for: the kernel keeps one registration per (queue, fd), so
++        // a second pollfd for the same fd would replace the first one's
++        // events (sshd polls its socket twice, POLLIN and POLLOUT, and never
++        // saw it writable). `slot_of[i]` is the registration of fds[i].
++        let mut slot_stack = [usize::MAX; 64];
++        let mut slot_heap = Vec::new();
++        let slot_of: &mut [usize] = if fds.len() <= 64 {
++            &mut slot_stack[..fds.len()]
++        } else {
++            slot_heap.resize(fds.len(), usize::MAX);
++            &mut slot_heap[..]
++        };
++
+         let mut valid_count = 0;
+         for pfd in fds.iter_mut() {
+             pfd.revents = 0;
+@@ -69,7 +91,11 @@ impl Sys {
+             &mut heap_buf[..]
+         };
+ 
+-        let mut input_idx = 0;
++        // Large sets find an fd's registration through a sorted index.
++        let mut by_fd: Vec<(usize, usize)> = Vec::new();
++        let indexed = valid_count > 16;
++
++        let mut slots = 0;
+         for (original_idx, pfd) in fds.iter().enumerate() {
+             if pfd.fd < 0 {
+                 continue;
+@@ -82,78 +108,137 @@ impl Sys {
+                 }
+             }
+ 
+-            buf_slice[input_idx] = Event {
+-                id: pfd.fd as usize,
+-                flags,
+-                data: original_idx,
++            let fd = pfd.fd as usize;
++            let existing = if indexed {
++                match by_fd.binary_search_by_key(&fd, |&(f, _)| f) {
++                    Ok(at) => Some(by_fd[at].1),
++                    Err(at) => {
++                        by_fd.insert(at, (fd, slots));
++                        None
++                    }
++                }
++            } else {
++                buf_slice[..slots].iter().position(|ev| ev.id == fd)
+             };
+-            input_idx += 1;
+-        }
+-
+-        if timeout >= 0 {
+-            buf_slice[input_idx] = Event {
+-                id: syscall::EVENT_TIMEOUT_ID,
+-                flags: EventFlags::EVENT_READ,
+-                data: timeout as usize,
++            let slot = match existing {
++                Some(slot) => {
++                    buf_slice[slot].flags |= flags;
++                    slot
++                }
++                None => {
++                    buf_slice[slots] = Event {
++                        id: fd,
++                        flags,
++                        data: 0,
++                    };
++                    slots += 1;
++                    slots - 1
++                }
+             };
+-            input_idx += 1;
++            slot_of[original_idx] = slot;
+         }
+ 
+-        let read_flags = if timeout == 0 { O_NONBLOCK as u64 } else { 0 };
+-        let write_len = input_idx * size_of::<Event>();
++        loop {
++            // A per-call tag in each registration's data: an event left in
++            // the cached queue by an earlier call is recognised and dropped.
++            let generation = POLL_GENERATION.get().wrapping_add(1) & GENERATION_MASK;
++            POLL_GENERATION.set(generation);
++            for (slot, ev) in buf_slice[..slots].iter_mut().enumerate() {
++                ev.data = slot | (generation << SLOT_BITS);
++            }
++
++            let mut input_idx = slots;
++            if timeout >= 0 {
++                buf_slice[input_idx] = Event {
++                    id: syscall::EVENT_TIMEOUT_ID,
++                    flags: EventFlags::EVENT_READ,
++                    data: timeout as usize,
++                };
++                input_idx += 1;
++            }
+ 
+-        let metadata = [0, write_len as u64, read_flags];
+-        let payload_ptr = buf_slice.as_mut_ptr().cast::<u8>();
+-        let payload_len = core::mem::size_of_val(buf_slice);
++            let read_flags = if timeout == 0 { O_NONBLOCK as u64 } else { 0 };
++            let write_len = input_idx * size_of::<Event>();
+ 
+-        let callback = || {
+-            redox_rt::sys::sys_call_rw(
+-                ep_fd,
+-                unsafe { core::slice::from_raw_parts_mut(payload_ptr, payload_len) },
+-                syscall::CallFlags::empty(),
+-                &metadata,
+-            )
+-        };
++            let metadata = [0, write_len as u64, read_flags];
++            let payload_ptr = buf_slice.as_mut_ptr().cast::<u8>();
++            let payload_len = core::mem::size_of_val(buf_slice);
+ 
+-        let bytes_read = match if let Some(sigmask) = sigmask {
+-            let allowset = !*sigmask;
+-            redox_rt::signal::callback_or_signal_async(allowset, callback)
+-        } else {
+-            callback()
+-        } {
+-            Ok(b) => b,
+-            Err(err) => {
+-                if err.errno == errno::EBADF {
+-                    CACHED_EVENT_FD.set(None);
++            let callback = || {
++                redox_rt::sys::sys_call_rw(
++                    ep_fd,
++                    unsafe { core::slice::from_raw_parts_mut(payload_ptr, payload_len) },
++                    syscall::CallFlags::empty(),
++                    &metadata,
++                )
++            };
++
++            let bytes_read = match if let Some(sigmask) = sigmask {
++                let allowset = !*sigmask;
++                redox_rt::signal::callback_or_signal_async(allowset, callback)
++            } else {
++                callback()
++            } {
++                Ok(b) => b,
++                Err(err) => {
++                    if err.errno == errno::EBADF {
++                        CACHED_EVENT_FD.set(None);
++                    }
++                    return Err(Errno(err.errno));
+                 }
+-                return Err(Errno(err.errno));
+-            }
+-        };
++            };
+ 
+-        let event_read = bytes_read / size_of::<Event>();
+-        let event_buf = &buf_slice[input_idx..input_idx + event_read];
+-        for event in event_buf {
+-            if event.id == syscall::EVENT_TIMEOUT_ID {
+-                continue;
++            // The events read follow the registrations in the buffer: the
++            // flags each registration got, gathered in place of its request
++            // (the request is not needed any more in this round).
++            let event_read = bytes_read / size_of::<Event>();
++            let mut ready = [EventFlags::empty(); 64];
++            let mut ready_heap = Vec::new();
++            let ready: &mut [EventFlags] = if slots <= 64 {
++                &mut ready[..slots]
++            } else {
++                ready_heap.resize(slots, EventFlags::empty());
++                &mut ready_heap[..]
++            };
++            let mut timed_out = event_read == 0;
++            for event in &buf_slice[input_idx..input_idx + event_read] {
++                if event.id == syscall::EVENT_TIMEOUT_ID {
++                    timed_out = true;
++                    continue;
++                }
++                let slot = event.data & SLOT_MASK;
++                if event.data >> SLOT_BITS != generation
++                    || slot >= slots
++                    || buf_slice[slot].id != event.id
++                {
++                    continue;
++                }
++                ready[slot] |= event.flags;
+             }
+ 
+-            let original_idx = event.data;
+-            // An event left over from an earlier call on this cached queue
+-            // can carry an index of another call's array: check the fd too.
+-            if let Some(pfd) = fds
+-                .get_mut(original_idx)
+-                .filter(|pfd| pfd.fd >= 0 && pfd.fd as usize == event.id)
+-            {
++            let mut count = 0;
++            for (original_idx, pfd) in fds.iter_mut().enumerate() {
++                if pfd.fd < 0 {
++                    continue;
++                }
++                let flags = ready[slot_of[original_idx]];
++                let wanted = pfd.events | poll::POLLERR | poll::POLLHUP | poll::POLLNVAL;
+                 for (p, ep) in &event_map {
+-                    if event.flags.contains(*ep) {
+-                        pfd.revents |= *p;
++                    if flags.contains(*ep) {
++                        pfd.revents |= *p & wanted;
+                     }
+                 }
++                if pfd.revents != 0 {
++                    count += 1;
++                }
+             }
+-        }
+ 
+-        // poll returns the number of pollfds with events, not of events.
+-        let count = fds.iter().filter(|pfd| pfd.revents != 0).count();
+-        Ok(count as c_int)
++            // Woken only by leftovers of an earlier call: wait again.
++            if count == 0 && !timed_out && timeout != 0 {
++                continue;
++            }
++            // poll returns the number of pollfds with events, not of events.
++            return Ok(count as c_int);
++        }
+     }
+ }

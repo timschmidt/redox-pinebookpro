@@ -1,0 +1,103 @@
+diff --git a/bootstrap/src/procmgr.rs b/bootstrap/src/procmgr.rs
+index 82e58eb2582de5288ae086170d72ad001724e6f7..65a7c47b4d4c3ac4afb04c97a250545249152be1 100644
+--- a/bootstrap/src/procmgr.rs
++++ b/bootstrap/src/procmgr.rs
+@@ -1954,34 +1954,22 @@ impl<'a> ProcScheme<'a> {
+         let mut proc_guard = proc_rc.borrow_mut();
+         let proc = &mut *proc_guard;
+ 
+-        let recv_nonblock = |waitpid: &mut BTreeMap<WaitpidKey, (ProcessId, WaitpidStatus)>,
+-                             key: &WaitpidKey|
+-         -> Option<(ProcessId, WaitpidStatus)> {
+-            if let Some((pid, sts)) = waitpid.get(key).map(|(k, v)| (*k, *v)) {
+-                waitpid.remove(key);
+-                /*while let Some((_, new_sts)) = waitpid.remove(&WaitpidKey { pid: Some(pid), pgid: None }) {
+-                    sts = new_sts;
+-                }*/
+-                Some((pid, sts))
+-            } else {
+-                None
+-            }
++        // Stop and continue statuses are reported only to callers asking
++        // for them (WUNTRACED, WCONTINUED). Others leave them queued (a
++        // child's next status replaces them) and wait or return 0 as if
++        // there were none. They were taken and the call left pending
++        // without being queued for a wakeup, so a WNOHANG waitpid() on a
++        // child that had been stopped and continued blocked forever.
++        let reportable = |status: &WaitpidStatus| match status {
++            WaitpidStatus::Continued => flags.contains(WaitFlags::WCONTINUED),
++            WaitpidStatus::Stopped { .. } => flags.contains(WaitFlags::WUNTRACED),
++            WaitpidStatus::Terminated { .. } => true,
+         };
+         let grim_reaper =
+             |w_pid: ProcessId, status: WaitpidStatus, scheme: &mut ProcScheme| match status {
+-                WaitpidStatus::Continued => {
+-                    if flags.contains(WaitFlags::WCONTINUED) {
+-                        Ready((w_pid.0, 0xffff))
+-                    } else {
+-                        Pending
+-                    }
+-                }
++                WaitpidStatus::Continued => Ready((w_pid.0, 0xffff)),
+                 WaitpidStatus::Stopped { signal } => {
+-                    if flags.contains(WaitFlags::WUNTRACED) {
+-                        Ready((w_pid.0, 0x7f | (i32::from(signal.get()) << 8)))
+-                    } else {
+-                        Pending
+-                    }
++                    Ready((w_pid.0, 0x7f | (i32::from(signal.get()) << 8)))
+                 }
+                 WaitpidStatus::Terminated { signal, status } => {
+                     scheme.reap(w_pid);
+@@ -1994,13 +1982,13 @@ impl<'a> ProcScheme<'a> {
+ 
+         match target {
+             WaitpidTarget::AnyChild | WaitpidTarget::AnyGroupMember => {
+-                let kv = (if matches!(target, WaitpidTarget::AnyChild) {
+-                    proc.waitpid.first_key_value()
+-                } else {
+-                    let pgid = proc.pgid;
+-                    proc.waitpid.iter().find(|(k, _)| k.pgid == Some(pgid))
+-                })
+-                .map(|(k, v)| (*k, *v));
++                let any = matches!(target, WaitpidTarget::AnyChild);
++                let pgid = proc.pgid;
++                let kv = proc
++                    .waitpid
++                    .iter()
++                    .find(|(k, (_, status))| (any || k.pgid == Some(pgid)) && reportable(status))
++                    .map(|(k, v)| (*k, *v));
+                 if let Some((wid, (w_pid, status))) = kv {
+                     let _ = proc.waitpid.remove(&wid);
+                     drop(proc_guard);
+@@ -2027,12 +2015,19 @@ impl<'a> ProcScheme<'a> {
+                     pgid: None,
+                 };
+                 if let ProcessStatus::Exited { status, signal } = target_proc.status {
+-                    let _ = recv_nonblock(&mut proc.waitpid, &key);
++                    let _ = proc.waitpid.remove(&key);
+                     drop(proc_guard);
+                     drop(target_proc);
+                     grim_reaper(pid, WaitpidStatus::Terminated { signal, status }, self).map(Ok)
+                 } else {
+-                    let res = recv_nonblock(&mut proc.waitpid, &key);
++                    let res = proc
++                        .waitpid
++                        .get(&key)
++                        .copied()
++                        .filter(|(_, status)| reportable(status));
++                    if res.is_some() {
++                        proc.waitpid.remove(&key);
++                    }
+                     if let Some((w_pid, status)) = res {
+                         drop(proc_guard);
+                         drop(target_proc);
+@@ -2064,7 +2059,7 @@ impl<'a> ProcScheme<'a> {
+                 let found = proc
+                     .waitpid
+                     .iter()
+-                    .find(|(k, _)| k.pgid == Some(pgid))
++                    .find(|(k, (_, status))| k.pgid == Some(pgid) && reportable(status))
+                     .map(|(k, v)| (*k, *v));
+ 
+                 if let Some((wid, (w_pid, status))) = found {

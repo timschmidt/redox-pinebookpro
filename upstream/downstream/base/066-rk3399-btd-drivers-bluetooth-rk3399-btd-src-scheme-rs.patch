@@ -1,0 +1,346 @@
+diff --git a/drivers/bluetooth/rk3399-btd/src/scheme.rs b/drivers/bluetooth/rk3399-btd/src/scheme.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..708af6f8cd21a29ef078c34786eb50c4d47c829d
+--- /dev/null
++++ b/drivers/bluetooth/rk3399-btd/src/scheme.rs
+@@ -0,0 +1,340 @@
++//! The `bluetooth` scheme.
++//!
++//! - `/scheme/bluetooth/info`     controller address, name, firmware, state
++//! - `/scheme/bluetooth/scan`     reading (at offset 0) runs a BR/EDR inquiry
++//!   and an LE scan (about 10 s) and returns one line per device
++//! - `/scheme/bluetooth/devices`  the result of the last scan
++//! - `/scheme/bluetooth/power`    `1` or `0`; root may write it to power the
++//!   controller up or down
++
++use log::{error, info, warn};
++use redox_scheme::scheme::SchemeSync;
++use redox_scheme::{CallerCtx, OpenResult};
++use scheme_utils::{FpathWriter, HandleMap};
++use syscall::data::Stat;
++use syscall::dirent::{DirEntry, DirentBuf, DirentKind};
++use syscall::error::{Error, Result, EACCES, EBADF, EINVAL, EIO, EISDIR, ENOENT, ENOTDIR};
++use syscall::flag::{MODE_DIR, MODE_FILE, O_ACCMODE, O_DIRECTORY, O_RDONLY, O_STAT};
++use syscall::schemev2::NewFdFlags;
++
++use crate::board::BtNode;
++use crate::hci::{describe_version, fmt_addr};
++use crate::Controller;
++
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++enum Kind {
++    Root,
++    Info,
++    Scan,
++    Devices,
++    Power,
++}
++
++const FILES: &[(&str, Kind)] = &[
++    ("info", Kind::Info),
++    ("scan", Kind::Scan),
++    ("devices", Kind::Devices),
++    ("power", Kind::Power),
++];
++
++struct Handle {
++    kind: Kind,
++    data: Vec<u8>,
++    stat: bool,
++}
++
++pub struct BtScheme {
++    node: BtNode,
++    use_irq: bool,
++    ctl: Option<Controller>,
++    last_error: Option<String>,
++    devices: String,
++    handles: HandleMap<Handle>,
++    root_id: Option<usize>,
++}
++
++impl BtScheme {
++    pub fn new(node: BtNode, use_irq: bool, ctl: Result<Controller, String>) -> Self {
++        let (ctl, last_error) = match ctl {
++            Ok(c) => (Some(c), None),
++            Err(e) => (None, Some(e)),
++        };
++        Self {
++            node,
++            use_irq,
++            ctl,
++            last_error,
++            devices: String::new(),
++            handles: HandleMap::new(),
++            root_id: None,
++        }
++    }
++
++    fn info_text(&self) -> String {
++        let mut s = format!(
++            "chip={}\nuart={}\n",
++            self.node.compatible, self.node.uart_index
++        );
++        match self.ctl.as_ref() {
++            Some(c) => {
++                s.push_str("power=1\n");
++                s.push_str(&format!("address={}\n", fmt_addr(&c.addr)));
++                s.push_str(&format!("name={}\n", c.name));
++                s.push_str(&format!(
++                    "firmware={}\n",
++                    c.firmware.as_deref().unwrap_or("rom")
++                ));
++                s.push_str(&format!("version={}\n", describe_version(&c.version)));
++                s.push_str(&format!("baud={}\n", c.hci.uart.baud()));
++                let e = &c.hci.uart.errors;
++                s.push_str(&format!(
++                    "line_errors={} overrun, {} parity, {} framing, {} resyncs\n",
++                    e.overrun,
++                    e.parity,
++                    e.framing,
++                    c.hci.resyncs()
++                ));
++            }
++            None => s.push_str("power=0\n"),
++        }
++        if let Some(e) = self.last_error.as_ref() {
++            s.push_str(&format!("error={e}\n"));
++        }
++        s
++    }
++
++    fn scan(&mut self) -> Result<String> {
++        let Some(ctl) = self.ctl.as_mut() else {
++            return Err(Error::new(EIO));
++        };
++        let result = (|| -> std::result::Result<String, String> {
++            ctl.hci.setup_discovery()?;
++            let mut out = String::new();
++            for f in ctl.hci.inquiry(4)? {
++                out.push_str(&f.describe());
++                out.push('\n');
++            }
++            for f in ctl.hci.le_scan(std::time::Duration::from_secs(5))? {
++                out.push_str(&f.describe());
++                out.push('\n');
++            }
++            Ok(out)
++        })();
++        match result {
++            Ok(out) => {
++                info!("scan: {} device(s)", out.lines().count());
++                self.devices = out.clone();
++                Ok(out)
++            }
++            Err(err) => {
++                warn!("scan failed: {err}");
++                self.last_error = Some(err);
++                Err(Error::new(EIO))
++            }
++        }
++    }
++
++    fn set_power(&mut self, on: bool) -> Result<()> {
++        if on == self.ctl.is_some() {
++            return Ok(());
++        }
++        if on {
++            match crate::bring_up(&self.node, self.use_irq) {
++                Ok(c) => {
++                    self.ctl = Some(c);
++                    self.last_error = None;
++                    Ok(())
++                }
++                Err(err) => {
++                    error!("power on failed: {err}");
++                    self.last_error = Some(err);
++                    Err(Error::new(EIO))
++                }
++            }
++        } else {
++            self.ctl = None;
++            crate::board::power_off(&self.node).map_err(|err| {
++                error!("power off failed: {err}");
++                Error::new(EIO)
++            })?;
++            info!("controller powered off");
++            Ok(())
++        }
++    }
++
++    fn generate(&mut self, kind: Kind) -> Result<Vec<u8>> {
++        Ok(match kind {
++            Kind::Root => Vec::new(),
++            Kind::Info => self.info_text().into_bytes(),
++            Kind::Scan => self.scan()?.into_bytes(),
++            Kind::Devices => self.devices.clone().into_bytes(),
++            Kind::Power => format!("{}\n", u8::from(self.ctl.is_some())).into_bytes(),
++        })
++    }
++}
++
++impl SchemeSync for BtScheme {
++    fn scheme_root(&mut self) -> Result<usize> {
++        if let Some(id) = self.root_id {
++            return Ok(id);
++        }
++        let id = self.handles.insert(Handle {
++            kind: Kind::Root,
++            data: Vec::new(),
++            stat: false,
++        });
++        self.root_id = Some(id);
++        Ok(id)
++    }
++
++    fn openat(
++        &mut self,
++        dirfd: usize,
++        path: &str,
++        flags: usize,
++        _fcntl_flags: u32,
++        ctx: &CallerCtx,
++    ) -> Result<OpenResult> {
++        if self.handles.get(dirfd)?.kind != Kind::Root {
++            return Err(Error::new(EACCES));
++        }
++        let path = path.trim_matches('/');
++        let stat = flags & O_STAT == O_STAT;
++        let kind = if path.is_empty() {
++            Kind::Root
++        } else {
++            FILES
++                .iter()
++                .find(|(name, _)| *name == path)
++                .map(|(_, k)| *k)
++                .ok_or(Error::new(ENOENT))?
++        };
++        let is_dir = kind == Kind::Root;
++        if !stat {
++            if is_dir && flags & O_DIRECTORY != O_DIRECTORY {
++                return Err(Error::new(EISDIR));
++            }
++            if !is_dir && flags & O_DIRECTORY == O_DIRECTORY {
++                return Err(Error::new(ENOTDIR));
++            }
++            if flags & O_ACCMODE != O_RDONLY && (kind != Kind::Power || ctx.uid != 0) {
++                return Err(Error::new(EACCES));
++            }
++        }
++        // Contents are generated on the first read (a scan takes a while).
++        let id = self.handles.insert(Handle {
++            kind,
++            data: Vec::new(),
++            stat,
++        });
++        Ok(OpenResult::ThisScheme {
++            number: id,
++            flags: NewFdFlags::POSITIONED,
++        })
++    }
++
++    fn read(
++        &mut self,
++        id: usize,
++        buf: &mut [u8],
++        offset: u64,
++        _fcntl_flags: u32,
++        _ctx: &CallerCtx,
++    ) -> Result<usize> {
++        let (kind, stat) = {
++            let h = self.handles.get(id)?;
++            (h.kind, h.stat)
++        };
++        if stat {
++            return Err(Error::new(EBADF));
++        }
++        if kind == Kind::Root {
++            return Err(Error::new(EISDIR));
++        }
++        if offset == 0 {
++            let data = self.generate(kind)?;
++            self.handles.get_mut(id)?.data = data;
++        }
++        let data = &self.handles.get(id)?.data;
++        let start = usize::try_from(offset).unwrap_or(usize::MAX).min(data.len());
++        let n = buf.len().min(data.len() - start);
++        buf[..n].copy_from_slice(&data[start..start + n]);
++        Ok(n)
++    }
++
++    fn write(
++        &mut self,
++        id: usize,
++        buf: &[u8],
++        _offset: u64,
++        _fcntl_flags: u32,
++        ctx: &CallerCtx,
++    ) -> Result<usize> {
++        let h = self.handles.get(id)?;
++        if h.stat || h.kind != Kind::Power {
++            return Err(Error::new(EBADF));
++        }
++        if ctx.uid != 0 {
++            return Err(Error::new(EACCES));
++        }
++        let on = match buf.trim_ascii() {
++            b"1" | b"on" => true,
++            b"0" | b"off" => false,
++            _ => return Err(Error::new(EINVAL)),
++        };
++        self.set_power(on)?;
++        Ok(buf.len())
++    }
++
++    fn fsize(&mut self, id: usize, _ctx: &CallerCtx) -> Result<u64> {
++        Ok(self.handles.get(id)?.data.len() as u64)
++    }
++
++    fn fstat(&mut self, id: usize, stat: &mut Stat, _ctx: &CallerCtx) -> Result<()> {
++        let h = self.handles.get(id)?;
++        stat.st_mode = match h.kind {
++            Kind::Root => MODE_DIR | 0o555,
++            Kind::Power => MODE_FILE | 0o644,
++            _ => MODE_FILE | 0o444,
++        };
++        stat.st_size = h.data.len() as u64;
++        stat.st_nlink = 1;
++        Ok(())
++    }
++
++    fn fpath(&mut self, id: usize, buf: &mut [u8], _ctx: &CallerCtx) -> Result<usize> {
++        let kind = self.handles.get(id)?.kind;
++        FpathWriter::with(buf, "bluetooth", |w| {
++            if let Some((name, _)) = FILES.iter().find(|(_, k)| *k == kind) {
++                w.push_str(name);
++            }
++            Ok(())
++        })
++    }
++
++    fn getdents<'buf>(
++        &mut self,
++        id: usize,
++        mut buf: DirentBuf<&'buf mut [u8]>,
++        opaque_offset: u64,
++    ) -> Result<DirentBuf<&'buf mut [u8]>> {
++        if self.handles.get(id)?.kind != Kind::Root {
++            return Err(Error::new(ENOTDIR));
++        }
++        for (idx, (name, _)) in FILES.iter().enumerate().skip(opaque_offset as usize) {
++            buf.entry(DirEntry {
++                inode: 0,
++                next_opaque_id: idx as u64 + 1,
++                name,
++                kind: DirentKind::Regular,
++            })?;
++        }
++        Ok(buf)
++    }
++
++    fn on_close(&mut self, id: usize) {
++        if Some(id) != self.root_id {
++            let _ = self.handles.remove(id);
++        }
++    }
++}

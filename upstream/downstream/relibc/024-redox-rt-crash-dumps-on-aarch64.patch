@@ -1,0 +1,32 @@
+diff --git a/redox-rt/src/signal.rs b/redox-rt/src/signal.rs
+index 056dd8d134b5c1fdc0cbc6721d0ca68b7cd61591..718d37542f24e4ec9c66b059889b008fc91421b4 100644
+--- a/redox-rt/src/signal.rs
++++ b/redox-rt/src/signal.rs
+@@ -390,7 +390,7 @@ unsafe fn inner_excp(stack: &mut SigStack) {
+         let inside = get_allowset_raw(&os.control.word);
+         let _ = set_allowset_raw(&os.control.word, inside, stack.old_mask);
+     } else {
+-        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
++        #[cfg(any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64"))]
+         crash_dump(stack, excp.address, si_signo, si_code);
+         let _ = crate::sys::sys_call(
+             current_proc_fd().as_raw_fd(),
+@@ -409,7 +409,7 @@ unsafe fn inner_excp(stack: &mut SigStack) {
+     );
+ }
+ 
+-#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
++#[cfg(any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64"))]
+ fn crash_dump(stack: &mut SigStack, fault_addr: usize, si_signo: usize, si_code: usize) {
+     let Some(proc_fd) = static_proc_info().proc_fd.as_ref() else {
+         return;
+@@ -418,6 +418,9 @@ fn crash_dump(stack: &mut SigStack, fault_addr: usize, si_signo: usize, si_code:
+     let (pc, fp, sp) = (stack.regs.rip, stack.regs.rbp, stack.regs.rsp);
+     #[cfg(target_arch = "x86")]
+     let (pc, fp, sp) = (stack.regs.eip, stack.regs.ebp, stack.regs.esp);
++    // The frame records x29 points to are (previous x29, x30), like x86's.
++    #[cfg(target_arch = "aarch64")]
++    let (pc, fp, sp) = (stack.regs.pc, stack.regs.x29, stack.regs.sp);
+ 
+     let ctx = redox_protocols::protocol::CrashDumpContext {
+         pc,

@@ -1,0 +1,510 @@
+diff --git a/Cargo.toml b/Cargo.toml
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -19,6 +19,10 @@ path = "src/bin/dmesg.rs"
+ name = "ed"
+ path = "src/bin/ed.rs"
+ 
++[[bin]]
++name = "fuser"
++path = "src/bin/fuser.rs"
++
+ [[bin]]
+ name = "gunzip"
+ path = "src/bin/gunzip.rs"
+@@ -43,6 +47,10 @@ path = "src/bin/keymap.rs"
+ name = "less"
+ path = "src/bin/less.rs"
+ 
++[[bin]]
++name = "lsof"
++path = "src/bin/lsof.rs"
++
+ [[bin]]
+ name = "man"
+ path = "src/bin/man.rs"
+diff --git a/src/bin/fuser.rs b/src/bin/fuser.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..d48bd949a27e61a51da2b1852d55825d7071da27
+--- /dev/null
++++ b/src/bin/fuser.rs
+@@ -0,0 +1,266 @@
++// fuser: show (or kill) the processes using files, file systems or ports.
++
++extern crate libc;
++#[cfg(target_os = "redox")]
++extern crate libredox;
++
++#[path = "../procfds.rs"]
++mod procfds;
++
++use std::fs;
++use std::io::Write;
++use std::os::unix::fs::MetadataExt;
++use std::process;
++
++use procfds::Looker;
++
++const USAGE: &str = "Usage: fuser [-k [-SIGNAL]] [-m] [-s] [-u] [-v] [-n tcp|udp|file] NAME...
++       fuser -l
++  NAME is a file, or PORT/tcp or PORT/udp for a socket.";
++
++const SIGNALS: &[(&str, i32)] = &[
++    ("HUP", 1),
++    ("INT", 2),
++    ("QUIT", 3),
++    ("ILL", 4),
++    ("TRAP", 5),
++    ("ABRT", 6),
++    ("BUS", 7),
++    ("FPE", 8),
++    ("KILL", 9),
++    ("USR1", 10),
++    ("SEGV", 11),
++    ("USR2", 12),
++    ("PIPE", 13),
++    ("ALRM", 14),
++    ("TERM", 15),
++    ("STKFLT", 16),
++    ("CHLD", 17),
++    ("CONT", 18),
++    ("STOP", 19),
++    ("TSTP", 20),
++    ("TTIN", 21),
++    ("TTOU", 22),
++    ("URG", 23),
++    ("XCPU", 24),
++    ("XFSZ", 25),
++    ("VTALRM", 26),
++    ("PROF", 27),
++    ("WINCH", 28),
++    ("IO", 29),
++    ("PWR", 30),
++    ("SYS", 31),
++];
++
++enum Target {
++    File { dev: u64, ino: u64, mount: bool },
++    Port { proto: String, port: String },
++}
++
++fn usage_error(msg: &str) -> ! {
++    eprintln!("fuser: {}", msg);
++    eprintln!("{}", USAGE);
++    process::exit(1);
++}
++
++fn main() {
++    procfds::default_sigpipe();
++    let mut kill = false;
++    let mut signal = libc::SIGKILL;
++    let mut mount = false;
++    let mut silent = false;
++    let mut show_user = false;
++    let mut verbose = false;
++    let mut namespace: Option<String> = None;
++    let mut names: Vec<String> = Vec::new();
++    let args: Vec<String> = std::env::args().skip(1).collect();
++    let mut i = 0;
++    while i < args.len() {
++        let a = &args[i];
++        if a == "-l" {
++            let names: Vec<&str> = SIGNALS.iter().map(|s| s.0).collect();
++            println!("{}", names.join(" "));
++            return;
++        }
++        if a == "-n" {
++            i += 1;
++            namespace = Some(
++                args.get(i)
++                    .cloned()
++                    .unwrap_or_else(|| usage_error("-n needs a value")),
++            );
++        } else if a == "-h" || a == "--help" {
++            println!("{}", USAGE);
++            return;
++        } else if a.starts_with('-')
++            && a.len() > 1
++            && a[1..]
++                .chars()
++                .next()
++                .map_or(false, |c| c.is_ascii_uppercase() || c.is_ascii_digit())
++        {
++            let s = &a[1..];
++            signal = match s.parse::<i32>() {
++                Ok(n) => n,
++                Err(_) => {
++                    let s = s.strip_prefix("SIG").unwrap_or(s);
++                    SIGNALS
++                        .iter()
++                        .find(|(n, _)| *n == s)
++                        .map(|x| x.1)
++                        .unwrap_or_else(|| usage_error(&format!("unknown signal: {}", a)))
++                }
++            };
++        } else if a.starts_with('-') && a.len() > 1 {
++            for c in a[1..].chars() {
++                match c {
++                    'k' => kill = true,
++                    'm' | 'M' | 'c' => mount = true,
++                    's' => silent = true,
++                    'u' => show_user = true,
++                    'v' => verbose = true,
++                    'a' | 'w' | 'i' | '4' | '6' => {}
++                    _ => usage_error(&format!("unknown option: -{}", c)),
++                }
++            }
++        } else {
++            names.push(a.clone());
++        }
++        i += 1;
++    }
++    if names.is_empty() {
++        usage_error("no process specification given");
++    }
++
++    let mut targets: Vec<(String, Target)> = Vec::new();
++    for n in &names {
++        let port = n.rsplit_once('/').filter(|(p, proto)| {
++            (*proto == "tcp" || *proto == "udp") && p.chars().all(|c| c.is_ascii_digit())
++        });
++        let port = match (&namespace, port) {
++            (Some(ns), _) if ns == "tcp" || ns == "udp" => {
++                Some((n.split('/').next().unwrap_or(n), ns.as_str()))
++            }
++            (Some(ns), _) if ns == "file" => None,
++            (_, p) => p,
++        };
++        if let Some((port, proto)) = port {
++            targets.push((
++                n.clone(),
++                Target::Port {
++                    proto: proto.to_string(),
++                    port: port.split(',').next().unwrap_or(port).to_string(),
++                },
++            ));
++            continue;
++        }
++        match fs::metadata(n) {
++            Ok(m) => targets.push((
++                n.clone(),
++                Target::File {
++                    dev: m.dev(),
++                    ino: m.ino(),
++                    mount,
++                },
++            )),
++            Err(e) => {
++                eprintln!("{}: {}", n, e);
++            }
++        }
++    }
++
++    let procs = match procfds::processes() {
++        Ok(p) => p,
++        Err(e) => {
++            eprintln!("fuser: /scheme/proc/ps: {}", e);
++            process::exit(1);
++        }
++    };
++    let me = process::id() as usize;
++    // For each target, the processes using it with their uid and name.
++    let mut found: Vec<Vec<(usize, u32, String)>> = vec![Vec::new(); targets.len()];
++    let mut looker = Looker::new();
++    let mut denied = false;
++    for p in &procs {
++        if p.pid == me {
++            continue;
++        }
++        let fds = match procfds::fds(p.pid) {
++            Ok(f) => f,
++            Err(e) => {
++                if e.kind() == std::io::ErrorKind::PermissionDenied {
++                    denied = true;
++                }
++                continue;
++            }
++        };
++        for fd in fds {
++            let Ok(info) = looker.get(p.pid, fd) else {
++                continue;
++            };
++            for (k, (_, t)) in targets.iter().enumerate() {
++                let hit = match t {
++                    Target::File { dev, ino, mount } => {
++                        info.dev == *dev && (*mount || info.ino == *ino)
++                    }
++                    Target::Port { proto, port } => match procfds::socket_parts(&info.path) {
++                        Some((pr, _, local)) => {
++                            pr == proto && local.rsplit(':').next() == Some(port.as_str())
++                        }
++                        None => false,
++                    },
++                };
++                if hit && !found[k].iter().any(|f| f.0 == p.pid) {
++                    found[k].push((p.pid, p.uid, p.name.clone()));
++                }
++            }
++        }
++    }
++    if denied && found.iter().all(|f| f.is_empty()) {
++        eprintln!("fuser: permission denied: only root can see other processes' files");
++    }
++
++    let mut any = false;
++    let stdout = std::io::stdout();
++    let mut out = stdout.lock();
++    for ((name, _), users) in targets.iter().zip(found.iter()) {
++        if !users.is_empty() {
++            any = true;
++        }
++        if verbose {
++            if !silent {
++                let _ = writeln!(out, "{:<20} {:<10} {:>6} COMMAND", "", "USER", "PID");
++                for (pid, uid, pname) in users {
++                    let _ = writeln!(
++                        out,
++                        "{:<20} {:<10} {:>6} {}",
++                        name,
++                        procfds::user_name(*uid),
++                        pid,
++                        pname
++                    );
++                }
++            }
++        } else if !silent {
++            // As psmisc: names and user names to stderr, PIDs to stdout.
++            eprint!("{}:", name);
++            for (pid, uid, _) in users {
++                let _ = write!(out, " {}", pid);
++                let _ = out.flush();
++                if show_user {
++                    eprint!("({})", procfds::user_name(*uid));
++                }
++            }
++            let _ = out.flush();
++            eprintln!();
++        }
++        if kill {
++            for (pid, _, _) in users {
++                unsafe {
++                    libc::kill(*pid as libc::pid_t, signal);
++                }
++            }
++        }
++    }
++    process::exit(if any { 0 } else { 1 });
++}
+diff --git a/src/procfds.rs b/src/procfds.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..0a8950b84b6c1310c2c300a67af506f8de42bc99
+--- /dev/null
++++ b/src/procfds.rs
+@@ -0,0 +1,207 @@
++// Open files of other processes, for lsof and fuser.
++//
++// The process manager lists processes at /scheme/proc/ps, a process's
++// file descriptors at /scheme/proc/fds/PID, and opens descriptor N itself
++// at /scheme/proc/fds/PID/N (root only). Paths come from fpath, which goes
++// to the scheme daemon that owns the file: a hung daemon would hang the
++// caller, so each lookup runs on a worker thread with a time limit.
++
++#![allow(dead_code)]
++
++use std::fs::{self, File};
++use std::io;
++use std::os::unix::fs::MetadataExt;
++use std::os::unix::io::AsRawFd;
++use std::sync::mpsc;
++use std::thread;
++use std::time::Duration;
++
++pub struct Proc {
++    pub pid: usize,
++    pub uid: u32,
++    pub name: String,
++}
++
++#[derive(Clone)]
++pub struct FdInfo {
++    pub fd: usize,
++    pub path: String,
++    pub mode: u32,
++    pub dev: u64,
++    pub ino: u64,
++    pub size: u64,
++    pub accmode: Option<i32>,
++}
++
++/// Descriptors at and above this are redox-rt's own (the upper file table).
++const UPPER: usize = 1 << 40;
++
++pub fn processes() -> io::Result<Vec<Proc>> {
++    let data = fs::read_to_string("/scheme/proc/ps")?;
++    let mut procs = Vec::new();
++    // PID PGID PPID SID RUID RGID EUID EGID NTHRD STATUS NAME
++    for line in data.lines().skip(1) {
++        let fields: Vec<&str> = line.split_whitespace().collect();
++        if fields.len() < 10 {
++            continue;
++        }
++        let (Ok(pid), Ok(uid)) = (fields[0].parse(), fields[6].parse()) else {
++            continue;
++        };
++        if fields[9] == "X" {
++            continue;
++        }
++        procs.push(Proc {
++            pid,
++            uid,
++            name: fields[10..].join(" "),
++        });
++    }
++    procs.sort_by_key(|p| p.pid);
++    Ok(procs)
++}
++
++pub fn fds(pid: usize) -> io::Result<Vec<usize>> {
++    let data = fs::read_to_string(format!("/scheme/proc/fds/{}", pid))?;
++    let mut fds: Vec<usize> = data
++        .lines()
++        .filter_map(|l| l.trim().parse().ok())
++        .filter(|&fd| fd < UPPER)
++        .collect();
++    fds.sort();
++    Ok(fds)
++}
++
++fn lookup(pid: usize, fd: usize) -> io::Result<FdInfo> {
++    let file = File::open(format!("/scheme/proc/fds/{}/{}", pid, fd))?;
++    let raw = file.as_raw_fd() as usize;
++    let mut buf = vec![0_u8; 4096];
++    let path = match fpath(raw, &mut buf) {
++        Some(n) => String::from_utf8_lossy(&buf[..n]).into_owned(),
++        None => String::new(),
++    };
++    let (mode, dev, ino, size) = match file.metadata() {
++        Ok(m) => (m.mode(), m.dev(), m.ino(), m.size()),
++        Err(_) => (0, 0, 0, 0),
++    };
++    let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
++    Ok(FdInfo {
++        fd,
++        path,
++        mode,
++        dev,
++        ino,
++        size,
++        accmode: if flags >= 0 {
++            Some(flags & libc::O_ACCMODE)
++        } else {
++            None
++        },
++    })
++}
++
++#[cfg(target_os = "redox")]
++fn fpath(fd: usize, buf: &mut [u8]) -> Option<usize> {
++    libredox::call::fpath(fd, buf).ok()
++}
++
++#[cfg(not(target_os = "redox"))]
++fn fpath(fd: usize, buf: &mut [u8]) -> Option<usize> {
++    let p = fs::read_link(format!("/proc/self/fd/{}", fd)).ok()?;
++    let s = p.to_string_lossy();
++    let n = s.len().min(buf.len());
++    buf[..n].copy_from_slice(&s.as_bytes()[..n]);
++    Some(n)
++}
++
++/// Looks up descriptors one at a time on a worker thread. A lookup that
++/// takes too long is given up (its thread is left behind) and reported as
++/// Err(TimedOut).
++pub struct Looker {
++    tx: Option<mpsc::Sender<(usize, usize)>>,
++    rx: Option<mpsc::Receiver<io::Result<FdInfo>>>,
++    timeout: Duration,
++}
++
++impl Looker {
++    pub fn new() -> Looker {
++        Looker {
++            tx: None,
++            rx: None,
++            timeout: Duration::from_secs(2),
++        }
++    }
++
++    fn start(&mut self) {
++        let (req_tx, req_rx) = mpsc::channel::<(usize, usize)>();
++        let (res_tx, res_rx) = mpsc::channel();
++        thread::spawn(move || {
++            for (pid, fd) in req_rx {
++                if res_tx.send(lookup(pid, fd)).is_err() {
++                    break;
++                }
++            }
++        });
++        self.tx = Some(req_tx);
++        self.rx = Some(res_rx);
++    }
++
++    pub fn get(&mut self, pid: usize, fd: usize) -> io::Result<FdInfo> {
++        if self.tx.is_none() {
++            self.start();
++        }
++        self.tx.as_ref().unwrap().send((pid, fd)).ok();
++        match self.rx.as_ref().unwrap().recv_timeout(self.timeout) {
++            Ok(r) => r,
++            Err(_) => {
++                self.tx = None;
++                self.rx = None;
++                Err(io::Error::new(io::ErrorKind::TimedOut, "no reply"))
++            }
++        }
++    }
++}
++
++pub fn user_name(uid: u32) -> String {
++    unsafe {
++        let pw = libc::getpwuid(uid);
++        if !pw.is_null() && !(*pw).pw_name.is_null() {
++            return std::ffi::CStr::from_ptr((*pw).pw_name)
++                .to_string_lossy()
++                .into_owned();
++        }
++    }
++    uid.to_string()
++}
++
++pub fn file_type(mode: u32) -> &'static str {
++    match mode & 0o170000 {
++        0o100000 => "REG",
++        0o040000 => "DIR",
++        0o020000 => "CHR",
++        0o060000 => "BLK",
++        0o010000 => "FIFO",
++        0o120000 => "LINK",
++        0o140000 => "sock",
++        _ => "unknown",
++    }
++}
++
++/// Network sockets: (protocol, remote, local) from a netstack path such as
++/// /scheme/tcp/1.2.3.4:80/10.0.0.2:51000.
++pub fn socket_parts(path: &str) -> Option<(&str, &str, &str)> {
++    let rest = path.strip_prefix("/scheme/")?;
++    let (proto, rest) = rest.split_once('/')?;
++    if proto != "tcp" && proto != "udp" {
++        return None;
++    }
++    let (remote, local) = rest.split_once('/').unwrap_or((rest, ""));
++    Some((proto, remote, local))
++}
++
++/// Puts SIGPIPE back to the default, so `lsof | head` ends quietly.
++pub fn default_sigpipe() {
++    unsafe {
++        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
++    }
++}

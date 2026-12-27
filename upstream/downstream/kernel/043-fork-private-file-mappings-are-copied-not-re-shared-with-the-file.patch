@@ -1,0 +1,69 @@
+diff --git a/src/context/memory.rs b/src/context/memory.rs
+index 772d3b7cc29c4b8847afe95085f3325b213af974..fa9c1a97fac79b37f758644da4af10b87b74a828 100644
+--- a/src/context/memory.rs
++++ b/src/context/memory.rs
+@@ -255,6 +255,52 @@ impl AddrSpaceWrapper {
+                     &mut NopFlusher,
+                     false,
+                 )?,
++                // A private file mapping: the child gets its own copy of
++                // every page, the parent's private writes included, as
++                // private anonymous memory. (These used to be skipped here
++                // and, being reported as GRANT_SHARED, re-mapped MAP_SHARED
++                // by redox-rt's fork, so the child's writes went into the
++                // file and into the parent's view of it.)
++                Provider::FmapBorrowed { private: true, .. } => {
++                    let new_mapper = &mut new.inner.get_mut().table.utable;
++                    for page in PageSpan::new(grant_base, grant_info.page_count).pages() {
++                        let Some((phys, _)) = this_mapper.translate(page.start_address()) else {
++                            continue;
++                        };
++                        let new_frame =
++                            init_frame(RefCount::One, false).map_err(|_| Error::new(ENOMEM))?;
++                        unsafe {
++                            copy_frame_to_frame_directly(new_frame, Frame::containing(phys));
++                        }
++                        sync_frames_for_mapping(new_frame, 1, grant_info.flags);
++                        let flush = unsafe {
++                            new_mapper.map_phys(
++                                page.start_address(),
++                                new_frame.base(),
++                                grant_info.flags,
++                                0,
++                            )
++                        }
++                        .ok_or(Error::new(ENOMEM))?;
++                        unsafe {
++                            flush.ignore();
++                        }
++                    }
++                    Grant {
++                        base: grant_base,
++                        info: GrantInfo {
++                            page_count: grant_info.page_count,
++                            mapped: true,
++                            flags: grant_info.flags,
++                            provider: Provider::Allocated {
++                                cow_file_ref: None,
++                                phys_contiguous: false,
++                            },
++                        },
++                    }
++                }
++                // Shared file mappings are re-mapped in the child by
++                // redox-rt's fork (GRANT_SCHEME | GRANT_SHARED).
+                 Provider::FmapBorrowed { .. } => continue,
+             };
+ 
+@@ -2428,8 +2474,9 @@ impl GrantInfo {
+             Provider::PhysBorrowed { .. } => {
+                 flags |= GrantFlags::GRANT_SHARED | GrantFlags::GRANT_PHYS;
+             }
+-            Provider::FmapBorrowed { .. } => {
+-                flags |= GrantFlags::GRANT_SHARED | GrantFlags::GRANT_SCHEME;
++            Provider::FmapBorrowed { private, .. } => {
++                flags |= GrantFlags::GRANT_SCHEME;
++                flags.set(GrantFlags::GRANT_SHARED, !private);
+             }
+         }
+ 

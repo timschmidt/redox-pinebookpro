@@ -1,0 +1,17 @@
+diff --git a/ptyd/src/controlterm.rs b/ptyd/src/controlterm.rs
+index d03ecb1f10c75e92159db34882abf606cb9833d7..3c66015cdfcb22f895a37e0287577d44c96d319a 100644
+--- a/ptyd/src/controlterm.rs
++++ b/ptyd/src/controlterm.rs
+@@ -95,8 +95,10 @@ impl Resource for PtyControlTerm {
+                 pty.miso.push_front(new_packet);
+             }
+ 
+-            Ok(i)
+-        } else if self.flags & O_NONBLOCK == O_NONBLOCK || Rc::weak_count(&self.pty) == 0 {
++            return Ok(i);
++        }
++
++        if self.flags & O_NONBLOCK == O_NONBLOCK || Rc::weak_count(&self.pty) == 0 {
+             Err(Error::new(EAGAIN))
+         } else {
+             Err(Error::new(EWOULDBLOCK))

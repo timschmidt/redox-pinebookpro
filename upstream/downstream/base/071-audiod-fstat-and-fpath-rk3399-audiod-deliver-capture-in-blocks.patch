@@ -1,0 +1,70 @@
+diff --git a/audiod/src/scheme.rs b/audiod/src/scheme.rs
+index 0f17c669daa3d14165584f854066da4fe118a085..6e9cfc8de79e743bd04d1d3987153bdad3446b13 100644
+--- a/audiod/src/scheme.rs
++++ b/audiod/src/scheme.rs
+@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
+ use audiod::{AudioChunk, HANDLE_BUFFER_SIZE, HW_BUFFER_SIZE};
+ use redox_scheme::scheme::SchemeSync;
+ use redox_scheme::{CallerCtx, OpenResult};
+-use scheme_utils::HandleMap;
++use scheme_utils::{FpathWriter, HandleMap};
+ use syscall::error::{Error, Result, EACCES, EAGAIN, EBADF, EINVAL, ENODEV, ENOENT, EWOULDBLOCK};
+ use syscall::schemev2::NewFdFlags;
+ 
+@@ -210,6 +210,30 @@ impl SchemeSync for AudioScheme {
+         }
+     }
+ 
++    fn fstat(&mut self, id: usize, stat: &mut syscall::Stat, _ctx: &CallerCtx) -> Result<()> {
++        let inner = self.inner.lock().unwrap();
++        stat.st_mode = match inner.handles.get(id)? {
++            Handle::Audio { .. } => syscall::MODE_CHR | 0o222,
++            Handle::Record(_) => syscall::MODE_CHR | 0o444,
++            Handle::Volume => syscall::MODE_FILE | 0o666,
++            Handle::SchemeRoot => syscall::MODE_DIR | 0o555,
++        };
++        Ok(())
++    }
++
++    fn fpath(&mut self, id: usize, buf: &mut [u8], _ctx: &CallerCtx) -> Result<usize> {
++        let inner = self.inner.lock().unwrap();
++        let name = match inner.handles.get(id)? {
++            Handle::Audio { .. } | Handle::SchemeRoot => "",
++            Handle::Record(_) => "record",
++            Handle::Volume => "volume",
++        };
++        FpathWriter::with(buf, "audio", |w| {
++            w.push_str(name);
++            Ok(())
++        })
++    }
++
+     fn on_close(&mut self, id: usize) {
+         // Dropping a Record handle closes the driver's capture file.
+         let _ = self.inner.lock().unwrap().handles.remove(id);
+diff --git a/drivers/audio/rk3399-audiod/src/main.rs b/drivers/audio/rk3399-audiod/src/main.rs
+index 793241d1db55ebac4b4641c5c1ec2482e64a37bb..f7340b907ea17a36ee3e5ea80f3d6efc7aef43d6 100644
+--- a/drivers/audio/rk3399-audiod/src/main.rs
++++ b/drivers/audio/rk3399-audiod/src/main.rs
+@@ -104,13 +104,19 @@ impl Capture {
+     }
+ 
+     /// Copy what was captured after `pos` into `buf` (whole frames),
+-    /// advancing `pos`.
++    /// advancing `pos`. Returns 0 until at least a block (or `buf`, if
++    /// smaller) is available, so readers are not woken for every 32-byte
++    /// DMA burst.
+     fn read(&mut self, pos: &mut u64, buf: &mut [u8]) -> usize {
+         self.poll();
+         if self.total - *pos > (CAPTURE_RING / 2) as u64 {
+             *pos = self.total - (CAPTURE_RING / 4) as u64;
+         }
+-        let n = ((self.total - *pos) as usize).min(buf.len()) & !3;
++        let available = (self.total - *pos) as usize;
++        if available < buf.len().min(BLOCK) {
++            return 0;
++        }
++        let n = available.min(buf.len()) & !3;
+         for (i, byte) in buf[..n].iter_mut().enumerate() {
+             *byte = self.ring[(*pos as usize + i) % CAPTURE_RING];
+         }

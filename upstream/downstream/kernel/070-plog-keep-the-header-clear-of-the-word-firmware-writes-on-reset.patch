@@ -1,0 +1,33 @@
+diff --git a/src/plog.rs b/src/plog.rs
+index 6907b14710f2fbf72b4eb9e7105f5cce9e78eac0..9aad6f5b10eb068cc144e27edbe471db87a9d22e 100644
+--- a/src/plog.rs
++++ b/src/plog.rs
+@@ -26,6 +26,10 @@ pub const PHYS: usize = 0;
+ /// it never cover it.
+ pub const REGION: usize = 2 * 1024 * 1024;
+ const HEADER: usize = 4096;
++/// Where in the header page the magic and position words live. The
++/// firmware writes a 32-bit value at the very start of the region on every
++/// reset, so they stay clear of it.
++const HEADER_WORDS: usize = 0x800;
+ const DATA: usize = 1024 * 1024;
+ const MAGIC: u64 = u64::from_le_bytes(*b"RDXPLOG1");
+ 
+@@ -54,7 +58,7 @@ pub fn init(early: (&[u8], &[u8])) {
+         crate::memory::map_device_memory(rmm::PhysicalAddress::new(PHYS), REGION)
+     }
+     .data();
+-    let header = base as *mut u64;
++    let header = (base + HEADER_WORDS) as *mut u64;
+     let data = base + HEADER;
+     unsafe {
+         if read_volatile(header) == MAGIC {
+@@ -106,7 +110,7 @@ pub fn write(buf: &[u8]) {
+     }
+     let end = start + buf.len() as u64;
+     unsafe {
+-        let pos = (base as *mut u64).add(1);
++        let pos = ((base + HEADER_WORDS) as *mut u64).add(1);
+         if read_volatile(pos) < end {
+             write_volatile(pos, end);
+         }

@@ -1,0 +1,52 @@
+diff --git a/src/arch/aarch64/stop.rs b/src/arch/aarch64/stop.rs
+index 2f036f52a47567df04ac763b2d59486fcd631ed3..97ecfde8dd48a6880e928d7c1e504f84b36bf339 100644
+--- a/src/arch/aarch64/stop.rs
++++ b/src/arch/aarch64/stop.rs
+@@ -25,8 +25,33 @@ pub unsafe fn emergency_reset() -> ! {
+     }
+ }
+ 
+-pub unsafe fn kstop(_token: &mut CleanLockToken) -> ! {
++/// Give a userspace power driver that registered a kstop handle (the
++/// `kernel.acpi` scheme; on boards without ACPI, e.g. a PMIC driver) one
++/// second to power the board off. Firmware PSCI SYSTEM_OFF is not
++/// implemented on every board (the Pinebook Pro's TF-A just halts).
++fn userspace_shutdown(token: &mut CleanLockToken) {
++    #[cfg(feature = "acpi")]
++    {
++        use crate::{context, scheme::acpi, time};
++
++        if !acpi::register_kstop(token) {
++            return;
++        }
++        println!("Waiting one second for the userspace power driver");
++        let initial = time::monotonic(token);
++        loop {
++            let _ = context::switch(token);
++            if time::monotonic(token) - initial > time::NANOS_PER_SEC {
++                println!("No power off from userspace, falling back to PSCI");
++                return;
++            }
++        }
++    }
++}
++
++pub unsafe fn kstop(token: &mut CleanLockToken) -> ! {
+     println!("kstop");
++    userspace_shutdown(token);
+     match psci::system_off() {
+         Ok(()) => unreachable!(),
+         Err(error) => halt_after_failed_psci("SYSTEM_OFF", error),
+diff --git a/src/scheme/acpi.rs b/src/scheme/acpi.rs
+index e186c7b0110a3d2bb40f4d97e02b44f6801348c1..f4744480092de0f5a9688371ef99cf7a05764d0e 100644
+--- a/src/scheme/acpi.rs
++++ b/src/scheme/acpi.rs
+@@ -53,7 +53,7 @@ pub fn register_kstop(token: &mut CleanLockToken) -> bool {
+     *KSTOP_FLAG.lock(token.token()) = true;
+ 
+     if !EXISTS_KSTOP_HANDLE.load(Ordering::Relaxed) {
+-        error!("No userspace ACPI handler was notified when trying to shutdown. This is bad.");
++        warn!("No userspace kstop handler (acpid or a board power driver) is registered.");
+         // Let the kernel shutdown without ACPI.
+         return false;
+     }

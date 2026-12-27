@@ -1,0 +1,128 @@
+diff --git a/netstack/src/scheme/socket.rs b/netstack/src/scheme/socket.rs
+index 98b1561d5da3e676bb4ed9113aeb8dd6c7a37d2e..86d4277e2044fb1506d89052a33151c82d4ae96f 100644
+--- a/netstack/src/scheme/socket.rs
++++ b/netstack/src/scheme/socket.rs
+@@ -51,6 +51,10 @@ fn bool_opt_bit(name: usize) -> Option<u32> {
+ /// option uses this bit) and applied to the TCP socket (Nagle off).
+ pub const TCP_NODELAY_BIT: u32 = 1 << 31;
+ 
++/// A UDP socket whose address connect() picked (see the UDP
++/// connect_bound): connecting again picks it again, as on Linux.
++pub const AUTO_SOURCE_BIT: u32 = 1 << 30;
++
+ /// The `bool_opts` bit of the option a sockopt call names: relibc passes the
+ /// level as a third word for options of other levels than SOL_SOCKET.
+ fn opt_bit(metadata: &[u64]) -> Result<Option<u32>, SyscallError> {
+@@ -315,6 +319,7 @@ where
+     fn connect_bound(
+         &mut self,
+         _data: &mut Self::DataT,
++        _bool_opts: &mut u32,
+         _scheme_data: &mut Self::SchemeDataT,
+         _path: &str,
+         _context: &Context,
+@@ -1299,6 +1304,7 @@ where
+                 let mut socket_set = self.socket_set.borrow_mut();
+                 socket_set.get_mut::<SocketT>(socket_file.socket_handle).connect_bound(
+                     &mut socket_file.data,
++                    &mut socket_file.bool_opts,
+                     &mut self.scheme_data,
+                     path,
+                     &self.context,
+diff --git a/netstack/src/scheme/tcp.rs b/netstack/src/scheme/tcp.rs
+index d2881819992cf359a74803e980522964e11feb6e..33a407442945a62f41496845a6d0d1db7ead1f56 100644
+--- a/netstack/src/scheme/tcp.rs
++++ b/netstack/src/scheme/tcp.rs
+@@ -284,6 +284,7 @@ impl<'a> SchemeSocket for TcpSocket<'a> {
+     fn connect_bound(
+         &mut self,
+         data: &mut TcpData,
++        _bool_opts: &mut u32,
+         port_set: &mut PortSet,
+         path: &str,
+         context: &Context,
+diff --git a/netstack/src/scheme/udp.rs b/netstack/src/scheme/udp.rs
+index 9b76431a9ca3d73bd87f7ea88f6c64478bd0151c..8fe831701f6e0f4b408ff357e9a69280744eb6da 100644
+--- a/netstack/src/scheme/udp.rs
++++ b/netstack/src/scheme/udp.rs
+@@ -6,10 +6,10 @@ use smoltcp::iface::SocketHandle;
+ use smoltcp::socket::udp::{self,
+     PacketBuffer as UdpSocketBuffer, PacketMetadata as UdpPacketMetadata, Socket as UdpSocket,
+ };
+-use smoltcp::wire::{IpEndpoint, IpListenEndpoint};
++use smoltcp::wire::{IpEndpoint, IpListenEndpoint, Ipv4Address};
+ use syscall::{self, Error as SyscallError, Result as SyscallResult};
+ 
+-use super::socket::{Context, DupResult, SchemeFile, SchemeSocket, SocketFile};
++use super::socket::{Context, DupResult, SchemeFile, SchemeSocket, SocketFile, AUTO_SOURCE_BIT};
+ use super::{parse_endpoint, SchemeWrapper, Smolnetd, SocketSet};
+ use crate::port_set::PortSet;
+ 
+@@ -126,10 +126,13 @@ impl<'a> SchemeSocket for UdpSocket<'a> {
+     /// address this way). sendto() connects a copy for each datagram and
+     /// does not send it. Not for broadcast or multicast peers (a DHCP
+     /// client must keep receiving broadcasts), and not with datagrams
+-    /// queued: rebinding a smoltcp socket drops them.
++    /// queued: rebinding a smoltcp socket drops them. An address picked
++    /// this way is picked again by the next connect() (127.0.0.1, then
++    /// the LAN address for a peer on the LAN); one bind() gave is kept.
+     fn connect_bound(
+         &mut self,
+         data: &mut Self::DataT,
++        bool_opts: &mut u32,
+         _port_set: &mut PortSet,
+         path: &str,
+         context: &Context,
+@@ -146,7 +149,8 @@ impl<'a> SchemeSocket for UdpSocket<'a> {
+             return Ok(false);
+         }
+         let local = self.endpoint();
+-        if local.addr.is_some() || local.port == 0 || udp::Socket::can_recv(self) {
++        let picked = *bool_opts & AUTO_SOURCE_BIT != 0;
++        if (local.addr.is_some() && !picked) || local.port == 0 || udp::Socket::can_recv(self) {
+             return Ok(false);
+         }
+         let Some(src) = context
+@@ -157,12 +161,16 @@ impl<'a> SchemeSocket for UdpSocket<'a> {
+         else {
+             return Ok(false);
+         };
++        if local.addr == Some(src) {
++            return Ok(true);
++        }
+         self.close();
+         self.bind(IpListenEndpoint {
+             addr: Some(src),
+             port: local.port,
+         })
+         .map_err(|_| SyscallError::new(syscall::EINVAL))?;
++        *bool_opts |= AUTO_SOURCE_BIT;
+         Ok(true)
+     }
+ 
+@@ -376,7 +384,12 @@ impl<'a> SchemeSocket for UdpSocket<'a> {
+                 }
+             }
+             _ => {
+-                let remote_endpoint = parse_endpoint(path);
++                let mut remote_endpoint = parse_endpoint(path);
++                // As on Linux, the peer 0.0.0.0 is this host: 127.0.0.1
++                // (smoltcp cannot send to 0.0.0.0).
++                if remote_endpoint.addr.is_none() && path.starts_with("0.0.0.0:") {
++                    remote_endpoint.addr = Some(Ipv4Address::LOCALHOST.into());
++                }
+                 if let SchemeFile::Socket(ref udp_handle) = *file {
+                     SchemeFile::Socket(udp_handle.clone_with_data(remote_endpoint))
+                 } else {
+@@ -404,8 +417,9 @@ impl<'a> SchemeSocket for UdpSocket<'a> {
+             // remote
+             match file {
+                 SchemeFile::Socket(SocketFile { data: endpoint, .. }) => {
+-                    if endpoint.is_specified() {
+-                        write!(w, "{}", endpoint).unwrap()
++                    // Connected to port 0 too (getpeername: 127.0.0.1:0).
++                    if let Some(addr) = endpoint.addr {
++                        write!(w, "{}:{}", addr, endpoint.port).unwrap()
+                     } else {
+                         write!(w, "0.0.0.0:{}", endpoint.port).unwrap()
+                     }

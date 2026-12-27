@@ -1,0 +1,46 @@
+diff --git a/drivers/storage/driver-block/src/ring.rs b/drivers/storage/driver-block/src/ring.rs
+index b104f5e85d07ad3e7f42af72a364c3f1a38195f6..3f041f9a29fb46a8c1c272a73c37d895fc9f9b00 100644
+--- a/drivers/storage/driver-block/src/ring.rs
++++ b/drivers/storage/driver-block/src/ring.rs
+@@ -841,8 +841,23 @@ impl<T: Disk + Clone + 'static, Hw: Hardware> SchemeAsync for RingDiskSchemeInne
+ 
+             Handle::Disk { num, pt } => {
+                 let disk = self.disks.get_mut(&num).ok_or(Error::new(EBADF))?;
+-                let block = offset / u64::from(disk.block_size());
+-                disk.read(pt, block, buf).await
++                // Any offset and length: whole blocks go straight to the
++                // disk, anything else through one bounce block (a short
++                // read, as for the other disk schemes).
++                let bs = u64::from(disk.block_size());
++                let (block, skip) = (offset / bs, (offset % bs) as usize);
++                let whole = buf.len() - buf.len() % bs as usize;
++                if skip == 0 && whole > 0 {
++                    return disk.read(pt, block, &mut buf[..whole]).await;
++                }
++                if buf.is_empty() {
++                    return Ok(0);
++                }
++                let mut bounce = vec![0u8; bs as usize];
++                disk.read(pt, block, &mut bounce).await?;
++                let n = buf.len().min(bounce.len() - skip);
++                buf[..n].copy_from_slice(&bounce[skip..skip + n]);
++                Ok(n)
+             }
+ 
+             Handle::SchemeRoot | Handle::Ring { .. } => Err(Error::new(EOPNOTSUPP)),
+@@ -860,8 +875,13 @@ impl<T: Disk + Clone + 'static, Hw: Hardware> SchemeAsync for RingDiskSchemeInne
+         match *self.handles.get_mut(id)? {
+             Handle::Disk { num, pt } => {
+                 let disk = self.disks.get_mut(&num).ok_or(Error::new(EBADF))?;
+-                let block = offset / u64::from(disk.block_size());
+-                disk.write(pt, block, buf).await
++                // Whole blocks only: rounding the offset down would write
++                // the data into the wrong block.
++                let bs = u64::from(disk.block_size());
++                if !offset.is_multiple_of(bs) {
++                    return Err(Error::new(EINVAL));
++                }
++                disk.write(pt, offset / bs, buf).await
+             }
+ 
+             Handle::List(_) | Handle::SchemeRoot | Handle::Ring { .. } => {

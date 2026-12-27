@@ -1,0 +1,64 @@
+diff --git a/src/arch/aarch64/device/mod.rs b/src/arch/aarch64/device/mod.rs
+index 3329c54148801eaa3e53dc0f3acc2cd2e880af98..eef0aaac0fae03eb4d73ca111b1afe00601f5139 100644
+--- a/src/arch/aarch64/device/mod.rs
++++ b/src/arch/aarch64/device/mod.rs
+@@ -43,6 +43,13 @@ unsafe fn init_root_ic(fdt: &Fdt) {
+ 
+ pub unsafe fn init_devicetree(fdt: &Fdt) {
+     unsafe {
++        info!(
++            "kernel entered {:.3} s after reset, now {:.3} s",
++            crate::arch::start::secs_since_reset(
++                crate::arch::start::KSTART_COUNTER.load(core::sync::atomic::Ordering::Relaxed)
++            ),
++            crate::arch::start::secs_since_reset(crate::arch::start::counter_now()),
++        );
+         info!("PSCI INIT");
+         psci::init(fdt);
+         info!("CPU TOPOLOGY INIT");
+diff --git a/src/arch/aarch64/start.rs b/src/arch/aarch64/start.rs
+index a890b05ec25a1433df0aff5285045b7f69f1a081..e92dfce29adc2259c92e71da1a80af08c72238a9 100644
+--- a/src/arch/aarch64/start.rs
++++ b/src/arch/aarch64/start.rs
+@@ -62,7 +62,25 @@ extern "C" fn kstart() {
+ }
+ 
+ /// The entry to Rust, all things must be initialized
++/// The generic timer's counter when the kernel was entered (it counts from
++/// reset), to tell firmware and bootloader time from kernel boot time.
++pub static KSTART_COUNTER: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
++
++/// Seconds since reset, from the generic timer's counter.
++pub fn secs_since_reset(counter: u64) -> f64 {
++    let freq: u64;
++    unsafe { core::arch::asm!("mrs {}, cntfrq_el0", out(reg) freq) };
++    counter as f64 / freq.max(1) as f64
++}
++
++pub fn counter_now() -> u64 {
++    let ticks: u64;
++    unsafe { core::arch::asm!("isb", "mrs {}, cntpct_el0", out(reg) ticks) };
++    ticks
++}
++
+ unsafe extern "C" fn start(args_ptr: *const KernelArgs) -> ! {
++    KSTART_COUNTER.store(counter_now(), core::sync::atomic::Ordering::Relaxed);
+     unsafe {
+         let bootstrap = {
+             let args = args_ptr.read();
+diff --git a/src/syscall/process.rs b/src/syscall/process.rs
+index 4eb84f37320112cb6240259793fe9e0b730add2b..2d538a6351afde887dba63763b3d3882bb04d4f8 100644
+--- a/src/syscall/process.rs
++++ b/src/syscall/process.rs
+@@ -251,6 +251,11 @@ pub unsafe fn usermode_bootstrap(bootstrap: &Bootstrap, token: &mut CleanLockTok
+ 
+     let bootstrap_entry = u64::from_le_bytes(bootstrap_slice[0x1a..0x22].try_into().unwrap());
+     debug!("Bootstrap entry point: {:X}", bootstrap_entry);
++    #[cfg(target_arch = "aarch64")]
++    info!(
++        "userspace starts {:.3} s after reset",
++        crate::arch::start::secs_since_reset(crate::arch::start::counter_now())
++    );
+     assert_ne!(bootstrap_entry, 0);
+ 
+     // Start in a minimal environment without any stack.

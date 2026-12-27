@@ -1,0 +1,87 @@
+diff --git a/src/platform/redox/epoll.rs b/src/platform/redox/epoll.rs
+index aed5939d44231b2d0ea7a764a9e1b4fed4ac9679..34d70ea5f4b309b3dae9beca05e39e68cb5d4e74 100644
+--- a/src/platform/redox/epoll.rs
++++ b/src/platform/redox/epoll.rs
+@@ -9,10 +9,22 @@ use super::{
+ use crate::{
+     error::Errno,
+     header::{bits_sigset_t::sigset_t, errno::*, fcntl::*, sys_epoll::*},
++    sync::Mutex,
+ };
++use alloc::collections::BTreeMap;
+ use core::{mem, ptr, slice};
+ use syscall::{data::Event, flag::EVENT_READ};
+ 
++/// Level-triggered registrations, (epoll fd, fd) -> (events, data).
++///
++/// The event queue reports a file's readiness when it is registered and
++/// then only on changes (edge-triggered). epoll is level-triggered unless
++/// EPOLLET or EPOLLONESHOT is given: a file that is still ready must be
++/// reported again by the next wait. After a wait returns an event for such
++/// a file, it is registered again, which makes the kernel check its
++/// readiness and queue a new event if it is still ready.
++static LEVEL: Mutex<BTreeMap<(usize, c_int), (c_uint, usize)>> = Mutex::new(BTreeMap::new());
++
+ fn epoll_to_event_flags(epoll: c_uint) -> syscall::EventFlags {
+     let mut event_flags = syscall::EventFlags::empty();
+ 
+@@ -83,8 +95,15 @@ impl Sys {
+                         data: event.data.into(),
+                     },
+                 )?;
++                let mut level = LEVEL.lock();
++                if event.events & (EPOLLET | EPOLLONESHOT) == 0 {
++                    level.insert((epfd, fd), (event.events, event.data.into()));
++                } else {
++                    level.remove(&(epfd, fd));
++                }
+             }
+             EPOLL_CTL_DEL => {
++                LEVEL.lock().remove(&(epfd, fd));
+                 redox_rt::sys::posix_write(
+                     epfd,
+                     &Event {
+@@ -137,6 +156,7 @@ impl Sys {
+ 
+         let events_ptr = events.as_mut_ptr();
+         let mut count = 0;
++        let mut reported = alloc::vec::Vec::new();
+ 
+         for i in 0..read {
+             // SAFETY:
+@@ -148,6 +168,7 @@ impl Sys {
+                 if event.id == syscall::EVENT_TIMEOUT_ID {
+                     continue;
+                 }
++                reported.push(event.id);
+                 let new_event =
+                     epoll_event::new(event_flags_to_epoll(event.flags), event.data.into());
+                 events_ptr.add(count).write(new_event);
+@@ -155,6 +176,27 @@ impl Sys {
+             }
+         }
+ 
++        // Re-arm the level-triggered files that were just reported.
++        let level = LEVEL.lock();
++        for id in reported {
++            let Ok(fd) = c_int::try_from(id) else {
++                continue;
++            };
++            if let Some(&(events, data)) = level.get(&(epfd, fd)) {
++                // A failure (the file was closed meanwhile) only means
++                // there is nothing left to report for it.
++                let _ = redox_rt::sys::posix_write(
++                    epfd,
++                    &Event {
++                        id,
++                        flags: epoll_to_event_flags(events),
++                        data,
++                    },
++                );
++            }
++        }
++        drop(level);
++
+         Ok(count)
+     }
+ }

@@ -1,0 +1,94 @@
+diff --git a/src/sync/ordered.rs b/src/sync/ordered.rs
+index 762547b8c4290d87ae9b7658dd5418f9265e0b5b..fb4f6a5cf1c670193ef5069b1c02b22a32583ffa 100644
+--- a/src/sync/ordered.rs
++++ b/src/sync/ordered.rs
+@@ -235,6 +235,7 @@ impl<L: Level, T> Mutex<L, T> {
+                     None => {
+                         my_percpu.maybe_handle_tlb_shootdown();
+                         backoff.snooze();
++                        wait_while(Some(my_percpu), || self.inner.is_locked());
+                         #[cfg(feature = "busy_panic")]
+                         {
+                             i -= 1;
+@@ -345,6 +346,23 @@ impl Backoff {
+     }
+ }
+ 
++/// Waits with plain loads while the lock looks taken, before the next
++/// attempt. Every attempt writes the lock word (a reader's attempt is an
++/// atomic add, undone if a writer holds it), which clears the holder's
++/// exclusive monitor: on the RK3399 two CPUs retrying a registry lock kept
++/// its writer from releasing it, a livelock the watchdog reset (event::
++/// unregister_file spinning in its release). Plain loads leave the line
++/// shared, so the holder's release goes through.
++#[inline(always)]
++fn wait_while(my_percpu: Option<&PercpuBlock>, busy: impl Fn() -> bool) {
++    while busy() {
++        if let Some(percpu) = my_percpu {
++            percpu.maybe_handle_tlb_shootdown();
++        }
++        core::hint::spin_loop();
++    }
++}
++
+ #[derive(Debug)]
+ pub struct RwLock<L: Level, T> {
+     inner: spin::RwLock<T>,
+@@ -473,6 +491,9 @@ impl<L: Level, T> RwLock<L, T> {
+                     None => {
+                         my_percpu.maybe_handle_tlb_shootdown();
+                         backoff.snooze();
++                        wait_while(Some(my_percpu), || {
++                            self.inner.writer_count() != 0 || self.inner.reader_count() != 0
++                        });
+                         #[cfg(feature = "busy_panic")]
+                         {
+                             i -= 1;
+@@ -516,6 +537,7 @@ impl<L: Level, T> RwLock<L, T> {
+                     None => {
+                         my_percpu.maybe_handle_tlb_shootdown();
+                         backoff.snooze();
++                        wait_while(Some(my_percpu), || self.inner.writer_count() != 0);
+                         #[cfg(feature = "busy_panic")]
+                         {
+                             i -= 1;
+@@ -549,6 +571,7 @@ impl<L: Level, T> RwLock<L, T> {
+                     None => {
+                         my_percpu.maybe_handle_tlb_shootdown();
+                         backoff.snooze();
++                        wait_while(Some(my_percpu), || self.inner.writer_count() != 0);
+                         #[cfg(feature = "busy_panic")]
+                         {
+                             i -= 1;
+@@ -610,6 +633,9 @@ impl<L: Level, T> RwLock<L, T> {
+                     None => {
+                         my_percpu.maybe_handle_tlb_shootdown();
+                         backoff.snooze();
++                        wait_while(Some(my_percpu), || {
++                            self.inner.writer_count() != 0 || self.inner.reader_count() != 0
++                        });
+                         #[cfg(feature = "busy_panic")]
+                         {
+                             i -= 1;
+@@ -643,6 +669,7 @@ impl<L: Level, T> RwLock<L, T> {
+                     None => {
+                         my_percpu.maybe_handle_tlb_shootdown();
+                         backoff.snooze();
++                        wait_while(Some(my_percpu), || self.inner.writer_count() != 0);
+                         #[cfg(feature = "busy_panic")]
+                         {
+                             i -= 1;
+@@ -665,7 +692,12 @@ impl<L: Level, T> RwLock<L, T> {
+         let guard = loop {
+             match self.inner.try_write() {
+                 Some(guard) => break guard,
+-                None => backoff.snooze(),
++                None => {
++                    backoff.snooze();
++                    wait_while(None, || {
++                        self.inner.writer_count() != 0 || self.inner.reader_count() != 0
++                    });
++                }
+             }
+         };
+         core::mem::forget(guard);

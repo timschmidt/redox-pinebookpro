@@ -1,0 +1,166 @@
+diff --git a/src/platform/redox/mod.rs b/src/platform/redox/mod.rs
+index 431d1560006ee6fbe3d189964daf460b44a46f7e..728ff5605dad3ac8ab19fc0b55df96e270b0e03c 100644
+--- a/src/platform/redox/mod.rs
++++ b/src/platform/redox/mod.rs
+@@ -21,7 +21,7 @@ use syscall::{
+ 
+ use self::{
+     exec::Executable,
+-    path::{FileLock, openat2, openat2_path},
++    path::{openat2, openat2_path},
+ };
+ use super::{Pal, PalSignal, Read, types::*};
+ use crate::{
+@@ -1438,10 +1438,11 @@ impl Pal for Sys {
+     }
+ 
+     fn posix_fallocate(fd: c_int, offset: u64, length: NonZeroU64) -> Result<()> {
+-        // Redox doesn't actually have flock yet but presumably the file will need to be locked to
+-        // avoid accidentally truncating it if the length changes.
+-        let _guard = FileLock::lock(fd, sys_file::LOCK_EX)?;
+-
++        // No lock, as in glibc: an advisory lock does not keep other writers from changing the
++        // length anyway, and this one (a flock, which on Redox is a whole-file OFD lock) was
++        // refused while the process held record locks on the file, which SQLite does when it
++        // extends a database: the wait never ended. If the file grows between fstat and
++        // ftruncate below, ftruncate cuts it back to offset + length.
+         // posix_fallocate is less nuanced than the Linux syscall fallocate.
+         // If the byte range is already allocated, posix_fallocate doesn't do any extra work.
+         // If the byte range is unallocated; free, uninitialized bytes are reserved.
+diff --git a/src/platform/redox/path.rs b/src/platform/redox/path.rs
+index 790d1f4a5f2e0653ad195b1469497c03eea0e1e2..e066bb0618aa622924606b05bd32194759950e17 100644
+--- a/src/platform/redox/path.rs
++++ b/src/platform/redox/path.rs
+@@ -17,7 +17,7 @@ use crate::{
+     c_str::CStr,
+     error::Errno,
+     fs::File,
+-    header::{fcntl, limits, sys_file},
++    header::{fcntl, limits},
+     out::Out,
+     sync::rwlock::{ReadGuard, RwLock},
+ };
+@@ -510,40 +510,6 @@ pub fn dir_path_and_fd_path(
+     Ok((scheme.canonicalize_as_scheme(dir_to_open.into()), ref_path))
+ }
+ 
+-pub struct FileLock(c_int);
+-
+-impl FileLock {
+-    pub fn lock(fd: c_int, op: c_int) -> Result<Self> {
+-        const LOCK_SH_NB: c_int = sys_file::LOCK_SH | sys_file::LOCK_NB;
+-        const LOCK_EX_NB: c_int = sys_file::LOCK_EX | sys_file::LOCK_NB;
+-        const LOCK_UN_NB: c_int = sys_file::LOCK_UN | sys_file::LOCK_NB;
+-        match op {
+-            sys_file::LOCK_SH
+-            | sys_file::LOCK_EX
+-            | sys_file::LOCK_UN
+-            | LOCK_SH_NB
+-            | LOCK_EX_NB
+-            | LOCK_UN_NB => {
+-                Sys::flock(fd, op)?;
+-                Ok(Self(fd))
+-            }
+-            _ => Err(Error::new(EINVAL)),
+-        }
+-    }
+-
+-    pub fn unlock(self) -> Result<()> {
+-        Sys::flock(self.0, sys_file::LOCK_UN).map_err(Into::into)
+-    }
+-}
+-
+-impl Drop for FileLock {
+-    fn drop(&mut self) {
+-        // FIXME should fd be fed into the flock call below?
+-        let _fd = self.0;
+-        self.0 = -1;
+-        let _ = Sys::flock(self.0, sys_file::LOCK_UN);
+-    }
+-}
+ /// Resolve `path` under `dirfd`.
+ ///
+ /// See [`openat2`] for more information.
+diff --git a/tests/Makefile.tests.mk b/tests/Makefile.tests.mk
+index b30ef367d113bca5df5414089130e0079cc6c9bf..f2cbc1f65429bdc1a31892c0cb1cf4b6eca3b085 100644
+--- a/tests/Makefile.tests.mk
++++ b/tests/Makefile.tests.mk
+@@ -316,6 +316,7 @@ VARIED_NAMES=\
+ 	sys_mman/posix_madvise \
+ 	sys_resource/constants \
+ 	sys_resource/nofile \
++	fcntl/posix_fallocate_locked \
+ 	sys_socket/getpeername \
+ 	sys_socket/msg_nosignal \
+ 	sys_socket/unixrecvmsg-preaccept \
+diff --git a/tests/fcntl/posix_fallocate_locked.c b/tests/fcntl/posix_fallocate_locked.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..13ec0b61f4267596146ee9dd6803f76f95306b90
+--- /dev/null
++++ b/tests/fcntl/posix_fallocate_locked.c
+@@ -0,0 +1,65 @@
++// posix_fallocate on a file the process holds record locks on (as SQLite
++// does when it extends a database) returns, and leaves no lock behind.
++#include <errno.h>
++#include <fcntl.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/file.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++static int setlk(int fd, short type, off_t start, off_t len) {
++    struct flock fl = { .l_type = type, .l_whence = SEEK_SET, .l_start = start, .l_len = len };
++    return fcntl(fd, F_SETLK, &fl);
++}
++
++int main(void) {
++    char path[] = "/tmp/pfalloclock.XXXXXX";
++    int fd = mkstemp(path);
++    if (fd == -1) {
++        perror("mkstemp");
++        return EXIT_FAILURE;
++    }
++    int status = EXIT_FAILURE;
++
++    // SQLite's SHARED and RESERVED locks.
++    if (setlk(fd, F_RDLCK, 0x40000002, 510) || setlk(fd, F_WRLCK, 0x40000001, 1)) {
++        perror("F_SETLK");
++        goto out;
++    }
++
++    // It waited for good: let SIGALRM end the test instead.
++    alarm(10);
++    int r = posix_fallocate(fd, 0, 65536);
++    alarm(0);
++    if (r != 0) {
++        printf("posix_fallocate: %s\n", strerror(r));
++        goto out;
++    }
++    struct stat st;
++    if (fstat(fd, &st) || st.st_size != 65536) {
++        printf("size %lld, want 65536\n", (long long)st.st_size);
++        goto out;
++    }
++
++    // With the record locks gone, nothing may hold the file.
++    if (setlk(fd, F_UNLCK, 0, 0)) {
++        perror("F_UNLCK");
++        goto out;
++    }
++    int fd2 = open(path, O_RDWR);
++    if (flock(fd2, LOCK_EX | LOCK_NB)) {
++        printf("flock after posix_fallocate: %s\n", strerror(errno));
++        close(fd2);
++        goto out;
++    }
++    close(fd2);
++
++    puts("ok");
++    status = EXIT_SUCCESS;
++out:
++    close(fd);
++    unlink(path);
++    return status;
++}

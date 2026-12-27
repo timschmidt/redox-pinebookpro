@@ -1,0 +1,222 @@
+diff --git a/netstack/src/port_set.rs b/netstack/src/port_set.rs
+index 01626b55181c384dff0127034841dfb55d2eb37a..28782edcbac3a16bf2b634fe12b8e45a5237ec80 100644
+--- a/netstack/src/port_set.rs
++++ b/netstack/src/port_set.rs
+@@ -1,4 +1,5 @@
+ use std::collections::btree_map::{BTreeMap, Entry};
++use std::collections::BTreeSet;
+ 
+ pub struct PortSet {
+     from: u16,
+@@ -8,6 +9,9 @@ pub struct PortSet {
+     /// Listening handles per port (TCP): a port that only connections
+     /// hold can be listened on again (see add_listener).
+     listeners: BTreeMap<u16, usize>,
++    /// Ports whose holders all set SO_REUSEADDR (UDP): another socket
++    /// that sets it can bind them too.
++    reusable: BTreeSet<u16>,
+ }
+ 
+ impl PortSet {
+@@ -22,6 +26,7 @@ impl PortSet {
+             next: 0,
+             ports: BTreeMap::new(),
+             listeners: BTreeMap::new(),
++            reusable: BTreeSet::new(),
+         })
+     }
+ 
+@@ -55,6 +60,30 @@ impl PortSet {
+         }
+     }
+ 
++    /// claim_port, or, with `reuse` (SO_REUSEADDR), a share of a port whose
++    /// holders all set it.
++    pub fn claim_port_shared(&mut self, port: u16, reuse: bool) -> bool {
++        match self.ports.entry(port) {
++            Entry::Vacant(entry) => {
++                entry.insert(1);
++                if reuse {
++                    self.reusable.insert(port);
++                }
++                true
++            }
++            Entry::Occupied(mut entry) if reuse && self.reusable.contains(&port) => {
++                *entry.get_mut() += 1;
++                true
++            }
++            Entry::Occupied(_) => false,
++        }
++    }
++
++    /// Mark a port just given out as held by a socket with SO_REUSEADDR.
++    pub fn set_reusable(&mut self, port: u16) {
++        self.reusable.insert(port);
++    }
++
+     /// Whether some socket holds the port.
+     pub fn is_claimed(&self, port: u16) -> bool {
+         self.ports.contains_key(&port)
+@@ -87,6 +116,7 @@ impl PortSet {
+             *entry.get_mut() -= 1;
+             if *entry.get() == 0 {
+                 entry.remove();
++                self.reusable.remove(&port);
+             }
+         }
+     }
+@@ -127,6 +157,20 @@ mod tests {
+         assert_eq!(set.get_port(), Some(3));
+     }
+ 
++    #[test]
++    fn reusable_ports_are_shared() {
++        let mut set = PortSet::new(1, 3).unwrap();
++        assert!(set.claim_port_shared(5, true));
++        assert!(set.claim_port_shared(5, true));
++        assert!(!set.claim_port_shared(5, false));
++        assert!(set.claim_port_shared(6, false));
++        assert!(!set.claim_port_shared(6, true));
++        set.release_port(5);
++        set.release_port(5);
++        assert!(set.claim_port_shared(5, false));
++        assert!(!set.claim_port_shared(5, true));
++    }
++
+     #[test]
+     fn whole_range() {
+         let mut set = PortSet::new(1, 0xffff).unwrap();
+diff --git a/netstack/src/scheme/icmp.rs b/netstack/src/scheme/icmp.rs
+index 75c558bc55b016784b48f0135fefa89c45f6743d..a84900fd9021d7894341e49ac318c23ce0933c2b 100644
+--- a/netstack/src/scheme/icmp.rs
++++ b/netstack/src/scheme/icmp.rs
+@@ -78,6 +78,7 @@ impl<'a> SchemeSocket for IcmpSocket<'a> {
+         socket_set: &mut SocketSet,
+         path: &str,
+         _uid: u32,
++        _bool_opts: u32,
+         ident_set: &mut Self::SchemeDataT,
+         _context: &Context,
+     ) -> SyscallResult<(SocketHandle, Self::DataT)> {
+diff --git a/netstack/src/scheme/ip.rs b/netstack/src/scheme/ip.rs
+index a70a73fb5e891b5cbb596e1e4128e755cc1d4e80..a13a8c6ead13a46fa9e1d9760555b2e5c2582589 100644
+--- a/netstack/src/scheme/ip.rs
++++ b/netstack/src/scheme/ip.rs
+@@ -61,6 +61,7 @@ impl<'a> SchemeSocket for RawSocket<'a> {
+         socket_set: &mut SocketSet,
+         path: &str,
+         uid: u32,
++        _bool_opts: u32,
+         _: &mut Self::SchemeDataT,
+         _context: &Context,
+     ) -> SyscallResult<(SocketHandle, Self::DataT)> {
+diff --git a/netstack/src/scheme/socket.rs b/netstack/src/scheme/socket.rs
+index 86d4277e2044fb1506d89052a33151c82d4ae96f..0bef565c9994dfb677c7fab9844839589edd6906 100644
+--- a/netstack/src/scheme/socket.rs
++++ b/netstack/src/scheme/socket.rs
+@@ -47,6 +47,9 @@ fn bool_opt_bit(name: usize) -> Option<u32> {
+     }
+ }
+ 
++/// SO_REUSEADDR's bit in `bool_opts`.
++pub const SO_REUSEADDR_BIT: u32 = 1 << 2;
++
+ /// TCP_NODELAY, kept in `bool_opts` with the socket-level options (no SO_
+ /// option uses this bit) and applied to the TCP socket (Nagle off).
+ pub const TCP_NODELAY_BIT: u32 = 1 << 31;
+@@ -309,6 +312,7 @@ where
+         sockets: &mut SocketSet,
+         path: &str,
+         uid: u32,
++        _bool_opts: u32,
+         data: &mut Self::SchemeDataT,
+         context: &Context,
+     ) -> SyscallResult<(SocketHandle, Self::DataT)>;
+@@ -965,6 +969,7 @@ where
+         gid: u32,
+         read_enabled: bool,
+         write_enabled: bool,
++        bool_opts: u32,
+     ) -> SyscallResult<OpenResult> {
+         if path.is_empty() {
+             let null = NullFile {
+@@ -990,6 +995,7 @@ where
+                 &mut self.socket_set.borrow_mut(),
+                 path,
+                 uid,
++                bool_opts,
+                 &mut self.scheme_data,
+                 &self.context,
+             )?;
+@@ -1037,7 +1043,7 @@ where
+         ctx: &CallerCtx,
+     ) -> SyscallResult<OpenResult> {
+         match self.handles.get(fd)? {
+-            Handle::SchemeRoot => self.open_inner(path, flags, ctx.uid, ctx.gid, true, true),
++            Handle::SchemeRoot => self.open_inner(path, flags, ctx.uid, ctx.gid, true, true, 0),
+             _ => Err(SyscallError::new(syscall::EACCES)),
+         }
+     }
+@@ -1265,7 +1271,7 @@ where
+ 
+                     // dup from empty path to a new path
+                     let result =
+-                        self.open_inner(open_path, flags, uid, gid, read_enabled, write_enabled)?;
++                        self.open_inner(open_path, flags, uid, gid, read_enabled, write_enabled, bool_opts)?;
+                     if let OpenResult::ThisScheme { number, .. } = result {
+                         if let Ok(Handle::File(SchemeFile::Socket(file))) =
+                             self.handles.get_mut(number)
+diff --git a/netstack/src/scheme/tcp.rs b/netstack/src/scheme/tcp.rs
+index 33a407442945a62f41496845a6d0d1db7ead1f56..e53c16589b38058f4bd9ef140d026306bb1a2f44 100644
+--- a/netstack/src/scheme/tcp.rs
++++ b/netstack/src/scheme/tcp.rs
+@@ -178,6 +178,7 @@ impl<'a> SchemeSocket for TcpSocket<'a> {
+         socket_set: &mut SocketSet,
+         path: &str,
+         uid: u32,
++        _bool_opts: u32,
+         port_set: &mut Self::SchemeDataT,
+         context: &Context,
+     ) -> SyscallResult<(SocketHandle, Self::DataT)> {
+diff --git a/netstack/src/scheme/udp.rs b/netstack/src/scheme/udp.rs
+index 8fe831701f6e0f4b408ff357e9a69280744eb6da..853a97d943c3927933116d7921b09351ee2d6aa3 100644
+--- a/netstack/src/scheme/udp.rs
++++ b/netstack/src/scheme/udp.rs
+@@ -9,7 +9,8 @@ use smoltcp::socket::udp::{self,
+ use smoltcp::wire::{IpEndpoint, IpListenEndpoint, Ipv4Address};
+ use syscall::{self, Error as SyscallError, Result as SyscallResult};
+ 
+-use super::socket::{Context, DupResult, SchemeFile, SchemeSocket, SocketFile, AUTO_SOURCE_BIT};
++use super::socket::{Context, DupResult, SchemeFile, SchemeSocket, SocketFile, AUTO_SOURCE_BIT,
++    SO_REUSEADDR_BIT};
+ use super::{parse_endpoint, SchemeWrapper, Smolnetd, SocketSet};
+ use crate::port_set::PortSet;
+ 
+@@ -194,6 +195,7 @@ impl<'a> SchemeSocket for UdpSocket<'a> {
+         socket_set: &mut SocketSet,
+         path: &str,
+         uid: u32,
++        bool_opts: u32,
+         port_set: &mut Self::SchemeDataT,
+         context: &Context,
+     ) -> SyscallResult<(SocketHandle, Self::DataT)> {
+@@ -222,12 +224,17 @@ impl<'a> SchemeSocket for UdpSocket<'a> {
+         );
+         let udp_socket = UdpSocket::new(rx_buffer, tx_buffer);
+ 
+-        // TODO: claim port with ethernet ip address
++        // As on Linux, sockets that all set SO_REUSEADDR can share a port
++        // (on any addresses).
++        let reuse = bool_opts & SO_REUSEADDR_BIT != 0;
+         if local_endpoint.port == 0 {
+             local_endpoint.port = port_set
+                 .get_port()
+                 .ok_or_else(|| SyscallError::new(syscall::EINVAL))?;
+-        } else if !port_set.claim_port(local_endpoint.port) {
++            if reuse {
++                port_set.set_reusable(local_endpoint.port);
++            }
++        } else if !port_set.claim_port_shared(local_endpoint.port, reuse) {
+             return Err(SyscallError::new(syscall::EADDRINUSE));
+         }
+ 

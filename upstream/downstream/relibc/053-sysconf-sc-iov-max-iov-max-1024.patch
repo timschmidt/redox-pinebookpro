@@ -1,0 +1,23 @@
+diff --git a/src/header/unistd/sysconf/redox.rs b/src/header/unistd/sysconf/redox.rs
+index 2410ab4e58cbbd41b253fe650c65c0d0d8aae8d0..2449d4f4db754e013fb322d659ac6d355ee78993 100644
+--- a/src/header/unistd/sysconf/redox.rs
++++ b/src/header/unistd/sysconf/redox.rs
+@@ -16,6 +16,10 @@ use crate::{
+ /// Rust's `libc` crate (0.2.191 and earlier) still passes them, so without
+ /// these `std::thread::available_parallelism()` fails with EINVAL, and with
+ /// it `cargo build`. None of them is used by a current constant.
++/// Linux's number. Python's asyncio reads os.sysconf("SC_IOV_MAX") when the
++/// socket module has sendmsg, and fails to import without it.
++pub const _SC_IOV_MAX: c_int = 60;
++
+ const LEGACY_SC_NPROCESSORS_CONF: c_int = 57;
+ const LEGACY_SC_NPROCESSORS_ONLN: c_int = 58;
+ const LEGACY_SC_PHYS_PAGES: c_int = 59;
+@@ -49,6 +53,7 @@ pub(super) fn sysconf_impl(name: c_int) -> c_long {
+         _SC_VERSION => 200809,
+         _SC_PAGESIZE => Sys::getpagesize().try_into().unwrap_or(-1),
+         _SC_RE_DUP_MAX => 32767,
++        _SC_IOV_MAX => limits::IOV_MAX as c_long,
+         _SC_GETGR_R_SIZE_MAX => -1,
+         _SC_GETPW_R_SIZE_MAX => -1,
+         _SC_LOGIN_NAME_MAX => 256,

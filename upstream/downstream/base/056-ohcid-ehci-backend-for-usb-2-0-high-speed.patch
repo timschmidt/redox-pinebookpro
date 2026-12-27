@@ -1,0 +1,1107 @@
+diff --git a/drivers/usb/ohcid/Cargo.toml b/drivers/usb/ohcid/Cargo.toml
+index ec5235468c10a8dc04d9666987e07529bc574729..9c7059941953d0f5958913b49a81ff3038c93239 100644
+--- a/drivers/usb/ohcid/Cargo.toml
++++ b/drivers/usb/ohcid/Cargo.toml
+@@ -1,6 +1,6 @@
+ [package]
+ name = "ohcid"
+-description = "OHCI (USB 1.1) host controller driver for device tree platforms"
++description = "OHCI (USB 1.1) and EHCI (USB 2.0) host controller driver for device tree platforms"
+ version = "0.1.0"
+ edition = "2021"
+ license = "MIT"
+diff --git a/drivers/usb/ohcid/src/hc.rs b/drivers/usb/ohcid/src/hc.rs
+index 43f5b099b0f0fd3602d6594d66d112b837f1bc50..cac95bc060da26756b3f60193b8318469e3e9bb8 100644
+--- a/drivers/usb/ohcid/src/hc.rs
++++ b/drivers/usb/ohcid/src/hc.rs
+@@ -29,6 +29,7 @@ use common::dma::Dma;
+ use log::{debug, error, info, trace, warn};
+ use syscall::error::{Error, Result, EINVAL, EIO, ENODEV, ENOMEM, ETIMEDOUT};
+ 
++use crate::hcd::{CtrlData, Dir, EpKind, PortStatus, Speed, Tt, XferResult};
+ use crate::regs::*;
+ 
+ const ED_POOL: usize = 256;
+@@ -46,22 +47,6 @@ const CONTROL_ANCHOR: u16 = 63;
+ const BULK_ANCHOR: u16 = 64;
+ const FIRST_FREE_ED: u16 = 65;
+ 
+-/// USB spec: a control transfer has to complete within 5 seconds.
+-pub const CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
+-
+-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+-pub enum EpKind {
+-    Control,
+-    Bulk,
+-    Interrupt,
+-}
+-
+-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+-pub enum Dir {
+-    In,
+-    Out,
+-}
+-
+ /// A hardware endpoint: an ED linked into one of the schedules, plus its dummy tail TD.
+ #[derive(Debug)]
+ pub struct HwEndpoint {
+@@ -88,20 +73,6 @@ pub struct Pending {
+     pub dir: Dir,
+ }
+ 
+-#[derive(Clone, Copy, Debug)]
+-pub struct XferResult {
+-    /// Condition code of the first TD that did not complete with NoError, or NoError.
+-    pub cc: u32,
+-    /// Number of data bytes transferred.
+-    pub bytes: usize,
+-}
+-
+-pub enum CtrlData<'a> {
+-    None,
+-    In(&'a mut [u8]),
+-    Out(&'a [u8]),
+-}
+-
+ fn phys32(phys: usize) -> u32 {
+     u32::try_from(phys).expect("ohcid: DMA address above 4 GiB, OHCI only supports 32-bit")
+ }
+@@ -1078,3 +1049,133 @@ pub fn port_status_str(status: u32) -> String {
+     }
+     s
+ }
++
++impl crate::hcd::HostController for Hc {
++    type Endpoint = HwEndpoint;
++    type Pending = Pending;
++
++    const MAX_TRANSFER_BYTES: usize = MAX_TRANSFER_BYTES;
++    const MAX_CONTROL_BYTES: usize = MAX_CONTROL_BYTES;
++
++    fn ports(&self) -> u8 {
++        self.ndp
++    }
++
++    fn port_status(&self, port: u8) -> PortStatus {
++        let raw = Hc::port_status(self, port);
++        PortStatus {
++            connected: raw & RH_PS_CCS != 0,
++            enabled: raw & RH_PS_PES != 0,
++            connect_change: raw & RH_PS_CSC != 0,
++            enable_change: raw & RH_PS_PESC != 0,
++            overcurrent_change: raw & RH_PS_OCIC != 0,
++            speed: if raw & RH_PS_LSDA != 0 { Speed::Low } else { Speed::Full },
++            raw,
++        }
++    }
++
++    fn port_status_str(&self, status: &PortStatus) -> String {
++        port_status_str(status.raw)
++    }
++
++    fn port_clear_change(&self, port: u8, status: &PortStatus) {
++        Hc::port_clear_change(self, port, status.raw & (RH_PS_CSC | RH_PS_PESC | RH_PS_OCIC));
++    }
++
++    fn reset_port(&mut self, port: u8) -> Result<Speed> {
++        Ok(if Hc::reset_port(self, port)? { Speed::Low } else { Speed::Full })
++    }
++
++    fn enable_completion_interrupt(&mut self) {
++        Hc::enable_completion_interrupt(self)
++    }
++
++    fn clear_completion_interrupt(&mut self) {
++        Hc::clear_completion_interrupt(self)
++    }
++
++    fn check_health(&mut self) -> bool {
++        Hc::check_health(self)
++    }
++
++    fn create_endpoint(
++        &mut self,
++        kind: EpKind,
++        address: u8,
++        endpoint_number: u8,
++        dir: Option<Dir>,
++        speed: Speed,
++        _tt: Option<Tt>,
++        max_packet_size: u16,
++        interval: u8,
++    ) -> Result<HwEndpoint> {
++        if speed == Speed::High {
++            error!("OHCI cannot drive high-speed devices");
++            return Err(Error::new(EINVAL));
++        }
++        Hc::create_endpoint(
++            self,
++            kind,
++            address,
++            endpoint_number,
++            dir,
++            speed == Speed::Low,
++            max_packet_size,
++            interval,
++        )
++    }
++
++    fn set_address(&mut self, ep: &HwEndpoint, address: u8, max_packet_size: u16) {
++        self.set_ed_address(ep, address, max_packet_size)
++    }
++
++    fn destroy_endpoint(&mut self, ep: HwEndpoint, pending: Option<Pending>) {
++        Hc::destroy_endpoint(self, ep, pending)
++    }
++
++    fn endpoint_kind(&self, ep: &HwEndpoint) -> EpKind {
++        ep.kind
++    }
++
++    fn submit(&mut self, ep: &mut HwEndpoint, dir: Dir, buf: &Dma<[u8]>, len: usize) -> Result<Pending> {
++        Hc::submit(self, ep, dir, buf, len)
++    }
++
++    fn pending_len(pending: &Pending) -> usize {
++        pending.len
++    }
++
++    fn pending_dir(pending: &Pending) -> Dir {
++        pending.dir
++    }
++
++    fn is_done(&self, ep: &HwEndpoint, _pending: &Pending) -> bool {
++        Hc::is_done(self, ep)
++    }
++
++    fn is_halted(&self, ep: &HwEndpoint) -> bool {
++        Hc::is_halted(self, ep)
++    }
++
++    fn collect(&mut self, ep: &mut HwEndpoint, pending: Pending, keep_stall_halt: bool) -> XferResult {
++        Hc::collect(self, ep, pending, keep_stall_halt)
++    }
++
++    fn cancel(&mut self, ep: &mut HwEndpoint, pending: Pending) {
++        Hc::cancel(self, ep, pending)
++    }
++
++    fn reset_endpoint(&mut self, ep: &HwEndpoint) {
++        Hc::reset_endpoint(self, ep)
++    }
++
++    fn control(
++        &mut self,
++        ep: &mut HwEndpoint,
++        setup: [u8; 8],
++        data: CtrlData<'_>,
++        timeout: Duration,
++    ) -> Result<XferResult> {
++        Hc::control(self, ep, setup, data, timeout)
++    }
++}
+diff --git a/drivers/usb/ohcid/src/hcd.rs b/drivers/usb/ohcid/src/hcd.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..496990be198ee4cd4c987bb41f8665f532637c6e
+--- /dev/null
++++ b/drivers/usb/ohcid/src/hcd.rs
+@@ -0,0 +1,209 @@
++//! The interface between the USB device layer (`ohci.rs`, enumeration and the xhcid scheme
++//! protocol) and a host controller backend: OHCI (`hc.rs`) or EHCI (`ehci.rs`).
++
++use std::fmt::Debug;
++use std::time::Duration;
++
++use common::dma::Dma;
++use syscall::error::Result;
++
++/// USB spec: a control transfer has to complete within 5 seconds.
++pub const CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
++
++/// Transfer completion codes. These are the OHCI condition codes (OHCI 4.3.3); other
++/// backends translate their status into them.
++pub mod cc {
++    pub const NO_ERROR: u32 = 0;
++    pub const CRC: u32 = 1;
++    pub const BIT_STUFFING: u32 = 2;
++    pub const DATA_TOGGLE_MISMATCH: u32 = 3;
++    pub const STALL: u32 = 4;
++    pub const DEVICE_NOT_RESPONDING: u32 = 5;
++    pub const PID_CHECK_FAILURE: u32 = 6;
++    pub const UNEXPECTED_PID: u32 = 7;
++    pub const DATA_OVERRUN: u32 = 8;
++    pub const DATA_UNDERRUN: u32 = 9;
++    pub const BUFFER_OVERRUN: u32 = 12;
++    pub const BUFFER_UNDERRUN: u32 = 13;
++    pub const NOT_ACCESSED_E: u32 = 14;
++    pub const NOT_ACCESSED_F: u32 = 15;
++
++    pub fn name(cc: u32) -> &'static str {
++        match cc {
++            NO_ERROR => "NoError",
++            CRC => "CRC",
++            BIT_STUFFING => "BitStuffing",
++            DATA_TOGGLE_MISMATCH => "DataToggleMismatch",
++            STALL => "Stall",
++            DEVICE_NOT_RESPONDING => "DeviceNotResponding",
++            PID_CHECK_FAILURE => "PIDCheckFailure",
++            UNEXPECTED_PID => "UnexpectedPID",
++            DATA_OVERRUN => "DataOverrun",
++            DATA_UNDERRUN => "DataUnderrun",
++            BUFFER_OVERRUN => "BufferOverrun",
++            BUFFER_UNDERRUN => "BufferUnderrun",
++            NOT_ACCESSED_E | NOT_ACCESSED_F => "NotAccessed",
++            _ => "Reserved",
++        }
++    }
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum EpKind {
++    Control,
++    Bulk,
++    Interrupt,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Dir {
++    In,
++    Out,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Speed {
++    Low,
++    Full,
++    High,
++}
++
++impl Speed {
++    pub fn name(self) -> &'static str {
++        match self {
++            Speed::Low => "low-speed",
++            Speed::Full => "full-speed",
++            Speed::High => "high-speed",
++        }
++    }
++}
++
++/// The transaction translator a full/low speed device behind a high speed hub is reached
++/// through: the USB address of that hub and the hub port number.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct Tt {
++    pub hub_address: u8,
++    pub hub_port: u8,
++}
++
++#[derive(Clone, Copy, Debug)]
++pub struct XferResult {
++    /// Completion code (`cc`) of the transfer.
++    pub cc: u32,
++    /// Number of data bytes transferred.
++    pub bytes: usize,
++}
++
++pub enum CtrlData<'a> {
++    None,
++    In(&'a mut [u8]),
++    Out(&'a [u8]),
++}
++
++/// Root hub port state, in backend independent terms.
++#[derive(Clone, Copy, Debug)]
++pub struct PortStatus {
++    pub connected: bool,
++    pub enabled: bool,
++    pub connect_change: bool,
++    pub enable_change: bool,
++    pub overcurrent_change: bool,
++    /// Speed of the attached device, valid if `enabled`.
++    pub speed: Speed,
++    /// The raw register value, for logging.
++    pub raw: u32,
++}
++
++impl PortStatus {
++    pub fn any_change(&self) -> bool {
++        self.connect_change || self.enable_change || self.overcurrent_change
++    }
++}
++
++/// A host controller backend.
++///
++/// Endpoints are created per device endpoint and linked into the controller's schedule; at
++/// most one transfer is pending on an endpoint at a time.
++pub trait HostController {
++    /// A hardware endpoint linked into the schedule.
++    type Endpoint: Debug;
++    /// A queued transfer.
++    type Pending: Debug;
++
++    /// Upper bound for one bulk/interrupt transfer request.
++    const MAX_TRANSFER_BYTES: usize;
++    /// Upper bound for a control transfer data stage.
++    const MAX_CONTROL_BYTES: usize;
++
++    /// Number of root hub ports.
++    fn ports(&self) -> u8;
++    fn port_status(&self, port: u8) -> PortStatus;
++    fn port_status_str(&self, status: &PortStatus) -> String;
++    /// Acknowledges the change bits reported in `status`.
++    fn port_clear_change(&self, port: u8, status: &PortStatus);
++    /// Resets a root port and returns the speed of the attached device.
++    ///
++    /// Fails with `EXDEV` if the device was handed over to a companion controller.
++    fn reset_port(&mut self, port: u8) -> Result<Speed>;
++
++    fn enable_completion_interrupt(&mut self);
++    fn clear_completion_interrupt(&mut self);
++    /// Logs (and acknowledges) controller error conditions. Returns false if the controller
++    /// stopped working.
++    fn check_health(&mut self) -> bool;
++
++    /// Creates an endpoint and links it into the schedule. `interval` is the raw
++    /// `bInterval` of the endpoint descriptor.
++    #[allow(clippy::too_many_arguments)]
++    fn create_endpoint(
++        &mut self,
++        kind: EpKind,
++        address: u8,
++        endpoint_number: u8,
++        dir: Option<Dir>,
++        speed: Speed,
++        tt: Option<Tt>,
++        max_packet_size: u16,
++        interval: u8,
++    ) -> Result<Self::Endpoint>;
++    /// Updates the address and max packet size of an idle endpoint (after SET_ADDRESS).
++    fn set_address(&mut self, ep: &Self::Endpoint, address: u8, max_packet_size: u16);
++    /// Unlinks an endpoint and frees it together with the pending transfer, if any.
++    fn destroy_endpoint(&mut self, ep: Self::Endpoint, pending: Option<Self::Pending>);
++    fn endpoint_kind(&self, ep: &Self::Endpoint) -> EpKind;
++
++    /// Queues a bulk or interrupt transfer of `len` bytes from/to `buf`.
++    fn submit(
++        &mut self,
++        ep: &mut Self::Endpoint,
++        dir: Dir,
++        buf: &Dma<[u8]>,
++        len: usize,
++    ) -> Result<Self::Pending>;
++    fn pending_len(pending: &Self::Pending) -> usize;
++    fn pending_dir(pending: &Self::Pending) -> Dir;
++    fn is_done(&self, ep: &Self::Endpoint, pending: &Self::Pending) -> bool;
++    fn is_halted(&self, ep: &Self::Endpoint) -> bool;
++    /// Evaluates a finished transfer and frees its descriptors.
++    ///
++    /// If the endpoint halted, the halt is cleared unless `keep_stall_halt` is set and the
++    /// error was a STALL (so clients can observe the halted endpoint and reset it).
++    fn collect(
++        &mut self,
++        ep: &mut Self::Endpoint,
++        pending: Self::Pending,
++        keep_stall_halt: bool,
++    ) -> XferResult;
++    /// Aborts a queued transfer.
++    fn cancel(&mut self, ep: &mut Self::Endpoint, pending: Self::Pending);
++    /// Clears the halt and resets the data toggle to DATA0. The endpoint must be idle.
++    fn reset_endpoint(&mut self, ep: &Self::Endpoint);
++    /// Performs a complete control transfer, polling for completion.
++    fn control(
++        &mut self,
++        ep: &mut Self::Endpoint,
++        setup: [u8; 8],
++        data: CtrlData<'_>,
++        timeout: Duration,
++    ) -> Result<XferResult>;
++}
+diff --git a/drivers/usb/ohcid/src/main.rs b/drivers/usb/ohcid/src/main.rs
+index 2c415e69b1d90c64d575a303bd0b5b1bd4504ed9..bfe8f9f7181545dbb04ffa72bf599974067346a2 100644
+--- a/drivers/usb/ohcid/src/main.rs
++++ b/drivers/usb/ohcid/src/main.rs
+@@ -1,15 +1,20 @@
+-//! ohcid: OHCI (USB 1.1) host controller driver for device tree platforms (e.g. RK3399).
++//! ohcid: OHCI (USB 1.1) and EHCI (USB 2.0) host controller driver for device tree platforms
++//! (e.g. RK3399).
+ //!
+ //! Usage: `ohcid [<controller physical address in hex>]`
+ //!
+-//! Controllers are found in `/scheme/kernel.dtb` as nodes compatible with "generic-ohci" whose
+-//! status is okay (or absent). With an address argument only that controller is driven. Without
+-//! an argument, the first controller is driven by this process and one child `ohcid <address>`
+-//! is started (and waited for until ready) for every further controller.
++//! Controllers are found in `/scheme/kernel.dtb` as nodes compatible with "generic-ohci" or
++//! "generic-ehci" whose status is okay (or absent). With an address argument only that
++//! controller is driven. Without an argument, one child `ohcid <address>` is started (and
++//! waited for until ready) for every controller but the last, which this process drives. EHCI
++//! controllers come first: they claim the root ports (CONFIGFLAG) and hand full/low speed
++//! devices over to their companion OHCI controllers, which therefore start afterwards.
++//! `DRIVER_DISABLE=ehcid` leaves the EHCI controllers alone (everything then runs at full
++//! speed on OHCI).
+ //!
+-//! Each controller gets a scheme `usb.<address>_ohci` speaking the xhcid protocol, so the class
+-//! drivers (usbhidd, usbhubd, usbscsid) from xhcid's drivers.toml are spawned for enumerated
+-//! devices and work unchanged.
++//! Each controller gets a scheme `usb.<address>_ohci` / `usb.<address>_ehci` speaking the
++//! xhcid protocol, so the class drivers (usbhidd, usbhubd, usbscsid) from xhcid's drivers.toml
++//! are spawned for enumerated devices and work unchanged.
+ 
+ use std::env;
+ use std::fs::{File, OpenOptions};
+@@ -28,7 +33,9 @@ use scheme_utils::ReadinessBased;
+ use syscall::TimeSpec;
+ 
+ mod drivers;
++mod ehci;
+ mod hc;
++mod hcd;
+ mod ohci;
+ mod regs;
+ mod scheme;
+@@ -42,8 +49,24 @@ const TRANSFER_POLL_INTERVAL: Duration = Duration::from_millis(1);
+ /// Transfer polling when completions raise an interrupt (a safety net).
+ const TRANSFER_POLL_FALLBACK: Duration = Duration::from_millis(50);
+ 
++#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
++enum Kind {
++    Ehci,
++    Ohci,
++}
++
++impl Kind {
++    fn name(self) -> &'static str {
++        match self {
++            Kind::Ehci => "ehci",
++            Kind::Ohci => "ohci",
++        }
++    }
++}
++
+ #[derive(Clone, Debug)]
+ struct Controller {
++    kind: Kind,
+     phys: usize,
+     size: usize,
+     /// RK3399: GRF offset of the companion USB2 PHY host port's suspend
+@@ -151,7 +174,11 @@ fn find_controllers() -> Result<Vec<Controller>, String> {
+         .any(|c| c == "rockchip,rk3399");
+ 
+     let mut controllers = Vec::new();
+-    for node in fdt.all_compatible(&["generic-ohci"]) {
++    for (kind, node) in fdt
++        .all_compatible(&["generic-ehci"])
++        .map(|n| (Kind::Ehci, n))
++        .chain(fdt.all_compatible(&["generic-ohci"]).map(|n| (Kind::Ohci, n)))
++    {
+         let name = node.name();
+         let okay = node
+             .property::<fdt::properties::Status>()
+@@ -182,8 +209,13 @@ fn find_controllers() -> Result<Vec<Controller>, String> {
+             entry.len,
+             if okay { "enabled" } else { "disabled" }
+         );
++        if kind == Kind::Ehci && common::driver_disabled("ehcid") {
++            println!("ohcid: EHCI disabled by DRIVER_DISABLE, leaving {:?} alone", name);
++            continue;
++        }
+         if okay {
+             controllers.push(Controller {
++                kind,
+                 phys,
+                 size: entry.len,
+                 rk3399_phy_sus: if rk3399 { rk3399_phy_sus_for(phys) } else { None },
+@@ -245,7 +277,7 @@ fn daemon_main(daemon: daemon::Daemon) -> ! {
+     }
+ 
+     let arg = env::args().nth(1);
+-    let controllers = match find_controllers() {
++    let mut controllers = match find_controllers() {
+         Ok(c) => c,
+         Err(err) => {
+             eprintln!("ohcid: {}", err);
+@@ -270,6 +302,7 @@ fn daemon_main(daemon: daemon::Daemon) -> ! {
+                         phys
+                     );
+                     Controller {
++                        kind: Kind::Ohci,
+                         phys,
+                         size: MMIO_MAP_SIZE,
+                         rk3399_phy_sus: None,
+@@ -279,8 +312,10 @@ fn daemon_main(daemon: daemon::Daemon) -> ! {
+             }
+         }
+         None => {
+-            let Some(first) = controllers.first().cloned() else {
+-                eprintln!("ohcid: no enabled generic-ohci controller in the device tree");
++            // EHCI controllers first (see the module documentation).
++            controllers.sort_by_key(|c| (c.kind, c.phys));
++            let Some(last) = controllers.pop() else {
++                eprintln!("ohcid: no enabled generic-ohci/ehci controller in the device tree");
+                 daemon.ready();
+                 process::exit(0);
+             };
+@@ -290,14 +325,14 @@ fn daemon_main(daemon: daemon::Daemon) -> ! {
+                 .filter(|a| a.starts_with('/'))
+                 .or_else(|| env::current_exe().ok().map(|p| p.display().to_string()))
+                 .unwrap_or_else(|| "/usr/lib/drivers/ohcid".to_string());
+-            for other in controllers.iter().skip(1) {
++            for other in controllers.iter() {
+                 let mut cmd = process::Command::new(&exe);
+                 cmd.arg(format!("{:x}", other.phys));
+                 println!("ohcid: starting {:?}", cmd);
+                 #[allow(deprecated, reason = "no other way to start a sibling daemon yet")]
+                 daemon::Daemon::spawn(cmd);
+             }
+-            first
++            last
+         }
+     };
+ 
+@@ -305,7 +340,7 @@ fn daemon_main(daemon: daemon::Daemon) -> ! {
+ }
+ 
+ fn run(daemon: daemon::Daemon, controller: Controller) -> ! {
+-    let name = format!("{:x}_ohci", controller.phys);
++    let name = format!("{:x}_{}", controller.phys, controller.kind.name());
+     common::setup_logging(
+         "usb",
+         "host",
+@@ -314,8 +349,10 @@ fn run(daemon: daemon::Daemon, controller: Controller) -> ! {
+         common::file_level(),
+     );
+     info!(
+-        "OHCI controller at {:#x} (reg size {:#x})",
+-        controller.phys, controller.size
++        "{} controller at {:#x} (reg size {:#x})",
++        controller.kind.name().to_uppercase(),
++        controller.phys,
++        controller.size
+     );
+ 
+     if let Some(grf_offset) = controller.rk3399_phy_sus {
+@@ -337,20 +374,37 @@ fn run(daemon: daemon::Daemon, controller: Controller) -> ! {
+             process::exit(1);
+         }
+     };
+-    let regs = unsafe { regs::Regs::new(base) };
+-
+-    let mut hc = match hc::Hc::new(regs) {
+-        Ok(hc) => hc,
+-        Err(err) => {
+-            error!("failed to allocate controller memory: {}", err);
+-            process::exit(1);
+-        }
+-    };
+-    if let Err(err) = hc.start() {
+-        error!("failed to start controller: {}", err);
++    let fail = |what: &str, err: syscall::Error| -> ! {
++        error!("failed to {}: {}", what, err);
+         process::exit(1);
++    };
++    match controller.kind {
++        Kind::Ohci => {
++            let regs = unsafe { regs::Regs::new(base) };
++            let mut hc =
++                hc::Hc::new(regs).unwrap_or_else(|err| fail("allocate controller memory", err));
++            if let Err(err) = hc.start() {
++                fail("start controller", err);
++            }
++            serve(daemon, &controller, name, hc)
++        }
++        Kind::Ehci => {
++            let mut hc = unsafe { ehci::Hc::new(base) }
++                .unwrap_or_else(|err| fail("allocate controller memory", err));
++            if let Err(err) = hc.start() {
++                fail("start controller", err);
++            }
++            serve(daemon, &controller, name, hc)
++        }
+     }
++}
+ 
++fn serve<H: hcd::HostController>(
++    daemon: daemon::Daemon,
++    controller: &Controller,
++    name: String,
++    hc: H,
++) -> ! {
+     let scheme_name = format!("usb.{}", name);
+     let drivers_config = drivers::DriversConfig::load();
+     let ohci = ohci::Ohci::new(hc, scheme_name.clone(), drivers_config);
+diff --git a/drivers/usb/ohcid/src/ohci.rs b/drivers/usb/ohcid/src/ohci.rs
+index 2599b8dba2642001291a398d4598414d7318c35f..02653da7841a6a6ed5eb4c9f3781a2e59840e46e 100644
+--- a/drivers/usb/ohcid/src/ohci.rs
++++ b/drivers/usb/ohcid/src/ohci.rs
+@@ -10,7 +10,7 @@ use common::dma::Dma;
+ use log::{debug, error, info, trace, warn};
+ use syscall::error::{
+     Error, Result, EAGAIN, EBADF, EBADFD, EBADMSG, EINVAL, EIO, ENODEV, ENOENT, ENOMEM,
+-    EOPNOTSUPP, EPIPE, EWOULDBLOCK,
++    EOPNOTSUPP, EPIPE, EWOULDBLOCK, EXDEV,
+ };
+ use xhcid_interface::smallvec::SmallVec;
+ use xhcid_interface::{
+@@ -19,8 +19,9 @@ use xhcid_interface::{
+ };
+ 
+ use crate::drivers::DriversConfig;
+-use crate::hc::{self, CtrlData, Dir, EpKind, Hc, HwEndpoint, Pending, XferResult, CONTROL_TIMEOUT};
+-use crate::regs::{cc, RH_PS_CCS, RH_PS_CSC, RH_PS_OCIC, RH_PS_PES, RH_PS_PESC};
++use crate::hcd::{
++    cc, CtrlData, Dir, EpKind, HostController, Speed, Tt, XferResult, CONTROL_TIMEOUT,
++};
+ 
+ /// State of the ctl/data file protocol of one endpoint (same as xhcid).
+ #[derive(Clone, Copy, Debug)]
+@@ -35,16 +36,16 @@ pub enum EndpIfState {
+     WaitingForTransferResult(PortTransferStatus),
+ }
+ 
+-pub struct EndpointState {
++pub struct EndpointState<H: HostController> {
+     /// Endpoint descriptor, `None` for the default control endpoint.
+     pub desc: Option<EndpDesc>,
+     pub if_state: EndpIfState,
+-    hw: Option<HwEndpoint>,
+-    pending: Option<Pending>,
++    hw: Option<H::Endpoint>,
++    pending: Option<H::Pending>,
+     buf: Option<Dma<[u8]>>,
+ }
+ 
+-impl EndpointState {
++impl<H: HostController> EndpointState<H> {
+     fn new(desc: Option<EndpDesc>) -> Self {
+         Self {
+             desc,
+@@ -56,14 +57,16 @@ impl EndpointState {
+     }
+ }
+ 
+-pub struct Device {
++pub struct Device<H: HostController> {
+     pub address: u8,
+-    pub low_speed: bool,
+-    ep0: HwEndpoint,
++    pub speed: Speed,
++    /// Transaction translator of a full/low speed device behind a high speed hub.
++    pub tt: Option<Tt>,
++    ep0: H::Endpoint,
+     pub dev_desc: DevDesc,
+     /// Selected configuration value, if SET_CONFIGURATION was done.
+     pub config: Option<u8>,
+-    pub endpoints: BTreeMap<u8, EndpointState>,
++    pub endpoints: BTreeMap<u8, EndpointState<H>>,
+ }
+ 
+ struct RootPort {
+@@ -71,10 +74,10 @@ struct RootPort {
+     failures: u8,
+ }
+ 
+-pub struct Ohci {
+-    pub hc: Hc,
++pub struct Ohci<H: HostController> {
++    pub hc: H,
+     pub scheme_name: String,
+-    pub devices: BTreeMap<PortId, Device>,
++    pub devices: BTreeMap<PortId, Device<H>>,
+     addresses: [bool; 128],
+     drivers_config: DriversConfig,
+     drivers: BTreeMap<PortId, Vec<process::Child>>,
+@@ -96,9 +99,9 @@ fn setup_bytes(setup: &usb::Setup) -> [u8; 8] {
+ }
+ 
+ /// Runs a control transfer and maps the condition code to an error.
+-fn control_on(
+-    hc: &mut Hc,
+-    ep0: &mut HwEndpoint,
++fn control_on<H: HostController>(
++    hc: &mut H,
++    ep0: &mut H::Endpoint,
+     setup: usb::Setup,
+     data: CtrlData<'_>,
+ ) -> Result<usize> {
+@@ -122,9 +125,9 @@ fn control_on(
+     }
+ }
+ 
+-fn get_descriptor(
+-    hc: &mut Hc,
+-    ep0: &mut HwEndpoint,
++fn get_descriptor<H: HostController>(
++    hc: &mut H,
++    ep0: &mut H::Endpoint,
+     kind: usb::DescriptorKind,
+     index: u8,
+     language: u16,
+@@ -200,9 +203,9 @@ impl AnyDescriptor {
+     }
+ }
+ 
+-impl Ohci {
+-    pub fn new(hc: Hc, scheme_name: String, drivers_config: DriversConfig) -> Self {
+-        let root_ports = (0..hc.ndp)
++impl<H: HostController> Ohci<H> {
++    pub fn new(hc: H, scheme_name: String, drivers_config: DriversConfig) -> Self {
++        let root_ports = (0..hc.ports())
+             .map(|_| RootPort {
+                 connected_since: None,
+                 failures: 0,
+@@ -223,7 +226,7 @@ impl Ohci {
+     }
+ 
+     pub fn port_exists(&self, port: &PortId) -> bool {
+-        port.root_hub_port_num >= 1 && port.root_hub_port_num <= self.hc.ndp
++        port.root_hub_port_num >= 1 && port.root_hub_port_num <= self.hc.ports()
+     }
+ 
+     // --- root hub ---
+@@ -234,22 +237,21 @@ impl Ohci {
+         if !self.hc.check_health() {
+             return;
+         }
+-        for port in 1..=self.hc.ndp {
++        for port in 1..=self.hc.ports() {
+             let idx = usize::from(port - 1);
+             let status = self.hc.port_status(port);
+             let id = PortId {
+                 root_hub_port_num: port,
+                 route_string: 0,
+             };
+-            if status & (RH_PS_CSC | RH_PS_PESC | RH_PS_OCIC) != 0 {
++            if status.any_change() {
+                 info!(
+                     "root port {} change: {}",
+                     port,
+-                    hc::port_status_str(status)
++                    self.hc.port_status_str(&status)
+                 );
+-                self.hc
+-                    .port_clear_change(port, status & (RH_PS_CSC | RH_PS_PESC | RH_PS_OCIC));
+-                if status & RH_PS_CSC != 0 {
++                self.hc.port_clear_change(port, &status);
++                if status.connect_change {
+                     // A new connection (or a bounce) restarts debouncing.
+                     self.root_ports[idx].connected_since = None;
+                     self.root_ports[idx].failures = 0;
+@@ -261,7 +263,7 @@ impl Ohci {
+             }
+ 
+             let attached = self.devices.contains_key(&id);
+-            if status & RH_PS_CCS == 0 {
++            if !status.connected {
+                 self.root_ports[idx].connected_since = None;
+                 self.root_ports[idx].failures = 0;
+                 if attached {
+@@ -271,11 +273,11 @@ impl Ohci {
+                 continue;
+             }
+             if attached {
+-                if status & RH_PS_PES == 0 {
++                if !status.enabled {
+                     warn!(
+                         "root port {} was disabled by the controller: {}",
+                         port,
+-                        hc::port_status_str(status)
++                        self.hc.port_status_str(&status)
+                     );
+                 }
+                 continue;
+@@ -294,11 +296,15 @@ impl Ohci {
+             let result = self
+                 .hc
+                 .reset_port(port)
+-                .and_then(|low_speed| self.attach_with_speed(id, low_speed));
++                .and_then(|speed| self.attach_with_speed(id, speed));
+             match result {
+                 Ok(()) => {
+                     self.root_ports[idx].failures = 0;
+                 }
++                Err(err) if err.errno == EXDEV => {
++                    info!("root port {}: device handed over to the companion controller", port);
++                    self.root_ports[idx].connected_since = None;
++                }
+                 Err(err) => {
+                     self.root_ports[idx].failures += 1;
+                     error!(
+@@ -332,17 +338,17 @@ impl Ohci {
+         if !self.port_exists(&port) {
+             return Err(Error::new(ENOENT));
+         }
+-        let low_speed = match port.parent() {
++        let speed = match port.parent() {
+             None => {
+                 let status = self.hc.port_status(port.root_hub_port_num);
+-                if status & RH_PS_CCS == 0 {
++                if !status.connected {
+                     return Err(Error::new(ENODEV));
+                 }
+-                if status & RH_PS_PES == 0 {
++                if !status.enabled {
+                     // Not reset yet (e.g. attach requested through the scheme).
+                     self.hc.reset_port(port.root_hub_port_num)?
+                 } else {
+-                    status & crate::regs::RH_PS_LSDA != 0
++                    status.speed
+                 }
+             }
+             Some((parent, hub_port)) => {
+@@ -376,30 +382,49 @@ impl Ohci {
+                 if wstatus & 1 == 0 {
+                     return Err(Error::new(ENODEV));
+                 }
+-                if wstatus & (1 << 10) != 0 {
+-                    warn!(
+-                        "device on {} reports high speed, which OHCI cannot drive",
+-                        port
+-                    );
++                if wstatus & (1 << 9) != 0 {
++                    Speed::Low
++                } else if wstatus & (1 << 10) != 0 {
++                    Speed::High
++                } else {
++                    Speed::Full
+                 }
+-                wstatus & (1 << 9) != 0
+             }
+         };
+-        self.attach_with_speed(port, low_speed)
++        self.attach_with_speed(port, speed)
++    }
++
++    /// The transaction translator a device of `speed` on `port` is reached through.
++    fn tt_for(&self, port: PortId, speed: Speed) -> Option<Tt> {
++        let (parent, hub_port) = port.parent()?;
++        let hub = self.devices.get(&parent)?;
++        if hub.speed == Speed::High && speed != Speed::High {
++            Some(Tt {
++                hub_address: hub.address,
++                hub_port,
++            })
++        } else {
++            hub.tt
++        }
+     }
+ 
+-    fn attach_with_speed(&mut self, port: PortId, low_speed: bool) -> Result<()> {
++    fn attach_with_speed(&mut self, port: PortId, speed: Speed) -> Result<()> {
+         if self.devices.contains_key(&port) {
+             return Err(Error::new(EAGAIN));
+         }
++        let tt = self.tt_for(port, speed);
+         info!(
+-            "port {}: enumerating {} device",
++            "port {}: enumerating {} device{}",
+             port,
+-            if low_speed { "low-speed" } else { "full-speed" }
++            speed.name(),
++            tt.map(|tt| format!(" (TT of hub {} port {})", tt.hub_address, tt.hub_port))
++                .unwrap_or_default()
+         );
++        // High speed control endpoints always have a max packet size of 64.
++        let mps0 = if speed == Speed::High { 64 } else { 8 };
+         let mut ep0 = self
+             .hc
+-            .create_endpoint(EpKind::Control, 0, 0, None, low_speed, 8, 0)?;
++            .create_endpoint(EpKind::Control, 0, 0, None, speed, tt, mps0, 0)?;
+         let address = match self.alloc_address() {
+             Ok(a) => a,
+             Err(err) => {
+@@ -415,7 +440,8 @@ impl Ohci {
+                     port,
+                     Device {
+                         address,
+-                        low_speed,
++                        speed,
++                        tt,
+                         ep0,
+                         dev_desc,
+                         config: None,
+@@ -437,7 +463,7 @@ impl Ohci {
+         }
+     }
+ 
+-    fn enumerate(&mut self, port: PortId, ep0: &mut HwEndpoint, address: u8) -> Result<DevDesc> {
++    fn enumerate(&mut self, port: PortId, ep0: &mut H::Endpoint, address: u8) -> Result<DevDesc> {
+         let hc = &mut self.hc;
+ 
+         // First 8 bytes of the device descriptor at address 0 to learn bMaxPacketSize0.
+@@ -492,7 +518,7 @@ impl Ohci {
+         .inspect_err(|err| error!("port {}: SET_ADDRESS({}) failed: {}", port, address, err))?;
+         // SET_ADDRESS recovery interval is 2 ms (USB 2.0 9.2.6.3); be generous.
+         thread::sleep(Duration::from_millis(10));
+-        hc.set_ed_address(ep0, address, mps0);
++        hc.set_address(ep0, address, mps0);
+         debug!("port {}: address {} set", port, address);
+ 
+         let mut raw = usb::DeviceDescriptor::default();
+@@ -545,7 +571,7 @@ impl Ohci {
+         } else {
+             0
+         };
+-        let string = |hc: &mut Hc, ep0: &mut HwEndpoint, index: u8| -> Option<String> {
++        let string = |hc: &mut H, ep0: &mut H::Endpoint, index: u8| -> Option<String> {
+             if index == 0 {
+                 return None;
+             }
+@@ -583,7 +609,7 @@ impl Ohci {
+                 return Err(Error::new(EIO));
+             }
+             let total = usize::from(u16::from_le_bytes([head[2], head[3]]))
+-                .clamp(9, hc::MAX_CONTROL_BYTES);
++                .clamp(9, H::MAX_CONTROL_BYTES);
+             let mut data = vec![0u8; total];
+             let n = get_descriptor(hc, ep0, usb::DescriptorKind::Configuration, index, 0, &mut data)?;
+             data.truncate(n);
+@@ -938,7 +964,7 @@ impl Ohci {
+             _ => return Err(Error::new(EINVAL)),
+         };
+         let dev = self.devices.get_mut(&port).ok_or(Error::new(EBADFD))?;
+-        let (address, low_speed) = (dev.address, dev.low_speed);
++        let (address, speed, tt) = (dev.address, dev.speed, dev.tt);
+         let ep = dev.endpoints.get_mut(&num).ok_or(Error::new(EBADFD))?;
+ 
+         let (bytes_to_transfer, bytes_transferred) = match ep.if_state {
+@@ -953,7 +979,7 @@ impl Ohci {
+             }
+             _ => return Err(Error::new(EBADF)),
+         };
+-        if len > (bytes_to_transfer - bytes_transferred) as usize || len > hc::MAX_TRANSFER_BYTES {
++        if len > (bytes_to_transfer - bytes_transferred) as usize || len > H::MAX_TRANSFER_BYTES {
+             return Err(Error::new(EINVAL));
+         }
+         let desc = ep.desc.ok_or_else(|| {
+@@ -983,7 +1009,8 @@ impl Ohci {
+                 address,
+                 desc.address & 0xF,
+                 Some(ep_dir),
+-                low_speed,
++                speed,
++                tt,
+                 desc.max_packet_size & 0x7FF,
+                 desc.interval,
+             )?);
+@@ -991,7 +1018,7 @@ impl Ohci {
+         let hw = ep.hw.as_mut().unwrap();
+ 
+         if let Some(pending) = ep.pending.as_ref() {
+-            if pending.len != len || pending.dir != dir {
++            if H::pending_len(pending) != len || H::pending_dir(pending) != dir {
+                 // Left over from a cancelled request with different parameters: abort it.
+                 // (A retried request finds its own transfer here and keeps waiting.)
+                 let pending = ep.pending.take().unwrap();
+@@ -1021,13 +1048,14 @@ impl Ohci {
+             ep.pending = Some(self.hc.submit(hw, dir, buf, len)?);
+         }
+ 
+-        if !self.hc.is_done(hw) {
++        if !self.hc.is_done(hw, ep.pending.as_ref().unwrap()) {
+             self.would_block = true;
+             return Err(Error::new(EWOULDBLOCK));
+         }
+ 
+         let pending = ep.pending.take().unwrap();
+-        let res = self.hc.collect(hw, pending, hw.kind == EpKind::Bulk);
++        let kind = self.hc.endpoint_kind(hw);
++        let res = self.hc.collect(hw, pending, kind == EpKind::Bulk);
+         let status = transfer_status(&res, len);
+         if res.cc != cc::NO_ERROR {
+             let level = if res.cc == cc::DATA_UNDERRUN {
+@@ -1070,7 +1098,7 @@ impl Ohci {
+         }
+ 
+         // Interrupt endpoints are not reset by usbhidd; recover from a stall here.
+-        if res.cc == cc::STALL && hw.kind == EpKind::Interrupt {
++        if res.cc == cc::STALL && kind == EpKind::Interrupt {
+             let hw = ep.hw.as_ref().unwrap();
+             self.hc.reset_endpoint(hw);
+             let setup = usb::Setup {
+diff --git a/drivers/usb/ohcid/src/regs.rs b/drivers/usb/ohcid/src/regs.rs
+index 74e01297fd8ba69e4d9c8060e1669a2f6e0bd32e..c29ee7d0b8ba3abec98804c15addff568682aa74 100644
+--- a/drivers/usb/ohcid/src/regs.rs
++++ b/drivers/usb/ohcid/src/regs.rs
+@@ -131,41 +131,7 @@ pub const TD_CC_SHIFT: u32 = 28;
+ pub const TD_CC_NOT_ACCESSED: u32 = 0xF << TD_CC_SHIFT;
+ 
+ /// TD condition codes (OHCI table 4-7).
+-pub mod cc {
+-    pub const NO_ERROR: u32 = 0;
+-    pub const CRC: u32 = 1;
+-    pub const BIT_STUFFING: u32 = 2;
+-    pub const DATA_TOGGLE_MISMATCH: u32 = 3;
+-    pub const STALL: u32 = 4;
+-    pub const DEVICE_NOT_RESPONDING: u32 = 5;
+-    pub const PID_CHECK_FAILURE: u32 = 6;
+-    pub const UNEXPECTED_PID: u32 = 7;
+-    pub const DATA_OVERRUN: u32 = 8;
+-    pub const DATA_UNDERRUN: u32 = 9;
+-    pub const BUFFER_OVERRUN: u32 = 12;
+-    pub const BUFFER_UNDERRUN: u32 = 13;
+-    pub const NOT_ACCESSED_E: u32 = 14;
+-    pub const NOT_ACCESSED_F: u32 = 15;
+-
+-    pub fn name(cc: u32) -> &'static str {
+-        match cc {
+-            NO_ERROR => "NoError",
+-            CRC => "CRC",
+-            BIT_STUFFING => "BitStuffing",
+-            DATA_TOGGLE_MISMATCH => "DataToggleMismatch",
+-            STALL => "Stall",
+-            DEVICE_NOT_RESPONDING => "DeviceNotResponding",
+-            PID_CHECK_FAILURE => "PIDCheckFailure",
+-            UNEXPECTED_PID => "UnexpectedPID",
+-            DATA_OVERRUN => "DataOverrun",
+-            DATA_UNDERRUN => "DataUnderrun",
+-            BUFFER_OVERRUN => "BufferOverrun",
+-            BUFFER_UNDERRUN => "BufferUnderrun",
+-            NOT_ACCESSED_E | NOT_ACCESSED_F => "NotAccessed",
+-            _ => "Reserved",
+-        }
+-    }
+-}
++pub use crate::hcd::cc;
+ 
+ /// HCCA layout (4.4): 32 interrupt table entries, frame number, done head.
+ pub const HCCA_INT_TABLE_ENTRIES: usize = 32;
+diff --git a/drivers/usb/ohcid/src/scheme.rs b/drivers/usb/ohcid/src/scheme.rs
+index 7db18c21d8036587cedb024dae07c2c0092c6237..b49bc3a0c5a958ea9840a3f24c90c700394ea701 100644
+--- a/drivers/usb/ohcid/src/scheme.rs
++++ b/drivers/usb/ohcid/src/scheme.rs
+@@ -32,7 +32,7 @@ use xhcid_interface::{
+     XhciEndpCtlDirection, XhciEndpCtlReq, XhciEndpCtlRes,
+ };
+ 
+-use crate::hc::CtrlData;
++use crate::hcd::{CtrlData, HostController};
+ use crate::ohci::{EndpIfState, Ohci};
+ 
+ #[derive(Debug)]
+@@ -139,14 +139,14 @@ fn parse_path(path: &str) -> Result<Path> {
+     }
+ }
+ 
+-pub struct OhciScheme {
+-    pub ohci: Ohci,
++pub struct OhciScheme<H: HostController> {
++    pub ohci: Ohci<H>,
+     handles: BTreeMap<usize, Handle>,
+     next_handle: usize,
+ }
+ 
+-impl OhciScheme {
+-    pub fn new(ohci: Ohci) -> Self {
++impl<H: HostController> OhciScheme<H> {
++    pub fn new(ohci: Ohci<H>) -> Self {
+         Self {
+             ohci,
+             handles: BTreeMap::new(),
+@@ -428,7 +428,7 @@ impl OhciScheme {
+     }
+ }
+ 
+-impl SchemeSync for OhciScheme {
++impl<H: HostController> SchemeSync for OhciScheme<H> {
+     fn scheme_root(&mut self) -> Result<usize> {
+         let fd = self.next_handle;
+         self.next_handle += 1;

@@ -1,0 +1,64 @@
+diff --git a/src/header/sys_syslog/logger.rs b/src/header/sys_syslog/logger.rs
+index e5527c95f85c81ba03e67901253978085d4e030f..bb511127f5393e2aa504af133629b61ab11e115c 100644
+--- a/src/header/sys_syslog/logger.rs
++++ b/src/header/sys_syslog/logger.rs
+@@ -61,20 +61,15 @@ impl<L: LogSink> LogParams<L> {
+         let currtime: DateTime<Utc> = DateTime::from_timestamp(epoch, 0).unwrap_or_default();
+         let currtime_s = currtime.format("%b %e %T %Y");
+         let pid = self.opt.contains(Config::Pid).then(|| getpid());
++        // `ident` keeps a NUL terminator for fprintf below.
++        let ident = self.ident.trim_end_matches('\0');
+ 
+         // journald from systemd rewrites log messages from syslog into its own style. We'll
+         // still use the same style as other libc even though it's implementation specific.
+         let mut buffer = if let Some(pid) = pid {
+-            format!(
+-                "<{}>{} {}{}: ",
+-                priority.bits(),
+-                currtime_s,
+-                self.ident,
+-                pid
+-            )
+-            .into_bytes()
++            format!("<{}>{} {}[{}]: ", priority.bits(), currtime_s, ident, pid).into_bytes()
+         } else {
+-            format!("<{}>{} {}: ", priority.bits(), currtime_s, self.ident).into_bytes()
++            format!("<{}>{} {}: ", priority.bits(), currtime_s, ident).into_bytes()
+         };
+         let prefix = buffer.len();
+ 
+@@ -84,20 +79,21 @@ impl<L: LogSink> LogParams<L> {
+         unsafe { printf(&mut buffer, message, ap) };
+         buffer.extend(b"\n\0");
+ 
+-        if self.maybe_open_logger().is_ok()
+-            && self
+-                .writer
+-                .as_mut()
+-                .map(|w| w.writer().write_all(&buffer).is_err())
+-                .unwrap_or(true)
+-        {
++        // The log gets the line without the NUL (only fprintf below needs
++        // it), each message on its own: the sink is buffered, and an
++        // unflushed message stayed in the buffer until closelog() (many
++        // programs never call it), while Linux's datagram socket needs one
++        // write per message.
++        let line = &buffer[..buffer.len() - 1];
++        let send = |writer: &mut Option<L>| {
++            writer.as_mut().is_some_and(|w| {
++                let sink = w.writer();
++                sink.write_all(line).and_then(|()| sink.flush()).is_ok()
++            })
++        };
++        if self.maybe_open_logger().is_ok() && !send(&mut self.writer) {
+             // Try reopening the log file once and retrying as musl does.
+-            if !(self.open_logger().is_ok()
+-                && self
+-                    .writer
+-                    .as_mut()
+-                    .and_then(|w| w.writer().write_all(&buffer).ok())
+-                    .is_some())
++            if !(self.open_logger().is_ok() && send(&mut self.writer))
+                 && self.opt.contains(Config::Console)
+             {
+                 // TODO: Log error to /dev/console & Redox equivalent

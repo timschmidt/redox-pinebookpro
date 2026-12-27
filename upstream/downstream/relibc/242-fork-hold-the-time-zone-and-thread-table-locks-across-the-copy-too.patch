@@ -1,0 +1,181 @@
+diff --git a/src/header/time/mod.rs b/src/header/time/mod.rs
+index ae3c29d2c7cf42f9fb0d8901ecb2285e8ae01bb7..415e9f6b45e4d261bf5c7f1f086e34431b234b71 100755
+--- a/src/header/time/mod.rs
++++ b/src/header/time/mod.rs
+@@ -94,6 +94,24 @@ static TIMEZONE_NAMES: Mutex<OnceCell<BTreeSet<CString>>> = Mutex::new(OnceCell:
+ // user access (see `tzset()` specs for details).
+ static TIMEZONE_LOCK: Mutex<(Option<CString>, Option<CString>)> = Mutex::new((None, None));
+ 
++/// fork(): the time zone locks, which a child's localtime() or mktime()
++/// takes, are held across the copy. TIMEZONE_NAMES is taken while
++/// TIMEZONE_LOCK is held.
++pub(crate) fn lock_timezone_for_fork() {
++    unsafe {
++        TIMEZONE_LOCK.manual_lock();
++        TIMEZONE_NAMES.manual_lock();
++    }
++}
++
++/// Releases [`lock_timezone_for_fork`], in the parent and in the child.
++pub(crate) fn unlock_timezone_after_fork() {
++    unsafe {
++        TIMEZONE_NAMES.manual_unlock();
++        TIMEZONE_LOCK.manual_unlock();
++    }
++}
++
+ // Should only be accessed by relibc when `TIMEZONE_LOCK` is held
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/tzset.html>.
+ #[unsafe(no_mangle)]
+diff --git a/src/platform/redox/mod.rs b/src/platform/redox/mod.rs
+index 9cac01843079b102c8e1d5ff600e51eee128a308..431d1560006ee6fbe3d189964daf460b44a46f7e 100644
+--- a/src/platform/redox/mod.rs
++++ b/src/platform/redox/mod.rs
+@@ -137,11 +137,13 @@ static CLONE_LOCK: RwLock<()> = RwLock::new(());
+ /// The C library's own locks that fork() takes after the pthread_atfork()
+ /// prepare handlers (which may call close() or chdir()) and holds while the
+ /// address space is copied, so that the child does not get them held by a
+-/// thread it does not have. Their order: code holding the working directory
+-/// lock opens files but never touches the epoll table; both come before
+-/// the fd table and heap locks taken around the copy, which their holders
+-/// take. Signals are held off meanwhile, as everywhere these locks are held
+-/// (a handler's close() or chdir() would wait for this thread).
++/// thread it does not have. Their order: code holding the time zone locks
++/// opens files (working directory lock); code holding the working
++/// directory lock never touches the epoll table or the thread table; all
++/// come before the fd table and heap locks taken around the copy, which
++/// their holders take. Signals are held off meanwhile, as everywhere these
++/// locks are held (a handler's close() or chdir() would wait for this
++/// thread).
+ pub(crate) struct ForkLocks {
+     _siglock: TmpDisableSignalsGuard,
+ }
+@@ -149,16 +151,20 @@ pub(crate) struct ForkLocks {
+ impl ForkLocks {
+     pub(crate) fn lock() -> Self {
+         let siglock = tmp_disable_signals();
++        crate::header::time::lock_timezone_for_fork();
+         path::lock_cwd_for_fork();
+         epoll::lock_level_for_fork();
++        crate::pthread::lock_threads_for_fork();
+         Self { _siglock: siglock }
+     }
+ 
+     /// `child`: in the forked child (or `false` in the parent, also when
+     /// fork() failed).
+     pub(crate) fn unlock(self, child: bool) {
++        crate::pthread::unlock_threads_after_fork();
+         epoll::unlock_level_after_fork();
+         path::unlock_cwd_after_fork(child);
++        crate::header::time::unlock_timezone_after_fork();
+     }
+ }
+ 
+diff --git a/src/pthread/mod.rs b/src/pthread/mod.rs
+index b1ed85d1963c70ef1d87f5474fee16d8d1a40a95..4022f22d9c693292965860e72c8d0e37eff069d9 100644
+--- a/src/pthread/mod.rs
++++ b/src/pthread/mod.rs
+@@ -584,6 +584,18 @@ pub fn get_sched_param(_thread: &Pthread) -> Result<(clockid_t, sched_param), Er
+ static OS_TID_TO_PTHREAD: Mutex<BTreeMap<OsTid, ForceSendSync<*mut Tcb>>> =
+     Mutex::new(BTreeMap::new());
+ 
++/// fork(): the thread table, which a child's exit() and pthread_create()
++/// take, is held across the copy (other threads take it while they start
++/// and end).
++pub(crate) fn lock_threads_for_fork() {
++    unsafe { OS_TID_TO_PTHREAD.manual_lock() };
++}
++
++/// Releases [`lock_threads_for_fork`], in the parent and in the child.
++pub(crate) fn unlock_threads_after_fork() {
++    unsafe { OS_TID_TO_PTHREAD.manual_unlock() };
++}
++
+ #[derive(Clone, Copy)]
+ struct ForceSendSync<T>(T);
+ unsafe impl<T> Send for ForceSendSync<T> {}
+diff --git a/tests/unistd/fork-atfork-threads.c b/tests/unistd/fork-atfork-threads.c
+index 1f7da68fcb013610dd459b01b2e657b5dbb6c4e3..dbd5bd2ac4f9bae742783c7735b476fca20e3186 100644
+--- a/tests/unistd/fork-atfork-threads.c
++++ b/tests/unistd/fork-atfork-threads.c
+@@ -8,7 +8,10 @@
+  * - the working directory (another thread opens relative paths): the
+  *   child's chdir();
+  * - signals delivered to other threads (sigaction table): the child's
+- *   sigaction().
++ *   sigaction();
++ * - stdout locked by another thread: the child's fflush();
++ * - threads starting and ending (thread table) and localtime() on another
++ *   thread (time zone): the child's localtime() and exit().
+  * Hung children are reported and killed. */
+ #include <fcntl.h>
+ #include <pthread.h>
+@@ -65,6 +68,30 @@ static void *open_worker(void *arg) {
+ 
+ static void on_usr1(int sig) { (void)sig; }
+ 
++static void *stdout_worker(void *arg) {
++    (void)arg;
++    while (!stop) {
++        flockfile(stdout);
++        sched_yield();
++        funlockfile(stdout);
++    }
++    return NULL;
++}
++
++static void *nothing(void *arg) { return arg; }
++
++static void *thread_worker(void *arg) {
++    (void)arg;
++    while (!stop) {
++        pthread_t t;
++        if (pthread_create(&t, NULL, nothing, NULL) == 0) pthread_join(t, NULL);
++        time_t now = time(NULL);
++        struct tm tm;
++        localtime_r(&now, &tm);
++    }
++    return NULL;
++}
++
+ static void *signalled_worker(void *arg) {
+     (void)arg;
+     while (!stop) {
+@@ -96,12 +123,14 @@ int main(int argc, char **argv) {
+     pthread_create(&reg, NULL, register_worker, NULL);
+     pthread_join(reg, NULL);
+ 
+-    pthread_t t[4];
++    pthread_t t[6];
+     pthread_create(&t[0], NULL, epoll_worker, NULL);
+     pthread_create(&t[1], NULL, open_worker, NULL);
+     pthread_create(&signalled, NULL, signalled_worker, NULL);
+     t[2] = signalled;
+     pthread_create(&t[3], NULL, signal_worker, NULL);
++    pthread_create(&t[4], NULL, stdout_worker, NULL);
++    pthread_create(&t[5], NULL, thread_worker, NULL);
+ 
+     int hung = 0, bad = 0;
+     for (int i = 0; i < n; i++) {
+@@ -115,7 +144,11 @@ int main(int argc, char **argv) {
+             struct sigaction dfl = {0};
+             dfl.sa_handler = SIG_DFL;
+             if (sigaction(SIGUSR1, &dfl, NULL) != 0) _exit(7);
+-            _exit(0);
++            if (fflush(stdout) != 0) _exit(8);
++            time_t now = time(NULL);
++            struct tm tm;
++            if (!localtime_r(&now, &tm)) _exit(9);
++            exit(0);
+         }
+         if (p < 0) { perror("fork"); bad++; continue; }
+         if (prepared != before + 1 || in_parent != i + 1) {
+@@ -140,7 +173,7 @@ int main(int argc, char **argv) {
+         }
+     }
+     stop = 1;
+-    for (int i = 0; i < 4; i++) pthread_join(t[i], NULL);
++    for (int i = 0; i < 6; i++) pthread_join(t[i], NULL);
+     printf("%s fork-atfork-threads %d forks hung=%d bad=%d\n",
+            hung || bad ? "FAIL" : "PASS", n, hung, bad);
+     return hung || bad;

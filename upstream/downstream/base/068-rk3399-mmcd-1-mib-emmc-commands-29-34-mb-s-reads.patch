@@ -1,0 +1,23 @@
+diff --git a/drivers/storage/rk3399-mmcd/src/sdhci.rs b/drivers/storage/rk3399-mmcd/src/sdhci.rs
+index db3c2f4312ab9b2b4ba0186feb82d516f876b224..4f32d09c31462c9bc38f2c9df0c84aa0a2880cc7 100644
+--- a/drivers/storage/rk3399-mmcd/src/sdhci.rs
++++ b/drivers/storage/rk3399-mmcd/src/sdhci.rs
+@@ -30,7 +30,7 @@ use syscall::{Error, Result, EACCES, EINVAL, EIO, EOVERFLOW, EROFS};
+ 
+ use common::dma::Dma;
+ 
+-use crate::card::{self, Reg128, BLOCK_SIZE, MAX_BLOCKS_PER_CMD};
++use crate::card::{self, Reg128, BLOCK_SIZE};
+ use crate::hw::{delay_us, hiword_update, poll_until, sleep_ms, Deadline, IrqWaiter, Mmio};
+ 
+ // SDHCI registers
+@@ -129,6 +129,9 @@ const WRITE_OPCODES: &[u32] = &[24, 25];
+ /// to 32 MiB, where the RK3399 boot loader lives.
+ pub const PROTECTED_BLOCKS: std::ops::Range<u64> = 34..65536;
+ 
++/// Blocks per read/write command (1 MiB): large commands amortize the
++/// per-command overhead (about 40% of the time at 128 KiB).
++const MAX_BLOCKS_PER_CMD: usize = 2048;
+ /// ADMA2 bounce buffer: the largest single block command.
+ const BOUNCE_LEN: usize = MAX_BLOCKS_PER_CMD * BLOCK_SIZE;
+ /// Bytes per ADMA2 descriptor (at most 64 KiB).

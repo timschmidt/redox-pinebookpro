@@ -1,0 +1,28 @@
+diff --git a/netstack/src/scheme/mod.rs b/netstack/src/scheme/mod.rs
+index ce7e3db8daa48c397570f9d42da5f8aeb620a572..2fde286c41ff09bdfda754dd4ecd4d3c0f25942b 100644
+--- a/netstack/src/scheme/mod.rs
++++ b/netstack/src/scheme/mod.rs
+@@ -102,7 +102,8 @@ impl Smolnetd {
+         );
+ 
+         let config = Config::new(HardwareAddress::Ip);
+-        let mut iface = SmoltcpInterface::new(config, &mut network_device, Instant::now());
++        // The same clock as `poll`: zero at start.
++        let mut iface = SmoltcpInterface::new(config, &mut network_device, Instant::ZERO);
+         iface.update_ip_addrs(|ip_addrs| ip_addrs.extend(protocol_addrs));
+         iface
+             .routes_mut()
+@@ -237,7 +238,12 @@ impl Smolnetd {
+             let mut socket_set = self.socket_set.borrow_mut();
+ 
+             loop {
+-                let timestamp = Instant::from(self.timer);
++                // Time since start. Not `Instant::from(self.timer)`: since
++                // smoltcp 0.14 that converts against a reference taken at
++                // the first conversion, which for the fixed start instant
++                // is always zero. The clock stood still, and no TCP timer
++                // (retransmission, delayed ACK, keep-alive) ever fired.
++                let timestamp = Instant::from_micros(self.timer.elapsed().as_micros() as i64);
+                 if iter_limit == 0 {
+                     break MIN_DURATION;
+                 }

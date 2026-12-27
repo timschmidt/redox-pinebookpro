@@ -1,0 +1,16 @@
+diff --git a/src/header/aio/mod.rs b/src/header/aio/mod.rs
+index ee3085634ca887618781c544d2dafba2412a98f1..327adaec0ede51ccd6599efc87301817fcc22e98 100644
+--- a/src/header/aio/mod.rs
++++ b/src/header/aio/mod.rs
+@@ -23,9 +23,10 @@ use crate::{
+         pthread::{pthread_create, pthread_detach},
+         signal::{
+             SIG_SETMASK, SIGEV_SIGNAL, SIGEV_THREAD, pthread_sigmask, sigevent, sigfillset,
+-            sigqueue, sigset_t,
++            sigqueue,
+         },
+         bits_pthread_t::pthread_t,
++        bits_sigset_t::sigset_t,
+         time::{CLOCK_MONOTONIC, clock_gettime, timespec},
+         unistd::{fdatasync, fsync, getpid, pread, pwrite, write},
+     },

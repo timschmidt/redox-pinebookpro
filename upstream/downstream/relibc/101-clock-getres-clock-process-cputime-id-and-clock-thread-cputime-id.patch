@@ -1,0 +1,18 @@
+diff --git a/src/platform/redox/mod.rs b/src/platform/redox/mod.rs
+index 8a49a0fa1670ab52478398e52602aa1229ce6d4a..9f8139fac4d0821a6effcb89c06223f13d774804 100644
+--- a/src/platform/redox/mod.rs
++++ b/src/platform/redox/mod.rs
+@@ -235,7 +235,12 @@ impl Pal for Sys {
+     fn clock_getres(clk_id: clockid_t, res: Option<Out<timespec>>) -> Result<()> {
+         let path = match clk_id {
+             CLOCK_REALTIME => "/scheme/time/1/getres",
+-            CLOCK_MONOTONIC => "/scheme/time/4/getres",
++            // The kernel counts CPU time with the monotonic clock. EINVAL
++            // made CPython's time.get_clock_info('process_time') and
++            // ('thread_time') fail.
++            CLOCK_MONOTONIC | CLOCK_PROCESS_CPUTIME_ID | CLOCK_THREAD_CPUTIME_ID => {
++                "/scheme/time/4/getres"
++            }
+             _ => return Err(Errno(EINVAL)),
+         };
+         let timerfd = FdGuard::open_into_upper(path, syscall::O_RDONLY)?;

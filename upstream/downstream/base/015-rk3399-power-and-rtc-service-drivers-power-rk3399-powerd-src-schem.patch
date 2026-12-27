@@ -1,0 +1,417 @@
+diff --git a/drivers/power/rk3399-powerd/src/scheme.rs b/drivers/power/rk3399-powerd/src/scheme.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..4022d7319d5cba00572910f40c26c9acd44d0ca3
+--- /dev/null
++++ b/drivers/power/rk3399-powerd/src/scheme.rs
+@@ -0,0 +1,411 @@
++//! The `power` scheme.
++//!
++//! - `/scheme/power/battery`  `capacity=NN`, `voltage_uv=N`, `status=...`, ...
++//! - `/scheme/power/ac`       `online=0|1`
++//! - `/scheme/power/rtc`      `time=YYYY-MM-DDTHH:MM:SSZ`, `epoch=N`
++//! - `/scheme/power/poweroff` write `1` (root only) to power the board off
++//!
++//! File contents are generated when a handle is opened and regenerated on
++//! every read at offset 0. Hardware reads are rate limited to one per
++//! second per file.
++
++use std::time::{Duration, Instant};
++
++use log::{error, info, warn};
++use redox_scheme::scheme::SchemeSync;
++use redox_scheme::{CallerCtx, OpenResult};
++use scheme_utils::{FpathWriter, HandleMap};
++use syscall::data::Stat;
++use syscall::dirent::{DirEntry, DirentBuf, DirentKind};
++use syscall::error::{Error, Result, EACCES, EBADF, EINVAL, EIO, EISDIR, ENODEV, ENOENT, ENOTDIR};
++use syscall::flag::{MODE_DIR, MODE_FILE, O_ACCMODE, O_DIRECTORY, O_RDONLY, O_STAT, O_WRONLY};
++use syscall::schemev2::NewFdFlags;
++
++use crate::charger::DcCharger;
++use crate::cw2015::Cw2015;
++use crate::i2c::I2c;
++use crate::rk808::Rk808;
++
++const REFRESH: Duration = Duration::from_secs(1);
++
++pub struct Pmic {
++    pub i2c: I2c,
++    pub chip: Rk808,
++}
++
++pub struct Gauge {
++    pub i2c: I2c,
++    pub chip: Cw2015,
++}
++
++#[derive(Default)]
++struct Cached {
++    at: Option<Instant>,
++    text: Option<std::result::Result<String, i32>>,
++}
++
++impl Cached {
++    fn get(&mut self, f: impl FnOnce() -> std::result::Result<String, i32>) -> Result<String> {
++        let fresh = self.at.is_some_and(|t| t.elapsed() < REFRESH);
++        if !fresh || self.text.is_none() {
++            self.text = Some(f());
++            self.at = Some(Instant::now());
++        }
++        match self.text.as_ref() {
++            Some(Ok(s)) => Ok(s.clone()),
++            Some(Err(errno)) => Err(Error::new(*errno)),
++            None => Err(Error::new(EIO)),
++        }
++    }
++}
++
++pub struct Hw {
++    pub pmic: Option<Pmic>,
++    pub gauge: Option<Gauge>,
++    pub dc: Option<DcCharger>,
++    battery: Cached,
++    rtc: Cached,
++    soc_warned: bool,
++}
++
++impl Hw {
++    pub fn new(pmic: Option<Pmic>, gauge: Option<Gauge>, dc: Option<DcCharger>) -> Self {
++        Self {
++            pmic,
++            gauge,
++            dc,
++            battery: Cached::default(),
++            rtc: Cached::default(),
++            soc_warned: false,
++        }
++    }
++
++    fn ac_online(&self) -> Option<bool> {
++        self.dc.as_ref().map(DcCharger::online)
++    }
++
++    fn ac_text(&mut self) -> Result<String> {
++        match self.ac_online() {
++            Some(on) => Ok(format!("online={}\n", u8::from(on))),
++            None => Err(Error::new(ENODEV)),
++        }
++    }
++
++    fn battery_text(&mut self) -> Result<String> {
++        let ac = self.ac_online();
++        let Some(gauge) = self.gauge.as_ref() else {
++            return Ok("status=unknown\nerror=no fuel gauge\n".to_string());
++        };
++        let soc_warned = &mut self.soc_warned;
++        self.battery.get(|| {
++            let mut s = String::new();
++            match gauge.chip.read(&gauge.i2c) {
++                Ok(r) => {
++                    if r.soc > 100 && !*soc_warned {
++                        warn!("CW2015 reports invalid SoC {}%", r.soc);
++                        *soc_warned = true;
++                    }
++                    let capacity = r.soc.min(100);
++                    let status = match ac {
++                        Some(true) if capacity >= 100 => "full",
++                        Some(true) => "charging",
++                        Some(false) => "discharging",
++                        None => "unknown",
++                    };
++                    s.push_str(&format!("capacity={capacity}\n"));
++                    s.push_str(&format!("voltage_uv={}\n", r.voltage_uv));
++                    s.push_str(&format!("status={status}\n"));
++                    if status == "discharging" && r.rrt_min > 0 && r.rrt_min < 0x1fff {
++                        s.push_str(&format!("time_to_empty_min={}\n", r.rrt_min));
++                    }
++                    s.push_str(&format!("alert={}\n", u8::from(r.alert)));
++                    Ok(s)
++                }
++                Err(err) => {
++                    warn!("battery: CW2015 read failed: {err}");
++                    Err(EIO)
++                }
++            }
++        })
++    }
++
++    fn rtc_text(&mut self) -> Result<String> {
++        let Some(pmic) = self.pmic.as_ref() else {
++            return Err(Error::new(ENODEV));
++        };
++        self.rtc.get(|| match pmic.chip.read_time(&pmic.i2c) {
++            Ok((dt, epoch)) => Ok(format!("time={dt}\nepoch={epoch}\n")),
++            Err(err) => {
++                warn!("rtc: {err}");
++                Err(EIO)
++            }
++        })
++    }
++
++    fn power_off(&mut self) -> Result<()> {
++        let Some(pmic) = self.pmic.as_ref() else {
++            return Err(Error::new(ENODEV));
++        };
++        warn!("power off requested via /scheme/power/poweroff");
++        std::thread::sleep(Duration::from_millis(100));
++        match pmic.chip.power_off(&pmic.i2c) {
++            Ok(()) => {
++                // The PMIC should cut power now.
++                std::thread::sleep(Duration::from_secs(1));
++                error!("still alive 1 s after RK808 power off");
++                Err(Error::new(EIO))
++            }
++            Err(err) => {
++                error!("RK808 power off failed: {err}");
++                pmic.i2c.dump();
++                Err(Error::new(EIO))
++            }
++        }
++    }
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum Kind {
++    Root,
++    Battery,
++    Ac,
++    Rtc,
++    Poweroff,
++}
++
++const FILES: &[(&str, Kind)] = &[
++    ("ac", Kind::Ac),
++    ("battery", Kind::Battery),
++    ("poweroff", Kind::Poweroff),
++    ("rtc", Kind::Rtc),
++];
++
++struct Handle {
++    kind: Kind,
++    data: Vec<u8>,
++    stat: bool,
++}
++
++pub struct PowerScheme {
++    hw: Hw,
++    handles: HandleMap<Handle>,
++    root_id: Option<usize>,
++}
++
++impl PowerScheme {
++    pub fn new(hw: Hw) -> Self {
++        Self {
++            hw,
++            handles: HandleMap::new(),
++            root_id: None,
++        }
++    }
++
++    fn generate(&mut self, kind: Kind) -> Result<Vec<u8>> {
++        let text = match kind {
++            Kind::Battery => self.hw.battery_text()?,
++            Kind::Ac => self.hw.ac_text()?,
++            Kind::Rtc => self.hw.rtc_text()?,
++            Kind::Root | Kind::Poweroff => String::new(),
++        };
++        Ok(text.into_bytes())
++    }
++
++    /// Log a summary of what is available (once at startup).
++    pub fn log_summary(&mut self) {
++        info!(
++            "power scheme: rtc {}, battery {}, ac {}",
++            if self.hw.pmic.is_some() { "yes" } else { "no" },
++            if self.hw.gauge.is_some() { "yes" } else { "no" },
++            if self.hw.dc.is_some() { "yes" } else { "no" },
++        );
++        for kind in [Kind::Battery, Kind::Ac] {
++            if let Ok(data) = self.generate(kind) {
++                info!(
++                    "{kind:?}: {}",
++                    String::from_utf8_lossy(&data)
++                        .trim_end()
++                        .replace('\n', ", ")
++                );
++            }
++        }
++    }
++}
++
++impl SchemeSync for PowerScheme {
++    fn scheme_root(&mut self) -> Result<usize> {
++        if let Some(id) = self.root_id {
++            return Ok(id);
++        }
++        let id = self.handles.insert(Handle {
++            kind: Kind::Root,
++            data: Vec::new(),
++            stat: false,
++        });
++        self.root_id = Some(id);
++        Ok(id)
++    }
++
++    fn openat(
++        &mut self,
++        dirfd: usize,
++        path: &str,
++        flags: usize,
++        _fcntl_flags: u32,
++        ctx: &CallerCtx,
++    ) -> Result<OpenResult> {
++        if self.handles.get(dirfd)?.kind != Kind::Root {
++            return Err(Error::new(EACCES));
++        }
++        let path = path.trim_matches('/');
++        let stat = flags & O_STAT == O_STAT;
++        let kind = if path.is_empty() {
++            Kind::Root
++        } else {
++            FILES
++                .iter()
++                .find(|(name, _)| *name == path)
++                .map(|(_, k)| *k)
++                .ok_or(Error::new(ENOENT))?
++        };
++        let is_dir = kind == Kind::Root;
++        if !stat {
++            if is_dir && flags & O_DIRECTORY != O_DIRECTORY {
++                return Err(Error::new(EISDIR));
++            }
++            if !is_dir && flags & O_DIRECTORY == O_DIRECTORY {
++                return Err(Error::new(ENOTDIR));
++            }
++            let accmode = flags & O_ACCMODE;
++            match kind {
++                Kind::Poweroff => {
++                    if accmode != O_WRONLY || ctx.uid != 0 {
++                        return Err(Error::new(EACCES));
++                    }
++                }
++                _ => {
++                    if accmode != O_RDONLY {
++                        return Err(Error::new(EACCES));
++                    }
++                }
++            }
++        }
++        let data = if stat {
++            Vec::new()
++        } else {
++            self.generate(kind)?
++        };
++        let id = self.handles.insert(Handle { kind, data, stat });
++        Ok(OpenResult::ThisScheme {
++            number: id,
++            flags: NewFdFlags::POSITIONED,
++        })
++    }
++
++    fn read(
++        &mut self,
++        id: usize,
++        buf: &mut [u8],
++        offset: u64,
++        _fcntl_flags: u32,
++        _ctx: &CallerCtx,
++    ) -> Result<usize> {
++        let (kind, stat) = {
++            let h = self.handles.get(id)?;
++            (h.kind, h.stat)
++        };
++        if stat {
++            return Err(Error::new(EBADF));
++        }
++        match kind {
++            Kind::Root => return Err(Error::new(EISDIR)),
++            Kind::Poweroff => return Err(Error::new(EBADF)),
++            _ => {}
++        }
++        if offset == 0 {
++            let data = self.generate(kind)?;
++            self.handles.get_mut(id)?.data = data;
++        }
++        let data = &self.handles.get(id)?.data;
++        let start = usize::try_from(offset)
++            .unwrap_or(usize::MAX)
++            .min(data.len());
++        let n = buf.len().min(data.len() - start);
++        buf[..n].copy_from_slice(&data[start..start + n]);
++        Ok(n)
++    }
++
++    fn write(
++        &mut self,
++        id: usize,
++        buf: &[u8],
++        _offset: u64,
++        _fcntl_flags: u32,
++        ctx: &CallerCtx,
++    ) -> Result<usize> {
++        let h = self.handles.get(id)?;
++        if h.kind != Kind::Poweroff || h.stat {
++            return Err(Error::new(EBADF));
++        }
++        if ctx.uid != 0 {
++            return Err(Error::new(EACCES));
++        }
++        if buf.trim_ascii() != b"1" {
++            return Err(Error::new(EINVAL));
++        }
++        self.hw.power_off()?;
++        Ok(buf.len())
++    }
++
++    fn fsize(&mut self, id: usize, _ctx: &CallerCtx) -> Result<u64> {
++        Ok(self.handles.get(id)?.data.len() as u64)
++    }
++
++    fn fstat(&mut self, id: usize, stat: &mut Stat, _ctx: &CallerCtx) -> Result<()> {
++        let h = self.handles.get(id)?;
++        match h.kind {
++            Kind::Root => stat.st_mode = MODE_DIR | 0o555,
++            Kind::Poweroff => stat.st_mode = MODE_FILE | 0o200,
++            _ => stat.st_mode = MODE_FILE | 0o444,
++        }
++        stat.st_size = h.data.len() as u64;
++        stat.st_nlink = 1;
++        Ok(())
++    }
++
++    fn fpath(&mut self, id: usize, buf: &mut [u8], _ctx: &CallerCtx) -> Result<usize> {
++        let kind = self.handles.get(id)?.kind;
++        FpathWriter::with(buf, "power", |w| {
++            if let Some((name, _)) = FILES.iter().find(|(_, k)| *k == kind) {
++                w.push_str(name);
++            }
++            Ok(())
++        })
++    }
++
++    fn getdents<'buf>(
++        &mut self,
++        id: usize,
++        mut buf: DirentBuf<&'buf mut [u8]>,
++        opaque_offset: u64,
++    ) -> Result<DirentBuf<&'buf mut [u8]>> {
++        if self.handles.get(id)?.kind != Kind::Root {
++            return Err(Error::new(ENOTDIR));
++        }
++        for (idx, (name, _)) in FILES.iter().enumerate().skip(opaque_offset as usize) {
++            buf.entry(DirEntry {
++                inode: 0,
++                next_opaque_id: idx as u64 + 1,
++                name,
++                kind: DirentKind::Regular,
++            })?;
++        }
++        Ok(buf)
++    }
++
++    fn on_close(&mut self, id: usize) {
++        if Some(id) != self.root_id {
++            let _ = self.handles.remove(id);
++        }
++    }
++}

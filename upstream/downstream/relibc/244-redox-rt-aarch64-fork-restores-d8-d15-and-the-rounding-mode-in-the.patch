@@ -1,0 +1,127 @@
+diff --git a/redox-rt/src/arch/aarch64.rs b/redox-rt/src/arch/aarch64.rs
+index f101c3419bb10ff80d95ab6447af80b889258345..34ecfd7285779c8c54283f1cf4b9585b96a955c0 100644
+--- a/redox-rt/src/arch/aarch64.rs
++++ b/redox-rt/src/arch/aarch64.rs
+@@ -129,12 +129,27 @@ asmfunction!(__relibc_internal_fork_wrapper (usize) -> usize: ["
+     stp     x21, x22, [sp, #-16]!
+     stp     x19, x20, [sp, #-16]!
+ 
+-    //TODO: store floating point regs
++    // The callee-saved FP registers and the FP control register: the
++    // child returns from fork() through __relibc_internal_fork_ret, in a
++    // new thread whose FP registers start out zero, so they are restored
++    // from this frame there (its caller lost any double kept in d8-d15,
++    // and the rounding mode).
++    stp     d8, d9, [sp, #-16]!
++    stp     d10, d11, [sp, #-16]!
++    stp     d12, d13, [sp, #-16]!
++    stp     d14, d15, [sp, #-16]!
++    mrs     x9, fpcr
++    stp     x9, xzr, [sp, #-16]!
+ 
+     // x0: &ForkArgs
+     mov x1, sp
+     bl {fork_impl}
+ 
++    add     sp, sp, #16 // fpcr: unchanged in the parent
++    ldp     d14, d15, [sp], #16
++    ldp     d12, d13, [sp], #16
++    ldp     d10, d11, [sp], #16
++    ldp     d8, d9, [sp], #16
+     ldp     x19, x20, [sp], #16
+     ldp     x21, x22, [sp], #16
+     ldp     x23, x24, [sp], #16
+@@ -150,7 +165,13 @@ asmfunction!(__relibc_internal_fork_ret: ["
+ 
+     bl {child_hook}
+ 
+-    //TODO: load floating point regs
++    // The frame __relibc_internal_fork_wrapper left (see there).
++    ldp     x9, x10, [sp], #16
++    msr     fpcr, x9
++    ldp     d14, d15, [sp], #16
++    ldp     d12, d13, [sp], #16
++    ldp     d10, d11, [sp], #16
++    ldp     d8, d9, [sp], #16
+ 
+     mov x0, xzr
+ 
+diff --git a/tests/Makefile.tests.mk b/tests/Makefile.tests.mk
+index f04fc16d7533ccb26546100c27317211c787b0f3..3a4cd5d3864d2815489db4780331475a6fe98036 100644
+--- a/tests/Makefile.tests.mk
++++ b/tests/Makefile.tests.mk
+@@ -299,6 +299,7 @@ VARIED_NAMES=\
+ 	signals/ucontext-pc \
+ 	unistd/fork-threads \
+ 	unistd/fork-atfork-threads \
++	unistd/fork-fpregs \
+ 	stdio/ctermid \
+ 	stdio/tempnam \
+ 	stdio/tmpnam \
+diff --git a/tests/unistd/fork-fpregs.c b/tests/unistd/fork-fpregs.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..4f794b5435a2028d77e896046be8ac34a2333a55
+--- /dev/null
++++ b/tests/unistd/fork-fpregs.c
+@@ -0,0 +1,61 @@
++// fork() preserves the callee-saved FP registers (d8-d15 on aarch64) and
++// the rounding mode in the child as in the parent.
++#include <fenv.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <string.h>
++#include <sys/wait.h>
++#include <unistd.h>
++
++#include "test_helpers.h"
++
++#if defined(__aarch64__)
++#define SET(r, v) __asm__ volatile("fmov " r ", %0" ::"r"(v))
++#define GET(r, v) __asm__ volatile("fmov %0, " r : "=r"(v))
++static int check(const char *who) {
++    uint64_t v[8];
++    GET("d8", v[0]); GET("d9", v[1]); GET("d10", v[2]); GET("d11", v[3]);
++    GET("d12", v[4]); GET("d13", v[5]); GET("d14", v[6]); GET("d15", v[7]);
++    int bad = 0;
++    for (int i = 0; i < 8; i++) {
++        if (v[i] != 0x1111111111111111ull * (uint64_t)(i + 1)) {
++            printf("%s: d%d = %016llx\n", who, i + 8, (unsigned long long)v[i]);
++            bad = 1;
++        }
++    }
++    return bad;
++}
++#endif
++
++int main(void) {
++    int status = 0;
++    if (fesetround(FE_DOWNWARD) != 0) {
++        puts("fesetround failed");
++        return 1;
++    }
++#if defined(__aarch64__)
++    for (int round = 0; round < 50; round++) {
++        SET("d8", 0x1111111111111111ull); SET("d9", 0x2222222222222222ull);
++        SET("d10", 0x3333333333333333ull); SET("d11", 0x4444444444444444ull);
++        SET("d12", 0x5555555555555555ull); SET("d13", 0x6666666666666666ull);
++        SET("d14", 0x7777777777777777ull); SET("d15", 0x8888888888888888ull);
++        pid_t pid = fork();
++        if (pid == 0) {
++            int bad = check("child");
++            if (fegetround() != FE_DOWNWARD) {
++                puts("child: rounding mode lost");
++                bad = 1;
++            }
++            _exit(bad);
++        }
++        ERROR_IF(fork, pid, == -1);
++        if (check("parent")) status = 1;
++        int wst;
++        pid_t w = waitpid(pid, &wst, 0);
++        ERROR_IF(waitpid, w, == -1);
++        if (!WIFEXITED(wst) || WEXITSTATUS(wst) != 0) status = 1;
++    }
++#endif
++    puts(status ? "FAIL" : "PASS");
++    return status;
++}

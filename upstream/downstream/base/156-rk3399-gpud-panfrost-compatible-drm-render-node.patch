@@ -1,0 +1,629 @@
+diff --git a/drivers/graphics/rk3399-gpud/Cargo.toml b/drivers/graphics/rk3399-gpud/Cargo.toml
+index 712ea75758a4d7efe8e0c6b8b3780588f569cee7..9ad8f064e1a9fbd0d230690abd5d68d2c66552f6 100644
+--- a/drivers/graphics/rk3399-gpud/Cargo.toml
++++ b/drivers/graphics/rk3399-gpud/Cargo.toml
+@@ -1,13 +1,18 @@
+ [package]
+ name = "rk3399-gpud"
+-description = "RK3399 Mali-T860 GPU bring-up (Pinebook Pro)"
++description = "RK3399 Mali-T860 GPU driver (Pinebook Pro): Panfrost DRM render node"
+ version = "0.1.0"
+ edition = "2021"
+ 
+ [dependencies]
+ common = { path = "../../common" }
++daemon = { path = "../../../daemon" }
+ fdt.workspace = true
++libredox.workspace = true
+ log.workspace = true
++redox-scheme.workspace = true
++redox_syscall = { workspace = true, features = ["std"] }
++scheme-utils = { path = "../../../scheme-utils" }
+ 
+ [lints]
+ workspace = true
+diff --git a/drivers/graphics/rk3399-gpud/src/client.rs b/drivers/graphics/rk3399-gpud/src/client.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..ae48e64966f523b0b5ee1a7e2aa063967a36b51a
+--- /dev/null
++++ b/drivers/graphics/rk3399-gpud/src/client.rs
+@@ -0,0 +1,217 @@
++//! `rk3399-gpud --client-test`: exercises `/scheme/mali/render` the way
++//! relibc forwards Mesa's DRM ioctls (scheme calls with the ioctl function
++//! number as metadata, raw C structs), without relibc or Mesa.
++
++use libredox::call::MmapArgs;
++use libredox::flag::{MAP_SHARED, O_RDWR, PROT_READ, PROT_WRITE};
++use libredox::Fd;
++use syscall::CallFlags;
++
++use crate::mali;
++
++struct Render {
++    fd: Fd,
++}
++
++struct ClientBo {
++    handle: u32,
++    va: u64,
++    ptr: *mut u32,
++    len: usize,
++}
++
++impl ClientBo {
++    fn words(&self) -> &mut [u32] {
++        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len / 4) }
++    }
++
++    fn read(&self, word: usize) -> u32 {
++        unsafe { std::ptr::read_volatile(self.ptr.add(word)) }
++    }
++
++    fn gpu(&self, word: usize) -> u64 {
++        self.va + 4 * word as u64
++    }
++}
++
++fn put32(b: &mut [u8], off: usize, v: u32) {
++    b[off..off + 4].copy_from_slice(&v.to_le_bytes());
++}
++
++fn put64(b: &mut [u8], off: usize, v: u64) {
++    b[off..off + 8].copy_from_slice(&v.to_le_bytes());
++}
++
++fn get32(b: &[u8], off: usize) -> u32 {
++    u32::from_le_bytes(b[off..off + 4].try_into().unwrap())
++}
++
++fn get64(b: &[u8], off: usize) -> u64 {
++    u64::from_le_bytes(b[off..off + 8].try_into().unwrap())
++}
++
++impl Render {
++    fn open() -> Result<Self, String> {
++        let fd = Fd::open("/scheme/mali/render", O_RDWR, 0).map_err(|e| format!("open /scheme/mali/render: {e}"))?;
++        Ok(Self { fd })
++    }
++
++    fn ioctl(&self, func: u64, buf: &mut [u8]) -> Result<(), String> {
++        self.fd.call_rw(buf, CallFlags::empty(), &[func]).map(|_| ()).map_err(|e| format!("ioctl {func:#x}: {e}"))
++    }
++
++    fn version(&self) -> Result<String, String> {
++        // redox-ioctl wire format: 3 × int, pad, 3 × size_t, then strings.
++        let mut b = vec![0u8; 40];
++        self.ioctl(0x00, &mut b)?;
++        let lens: Vec<usize> = (0..3).map(|i| get64(&b, 16 + 8 * i) as usize).collect();
++        let mut b2 = vec![0u8; 40 + lens.iter().sum::<usize>()];
++        for (i, l) in lens.iter().enumerate() {
++            put64(&mut b2, 16 + 8 * i, *l as u64);
++        }
++        self.ioctl(0x00, &mut b2)?;
++        let name = String::from_utf8_lossy(&b2[40..40 + lens[0]]).into_owned();
++        Ok(format!("{name} {}.{}.{}", get32(&b2, 0), get32(&b2, 4), get32(&b2, 8)))
++    }
++
++    fn param(&self, param: u32) -> Result<u64, String> {
++        let mut b = [0u8; 16];
++        put32(&mut b, 0, param);
++        self.ioctl(0x44, &mut b)?;
++        Ok(get64(&b, 8))
++    }
++
++    fn create_bo(&self, size: u32, flags: u32) -> Result<ClientBo, String> {
++        let mut b = [0u8; 24];
++        put32(&mut b, 0, size);
++        put32(&mut b, 4, flags);
++        self.ioctl(0x42, &mut b)?;
++        let handle = get32(&b, 8);
++        let va = get64(&b, 16);
++        let mut m = [0u8; 16];
++        put32(&mut m, 0, handle);
++        self.ioctl(0x43, &mut m)?;
++        let offset = get64(&m, 8);
++        let len = size as usize;
++        let ptr = unsafe {
++            libredox::call::mmap(MmapArgs {
++                fd: self.fd.raw(),
++                offset,
++                length: len,
++                flags: MAP_SHARED,
++                prot: PROT_READ | PROT_WRITE,
++                addr: core::ptr::null_mut(),
++            })
++        }
++        .map_err(|e| format!("mmap BO {handle}: {e}"))?;
++        Ok(ClientBo { handle, va, ptr: ptr.cast(), len })
++    }
++
++    fn close_bo(&self, bo: ClientBo) -> Result<(), String> {
++        unsafe {
++            let _ = libredox::call::munmap(bo.ptr.cast(), bo.len);
++        }
++        let mut b = [0u8; 8];
++        put32(&mut b, 0, bo.handle);
++        self.ioctl(0x09, &mut b)
++    }
++
++    fn submit(&self, jc: u64, fragment: bool, out_sync: u32) -> Result<(), String> {
++        // struct drm_panfrost_submit: jc, in_syncs, in_sync_count, out_sync,
++        // bo_handles, bo_handle_count, requirements.
++        let mut b = [0u8; 40];
++        put64(&mut b, 0, jc);
++        put32(&mut b, 20, out_sync);
++        put32(&mut b, 36, u32::from(fragment));
++        self.ioctl(0x40, &mut b)
++    }
++
++    fn syncobj_create(&self) -> Result<u32, String> {
++        let mut b = [0u8; 8];
++        self.ioctl(0xbf, &mut b)?;
++        Ok(get32(&b, 0))
++    }
++
++    fn syncobj_wait(&self, handle: u32) -> Result<(), String> {
++        let handles = [handle];
++        let mut b = [0u8; 40];
++        put64(&mut b, 0, handles.as_ptr() as u64);
++        put64(&mut b, 8, i64::MAX as u64);
++        put32(&mut b, 16, 1);
++        self.ioctl(0xc3, &mut b)
++    }
++}
++
++fn fence() {
++    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
++}
++
++pub fn client_test() -> Result<(), String> {
++    crate::step("client: open");
++    let r = Render::open()?;
++    crate::step("client: version");
++    println!("driver: {}", r.version()?);
++    let id = r.param(0)?;
++    println!("GPU_PROD_ID {id:#x}, revision {:#x}, shader cores {:#x}, JS0 features {:#x}", r.param(1)?, r.param(2)?, r.param(22)?);
++    if id != 0x860 {
++        return Err(format!("unexpected product id {id:#x}"));
++    }
++
++    // Write Value jobs in one BO writing into a large multi-chunk BO
++    // (6 MiB: at least two physically contiguous chunks).
++    crate::step("client: create BOs");
++    let jobs = r.create_bo(4096, 0)?;
++    crate::step("client: jobs BO mapped");
++    let big = r.create_bo(6 << 20, 1)?;
++    crate::step("client: big BO mapped");
++    println!("BOs: jobs at GPU {:#x}, 6 MiB target at {:#x}", jobs.va, big.va);
++    let last = big.len / 4 - 16;
++    big.words()[0..2].fill(0xdead_beef);
++    big.words()[last..last + 2].fill(0xdead_beef);
++    let w = jobs.words();
++    mali::write_value_job(&mut w[0..16], 1, jobs.gpu(16), big.gpu(0), mali::WRITE_VALUE_ZERO);
++    mali::write_value_job(&mut w[16..32], 2, 0, big.gpu(last), mali::WRITE_VALUE_CYCLE_COUNTER);
++    fence();
++    let sync = r.syncobj_create()?;
++    crate::step("client: submit write value");
++    r.submit(jobs.va, false, sync)?;
++    crate::step("client: submitted");
++    r.syncobj_wait(sync)?;
++    if jobs.read(0) != mali::EXCEPTION_DONE || jobs.read(16) != mali::EXCEPTION_DONE {
++        return Err(format!("write value: job statuses {:#x} {:#x}", jobs.read(0), jobs.read(16)));
++    }
++    let zero = u64::from(big.read(0)) | (u64::from(big.read(1)) << 32);
++    let cycles = u64::from(big.read(last)) | (u64::from(big.read(last + 1)) << 32);
++    if zero != 0 || cycles == 0xdead_beef_dead_beef {
++        return Err(format!("write value: targets {zero:#x} {cycles:#x}"));
++    }
++    println!("PASS: Write Value jobs through the render node (first and last page of a 6 MiB BO; cycles {cycles})");
++    r.close_bo(big)?;
++
++    // A fragment job clearing a 64×64 render target in its own BO.
++    const W: u32 = 64;
++    const H: u32 = 64;
++    let fb = r.create_bo(4 * W * H, 1)?;
++    let desc = r.create_bo(8192, 1)?;
++    fb.words().fill(0x1111_1111);
++    let color = 0xff99_33ccu32;
++    let d = desc.words();
++    mali::clear_framebuffer(&mut d[64..], W, H, desc.gpu(1024), fb.va, 4 * W, color);
++    mali::fragment_job(&mut jobs.words()[32..48], 1, 0, desc.gpu(64), W, H);
++    fence();
++    crate::step("client: submit fragment");
++    r.submit(jobs.gpu(32), true, 0)?;
++    crate::step("client: submitted");
++    if jobs.read(32) != mali::EXCEPTION_DONE {
++        return Err(format!("clear: job status {:#x}", jobs.read(32)));
++    }
++    let wrong = (0..(W * H) as usize).filter(|&i| fb.read(i) != color).count();
++    if wrong != 0 {
++        return Err(format!("clear: {wrong} of {} pixels wrong (first {:#010x})", W * H, fb.read(0)));
++    }
++    println!("PASS: fragment job cleared {W}x{H} pixels in a client BO");
++    r.close_bo(fb)?;
++    r.close_bo(desc)?;
++    r.close_bo(jobs)?;
++    Ok(())
++}
+diff --git a/drivers/graphics/rk3399-gpud/src/main.rs b/drivers/graphics/rk3399-gpud/src/main.rs
+index aa3eecc355c456c911a5664dd88ab039725d8bdc..e2d4eb09111fdb26ebe7b1816103e6ec6c064ad2 100644
+--- a/drivers/graphics/rk3399-gpud/src/main.rs
++++ b/drivers/graphics/rk3399-gpud/src/main.rs
+@@ -9,7 +9,11 @@
+ //! DMA buffer, which checks clocks, power, the MMU and the job manager end
+ //! to end. Afterwards the cores are powered down again.
+ //!
+-//! `rk3399-gpud --park` (run at boot) powers the GPU down completely: cores
++//! `rk3399-gpud --serve` (run at boot) parks the GPU, then serves
++//! `/scheme/mali/render`, a Panfrost-compatible DRM render node for Mesa
++//! (see `drm.rs`); the GPU is powered while a client has it open.
++//!
++//! `rk3399-gpud --park` powers the GPU down completely: cores
+ //! off, bus idled, power domain off, clocks gated, as Linux does while the
+ //! GPU is unused. `--selftest` powers it up again first; `--status` shows
+ //! the domain state.
+@@ -20,10 +24,14 @@
+ //! drivers/pmdomain/rockchip/pm-domains.c (PD_GPU: PMU power and status bit
+ //! 15, bus idle request bit 0), Mesa src/panfrost/genxml/v5.xml.
+ 
++mod client;
++mod drm;
+ mod hw;
+ mod mali;
++mod mem;
+ 
+ use std::process;
++use std::sync::{Mutex, OnceLock};
+ use std::time::Duration;
+ 
+ use crate::hw::{hiword_update, Mmio};
+@@ -80,6 +88,15 @@ fn is_okay(node: &DtNode<'_>) -> bool {
+ 
+ /// Base and size of the `arm,mali-t860` node.
+ fn find_gpu() -> Result<(usize, usize), String> {
++    static FOUND: OnceLock<(usize, usize)> = OnceLock::new();
++    if let Some(&found) = FOUND.get() {
++        return Ok(found);
++    }
++    let found = find_gpu_in_dt()?;
++    Ok(*FOUND.get_or_init(|| found))
++}
++
++fn find_gpu_in_dt() -> Result<(usize, usize), String> {
+     let dtb = std::fs::read("/scheme/kernel.dtb").map_err(|err| format!("no device tree: {err}"))?;
+     let fdt = Fdt::new_unaligned(&dtb).map_err(|err| format!("bad device tree: {err:?}"))?;
+     for (_depth, node) in fdt.all_nodes() {
+@@ -121,6 +138,11 @@ fn gpu_domain_on(pmu: &Mmio) -> bool {
+     pmu.r32(PMU_PWRDN_ST) & (1 << PD_GPU_STATUS_BIT) == 0 && pmu.r32(PMU_BUS_IDLE_ST) & (1 << PD_GPU_IDLE_BIT) == 0
+ }
+ 
++/// QoS registers saved while the domain is off: in memory for the daemon
++/// (null namespace), in a file between `--park` and `--selftest` runs.
++static QOS_SAVED: Mutex<Option<Vec<u8>>> = Mutex::new(None);
++const QOS_FILE: &str = "/tmp/rk3399-gpud.qos";
++
+ /// Switches the GPU power domain like Linux's rockchip_pd_power: clocks
+ /// running throughout; off = save QoS, idle the bus, power down; on =
+ /// power up, release the bus, restore QoS. Gates the GPU clocks while off.
+@@ -146,14 +168,16 @@ fn set_gpu_domain(on: bool) -> Result<(), String> {
+         if !wait_bits(&pmu, PMU_BUS_IDLE_ACK, idle, 0) || !wait_bits(&pmu, PMU_BUS_IDLE_ST, idle, 0) {
+             return Err("the GPU bus did not leave idle".into());
+         }
+-        if let Ok(saved) = std::fs::read("/tmp/rk3399-gpud.qos") {
++        let saved = QOS_SAVED.lock().unwrap().clone().or_else(|| std::fs::read(QOS_FILE).ok());
++        if let Some(saved) = saved {
+             for (reg, v) in QOS_REGS.iter().zip(saved.chunks_exact(4)) {
+                 qos.w32(*reg, u32::from_le_bytes([v[0], v[1], v[2], v[3]]));
+             }
+         }
+     } else {
+         let saved: Vec<u8> = QOS_REGS.iter().flat_map(|&r| qos.r32(r).to_le_bytes()).collect();
+-        let _ = std::fs::write("/tmp/rk3399-gpud.qos", saved);
++        let _ = std::fs::write(QOS_FILE, &saved);
++        *QOS_SAVED.lock().unwrap() = Some(saved);
+         pmu.w32(PMU_BUS_IDLE_REQ, pmu.r32(PMU_BUS_IDLE_REQ) | idle);
+         if !wait_bits(&pmu, PMU_BUS_IDLE_ACK, idle, idle) || !wait_bits(&pmu, PMU_BUS_IDLE_ST, idle, idle) {
+             return Err("the GPU bus did not go idle".into());
+@@ -186,7 +210,62 @@ fn setup_clock_and_power() -> Result<u64, String> {
+     Ok(cpll / div)
+ }
+ 
+-fn step(msg: &str) {
++/// Powers the domain, sets the clock and resets the GPU (cores still off).
++fn open_gpu() -> Result<Mali, String> {
++    let (base, size) = find_gpu()?;
++    setup_clock_and_power()?;
++    let mut gpu = Mali::new(Mmio::map(base, size.min(0x4000), true)?);
++    gpu.reset()?;
++    Ok(gpu)
++}
++
++/// Cores off, bus idled, domain off, clocks gated.
++fn park() -> Result<(), String> {
++    let gpu = open_gpu()?;
++    gpu.power_off();
++    drop(gpu);
++    set_gpu_domain(false)
++}
++
++/// `ready` tells init the scheme exists (`--serve`), or does nothing
++/// (`--serve-fg`, for starting it by hand).
++fn serve(ready: impl FnOnce(), trace: bool) -> ! {
++    use redox_scheme::scheme::register_sync_scheme;
++    use redox_scheme::Socket;
++
++    common::setup_logging("graphics", "gpu", "rk3399-gpud", common::output_level(), common::file_level());
++    if let Err(err) = find_gpu() {
++        log::info!("rk3399-gpud: {err}, exiting");
++        ready();
++        process::exit(0);
++    }
++    if trace {
++        step("parking");
++    }
++    if let Err(err) = park() {
++        log::error!("rk3399-gpud: cannot power the GPU down: {err}");
++    }
++    let mut scheme = drm::RenderScheme::new();
++    scheme.trace = trace;
++    let socket = Socket::create().unwrap_or_else(|err| {
++        log::error!("rk3399-gpud: failed to create scheme socket: {err}");
++        process::exit(1)
++    });
++    if let Err(err) = register_sync_scheme(&socket, "mali", &mut scheme) {
++        log::error!("rk3399-gpud: failed to register the mali scheme: {err}");
++        process::exit(1);
++    }
++    log::info!("rk3399-gpud: GPU parked, serving /scheme/mali/render");
++    ready();
++    if let Err(err) = libredox::call::setrens(0, 0) {
++        log::warn!("rk3399-gpud: cannot enter the null namespace: {err}");
++    }
++    let Err(err) = scheme_utils::Blocking::new(&socket, 1).process_requests_blocking(scheme);
++    log::error!("rk3399-gpud: scheme error: {err}");
++    process::exit(1);
++}
++
++pub(crate) fn step(msg: &str) {
+     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+     let t = START.get_or_init(std::time::Instant::now).elapsed();
+     eprintln!("gpud: [{:7.3}] {msg}", t.as_secs_f64());
+@@ -323,22 +402,23 @@ fn clear_test(gpu: &Mali) -> Result<(), String> {
+ fn main() {
+     common::init();
+     match std::env::args().nth(1).as_deref() {
++        Some("--serve") => daemon::Daemon::new(|daemon| serve(|| daemon.ready(), false)),
++        Some("--serve-fg") => serve(|| (), true),
++        Some("--client-test") => {
++            if let Err(err) = client::client_test() {
++                println!("FAIL: {err}");
++                process::exit(1);
++            }
++        }
+         Some("--park") => {
+             // Only where the device tree has this GPU: the PMU and CRU
+             // addresses are RK3399's.
+-            let Ok((base, size)) = find_gpu() else {
++            if find_gpu().is_err() {
+                 println!("no Mali-T860, nothing to do");
+                 return;
+-            };
++            }
+             // Clock to the bring-up rate, cores off, then the whole domain.
+-            let res = setup_clock_and_power().and_then(|_| {
+-                let mut gpu = Mali::new(Mmio::map(base, size.min(0x4000), true)?);
+-                gpu.reset()?;
+-                gpu.power_off();
+-                drop(gpu);
+-                set_gpu_domain(false)
+-            });
+-            match res {
++            match park() {
+                 Ok(()) => println!("GPU powered down"),
+                 Err(err) => {
+                     println!("FAIL: {err}");
+@@ -366,7 +446,7 @@ fn main() {
+             }
+         }
+         _ => {
+-            eprintln!("usage: rk3399-gpud --selftest [info|write|clear] | --park | --status");
++            eprintln!("usage: rk3399-gpud --serve | --client-test | --selftest [info|write|clear] | --park | --status");
+             process::exit(2);
+         }
+     }
+diff --git a/drivers/graphics/rk3399-gpud/src/mali.rs b/drivers/graphics/rk3399-gpud/src/mali.rs
+index 94df8044139d81a8dce9e9da4c41b1305c85cb20..c88148be3e77d45de2685207b9edbeda021d8608 100644
+--- a/drivers/graphics/rk3399-gpud/src/mali.rs
++++ b/drivers/graphics/rk3399-gpud/src/mali.rs
+@@ -82,7 +82,11 @@ const AS_FAULTSTATUS: usize = 0x1c;
+ const AS_FAULTADDRESS_LO: usize = 0x20;
+ const AS_FAULTADDRESS_HI: usize = 0x24;
+ const AS_STATUS: usize = 0x28;
++const AS_LOCKADDR_LO: usize = 0x10;
++const AS_LOCKADDR_HI: usize = 0x14;
+ const AS_COMMAND_UPDATE: u32 = 0x01;
++const AS_COMMAND_LOCK: u32 = 0x02;
++const AS_COMMAND_FLUSH_MEM: u32 = 0x05;
+ const AS_STATUS_ACTIVE: u32 = 0x01;
+ /// Legacy (LPAE) address modes of `AS_TRANSTAB`.
+ #[allow(dead_code)]
+@@ -275,6 +279,23 @@ impl Mali {
+         Ok(())
+     }
+ 
++    /// Drops the GPU's cached translations and flushes its caches for all
++    /// of address space `n` (Linux panfrost: lock the region, FLUSH_MEM,
++    /// which also unlocks). Needed after page-table entries change.
++    pub fn flush_address_space(&self, n: usize) {
++        let r = &self.regs;
++        let base = MMU_BASE + n * AS_STRIDE;
++        let idle = || r.r32(base + AS_STATUS) & AS_STATUS_ACTIVE == 0;
++        poll(Duration::from_millis(10), idle);
++        // Region 0 with width log2(2^48) - 1: the whole 48-bit space.
++        r.w32(base + AS_LOCKADDR_LO, 47);
++        r.w32(base + AS_LOCKADDR_HI, 0);
++        r.w32(base + AS_COMMAND, AS_COMMAND_LOCK);
++        poll(Duration::from_millis(10), idle);
++        r.w32(base + AS_COMMAND, AS_COMMAND_FLUSH_MEM);
++        poll(Duration::from_millis(10), idle);
++    }
++
+     /// Runs the job chain at GPU address `head` on job slot `js` with
+     /// address space `as_nr`, polling for completion.
+     pub fn run_chain(&self, js: usize, as_nr: u32, head: u64, timeout: Duration) -> Result<(), String> {
+diff --git a/drivers/graphics/rk3399-gpud/src/mem.rs b/drivers/graphics/rk3399-gpud/src/mem.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..8a64b8d1723242622dbf53ea1023dc3a8ac75244
+--- /dev/null
++++ b/drivers/graphics/rk3399-gpud/src/mem.rs
+@@ -0,0 +1,127 @@
++//! Memory for GPU clients: buffer objects and per-client GPU page tables.
++//!
++//! Both are uncached on aarch64 (the common crate's DMA memory type), like
++//! the GPU's view of them (attribute index 0 = non-cacheable), so neither
++//! side needs cache maintenance. Client mappings of a buffer object inherit
++//! the uncached attribute from this daemon's mapping (kernel `borrow`).
++
++use std::collections::BTreeMap;
++use std::sync::atomic::{fence, Ordering};
++
++use common::dma::Dma;
++use common::sgl::Sgl;
++
++use crate::mali::{AS_TRANSTAB_LPAE_ADRMODE_TABLE, AS_TRANSTAB_LPAE_READ_INNER};
++
++const PAGE: usize = 4096;
++
++/// Backing of one buffer object: page-aligned, zeroed, made of physically
++/// contiguous chunks of up to 4 MiB.
++pub struct PageMem {
++    _sgl: Sgl,
++    pub virt: *mut u8,
++    pub len: usize,
++    /// Physical address of every 4 KiB page.
++    pub phys: Vec<u64>,
++}
++
++impl PageMem {
++    pub fn new(len: usize) -> Result<Self, String> {
++        let len = len.next_multiple_of(PAGE);
++        let sgl = Sgl::new(len).map_err(|e| format!("allocation: {e}"))?;
++        let mut phys = Vec::with_capacity(len / PAGE);
++        for chunk in sgl.chunks() {
++            for off in (0..chunk.length.next_multiple_of(PAGE)).step_by(PAGE) {
++                phys.push((chunk.phys + off) as u64);
++            }
++        }
++        if phys.len() != len / PAGE {
++            return Err(format!("{} pages described for {len} bytes", phys.len()));
++        }
++        let virt = sgl.as_ptr();
++        // Sgl memory comes from the zeroed allocator, but be explicit: BOs
++        // must not leak another client's data.
++        unsafe { std::ptr::write_bytes(virt, 0, len) };
++        Ok(Self { _sgl: sgl, virt, len, phys })
++    }
++}
++
++/// Mali LPAE descriptor bits (Linux io-pgtable-arm, ARM_MALI_LPAE), as in
++/// `mali::SmallPageTable`.
++const PTE_TABLE: u64 = 3;
++const PTE_BLOCK: u64 = 1;
++const PTE_HAP_READ: u64 = 1 << 6;
++const PTE_HAP_WRITE: u64 = 2 << 6;
++const PTE_SH_OS: u64 = 2 << 8;
++const PTE_XN: u64 = 1 << 54;
++const PTE_ADDR_MASK: u64 = 0x0000_ffff_ffff_f000;
++
++type Table = Dma<[u64; 512]>;
++
++/// A 4-level GPU page table (always starting at level 0) whose
++/// intermediate tables are allocated as needed.
++pub struct PageTable {
++    root: Table,
++    /// Every intermediate table, by physical address.
++    tables: BTreeMap<u64, Table>,
++}
++
++fn new_table() -> Result<Table, String> {
++    unsafe { Ok(Dma::<[u64; 512]>::zeroed().map_err(|e| format!("page table: {e}"))?.assume_init()) }
++}
++
++fn index(va: u64, level: u32) -> usize {
++    ((va >> (39 - 9 * level)) & 0x1ff) as usize
++}
++
++impl PageTable {
++    pub fn new() -> Result<Self, String> {
++        Ok(Self { root: new_table()?, tables: BTreeMap::new() })
++    }
++
++    /// Value for `AS_TRANSTAB`.
++    pub fn transtab(&self) -> u64 {
++        self.root.physical() as u64 | AS_TRANSTAB_LPAE_READ_INNER | AS_TRANSTAB_LPAE_ADRMODE_TABLE
++    }
++
++    /// The level-3 table covering `va`, created if `create`.
++    fn leaf_table(&mut self, va: u64, create: bool) -> Result<Option<*mut [u64; 512]>, String> {
++        let mut table: *mut [u64; 512] = self.root.virt();
++        for level in 0..3 {
++            let entry = unsafe { &mut (*table)[index(va, level)] };
++            if *entry & 3 != PTE_TABLE {
++                if !create {
++                    return Ok(None);
++                }
++                let t = new_table()?;
++                let phys = t.physical() as u64;
++                self.tables.insert(phys, t);
++                fence(Ordering::SeqCst);
++                unsafe { std::ptr::write_volatile(entry, phys | PTE_TABLE) };
++            }
++            let phys = *entry & PTE_ADDR_MASK;
++            table = self.tables.get(&phys).ok_or_else(|| format!("unknown table {phys:#x}"))?.virt();
++        }
++        Ok(Some(table))
++    }
++
++    /// Maps the 4 KiB page at GPU address `va` to physical `pa`, read/write,
++    /// executable if `exec`.
++    pub fn map(&mut self, va: u64, pa: u64, exec: bool) -> Result<(), String> {
++        let table = self.leaf_table(va, true)?.expect("created");
++        let mut pte = (pa & PTE_ADDR_MASK) | PTE_BLOCK | PTE_HAP_READ | PTE_HAP_WRITE | PTE_SH_OS;
++        if !exec {
++            pte |= PTE_XN;
++        }
++        unsafe { std::ptr::write_volatile(&mut (*table)[index(va, 3)], pte) };
++        fence(Ordering::SeqCst);
++        Ok(())
++    }
++
++    pub fn unmap(&mut self, va: u64) {
++        if let Ok(Some(table)) = self.leaf_table(va, false) {
++            unsafe { std::ptr::write_volatile(&mut (*table)[index(va, 3)], 0) };
++            fence(Ordering::SeqCst);
++        }
++    }
++}
+diff --git a/init.d/12_rk3399-gpud.service b/init.d/12_rk3399-gpud.service
+index 00628c69d45ff715e44de0b49a2066c9f8df32bf..b351365383c7a4efae477924f671afda3fb9a170 100644
+--- a/init.d/12_rk3399-gpud.service
++++ b/init.d/12_rk3399-gpud.service
+@@ -1,11 +1,12 @@
+-# RK3399 Mali-T860 GPU: power it down completely (cores, bus, power domain,
+-# clocks) until something uses it, as Linux does. Does nothing on machines
+-# without an arm,mali-t860 in the device tree.
++# RK3399 Mali-T860 GPU: powers it down completely (cores, bus, power domain,
++# clocks), then serves /scheme/mali/render, a Panfrost DRM render node for
++# Mesa; the GPU is powered only while a client has it open. Exits quietly on
++# machines without an arm,mali-t860 in the device tree.
+ [unit]
+-description = "RK3399 GPU power-down"
++description = "RK3399 GPU (Panfrost render node)"
+ condition_architecture = ["aarch64"]
+ 
+ [service]
+ cmd = "/usr/lib/drivers/rk3399-gpud"
+-args = ["--park"]
+-type = "oneshot_async"
++args = ["--serve"]
++type = "notify"

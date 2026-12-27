@@ -1,0 +1,44 @@
+diff --git a/src/platform/redox/poll.rs b/src/platform/redox/poll.rs
+index 5b834e4759900be43b1555426bb518b0d0b6a2c2..9db5c4549cf080fd5357ac9fe75e9f07537fbd75 100644
+--- a/src/platform/redox/poll.rs
++++ b/src/platform/redox/poll.rs
+@@ -138,7 +138,18 @@ impl Sys {
+             slot_of[original_idx] = slot;
+         }
+ 
++        // Each round waits only for what is left of the timeout. A round
++        // woken by leftovers of an earlier call (whose fds stay registered
++        // in the cached queue) used to wait the whole timeout again, so a
++        // busy old fd kept a timed poll from ever timing out (test_socket's
++        // 1 s accept timeout waited forever after an interrupted accept).
++        let deadline_ms = (timeout > 0).then(|| monotonic_ms() + timeout as u64);
++
+         loop {
++            let timeout = match deadline_ms {
++                Some(deadline) => deadline.saturating_sub(monotonic_ms()) as c_int,
++                None => timeout,
++            };
+             // A per-call tag in each registration's data: an event left in
+             // the cached queue by an earlier call is recognised and dropped.
+             let generation = POLL_GENERATION.get().wrapping_add(1) & GENERATION_MASK;
+@@ -233,7 +244,9 @@ impl Sys {
+                 }
+             }
+ 
+-            // Woken only by leftovers of an earlier call: wait again.
++            // Woken only by leftovers of an earlier call: wait again, for the
++            // rest of the timeout. A round with none left (timeout 0) was the
++            // last one.
+             if count == 0 && !timed_out && timeout != 0 {
+                 continue;
+             }
+@@ -242,3 +255,9 @@ impl Sys {
+         }
+     }
+ }
++
++fn monotonic_ms() -> u64 {
++    let mut ts = syscall::TimeSpec::default();
++    let _ = syscall::clock_gettime(syscall::CLOCK_MONOTONIC, &mut ts);
++    ts.tv_sec as u64 * 1000 + ts.tv_nsec as u64 / 1_000_000
++}

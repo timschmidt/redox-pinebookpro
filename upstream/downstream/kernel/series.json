@@ -1,0 +1,601 @@
+{
+  "base": "8f0e965e99856fc6215294663fa1a9d1018a7eb2",
+  "tree": "aab4d1cf721e4c77065101309624636d4965672d",
+  "patches": [
+    {
+      "file": "001-cpu-discovery-boot-interrupts-and-time.patch",
+      "source": [
+        "2fe77687b861c8e83696a441c3b053ea8b4c49c7"
+      ]
+    },
+    {
+      "file": "002-gicv3-delivery-and-controller-selection.patch",
+      "source": [
+        "2fe77687b861c8e83696a441c3b053ea8b4c49c7"
+      ]
+    },
+    {
+      "file": "003-gicv3-registers-cpu-interface-and-sgis.patch",
+      "source": [
+        "2fe77687b861c8e83696a441c3b053ea8b4c49c7"
+      ]
+    },
+    {
+      "file": "004-designware-uart-and-serial-routing.patch",
+      "source": [
+        "2fe77687b861c8e83696a441c3b053ea8b4c49c7"
+      ]
+    },
+    {
+      "file": "005-device-tree-interrupt-decoding-and-fixtures.patch",
+      "source": [
+        "2fe77687b861c8e83696a441c3b053ea8b4c49c7"
+      ]
+    },
+    {
+      "file": "006-aarch64-arm-designware-watchdog-from-dt-serial-magic-keys.patch",
+      "source": [
+        "c1821033f6b51b3c5fc9201137dc5dee64df3522",
+        "a8521043b1932c72b40b5195d5e64d0db8251679"
+      ]
+    },
+    {
+      "file": "007-aarch64-reboot-10-s-after-fatal-kernel-errors-smp-max-cpus-boot-en.patch",
+      "source": [
+        "38b8181002493f8a9c23a2ef7355ed42e51101c3"
+      ]
+    },
+    {
+      "file": "008-aarch64-fix-smp-lock-livelocks-and-lost-tlb-shootdowns-hang-diagno.patch",
+      "source": [
+        "e6f5169a4d677e20cb8796b6f8bd2af1772a60dc"
+      ]
+    },
+    {
+      "file": "009-hangdiag-detect-rk3399-via-root-compatible-log-firmware-clock-gate.patch",
+      "source": [
+        "45a02f51ecb92098369fdaed7780e7f69827fd72"
+      ]
+    },
+    {
+      "file": "010-aarch64-clean-invalidate-linear-map-alias-of-zeroed-frames-mapped.patch",
+      "source": [
+        "c62a97405b38fc6e728a055f6e9a9ca3e4f86fb8"
+      ]
+    },
+    {
+      "file": "011-aarch64-let-a-userspace-power-driver-handle-kstop-before-psci-syst.patch",
+      "source": [
+        "9488a02458d1fd2f8eb8c93ad7c07c8760e55bd4"
+      ]
+    },
+    {
+      "file": "012-scheduler-don-t-lose-sleep-wake-ups.patch",
+      "source": [
+        "2f4b6b1dfe1bf4d7c3feb5195519459562adf546"
+      ]
+    },
+    {
+      "file": "013-aarch64-make-instruction-fetches-see-newly-mapped-user-code.patch",
+      "source": [
+        "b03a98289b4d580b407ac99071d560a78273cd98"
+      ]
+    },
+    {
+      "file": "014-aarch64-clean-code-written-through-external-aliases-diagnose-ec-0.patch",
+      "source": [
+        "09f5071ba126c84f32b53d224663021a5d511f18"
+      ]
+    },
+    {
+      "file": "015-aarch64-isb-after-ttbr-writes-flush-the-tlb-locally-on-switch.patch",
+      "source": [
+        "d2f6cd645d93937b6bbc42b55b600fe0f359b09d"
+      ]
+    },
+    {
+      "file": "016-aarch64-userspace-device-tree-irqs-on-gicv3.patch",
+      "source": [
+        "65df2c3335baaec8cab92baf53f594e456093c5f"
+      ]
+    },
+    {
+      "file": "017-serial-deliver-console-input-without-holding-com1.patch",
+      "source": [
+        "79f98f5b055f8f617f6ba6c530146221961a9adb"
+      ]
+    },
+    {
+      "file": "018-don-t-tear-down-a-borrowed-address-space-under-an-address-space-lo.patch",
+      "source": [
+        "c24348aa3e20c087fb4bb706240ee8b210e20de1"
+      ]
+    },
+    {
+      "file": "019-sys-optional-scheme-sys-uregs-aarch64-debugging.patch",
+      "source": [
+        "1f4a99a514ec17930a2ca077af7494d8216120c6"
+      ]
+    },
+    {
+      "file": "020-futex-key-private-memory-by-address-space-and-virtual-address.patch",
+      "source": [
+        "7b5b6da62ecbc16f2bd5f6d63d64db849ace58c4"
+      ]
+    },
+    {
+      "file": "021-sys-walk-the-frame-pointer-chain-in-scheme-sys-uregs.patch",
+      "source": [
+        "76b482c67c6b7e3d284ab0c12402e975032dbad7"
+      ]
+    },
+    {
+      "file": "022-time-add-clock-process-cputime-id-and-clock-thread-cputime-id.patch",
+      "source": [
+        "a2b432f93e94abe26e16d50363f16ba49e8ffc00"
+      ]
+    },
+    {
+      "file": "023-fix-per-cpu-time-accounting-in-scheme-sys-stat.patch",
+      "source": [
+        "82bdc56616ddc9a0ea703f65cca25b6c3b1287a8"
+      ]
+    },
+    {
+      "file": "024-aarch64-psci-system-suspend-and-cpu-parking.patch",
+      "source": [
+        "c22fe27113324cb2b0151eb04d07810e123c0b08"
+      ]
+    },
+    {
+      "file": "025-sys-scheme-sys-resume-count-for-drivers-to-notice-a-suspend.patch",
+      "source": [
+        "d356ffddf07ea2915d3a729f688356cbae01c7d7"
+      ]
+    },
+    {
+      "file": "026-aarch64-suspend-report-the-whole-argument-as-written.patch",
+      "source": [
+        "3affaa765c56f9551cc42da11e4ecd7d2325fa2e"
+      ]
+    },
+    {
+      "file": "027-aarch64-end-the-process-on-an-serror-from-el0-instead-of-rebooting.patch",
+      "source": [
+        "17ffda0615b76145374cba224ac3de37094ccbf5"
+      ]
+    },
+    {
+      "file": "028-futex-take-a-timed-out-waiter-off-the-queue.patch",
+      "source": [
+        "39360af7dfd2e40f5db20bcba8d588764afef7a6"
+      ]
+    },
+    {
+      "file": "029-pipe-give-the-write-end-an-o-wronly-description.patch",
+      "source": [
+        "0d5d509335b2e2107861b5831712c29154a4d831"
+      ]
+    },
+    {
+      "file": "030-fcntl-don-t-report-the-file-mode-in-f-getfl.patch",
+      "source": [
+        "afe381b0368a10ef506bcdc90606338038ae7dac"
+      ]
+    },
+    {
+      "file": "031-proc-unmap-map-fixed-targets-before-locking-the-source-address-spa.patch",
+      "source": [
+        "ddacecd615629f75d0deb68b91993dca9d88793d"
+      ]
+    },
+    {
+      "file": "032-scheduler-never-drop-a-direct-switched-context-s-sleep-timer.patch",
+      "source": [
+        "085b0280e47bfa11d4f668d5aa7782faaf52e50a"
+      ]
+    },
+    {
+      "file": "033-event-poll-reports-always-ready-files-as-ready-always-unregister.patch",
+      "source": [
+        "4b9f665efc7668f1c2665dee3d0e4460d9be19a8"
+      ]
+    },
+    {
+      "file": "034-pipe-each-pipe-its-own-inode-number.patch",
+      "source": [
+        "f93846de5c5bed3886d377e5880e0b5b21b3fd73"
+      ]
+    },
+    {
+      "file": "035-load-averages-in-scheme-sys-loadavg.patch",
+      "source": [
+        "02afeb8e0555099e6d36c46d59afac7e32d4149e"
+      ]
+    },
+    {
+      "file": "036-pipe-named-fifos-under-a-scheme-root-counted-ends-o-rdwr.patch",
+      "source": [
+        "d44201ece1da42e8dcc03fe3ea68426c3b2cf7df"
+      ]
+    },
+    {
+      "file": "037-aarch64-sys-sigreturn-so-signal-handlers-return-with-every-registe.patch",
+      "source": [
+        "8242faec494eca245af39437dfd7399a3c24ef77"
+      ]
+    },
+    {
+      "file": "038-file-offset-read-write-lseek-are-atomic-per-description-poslock.patch",
+      "source": [
+        "03eb0e4a43fc84de04b825e8deda737c8eeea764"
+      ]
+    },
+    {
+      "file": "039-aarch64-list-every-cpu-s-model-in-sys-cpu-fix-id-register-feature.patch",
+      "source": [
+        "71e57e3cc2f8635de8028e51a2ae3e4902a2acdc"
+      ]
+    },
+    {
+      "file": "040-pipe-fpath-of-a-pipe-end-fails-enoent-instead-of-naming-the-scheme.patch",
+      "source": [
+        "c0cb68740251cf62a0559bb695ce4487edcd36c8"
+      ]
+    },
+    {
+      "file": "041-lseek-on-a-pipe-or-fifo-fails-with-espipe.patch",
+      "source": [
+        "45a14fd6d0353d55cbde9706d1701015142ea4c3"
+      ]
+    },
+    {
+      "file": "042-mmap-copy-on-write-for-private-map-private-scheme-file-mappings.patch",
+      "source": [
+        "3692805a331c3c36502363413c7c478367321786"
+      ]
+    },
+    {
+      "file": "043-fork-private-file-mappings-are-copied-not-re-shared-with-the-file.patch",
+      "source": [
+        "9c44ba7933b4706b98cb310654c408a15fb9513f"
+      ]
+    },
+    {
+      "file": "044-fork-copy-only-writable-private-file-mappings-sync-the-icache-for.patch",
+      "source": [
+        "c82159493f1a40fa413a1e6b31789453a0e99871"
+      ]
+    },
+    {
+      "file": "045-aarch64-count-interrupts.patch",
+      "source": [
+        "e07800b1b4d8a575740762b5f40a1baa8594f924"
+      ]
+    },
+    {
+      "file": "046-irq-scheme-list-phandle-n-entries-fix-resuming-the-listing.patch",
+      "source": [
+        "c769dd368fa7ce637150feeb93fe49f510c08087"
+      ]
+    },
+    {
+      "file": "047-aarch64-make-code-mapped-from-a-scheme-s-pages-visible-to-instruct.patch",
+      "source": [
+        "1475d1699bc4f9ee798031d9963e77ea60d6b1cb"
+      ]
+    },
+    {
+      "file": "048-proc-fd-n-dup-on-a-file-table-gives-that-file-description.patch",
+      "source": [
+        "4d3786998adbd7c0731f4b092106d055fa9056ca"
+      ]
+    },
+    {
+      "file": "049-timeout-a-timer-s-new-deadline-replaces-its-pending-one-drop-it-on.patch",
+      "source": [
+        "815718cc86b851fa2fe854cf369a9215b75f92a2"
+      ]
+    },
+    {
+      "file": "050-fcntl-a-scheme-without-fcntl-enosys-does-not-veto-the-flag-change.patch",
+      "source": [
+        "de32663262a2ca635c4018b7b52cde1b76406edd"
+      ]
+    },
+    {
+      "file": "051-event-registering-again-replaces-the-event-data-too.patch",
+      "source": [
+        "e7f402c5b15ee6f10c15732eed602af6997381ec"
+      ]
+    },
+    {
+      "file": "052-ptrace-syscall-stops-on-aarch64-through-a-proc-trace-handle-wip.patch",
+      "source": [
+        "2e2cc20ea1bd82c32bed3e6871e7a6b683f4063a"
+      ]
+    },
+    {
+      "file": "053-proc-a-trace-handle-maps-pages-of-the-thread-s-current-address-spa.patch",
+      "source": [
+        "eafe4c1fa94735c158642f224fdc39409b5f7438"
+      ]
+    },
+    {
+      "file": "054-aarch64-hardware-breakpoints-watchpoints-and-single-step-for-trace.patch",
+      "source": [
+        "d3ffb6318f7a16ba58fcbce4b5ba7a2f1db2e47a"
+      ]
+    },
+    {
+      "file": "055-user-schemes-answer-waiting-requests-with-enodev-when-the-provider.patch",
+      "source": [
+        "81e038dea0d2ebc3b62ba3ac1edcd273588596f6"
+      ]
+    },
+    {
+      "file": "056-aarch64-watchdog-reset-trial-boots-that-are-not-confirmed-in-time.patch",
+      "source": [
+        "dcd59aa61c0b2da7e4590ffe28b848ea51e66305"
+      ]
+    },
+    {
+      "file": "057-aarch64-invalidate-only-what-changed-instead-of-every-core-s-whole.patch",
+      "source": [
+        "86ddd8c958337b5c381bcfbdfe42fdb135115ebb"
+      ]
+    },
+    {
+      "file": "058-flush-the-scheme-s-own-mapping-changes-in-borrow-fmap-and-the-faul.patch",
+      "source": [
+        "f031b05029b7119716404bcbc31c4184b5fa6583"
+      ]
+    },
+    {
+      "file": "059-proc-a-thread-ending-itself-exits-at-the-end-of-the-call-closing-i.patch",
+      "source": [
+        "df66efe40b3d67dc8e85f7e1434b15ad96463c34"
+      ]
+    },
+    {
+      "file": "060-proc-mark-a-self-ending-thread-exiting-self-not-being-sigkilled.patch",
+      "source": [
+        "7fc5c1b9b78cbc04397d37baf1ffc80f3570cc0b"
+      ]
+    },
+    {
+      "file": "061-proc-read-a-self-ending-thread-s-arguments-before-unmapping-its-st.patch",
+      "source": [
+        "2eae18b910c7dee958fc75b44a5a7972b0bd3efd"
+      ]
+    },
+    {
+      "file": "062-aarch64-fire-the-timer-for-the-next-sleeper-not-only-every-10-ms-t.patch",
+      "source": [
+        "a0a693f0a973d4b515d5626fcd28a712a85cd25d"
+      ]
+    },
+    {
+      "file": "063-aarch64-interrupt-soon-when-a-sleeper-s-timer-registration-is-defe.patch",
+      "source": [
+        "99425de868a22a732e9851266c81dbde2f07cd80"
+      ]
+    },
+    {
+      "file": "064-free-page-tables-emptied-by-an-unmap-only-after-the-tlb-flush.patch",
+      "source": [
+        "4d6550302d650f9e88aff7151ac7ab86d8abdf28"
+      ]
+    },
+    {
+      "file": "065-aarch64-log-when-the-kernel-was-entered-and-userspace-starts-in-s.patch",
+      "source": [
+        "5a27d7da7403648e89d404c8a1494b5301f7a57d"
+      ]
+    },
+    {
+      "file": "066-aarch64-clean-a-borrowed-code-page-for-instruction-fetches-once-pe.patch",
+      "source": [
+        "3fb60b7822ff4ec7ed2185e26d635882f910c8ee"
+      ]
+    },
+    {
+      "file": "067-aarch64-persistent-kernel-log-across-warm-resets-scheme-sys-prevlo.patch",
+      "source": [
+        "a67f5a19e1fb172611810780f276720b865952f8"
+      ]
+    },
+    {
+      "file": "068-plog-do-not-hold-the-log-lock-while-starting-the-persistent-log.patch",
+      "source": [
+        "dd7d053bb3997d98036ef4bf7a7084d045b25ccc"
+      ]
+    },
+    {
+      "file": "069-fork-copy-private-fmaps-that-hold-private-page-copies-even-once-re.patch",
+      "source": [
+        "3a47b180ceda8cf816ed1636279cbafa21841684"
+      ]
+    },
+    {
+      "file": "070-plog-keep-the-header-clear-of-the-word-firmware-writes-on-reset.patch",
+      "source": [
+        "deeacb5388eadf7af954ea982400113b1522fc90"
+      ]
+    },
+    {
+      "file": "071-watchdog-report-a-trial-boot-s-expiry-from-the-bsp-tick.patch",
+      "source": [
+        "5036fcb1ddf1685e7e2d051d11f30f2256fc1ebc"
+      ]
+    },
+    {
+      "file": "072-aarch64-a-really-empty-user-table-for-contexts-without-an-address.patch",
+      "source": [
+        "2d88f81d7cc8137681e429aed258010f02216496"
+      ]
+    },
+    {
+      "file": "073-user-scheme-map-call-head-tail-bounce-pages-writable.patch",
+      "source": [
+        "db9f5f9f6134eac09a39665cfd14570eb0e3839c"
+      ]
+    },
+    {
+      "file": "074-aarch64-emergency-reset-through-the-watchdog-before-psci.patch",
+      "source": [
+        "5202c6d1107580f939d1f51b2384d623854af33d"
+      ]
+    },
+    {
+      "file": "075-aarch64-diagnosable-non-fatal-serial-magic-reset.patch",
+      "source": [
+        "189468ba52f45d0973e74aa2e7c56f3e13df4a15"
+      ]
+    },
+    {
+      "file": "076-event-registration-readiness-to-its-own-queue-purge-on-unregister.patch",
+      "source": [
+        "f5f15225870da046b192b59ef2197d4fd8c34448"
+      ]
+    },
+    {
+      "file": "077-scheme-re-raise-event-read-while-requests-remain-after-a-read.patch",
+      "source": [
+        "89dafa16e4d32b68f77ba78a3ac8f01faacc9078"
+      ]
+    },
+    {
+      "file": "078-scheme-keep-the-caller-s-bytes-in-the-bounce-pages-of-a-write-back.patch",
+      "source": [
+        "9aa280b7fb3695faabf0b9dbd519ebd1249f1736"
+      ]
+    },
+    {
+      "file": "079-pipe-a-blocking-write-waits-until-all-of-it-is-written.patch",
+      "source": [
+        "538b13d5bcde890e1f7de8b5580f2c9a01b34781"
+      ]
+    },
+    {
+      "file": "080-futex-event-never-leave-a-wake-deadline-behind.patch",
+      "source": [
+        "54ec3eb5aa4f270aabcc5560c1ea49b1be8bb8db"
+      ]
+    },
+    {
+      "file": "081-proc-hold-inspected-contexts-off-the-cpu-without-touching-their-st.patch",
+      "source": [
+        "c3ab43160ed549c43287d698a324f8a802c5605d"
+      ]
+    },
+    {
+      "file": "082-kill-threads-that-block-after-a-force-kill-reached-them-in-userspa.patch",
+      "source": [
+        "250bb2359532ad9a6e48b15bad58418ecc16a312"
+      ]
+    },
+    {
+      "file": "083-event-re-registering-a-pipe-drops-its-stale-queued-event.patch",
+      "source": [
+        "f97d19dd4bacd9b017db6a33b3779e297f3f92fe"
+      ]
+    },
+    {
+      "file": "084-context-wake-contexts-on-an-idle-big-core-rather-than-a-little-one.patch",
+      "source": [
+        "1667fd9948b28d9626eceb651a1571d7cfbe47e1"
+      ]
+    },
+    {
+      "file": "085-context-move-a-context-preempted-on-a-little-core-to-an-idle-big-o.patch",
+      "source": [
+        "6b381afda3ef492428ea96bb8c0657f18467cb52"
+      ]
+    },
+    {
+      "file": "086-context-an-idle-cpu-is-one-in-the-idle-state-whatever-its-queue-le.patch",
+      "source": [
+        "2ea328884123a90a2d025ef46c5e8bcc702ca024"
+      ]
+    },
+    {
+      "file": "087-sys-stat-little-to-big-migration-counters.patch",
+      "source": [
+        "d50b6d4e6dc9602cd4845b9c1d84a10385945599"
+      ]
+    },
+    {
+      "file": "088-context-a-little-core-leaves-a-big-core-the-first-context-it-has-q.patch",
+      "source": [
+        "b34ba68511e0f9dc0cbaf2991b1fcee175496d36"
+      ]
+    },
+    {
+      "file": "089-context-never-queue-a-context-on-a-cpu-outside-its-affinity.patch",
+      "source": [
+        "db45e9e120ab8ba84cf187f63e5c791c774fcd9d"
+      ]
+    },
+    {
+      "file": "090-lseek-on-a-stream-whose-scheme-has-no-size-is-espipe.patch",
+      "source": [
+        "d2b7d693010c28183ee5c55f032db7079fed7f24"
+      ]
+    },
+    {
+      "file": "091-pipe-an-open-fifo-reports-the-identity-of-its-file.patch",
+      "source": [
+        "ea6b366bdef68a8f846fb75360a66b9cf03e4284"
+      ]
+    },
+    {
+      "file": "092-proc-a-thread-s-cputime-handle-reads-its-cpu-time.patch",
+      "source": [
+        "01b117ced179847e2f52c8a96600b54ce2d21122"
+      ]
+    },
+    {
+      "file": "093-sync-wait-with-plain-loads-before-retrying-a-taken-lock.patch",
+      "source": [
+        "199ae1b9a2b89e1e48370787426b44b3b294dd5e"
+      ]
+    },
+    {
+      "file": "094-memory-unmapping-skips-regions-no-page-table-covers.patch",
+      "source": [
+        "85fd85f473a3268fbcb6c6870f21d5a773c463b3"
+      ]
+    },
+    {
+      "file": "095-aarch64-report-the-cpu-s-user-features-in-scheme-sys-hwcap.patch",
+      "source": [
+        "8eed1e37aa5b25d4256ed7a1edcc58c41208af43"
+      ]
+    },
+    {
+      "file": "096-event-a-timeout-applies-to-the-next-read-of-the-thread-that-set-it.patch",
+      "source": [
+        "4255dec038c94b59a1b124ddbc25bf18652d957b"
+      ]
+    },
+    {
+      "file": "097-context-a-context-is-in-at-most-one-run-queue.patch",
+      "source": [
+        "bb024b6e2c1dd49dcc094f0f3055a3b9926d31f4"
+      ]
+    },
+    {
+      "file": "098-scheme-keep-the-detach-notification-once-a-scheme-asks-for-it.patch",
+      "source": [
+        "ec8905b0b9b583f65f35539f9a08b91ec73de439"
+      ]
+    },
+    {
+      "file": "099-proc-a-context-killed-before-it-started-exits-at-its-first-instruc.patch",
+      "source": [
+        "db9e0ba427f5a31ede5d53e08b287f110962b43e"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,20 @@
+diff --git a/drivers/usb/uvcd/src/main.rs b/drivers/usb/uvcd/src/main.rs
+index 6186d6b4ad095be008944ab78b3520d77bec8833..f25e472ff30f2ab8875d32f96243cf66cc554b34 100644
+--- a/drivers/usb/uvcd/src/main.rs
++++ b/drivers/usb/uvcd/src/main.rs
+@@ -425,6 +425,13 @@ fn main() {
+     scheme.name = name.clone();
+     log::info!("uvcd: serving /scheme/{name}, default mode {mode}");
+ 
+-    let err = handler.process_requests_blocking(scheme).unwrap_err();
+-    fail(format!("processing scheme requests: {err}"));
++    // Like `Blocking::process_requests_blocking`, but an interrupted read of the scheme
++    // socket (a cancelled request, a signal) is retried instead of ending the driver.
++    let mut handler = handler;
++    loop {
++        match handler.process_requests_nonblocking(&mut scheme) {
++            Ok(_) => {}
++            Err(err) => fail(format!("processing scheme requests: {err}")),
++        }
++    }
+ }

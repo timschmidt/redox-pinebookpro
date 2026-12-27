@@ -1,0 +1,54 @@
+diff --git a/redox-rt/src/arch/aarch64.rs b/redox-rt/src/arch/aarch64.rs
+index 0e6da17bc2f2bd7eb4eb438ff4b2a90c03e833c4..f101c3419bb10ff80d95ab6447af80b889258345 100644
+--- a/redox-rt/src/arch/aarch64.rs
++++ b/redox-rt/src/arch/aarch64.rs
+@@ -415,6 +415,15 @@ asmfunction!(__relibc_internal_sigentry: ["
+ 10:
+     // Signal delivery has been inhibited since the kernel entered here;
+     // allow it again, now that the saved pc and x0 are in the frame.
++    // Not when the trampoline was entered by hand inside a
++    // tmp_disable_signals() section (manually_enter_trampoline after
++    // EINTR, or after unblocking signals): inner() leaves delivery
++    // inhibited then too, and the guard allows it when dropped. Allowing
++    // it here let a signal in to the rest of that section, which may hold
++    // locks a handler's delivery takes (the sigaction table lock that
++    // fork() holds while copying the address space).
++    ldr x1, [x0, #{tcb_sa_off} + {sa_disable_depth}]
++    cbnz x1, 11f
+     ldr x1, [x0, #{tcb_sc_off} + {sc_flags}]
+     and x1, x1, ~1
+     str x1, [x0, #{tcb_sc_off} + {sc_flags}]
+@@ -476,9 +485,25 @@ asmfunction!(__relibc_internal_sigentry: ["
+ 7:
+     // Spurious signal, i.e. all bitsets were 0 at the time they were checked.
+     // Return through a frame like for a handled signal (see 10 above).
++    // The frame (about 1 KiB with the red zone) goes on the alternate
++    // stack if the thread has one, as for SA_ONSTACK: no handler is known
++    // here to ask for it, and the interrupted stack may not have room.
++    // It got the frame below its sp before, but a program that gives every
++    // handler SA_ONSTACK may run on small stacks that end just below sp:
++    // Go's goroutine stacks (2 KiB at first, only checked against a guard
++    // of 928 bytes; nosplit code runs nearer still), so a signal another
++    // thread took first wrote over the stack, or the heap, below it.
+     clrex
+     mov w1, #-1
+     mov x4, sp
++    ldr x5, [x0, #{tcb_sa_off} + {sa_altstack_top}]
++    ldr x6, [x0, #{tcb_sa_off} + {sa_altstack_bottom}]
++    mrs x7, nzcv // keep the interrupted code's flags (see above)
++    cmp x4, x5
++    csel x4, x5, x4, hi
++    cmp x4, x6
++    csel x4, x5, x4, ls
++    msr nzcv, x7
+     b 9b
+ "] <= [
+     pctl_pending = const (offset_of!(SigProcControl, pending)),
+@@ -494,6 +519,7 @@ asmfunction!(__relibc_internal_sigentry: ["
+     sa_tmp_rt_inf = const offset_of!(SigArea, tmp_rt_inf),
+     sa_tmp_id_inf = const offset_of!(SigArea, tmp_id_inf),
+     sa_pctl = const offset_of!(SigArea, pctl),
++    sa_disable_depth = const offset_of!(SigArea, disable_signals_depth),
+     sc_saved_pc = const offset_of!(Sigcontrol, saved_ip),
+     sc_saved_x0 = const offset_of!(Sigcontrol, saved_archdep_reg),
+     sc_sender_infos = const offset_of!(Sigcontrol, sender_infos),

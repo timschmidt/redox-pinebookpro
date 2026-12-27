@@ -1,0 +1,151 @@
+diff --git a/netstack/src/scheme/tcp.rs b/netstack/src/scheme/tcp.rs
+index fdc0b6ef1d4b73689a7ae7bbfc4839b4944d4121..1fdda14d6c953f94bc413e8cc9db6eeb022c3cb1 100644
+--- a/netstack/src/scheme/tcp.rs
++++ b/netstack/src/scheme/tcp.rs
+@@ -31,9 +31,21 @@ fn handshake_done(socket: &TcpSocket) -> bool {
+     socket.is_active() && !handshake_in_progress(socket)
+ }
+ 
++/// What a TCP handle keeps besides its smoltcp socket: the endpoint it
++/// listens on (listening handles only) and the local port it holds a
++/// reference to in the PortSet. The port is kept here because smoltcp
++/// forgets a connection's endpoint once it is closed or reset: releasing
++/// by smoltcp's endpoint at close leaked the port (a killed sshd left port
++/// 22 bound with nothing listening).
++#[derive(Clone, Copy, Debug)]
++pub struct TcpData {
++    pub listen: Option<IpListenEndpoint>,
++    pub port: u16,
++}
++
+ impl<'a> SchemeSocket for TcpSocket<'a> {
+     type SchemeDataT = PortSet;
+-    type DataT = Option<IpListenEndpoint>;
++    type DataT = TcpData;
+     type SettingT = ();
+ 
+     const BASE_PATH: &'static str = "/scheme/tcp/";
+@@ -47,7 +59,7 @@ impl<'a> SchemeSocket for TcpSocket<'a> {
+     }
+ 
+     fn can_recv(&mut self, data: &Self::DataT) -> bool {
+-        if data.is_some() {
++        if data.listen.is_some() {
+             // A listening handle: readable once a connection can be
+             // accepted, that is when its handshake has completed.
+             handshake_done(self)
+@@ -157,7 +169,13 @@ impl<'a> SchemeSocket for TcpSocket<'a> {
+             Some(local_endpoint)
+         };
+ 
+-        Ok((socket_handle, listen_enpoint))
++        Ok((
++            socket_handle,
++            TcpData {
++                listen: listen_enpoint,
++                port: local_endpoint.port,
++            },
++        ))
+     }
+ 
+     fn close_file(
+@@ -166,12 +184,8 @@ impl<'a> SchemeSocket for TcpSocket<'a> {
+         port_set: &mut Self::SchemeDataT,
+     ) -> SyscallResult<()> {
+         if let SchemeFile::Socket(SocketFile { data, .. }) = *file {
+-            if let Some(endpoint) = self.local_endpoint() {
+-                // Socket was connected on some port
+-                port_set.release_port(endpoint.port);
+-            } else if let Some(endpoint) = data {
+-                // Socket was listening on some port
+-                port_set.release_port(endpoint.port);
++            if data.port != 0 {
++                port_set.release_port(data.port);
+             }
+         }
+         Ok(())
+@@ -249,10 +263,10 @@ impl<'a> SchemeSocket for TcpSocket<'a> {
+             (socket.is_active(), socket.local_endpoint())
+         };
+ 
+-        let file = match path {
++        let file: SchemeFile<Self> = match path {
+             "listen" => {
+                 if let SchemeFile::Socket(ref tcp_handle) = *file {
+-                    let Some(listen_enpoint) = tcp_handle.data else {
++                    let Some(listen_enpoint) = tcp_handle.data.listen else {
+                         // This socket is not listening so we can't accept a connection
+                         return Err(SyscallError::new(syscall::EINVAL));
+                     };
+@@ -271,7 +285,10 @@ impl<'a> SchemeSocket for TcpSocket<'a> {
+                     trace!("TCP creating new listening socket");
+                     // We pass None as data because this new handle is to the active connection so
+                     // not a listening socket
+-                    let new_handle = SchemeFile::Socket(tcp_handle.clone_with_data(None));
++                    let new_handle = SchemeFile::Socket(tcp_handle.clone_with_data(TcpData {
++                        listen: None,
++                        port: tcp_handle.data.port,
++                    }));
+ 
+                     // Creating a socket to continue listening
+                     let rx_packets = vec![0; TCP_RX_BUFFER_SIZE];
+@@ -286,16 +303,9 @@ impl<'a> SchemeSocket for TcpSocket<'a> {
+                             .listen(listen_enpoint)
+                             .expect("Can't listen on local endpoint");
+                     }
+-                    // We got a new connection to the socket so acquire the port
+-                    port_set.acquire_port(
+-                        local_endpoint
+-                            .expect("Socket was active so local endpoint must be set")
+-                            .port,
+-                    );
+-                    return Ok(Some((
+-                        new_handle,
+-                        Some((new_socket_handle, Some(listen_enpoint))),
+-                    )));
++                    // The new connection's handle holds the port too.
++                    port_set.acquire_port(tcp_handle.data.port);
++                    return Ok(Some((new_handle, Some((new_socket_handle, tcp_handle.data)))));
+                 } else {
+                     return Err(SyscallError::new(syscall::EBADF));
+                 }
+@@ -324,14 +334,22 @@ impl<'a> SchemeSocket for TcpSocket<'a> {
+                 if let SchemeFile::Socket(ref tcp_handle) = *file {
+                     SchemeFile::Socket(tcp_handle.clone_with_data(tcp_handle.data))
+                 } else {
+-                    SchemeFile::Socket(SocketFile::new_with_data(socket_handle, None))
++                    SchemeFile::Socket(SocketFile::new_with_data(
++                        socket_handle,
++                        TcpData {
++                            listen: None,
++                            port: local_endpoint.map_or(0, |endpoint| endpoint.port),
++                        },
++                    ))
+                 }
+             }
+         };
+ 
+-        if let SchemeFile::Socket(_) = file {
+-            if let Some(local_endpoint) = local_endpoint {
+-                port_set.acquire_port(local_endpoint.port);
++        // Every handle holds a reference to its port (released in
++        // close_file), listening handles included.
++        if let SchemeFile::Socket(SocketFile { data, .. }) = &file {
++            if data.port != 0 {
++                port_set.acquire_port(data.port);
+             }
+         }
+ 
+@@ -351,7 +369,11 @@ impl<'a> SchemeSocket for TcpSocket<'a> {
+                 (
+                     None,
+                     SchemeFile::Socket(SocketFile {
+-                        data: Some(endpoint),
++                        data:
++                            TcpData {
++                                listen: Some(endpoint),
++                                ..
++                            },
+                         ..
+                     }),
+                 ) => {

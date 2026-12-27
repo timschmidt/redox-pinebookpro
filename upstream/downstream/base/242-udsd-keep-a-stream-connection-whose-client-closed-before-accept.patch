@@ -1,0 +1,113 @@
+diff --git a/udsd/src/scheme.rs b/udsd/src/scheme.rs
+index e4dbb83333c1d0b74be6f199abeae86504474127..62898e6e9534a9fbcde8e3bb0c349a0509af8fab 100644
+--- a/udsd/src/scheme.rs
++++ b/udsd/src/scheme.rs
+@@ -222,6 +222,10 @@ impl<'sock, S: Socket> UdsScheme<'sock, S> {
+         self.handles.insert(id, Handle::Socket(socket));
+     }
+ 
++    pub(super) fn remove_socket(&mut self, id: usize) {
++        self.handles.remove(&id);
++    }
++
+     pub(super) fn fpath_inner(&self, path: &str, buf: &mut [u8]) -> Result<usize> {
+         FpathWriter::with(buf, &self.scheme_name, |w| {
+             w.push_str(path);
+diff --git a/udsd/src/stream.rs b/udsd/src/stream.rs
+index 51f32387621111b381edc5b7008defa2ca429e96..b926c5908d5f5153b7aacf39377d8dfb3a901183 100644
+--- a/udsd/src/stream.rs
++++ b/udsd/src/stream.rs
+@@ -183,6 +183,9 @@ pub struct Socket {
+     /// The peer has SEND_LIMIT unread bytes from this socket: not writable
+     /// until it reads (it clears this and sends EVENT_WRITE).
+     peer_full: bool,
++    /// Closed while queued at a listener: kept (no fd refers to it) until
++    /// accept() takes the connection or the listener closes.
++    closed_before_accept: bool,
+ }
+ 
+ impl Socket {
+@@ -205,6 +208,7 @@ impl Socket {
+             connection,
+             write_shutdown: false,
+             peer_full: false,
++            closed_before_accept: false,
+             //TODO: when should ucred be updated? man 7 unix for SO_PEERCRED says on connect, listen, or socketpair
+             ucred: ucred {
+                 pid: ctx.pid as _,
+@@ -405,7 +409,7 @@ impl Socket {
+         client_id: usize,
+         ctx: &CallerCtx,
+     ) -> Result<Option<OpenResult>> {
+-        let (new_id, new) = {
++        let (new_id, new, orphan) = {
+             let Ok(client_rc) = scheme.get_socket(client_id) else {
+                 return Ok(None); // Client socket has been closed, nothing to accept
+             };
+@@ -414,12 +418,23 @@ impl Socket {
+ 
+             let mut client_socket = client_rc.borrow_mut();
+             client_socket.establish(&mut new, listener_socket.primary_id)?;
+-            (new_id, new)
++            let orphan = client_socket.closed_before_accept;
++            if orphan {
++                // The client is gone: its data, then end of stream.
++                if let Some(connection) = new.connection.as_mut() {
++                    connection.is_peer_shutdown = true;
++                }
++            }
++            (new_id, new, orphan)
+         };
+ 
+         scheme.next_id += 1;
+         scheme.insert_socket(new_id, Rc::new(RefCell::new(new)));
+-        scheme.post_fevent(client_id, EVENT_READ | EVENT_WRITE)?;
++        if orphan {
++            scheme.remove_socket(client_id);
++        } else {
++            scheme.post_fevent(client_id, EVENT_READ | EVENT_WRITE)?;
++        }
+         Ok(Some(OpenResult::ThisScheme {
+             number: new_id,
+             flags: NewFdFlags::empty(),
+@@ -1137,20 +1152,40 @@ impl Socket {
+         let socket = socket_rc.borrow();
+ 
+         // Notify all waiting clients about listener closure
++        let mut orphans = Vec::new();
+         for client_id in &socket.awaiting {
+             if let Ok(client_rc) = scheme.get_socket(*client_id) {
+                 {
+                     let mut client = client_rc.borrow_mut();
+                     client.state = State::Closed;
++                    if client.closed_before_accept {
++                        orphans.push(*client_id);
++                        continue;
++                    }
+                 }
+                 let _ = scheme.post_fevent(*client_id, EVENT_READ);
+             }
+         }
++        drop(socket);
++        for id in orphans {
++            scheme.remove_socket(id);
++        }
+     }
+ 
+     fn handle_other_closure(scheme: &mut UdsScheme<Self>, socket_rc: Rc<RefCell<Socket>>) {
+         // If this is the last reference to the socket, it's safe to remove the socket path.
+         let mut socket = socket_rc.borrow_mut();
++        if socket.state == State::Connecting && !socket.closed_before_accept {
++            // Queued at a listener, not accepted yet: keep it, with what
++            // it wrote, for accept(). The server then reads that data and
++            // end of stream, as on Linux; the connection disappeared, and
++            // accept() waited for one that never came.
++            socket.closed_before_accept = true;
++            let id = socket.primary_id;
++            drop(socket);
++            scheme.insert_socket(id, socket_rc);
++            return;
++        }
+         if matches!(socket.state, State::Established | State::Accepted) {
+             let Ok(connection) = socket.require_connection() else {
+                 return;

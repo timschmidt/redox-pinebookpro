@@ -1,0 +1,173 @@
+diff --git a/drivers/net/rk3399-wifid/src/main.rs b/drivers/net/rk3399-wifid/src/main.rs
+index add923b6eb7f9f0701d7c20b423ae2f127f4d15f..d69917fdf699a388d9968d1f19a5b2f0c3c77833 100644
+--- a/drivers/net/rk3399-wifid/src/main.rs
++++ b/drivers/net/rk3399-wifid/src/main.rs
+@@ -33,10 +33,9 @@ const SBSDIO_ALP_AVAIL: u8 = 0x40;
+ /// is the chip id.
+ const SI_ENUM_BASE: u32 = 0x1800_0000;
+ 
+-fn bring_up() -> Result<(Backplane, u16, Option<String>), String> {
+-    let dtb = board::read_dtb().ok_or("no device tree")?;
++fn bring_up(dtb: &[u8]) -> Result<(Backplane, u16, Option<String>), String> {
+     let fdt: board::Fdt<'_> =
+-        fdt::Fdt::new_unaligned(&dtb).map_err(|e| format!("bad device tree: {e:?}"))?;
++        fdt::Fdt::new_unaligned(dtb).map_err(|e| format!("bad device tree: {e:?}"))?;
+     let wifi = board::find_wifi(&fdt).ok_or("no SDIO Wi-Fi controller in the device tree")?;
+     info!(
+         "SDIO Wi-Fi on {} at {:#x}, {}-bit{}",
+@@ -128,14 +127,31 @@ fn read_fw(name: &str) -> Result<Vec<u8>, String> {
+     std::fs::read(&path).map_err(|e| format!("cannot read {path}: {e}"))
+ }
+ 
++/// Everything bringing the chip up reads from files, kept so the chip can
++/// be restarted after a system suspend (from the null namespace).
++pub struct Blobs {
++    dtb: Vec<u8>,
++    image: Vec<u8>,
++    nvram: Vec<u8>,
++    clm: Option<Vec<u8>>,
++}
++
++impl Blobs {
++    fn load() -> Result<Self, String> {
++        Ok(Self {
++            dtb: board::read_dtb().ok_or("no device tree")?,
++            image: read_fw("brcmfmac43456-sdio.bin")?,
++            nvram: fw::nvram_blob(&read_fw("brcmfmac43456-sdio.txt")?)?,
++            clm: read_fw("brcmfmac43456-sdio.clm_blob").ok(),
++        })
++    }
++}
++
+ /// Bring the chip up, download the firmware and start the station.
+-fn start_firmware() -> Result<(wl::Wl, Option<String>), String> {
+-    let (bp, device, irq) = bring_up()?;
+-    let image = read_fw("brcmfmac43456-sdio.bin")?;
+-    let nvram = fw::nvram_blob(&read_fw("brcmfmac43456-sdio.txt")?)?;
+-    let clm = read_fw("brcmfmac43456-sdio.clm_blob").ok();
+-    let bus = bus::Bus::start(bp, device, &image, &nvram)?;
+-    Ok((wl::Wl::init(bus, clm.as_deref())?, irq))
++pub fn start_firmware(blobs: &Blobs) -> Result<(wl::Wl, Option<String>), String> {
++    let (bp, device, irq) = bring_up(&blobs.dtb)?;
++    let bus = bus::Bus::start(bp, device, &blobs.image, &blobs.nvram)?;
++    Ok((wl::Wl::init(bus, blobs.clm.as_deref())?, irq))
+ }
+ 
+ const CONFIG: &str = "/etc/net/wifi.conf";
+@@ -172,7 +188,7 @@ fn read_config(text: &str) -> Option<wl::Network> {
+ }
+ 
+ fn probe() -> Result<(), String> {
+-    let (mut wl, _irq) = start_firmware()?;
++    let (mut wl, _irq) = start_firmware(&Blobs::load()?)?;
+     let e = |err| format!("{err:?}");
+     wl.start_scan().map_err(e)?;
+     while wl.scanning() {
+@@ -365,7 +381,8 @@ fn daemon(daemon: daemon::Daemon) -> ! {
+         daemon.ready();
+         process::exit(0);
+     }
+-    let (mut wl, irq) = match start_firmware() {
++    let started = Blobs::load().and_then(|blobs| Ok((start_firmware(&blobs)?, blobs)));
++    let ((mut wl, irq), blobs) = match started {
+         Ok(v) => v,
+         Err(e) => {
+             error!("{e}");
+@@ -383,9 +400,11 @@ fn daemon(daemon: daemon::Daemon) -> ! {
+         .open(CONFIG)
+         .inspect_err(|err| warn!("cannot open {CONFIG} for writing: {err}"))
+         .ok();
++    let mut power_save = true;
+     let network = match std::fs::read_to_string(CONFIG) {
+         Ok(text) => {
+-            if !power_save_setting(&text) {
++            power_save = power_save_setting(&text);
++            if !power_save {
+                 info!("power save off");
+                 if let Err(err) = wl.set_power_save(false) {
+                     warn!("cannot turn power save off: {err:?}");
+@@ -431,5 +450,5 @@ fn daemon(daemon: daemon::Daemon) -> ! {
+             log::warn!("link not up yet; continuing in the background");
+         }
+     }
+-    net::run(daemon, wl, irq, config)
++    net::run(daemon, wl, irq, config, net::Restart { blobs, power_save })
+ }
+diff --git a/drivers/net/rk3399-wifid/src/net.rs b/drivers/net/rk3399-wifid/src/net.rs
+index e7b0715cbb0df20dec05e9fce8f297bcd0491671..377e7a3b6dd37cb8a986a067f4fbbfda6f268345 100644
+--- a/drivers/net/rk3399-wifid/src/net.rs
++++ b/drivers/net/rk3399-wifid/src/net.rs
+@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
+ 
+ use driver_network::{NetworkAdapter, NetworkScheme};
+ use event::{EventFlags, RawEventQueue};
+-use log::{error, warn};
++use log::{error, info, warn};
+ use syscall::Result;
+ 
+ use crate::bus::BusError;
+@@ -128,11 +128,44 @@ impl NetworkAdapter for Adapter {
+     }
+ }
+ 
++/// What restarting the chip after a system suspend needs.
++pub struct Restart {
++    pub blobs: crate::Blobs,
++    pub power_save: bool,
++}
++
++impl Restart {
++    /// The SDIO controller lost its registers and the chip its firmware
++    /// while suspended: bring both up again and rejoin the network.
++    fn restart(&self, wl: &mut Wl, irq: bool) {
++        info!("system resumed: restarting the Wi-Fi chip");
++        let network = wl.network.clone();
++        match crate::start_firmware(&self.blobs) {
++            Ok((mut new, _)) => {
++                if !self.power_save {
++                    if let Err(err) = new.set_power_save(false) {
++                        warn!("cannot turn power save off: {err:?}");
++                    }
++                }
++                if irq {
++                    if let Err(err) = new.bus.enable_irq() {
++                        warn!("cannot enable the card interrupt after resume: {err:?}");
++                    }
++                }
++                new.configure(network);
++                *wl = new;
++            }
++            Err(err) => error!("restart after resume failed: {err}"),
++        }
++    }
++}
++
+ pub fn run(
+     daemon: daemon::Daemon,
+     mut wl: Wl,
+     irq: Option<String>,
+     config: Option<std::fs::File>,
++    restart: Restart,
+ ) -> ! {
+     use std::io::{Read, Write};
+     let mut irq_file = irq.as_ref().and_then(|path| {
+@@ -201,6 +234,9 @@ pub fn run(
+         error!("cannot subscribe to events: {err}");
+         process::exit(1);
+     }
++    let mut resume = common::resume::ResumeWatch::open()
++        .inspect_err(|err| info!("no resume notification: {err}"))
++        .ok();
+     if let Err(err) = libredox::call::setrens(0, 0) {
+         warn!("cannot enter the null namespace: {err}");
+     }
+@@ -226,6 +262,9 @@ pub fn run(
+         });
+         if event.user_data == 1 {
+             arm(&timer);
++            if resume.as_mut().is_some_and(|r| r.resumed() > 0) {
++                restart.restart(&mut scheme.adapter_mut().wl, irq_file.is_some());
++            }
+         }
+         if event.user_data == 3 {
+             // Control requests may talk to the firmware, which services the

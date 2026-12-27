@@ -1,0 +1,1000 @@
+diff --git a/drivers/hwd/src/backend/devicetree.rs b/drivers/hwd/src/backend/devicetree.rs
+index 0f9fabd56b389feaa77e89d93f49a0409f4ca2e5..719f0d0b51def147730847f8dd8331ce0b6ee0ce 100644
+--- a/drivers/hwd/src/backend/devicetree.rs
++++ b/drivers/hwd/src/backend/devicetree.rs
+@@ -48,12 +48,19 @@ impl Backend for DeviceTreeBackend {
+     }
+ 
+     fn has_pci(&self) -> bool {
+-        // pcid only implements ECAM ("pci-host-ecam-generic") on DT systems.
++        // pcid implements ECAM ("pci-host-ecam-generic") and the RK3399
++        // root complex on DT systems.
+         Fdt::new_unaligned(&self.dtb)
+             .map(|dt| {
+                 dt.all_nodes().any(|(_, node)| {
+-                    node.property::<Compatible>()
+-                        .is_some_and(|c| c.all().any(|id| id == "pci-host-ecam-generic"))
++                    let enabled = node
++                        .raw_property("status")
++                        .is_none_or(|s| s.value.starts_with(b"ok"));
++                    enabled
++                        && node.property::<Compatible>().is_some_and(|c| {
++                            c.all()
++                                .any(|id| id == "pci-host-ecam-generic" || id == "rockchip,rk3399-pcie")
++                        })
+                 })
+             })
+             .unwrap_or(true)
+diff --git a/drivers/pcid/src/cfg_access/mod.rs b/drivers/pcid/src/cfg_access/mod.rs
+index 0041f0c7e8b350975c3ee87dcbf26f420d47e2dc..58fed419315db92940f73b070a069513a20b9107 100644
+--- a/drivers/pcid/src/cfg_access/mod.rs
++++ b/drivers/pcid/src/cfg_access/mod.rs
+@@ -8,8 +8,10 @@ use fdt::properties::PHandle;
+ use pci_types::{ConfigRegionAccess, PciAddress};
+ 
+ use self::fallback::Pci;
++use self::rockchip::Rk3399Pcie;
+ 
+ mod fallback;
++mod rockchip;
+ 
+ type FdtParser<'a> = (
+     fdt::parsing::unaligned::UnalignedParser<'a>,
+@@ -228,6 +230,7 @@ pub struct Pcie {
+     pub interrupt_map: Vec<InterruptMap>,
+     pub interrupt_map_mask: [u32; 4],
+     fallback: Pci,
++    rockchip: Option<Rk3399Pcie>,
+ }
+ struct Alloc {
+     seg: u16,
+@@ -247,7 +250,19 @@ impl Pcie {
+             Ok(pcie) => pcie,
+             Err(acpi_error) => match locate_ecam_dtb(Self::from_allocs) {
+                 Ok(pcie) => pcie,
+-                Err(fdt_error) => {
++                Err(fdt_error) => match Rk3399Pcie::probe() {
++                    Ok(Some((rockchip, interrupt_map, interrupt_map_mask))) => Self {
++                        lock: Mutex::new(()),
++                        allocs: Vec::new(),
++                        fallback: Pci::new(),
++                        interrupt_map,
++                        interrupt_map_mask,
++                        rockchip: Some(rockchip),
++                    },
++                    rk_result => {
++                    if let Err(err) = rk_result {
++                        log::warn!("rk3399 pcie: {err}");
++                    }
+                     log::warn!(
+                         "Couldn't retrieve PCIe info, perhaps the kernel is not compiled with \
+                         acpi or device tree support? Using the PCI 3.0 configuration space \
+@@ -261,8 +276,10 @@ impl Pcie {
+                         fallback: Pci::new(),
+                         interrupt_map: Vec::new(),
+                         interrupt_map_mask: [u32::MAX, u32::MAX, u32::MAX, u32::MAX],
++                        rockchip: None,
+                     }
+-                }
++                    }
++                },
+             },
+         }
+     }
+@@ -309,6 +326,7 @@ impl Pcie {
+             interrupt_map,
+             interrupt_map_mask,
+             fallback: Pci::new(),
++            rockchip: None,
+         })
+     }
+ 
+@@ -365,6 +383,9 @@ impl ConfigRegionAccess for Pcie {
+     unsafe fn read(&self, address: PciAddress, offset: u16) -> u32 {
+         let _guard = self.lock.lock().unwrap();
+ 
++        if let Some(rockchip) = &self.rockchip {
++            return rockchip.read(address, offset);
++        }
+         match self.mmio_addr(address, offset) {
+             Some(addr) => addr.read_volatile(),
+             None => self.fallback.read(address, offset),
+@@ -374,6 +395,9 @@ impl ConfigRegionAccess for Pcie {
+     unsafe fn write(&self, address: PciAddress, offset: u16, value: u32) {
+         let _guard = self.lock.lock().unwrap();
+ 
++        if let Some(rockchip) = &self.rockchip {
++            return rockchip.write(address, offset, value);
++        }
+         match self.mmio_addr(address, offset) {
+             Some(addr) => addr.write_volatile(value),
+             None => self.fallback.write(address, offset, value),
+diff --git a/drivers/pcid/src/cfg_access/rockchip.rs b/drivers/pcid/src/cfg_access/rockchip.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..4115060ab4e0370b67fe98c816544b222ea6bf50
+--- /dev/null
++++ b/drivers/pcid/src/cfg_access/rockchip.rs
+@@ -0,0 +1,616 @@
++//! RK3399 PCIe root complex ("rockchip,rk3399-pcie").
++//!
++//! No firmware sets this controller up, so pcid does: it enables the clocks,
++//! runs the reset and PHY sequence, trains the link, programs the address
++//! translation windows, sets up the root port as a bridge to bus 1 and gives
++//! the endpoint's BARs addresses in the memory window. Configuration space is
++//! then served the way the hardware allows:
++//!
++//! - bus 0 device 0 is the root port's own configuration space (APB);
++//! - bus 1 device 0 is reached through outbound region 0 of the AXI window
++//!   (type 0 configuration requests at `bus << 20 | devfn << 12`);
++//! - everything else reads as absent. The controller turns a configuration
++//!   request that nobody answers into an external abort, so pcid must never
++//!   probe a device number other than 0 behind the root port, and waits
++//!   (`bus-scan-delay-ms`, 1 s by default) before the first request.
++//!
++//! INTA..INTD arrive on the controller's "legacy" interrupt (a level GIC
++//! SPI that follows the INTx state), which is handed to drivers directly.
++//! The controller has no MSI support of its own (MSIs would go to the GIC
++//! ITS, which the kernel does not drive).
++
++use std::fs;
++use std::io;
++use std::thread::sleep;
++use std::time::{Duration, Instant};
++
++use common::{MemoryType, PhysBorrowed, Prot};
++use fdt::properties::PHandle;
++use pci_types::PciAddress;
++
++use super::{Fdt, InterruptMap};
++
++const CRU: usize = 0xff76_0000;
++const GRF: usize = 0xff77_0000;
++
++// CRU (clock gates and soft resets, write-masked).
++const CLKGATE_CON6: usize = 0x318; // bit 2 clk_pcie_pm, bit 3 clk_pcie_core_cru
++const CLKGATE_CON12: usize = 0x330; // bit 6 clk_pciephy_ref100m
++const CLKGATE_CON20: usize = 0x350; // bits 2, 10, 11: aclk_perf_pcie, aclk_pcie, pclk_pcie
++const SOFTRST_CON8: usize = 0x420;
++const RST_ACLK: u32 = 1 << 0;
++const RST_PCLK: u32 = 1 << 1;
++const RST_CORE: u32 = 1 << 2;
++const RST_MGMT: u32 = 1 << 3;
++const RST_MGMT_STICKY: u32 = 1 << 4;
++const RST_PIPE: u32 = 1 << 5;
++const RST_PM: u32 = 1 << 6;
++const RST_PHY: u32 = 1 << 7;
++
++// GRF: PCIe PHY configuration interface.
++const GRF_PHY_CONF: usize = 0xe220;
++const GRF_PHY_STATUS: usize = 0xe2a4;
++const GRF_PHY_LANEOFF: usize = 0xe214;
++const PHY_CFG_PLL_LOCK: u32 = 0x10;
++const PHY_CFG_CLK_TEST: u32 = 0x10;
++const PHY_CFG_CLK_SCC: u32 = 0x12;
++const PHY_CFG_SEPE_RATE: u32 = 1 << 3;
++const PHY_CFG_PLL_100M: u32 = 1 << 3;
++const PHY_PLL_LOCKED: u32 = 1 << 9;
++const PHY_PLL_OUTPUT: u32 = 1 << 10;
++
++// APB: client registers (write-masked).
++const CLIENT_CONFIG: usize = 0x00;
++const CONF_ENABLE: u32 = 0x0001;
++const LINK_TRAIN_ENABLE: u32 = 0x0002;
++const ARI_ENABLE: u32 = 0x0008;
++const MODE_RC: u32 = 0x0040;
++const GEN_SEL_2: u32 = 0x0080;
++const CLIENT_SIDE_BAND_STATUS: usize = 0x20;
++const CLIENT_PHY_ST: u32 = 1 << 12;
++const CLIENT_BASIC_STATUS1: usize = 0x48;
++const CLIENT_INT_MASK: usize = 0x4c;
++const CLIENT_INTX: u32 = 0xf << 5;
++
++// APB: core management and root port registers.
++const CORE_CTRL: usize = 0x90_0000;
++const CORE_CTRL_PLC1: usize = 0x90_0004;
++const CORE_CONFIG_VENDOR: usize = 0x90_0044;
++const CORE_LANE_MAP: usize = 0x90_0200;
++const RC_BAR_CONF: usize = 0x90_0300;
++const RC_CONFIG_NORMAL_BASE: usize = 0x80_0000;
++const RC_CONFIG_RID_CCR: usize = 0xa0_0008;
++const RC_CONFIG_CR: usize = 0xa0_00c0; // PCIe capability
++const RC_CONFIG_THP_CAP: usize = 0xa0_0274;
++const EXP_LNKCAP: usize = 0x0c;
++const EXP_LNKCTL: usize = 0x10;
++const EXP_LNKCTL2: usize = 0x30;
++const EXP_RTCTL: usize = 0x1c; // Root Control; Root Capabilities in the upper half
++const RTCTL_CRSSVE: u32 = 1 << 4;
++const RTCAP_CRSVIS: u32 = 1 << 16;
++const EXP_DEVCAP2: usize = 0x24;
++const EXP_DEVCTL2: usize = 0x28;
++
++// APB: address translation.
++const OB_REGION_BASE: usize = 0xc0_0000; // + region << 5: ADDR0, ADDR1, DESC0, DESC1
++const IB_REGION_BASE: usize = 0xc0_0800; // + region << 3: ADDR0, ADDR1
++const AXI_TYPE0_CFG: u32 = 0xa;
++const AXI_MEM_WRITE: u32 = 0x2;
++const OB_DESC_HARDCODED_RID: u32 = 1 << 23;
++
++/// Memory window of `ranges` (identity mapped CPU <-> PCI).
++const MEM_BASE: u32 = 0xfa00_0000;
++const MEM_SIZE: u32 = 0x01e0_0000;
++
++const GIC_SPI: u32 = 0;
++const IRQ_LEVEL_HIGH: u32 = 4;
++
++fn hiword(mask: u32, val: u32) -> u32 {
++    (mask << 16) | (val & mask)
++}
++
++struct Mmio(PhysBorrowed);
++
++impl Mmio {
++    fn map(addr: usize, len: usize) -> io::Result<Self> {
++        PhysBorrowed::map(addr, len, Prot::RW, MemoryType::DeviceMemory)
++            .map(Self)
++            .map_err(|err| io::Error::other(format!("failed to map {addr:#x}: {err}")))
++    }
++    fn read(&self, off: usize) -> u32 {
++        unsafe { self.0.as_ptr().cast::<u8>().add(off).cast::<u32>().read_volatile() }
++    }
++    fn write(&self, off: usize, val: u32) {
++        unsafe {
++            self.0
++                .as_ptr()
++                .cast::<u8>()
++                .add(off)
++                .cast::<u32>()
++                .write_volatile(val)
++        }
++    }
++    fn modify(&self, off: usize, f: impl FnOnce(u32) -> u32) {
++        self.write(off, f(self.read(off)));
++    }
++}
++
++fn poll(what: &str, timeout_ms: u64, mut done: impl FnMut() -> bool) -> io::Result<()> {
++    let start = Instant::now();
++    loop {
++        if done() {
++            return Ok(());
++        }
++        if start.elapsed() > Duration::from_millis(timeout_ms) {
++            return Err(io::Error::new(io::ErrorKind::TimedOut, format!("{what}: timeout")));
++        }
++        sleep(Duration::from_millis(1));
++    }
++}
++
++pub struct Rk3399Pcie {
++    apb: Mmio,
++    axi: Mmio,
++    link_up: bool,
++    /// The endpoint answers function numbers above 0.
++    multifunction: bool,
++}
++
++struct Config {
++    axi: usize,
++    apb: usize,
++    gpio: usize,
++    perst_pin: u32,
++    lanes: u32,
++    gen2: bool,
++    no_l0s: bool,
++    gic_phandle: u32,
++    legacy_spi: u32,
++    scan_delay_ms: u64,
++}
++
++fn cells(prop: &[u8]) -> Vec<u32> {
++    prop.chunks_exact(4)
++        .map(|c| u32::from_be_bytes([c[0], c[1], c[2], c[3]]))
++        .collect()
++}
++
++fn parse(dt: &Fdt<'_>) -> io::Result<Option<Config>> {
++    let not_found = |what: &str| io::Error::new(io::ErrorKind::NotFound, what.to_string());
++    let Some(node) = dt.all_compatible(&["rockchip,rk3399-pcie"]).next() else {
++        return Ok(None);
++    };
++    if node
++        .raw_property("status")
++        .is_some_and(|s| !s.value.starts_with(b"okay") && !s.value.starts_with(b"ok\0"))
++    {
++        return Ok(None);
++    }
++    let names = node.raw_property("reg-names").map(|p| p.value).unwrap_or(&[]);
++    let names: Vec<&[u8]> = names.split(|&b| b == 0).collect();
++    let regs: Vec<u64> = node
++        .reg()
++        .ok_or_else(|| not_found("pcie reg"))?
++        .iter::<u64, u64>()
++        .filter_map(|r| r.ok().map(|r| r.address))
++        .collect();
++    let reg_named = |name: &[u8]| {
++        names
++            .iter()
++            .position(|n| *n == name)
++            .and_then(|i| regs.get(i).copied())
++            .map(|a| a as usize)
++    };
++    let axi = reg_named(b"axi-base").ok_or_else(|| not_found("axi-base"))?;
++    let apb = reg_named(b"apb-base").ok_or_else(|| not_found("apb-base"))?;
++
++    let ep = cells(node.raw_property("ep-gpios").ok_or_else(|| not_found("ep-gpios"))?.value);
++    let [gpio_phandle, perst_pin, ..] = ep[..] else {
++        return Err(not_found("ep-gpios cells"));
++    };
++    let gpio_node = dt
++        .root()
++        .resolve_phandle(PHandle::new(gpio_phandle))
++        .ok_or_else(|| not_found("ep-gpios controller"))?;
++    let gpio = gpio_node
++        .reg()
++        .and_then(|r| r.iter::<u64, u64>().next())
++        .and_then(|r| r.ok())
++        .ok_or_else(|| not_found("gpio reg"))?
++        .address as usize;
++
++    let lanes = node
++        .raw_property("num-lanes")
++        .and_then(|p| cells(p.value).first().copied())
++        .unwrap_or(1);
++    let gen2 = node
++        .raw_property("max-link-speed")
++        .and_then(|p| cells(p.value).first().copied())
++        .is_some_and(|s| s >= 2);
++    let no_l0s = node.raw_property("aspm-no-l0s").is_some();
++    // Some NVMe drives (seen with an Optane M10 on the Pinebook Pro) do not
++    // answer configuration requests for a while after the link comes up,
++    // and the controller reports the failed request as an SError, which is
++    // fatal. Downstream Pinebook Pro kernels wait 1 s ("bus-scan-delay-ms").
++    let scan_delay_ms = node
++        .raw_property("bus-scan-delay-ms")
++        .and_then(|p| cells(p.value).first().copied())
++        .map_or(1000, u64::from);
++
++    let int_names = node.raw_property("interrupt-names").map(|p| p.value).unwrap_or(&[]);
++    let legacy_idx = int_names
++        .split(|&b| b == 0)
++        .position(|n| n == b"legacy")
++        .ok_or_else(|| not_found("legacy interrupt"))?;
++    let root = dt.find_node("/").ok_or_else(|| not_found("root node"))?;
++    let gic_phandle = node
++        .raw_property("interrupt-parent")
++        .or_else(|| root.raw_property("interrupt-parent"))
++        .and_then(|p| cells(p.value).first().copied())
++        .ok_or_else(|| not_found("interrupt-parent"))?;
++    let gic = dt
++        .root()
++        .resolve_phandle(PHandle::new(gic_phandle))
++        .ok_or_else(|| not_found("interrupt controller"))?;
++    let gic_cells = gic
++        .raw_property("#interrupt-cells")
++        .and_then(|p| cells(p.value).first().copied())
++        .unwrap_or(3) as usize;
++    let ints = cells(node.raw_property("interrupts").ok_or_else(|| not_found("interrupts"))?.value);
++    let legacy = ints
++        .chunks_exact(gic_cells.max(1))
++        .nth(legacy_idx)
++        .ok_or_else(|| not_found("legacy interrupt cells"))?;
++    if legacy.len() < 2 || legacy[0] != GIC_SPI {
++        return Err(not_found("legacy interrupt is not a GIC SPI"));
++    }
++
++    Ok(Some(Config {
++        axi,
++        apb,
++        gpio,
++        perst_pin,
++        lanes,
++        gen2,
++        no_l0s,
++        gic_phandle,
++        legacy_spi: legacy[1],
++        scan_delay_ms,
++    }))
++}
++
++impl Rk3399Pcie {
++    /// Finds and brings up the controller. `Ok(None)` without one.
++    pub fn probe() -> io::Result<Option<(Self, Vec<InterruptMap>, [u32; 4])>> {
++        let dtb = fs::read("/scheme/kernel.dtb")?;
++        let dt = Fdt::new_unaligned(&dtb)
++            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, format!("{err:?}")))?;
++        let Some(cfg) = parse(&dt)? else {
++            return Ok(None);
++        };
++        let mut pcie = Self {
++            apb: Mmio::map(cfg.apb, 0x100_0000)?,
++            axi: Mmio::map(cfg.axi, 0x200_0000)?,
++            link_up: false,
++            multifunction: false,
++        };
++        match pcie.bring_up(&cfg) {
++            Ok(()) => {
++                pcie.link_up = true;
++                sleep(Duration::from_millis(cfg.scan_delay_ms));
++                log::info!("rk3399 pcie: reading the endpoint's configuration");
++                pcie.setup_bridge_and_endpoint();
++            }
++            Err(err) => log::warn!("rk3399 pcie: no link ({err}); no PCIe devices"),
++        }
++        // INTA..INTD of the device behind the root port all arrive on the
++        // legacy line.
++        let map = (1..=4)
++            .map(|pin| InterruptMap {
++                addr: [0, 0, 0],
++                interrupt: pin,
++                parent_phandle: cfg.gic_phandle,
++                parent_interrupt: [GIC_SPI, cfg.legacy_spi, IRQ_LEVEL_HIGH],
++                parent_interrupt_cells: 3,
++            })
++            .collect();
++        Ok(Some((pcie, map, [0, 0, 0, 7])))
++    }
++
++    fn bring_up(&self, cfg: &Config) -> io::Result<()> {
++        let cru = Mmio::map(CRU, 0x1000)?;
++        let grf = Mmio::map(GRF + 0xe000, 0x1000)?;
++        let gpio = Mmio::map(cfg.gpio, 0x1000)?;
++        let grf_off = |off: usize| off - 0xe000;
++        let apb = &self.apb;
++
++        // Clocks on.
++        cru.write(CLKGATE_CON20, hiword((1 << 2) | (1 << 10) | (1 << 11), 0));
++        cru.write(CLKGATE_CON6, hiword((1 << 2) | (1 << 3), 0));
++        cru.write(CLKGATE_CON12, hiword(1 << 6, 0));
++
++        // PERST# asserted (ep-gpios is active high: 1 releases the device).
++        let perst = 1u32 << cfg.perst_pin;
++        gpio.modify(0x00, |v| v & !perst);
++        gpio.modify(0x04, |v| v | perst);
++
++        let assert = |bits: u32| cru.write(SOFTRST_CON8, hiword(bits, bits));
++        let deassert = |bits: u32| cru.write(SOFTRST_CON8, hiword(bits, 0));
++        assert(RST_ACLK | RST_PCLK | RST_PM);
++        assert(RST_PHY);
++        assert(RST_CORE | RST_MGMT | RST_MGMT_STICKY | RST_PIPE);
++        sleep(Duration::from_micros(10));
++        deassert(RST_PM);
++        deassert(RST_ACLK);
++        deassert(RST_PCLK);
++
++        let lanes_field = ((cfg.lanes >> 1) & 3) << 4;
++        apb.write(CLIENT_CONFIG, hiword(GEN_SEL_2, if cfg.gen2 { GEN_SEL_2 } else { 0 }));
++        let mask = LINK_TRAIN_ENABLE | ARI_ENABLE | 0x30 | CONF_ENABLE | MODE_RC;
++        apb.write(
++            CLIENT_CONFIG,
++            hiword(mask, LINK_TRAIN_ENABLE | ARI_ENABLE | lanes_field | CONF_ENABLE | MODE_RC),
++        );
++
++        // PHY power on (shared by all lanes).
++        deassert(RST_PHY);
++        let phy_cfg_addr = |addr: u32| hiword(0x3f << 1, addr << 1);
++        grf.write(grf_off(GRF_PHY_CONF), phy_cfg_addr(PHY_CFG_PLL_LOCK));
++        grf.write(grf_off(GRF_PHY_LANEOFF), hiword(0xf << 3, 0));
++        let status = || grf.read(grf_off(GRF_PHY_STATUS));
++        poll("PHY PLL lock", 1000, || status() & PHY_PLL_LOCKED != 0)?;
++        let phy_wr = |addr: u32, data: u32| {
++            grf.write(grf_off(GRF_PHY_CONF), hiword(0xf << 7, data << 7) | phy_cfg_addr(addr));
++            sleep(Duration::from_micros(1));
++            grf.write(grf_off(GRF_PHY_CONF), hiword(1, 1));
++            sleep(Duration::from_micros(1));
++            grf.write(grf_off(GRF_PHY_CONF), hiword(1, 0));
++        };
++        phy_wr(PHY_CFG_CLK_TEST, PHY_CFG_SEPE_RATE);
++        phy_wr(PHY_CFG_CLK_SCC, PHY_CFG_PLL_100M);
++        poll("PHY PLL output", 1000, || status() & PHY_PLL_OUTPUT == 0)?;
++        grf.write(grf_off(GRF_PHY_CONF), phy_cfg_addr(PHY_CFG_PLL_LOCK));
++        poll("PHY PLL relock", 1000, || status() & PHY_PLL_LOCKED != 0)?;
++
++        poll("controller PHY status", 1000, || {
++            apb.read(CLIENT_SIDE_BAND_STATUS) & CLIENT_PHY_ST == 0
++        })?;
++        // This order is required.
++        deassert(RST_MGMT_STICKY);
++        deassert(RST_CORE);
++        deassert(RST_MGMT);
++        deassert(RST_PIPE);
++
++        // Transmitted FTS count for leaving L0s.
++        apb.modify(CORE_CTRL_PLC1, |v| (v & !0x00ff_ff00) | (0xffff << 8));
++        // Common clock configuration, read completion boundary 128.
++        apb.modify(RC_CONFIG_CR + EXP_LNKCTL, |v| v | (1 << 28));
++        apb.modify(RC_CONFIG_CR + EXP_LNKCTL, |v| v | (1 << 3));
++
++        apb.write(CLIENT_CONFIG, hiword(LINK_TRAIN_ENABLE, LINK_TRAIN_ENABLE));
++        sleep(Duration::from_millis(100));
++        gpio.modify(0x00, |v| v | perst);
++        sleep(Duration::from_millis(100));
++        poll("link training", 500, || {
++            apb.read(CLIENT_BASIC_STATUS1) & 0x0030_0000 == 0x0030_0000
++        })?;
++
++        if cfg.gen2 {
++            apb.modify(RC_CONFIG_CR + EXP_LNKCTL2, |v| (v & !0xf) | 2);
++            apb.modify(RC_CONFIG_CR + EXP_LNKCTL, |v| v | (1 << 5));
++            if poll("gen2 retrain", 500, || apb.read(CORE_CTRL) & 0x18 == 0x08).is_err() {
++                log::info!("rk3399 pcie: staying at 2.5 GT/s");
++            }
++        }
++        let ctrl = apb.read(CORE_CTRL);
++        let width: u32 = 1 << ((ctrl & 0x6) >> 1);
++        let speed = if ctrl & 0x18 == 0x08 { "5" } else { "2.5" };
++        log::info!("rk3399 pcie: link up, x{width} at {speed} GT/s (lane map {:#x})", apb.read(CORE_LANE_MAP));
++
++        // Idle the lanes the link does not use.
++        let lane_map = apb.read(CORE_LANE_MAP);
++        let mut used = lane_map & 0xf;
++        if lane_map & (1 << 16) != 0 {
++            used = (used as u8).reverse_bits() as u32 >> 4;
++        }
++        // Only when the map agrees with the trained width: idling a lane the
++        // link uses takes the link down, and the next request then aborts.
++        if used.count_ones() == width {
++            for lane in 0..4 {
++                if used & (1 << lane) == 0 {
++                    grf.write(grf_off(GRF_PHY_LANEOFF), hiword(1 << (3 + lane), 1 << (3 + lane)));
++                }
++            }
++        } else {
++            log::warn!("rk3399 pcie: lane map {lane_map:#x} does not match x{width}; leaving all lanes on");
++        }
++
++        apb.write(CORE_CONFIG_VENDOR, 0x1d87);
++        apb.write(RC_CONFIG_RID_CCR, 0x0604_00 << 8);
++        // Drop the L1 substates capability from the root port's list.
++        apb.modify(RC_CONFIG_THP_CAP, |v| v & !0xfff0_0000);
++        if cfg.no_l0s {
++            apb.modify(RC_CONFIG_CR + EXP_LNKCAP, |v| v & !(1 << 10));
++        }
++
++        // Outbound region 0: configuration requests (type 0, bus 1 only).
++        apb.write(RC_BAR_CONF, 0);
++        apb.write(OB_REGION_BASE, 25 - 1);
++        apb.write(OB_REGION_BASE + 4, 0);
++        apb.modify(OB_REGION_BASE + 8, |v| (v & !0xf) | AXI_TYPE0_CFG | OB_DESC_HARDCODED_RID);
++        apb.write(OB_REGION_BASE + 0xc, 0);
++        // Outbound regions 1..: the memory window, 1 MiB each, untranslated.
++        for i in 0..(MEM_SIZE >> 20) as usize {
++            let base = OB_REGION_BASE + ((i + 1) << 5);
++            apb.write(base, (20 - 1) | ((MEM_BASE + ((i as u32) << 20)) & !0xff));
++            apb.write(base + 4, 0);
++            apb.write(base + 8, OB_DESC_HARDCODED_RID | AXI_MEM_WRITE);
++            apb.write(base + 0xc, 0);
++        }
++        // Inbound region 2: device DMA to the low 4 GiB, untranslated.
++        apb.write(IB_REGION_BASE + (2 << 3), 32 - 1);
++        apb.write(IB_REGION_BASE + (2 << 3) + 4, 0);
++
++        // Let INTx through to the legacy interrupt line.
++        apb.write(CLIENT_INT_MASK, hiword(CLIENT_INTX, 0));
++
++        // Longest completion timeout the root port supports: a request the
++        // device is slow to answer must not end in an abort (SError).
++        let ranges = apb.read(RC_CONFIG_CR + EXP_DEVCAP2) & 0xf;
++        let value = if ranges & 0x8 != 0 {
++            0xe // range D, 17 s .. 64 s
++        } else if ranges & 0x4 != 0 {
++            0xa // range C, 4 s .. 13 s
++        } else if ranges & 0x2 != 0 {
++            0x6 // range B, 65 ms .. 210 ms
++        } else {
++            0
++        };
++        apb.modify(RC_CONFIG_CR + EXP_DEVCTL2, |v| (v & !0xf) | value);
++        log::info!("rk3399 pcie: completion timeout ranges {ranges:#x}, using {value:#x}");
++
++        // Configuration Request Retry Status visibility: a device that is
++        // not ready yet then reads as vendor 0x0001 instead of the root
++        // complex retrying until it gives up with an abort.
++        let rt = apb.read(RC_CONFIG_CR + EXP_RTCTL);
++        if rt & RTCAP_CRSVIS != 0 {
++            apb.write(RC_CONFIG_CR + EXP_RTCTL, rt | RTCTL_CRSSVE);
++        } else {
++            log::warn!("rk3399 pcie: no CRS software visibility");
++        }
++        Ok(())
++    }
++
++    /// Waits until the endpoint stops answering with Configuration Request
++    /// Retry Status (vendor ID 0x0001). Only the vendor ID read is safe
++    /// before that.
++    fn wait_endpoint_ready(&self) -> bool {
++        let start = Instant::now();
++        loop {
++            let vendor = self.axi.read(Self::ep_offset(0, 0)) & 0xffff;
++            if vendor != 0x0001 {
++                if start.elapsed() > Duration::from_millis(100) {
++                    log::info!("rk3399 pcie: endpoint ready after {:?}", start.elapsed());
++                }
++                return vendor != 0xffff;
++            }
++            if start.elapsed() > Duration::from_secs(10) {
++                log::warn!("rk3399 pcie: endpoint still not ready after 10 s");
++                return false;
++            }
++            sleep(Duration::from_millis(10));
++        }
++    }
++
++    fn own_read(&self, off: u16) -> u32 {
++        self.apb.read(RC_CONFIG_NORMAL_BASE + usize::from(off))
++    }
++    fn own_write(&self, off: u16, val: u32) {
++        self.apb.write(RC_CONFIG_NORMAL_BASE + usize::from(off), val)
++    }
++    fn ep_offset(func: u8, off: u16) -> usize {
++        (1 << 20) | (usize::from(func) << 12) | usize::from(off)
++    }
++
++    /// Root port: bridge to bus 1 forwarding the memory window. Endpoint:
++    /// BARs placed in the memory window (pcid only reads them).
++    fn setup_bridge_and_endpoint(&mut self) {
++        self.own_write(0x18, 0x0001_0100); // primary 0, secondary 1, subordinate 1
++        self.own_write(0x1c, 0x0000_00f0); // no I/O window
++        let limit = MEM_BASE + MEM_SIZE - 1;
++        self.own_write(0x20, ((limit >> 16) & 0xfff0) << 16 | ((MEM_BASE >> 16) & 0xfff0));
++        self.own_write(0x24, 0x0000_fff0); // no prefetchable window
++        self.own_write(0x28, 0);
++        self.own_write(0x2c, 0);
++        let cmd = self.own_read(0x04);
++        self.own_write(0x04, (cmd & 0xffff) | 0x6); // memory, bus master
++
++        if !self.wait_endpoint_ready() {
++            log::warn!("rk3399 pcie: no device answers behind the root port");
++            self.link_up = false;
++            return;
++        }
++        self.multifunction = self.axi.read(Self::ep_offset(0, 0x0c)) & (1 << 23) != 0;
++        let mut next = MEM_BASE as u64;
++        let end = MEM_BASE as u64 + MEM_SIZE as u64;
++        for func in 0..if self.multifunction { 8 } else { 1 } {
++            let reg = |off: u16| Self::ep_offset(func, off);
++            if self.axi.read(reg(0)) & 0xffff == 0xffff {
++                continue;
++            }
++            // Header type 0 only; decoding off while sizing.
++            if (self.axi.read(reg(0x0c)) >> 16) & 0x7f != 0 {
++                continue;
++            }
++            let cmd = self.axi.read(reg(0x04)) & 0xffff;
++            self.axi.write(reg(0x04), cmd & !0x7);
++            let mut bar = 0u16;
++            while bar < 6 {
++                let off = 0x10 + bar * 4;
++                let orig = self.axi.read(reg(off));
++                self.axi.write(reg(off), 0xffff_ffff);
++                let lo = self.axi.read(reg(off));
++                if lo == 0 || orig & 1 != 0 {
++                    // Unused, or an I/O BAR (no I/O window).
++                    self.axi.write(reg(off), 0);
++                    bar += 1;
++                    continue;
++                }
++                let is64 = (lo >> 1) & 3 == 2;
++                let mut mask = u64::from(lo & !0xf);
++                if is64 {
++                    self.axi.write(reg(off + 4), 0xffff_ffff);
++                    mask |= u64::from(self.axi.read(reg(off + 4))) << 32;
++                } else {
++                    mask |= 0xffff_ffff_0000_0000;
++                }
++                let size = (!mask).wrapping_add(1);
++                let addr = (next + size - 1) & !(size - 1);
++                if size == 0 || addr + size > end {
++                    log::warn!("rk3399 pcie: BAR {bar} of function {func} ({size:#x} bytes) does not fit");
++                    self.axi.write(reg(off), 0);
++                    if is64 {
++                        self.axi.write(reg(off + 4), 0);
++                    }
++                } else {
++                    self.axi.write(reg(off), addr as u32);
++                    if is64 {
++                        self.axi.write(reg(off + 4), (addr >> 32) as u32);
++                    }
++                    log::info!("rk3399 pcie: function {func} BAR {bar}: {addr:#x}, {size:#x} bytes");
++                    next = addr + size;
++                }
++                bar += if is64 { 2 } else { 1 };
++            }
++            self.axi.write(reg(0x04), cmd);
++        }
++    }
++
++    fn ep_ok(&self, address: PciAddress, offset: u16) -> bool {
++        self.link_up
++            && address.bus() == 1
++            && address.device() == 0
++            && (address.function() == 0 || self.multifunction)
++            && offset < 0x1000
++    }
++
++    pub fn read(&self, address: PciAddress, offset: u16) -> u32 {
++        match (address.bus(), address.device(), address.function()) {
++            (0, 0, 0) => self.own_read(offset),
++            _ if self.ep_ok(address, offset) => {
++                self.axi.read(Self::ep_offset(address.function(), offset))
++            }
++            _ => 0xffff_ffff,
++        }
++    }
++
++    pub fn write(&self, address: PciAddress, offset: u16, value: u32) {
++        match (address.bus(), address.device(), address.function()) {
++            (0, 0, 0) => self.own_write(offset, value),
++            _ if self.ep_ok(address, offset) => {
++                self.axi.write(Self::ep_offset(address.function(), offset), value)
++            }
++            _ => {}
++        }
++    }
++}
+diff --git a/drivers/pcid/src/driver_interface/irq_helpers.rs b/drivers/pcid/src/driver_interface/irq_helpers.rs
+index c8c36b7972321c4bd5241308eb5b16c3b5b40c49..1277e5c07770a70843ce7bc64a823ffe7e987045 100644
+--- a/drivers/pcid/src/driver_interface/irq_helpers.rs
++++ b/drivers/pcid/src/driver_interface/irq_helpers.rs
+@@ -346,6 +346,12 @@ impl InterruptVector {
+         self.vector
+     }
+ 
++    /// A level-triggered INTx# line: the driver must acknowledge each
++    /// interrupt on the IRQ handle, or the kernel keeps the line masked.
++    pub fn is_intx(&self) -> bool {
++        matches!(self.kind, InterruptVectorKind::Legacy)
++    }
++
+     pub fn set_masked_if_fast(&mut self, masked: bool) -> bool {
+         match self.kind {
+             InterruptVectorKind::Legacy | InterruptVectorKind::Msi => false,
+diff --git a/drivers/storage/nvmed/src/main.rs b/drivers/storage/nvmed/src/main.rs
+index 1556add0c7979f48ad6ffaf5b5a482abbcdd0532..dc397ec0f2175ec73f29379a8a5f7d52335f03bd 100644
+--- a/drivers/storage/nvmed/src/main.rs
++++ b/drivers/storage/nvmed/src/main.rs
+@@ -114,6 +114,7 @@ fn daemon(daemon: daemon::Daemon, mut pcid_handle: PciFunctionHandle) -> ! {
+ 
+     let interrupt_vector = irq_helpers::pci_allocate_interrupt_vector(&mut pcid_handle, "nvmed");
+     let iv = interrupt_vector.vector();
++    let intx = interrupt_vector.is_intx();
+     let irq_handle = interrupt_vector.irq_handle().try_clone().unwrap();
+ 
+     let mut nvme = Nvme::new(address.as_ptr() as usize, interrupt_vector, pcid_handle)
+@@ -123,7 +124,7 @@ fn daemon(daemon: daemon::Daemon, mut pcid_handle: PciFunctionHandle) -> ! {
+     log::debug!("Finished base initialization");
+     let nvme = Arc::new(nvme);
+ 
+-    let executor = nvme::executor::init(Arc::clone(&nvme), iv, false /* FIXME */, irq_handle);
++    let executor = nvme::executor::init(Arc::clone(&nvme), iv, intx, irq_handle);
+ 
+     let mut time_handle = File::open(&format!("/scheme/time/{}", libredox::flag::CLOCK_MONOTONIC))
+         .expect("failed to open time handle");
+@@ -146,6 +147,29 @@ fn daemon(daemon: daemon::Daemon, mut pcid_handle: PciFunctionHandle) -> ! {
+     });
+     log::debug!("Initialized!");
+ 
++    // One read with a timeout before the disk layer reads partition tables
++    // without one: a host bridge whose DMA does not work shows up here.
++    if let Some(ns) = namespaces.values().next() {
++        time_arm(&mut time_handle, 3).expect("failed to arm timer");
++        let mut probe = vec![0u8; ns.block_size as usize];
++        let done = executor.block_on(async {
++            let read = nvme.namespace_read(ns, 0, &mut probe);
++            let timeout = time_events.as_mut().next();
++            futures::pin_mut!(read);
++            futures::pin_mut!(timeout);
++            matches!(
++                futures::future::select(read, timeout).await,
++                futures::future::Either::Left((Ok(_), _))
++            )
++        });
++        if done {
++            log::info!("nvmed: first read OK");
++        } else {
++            log::error!("nvmed: first read did not complete");
++            nvme.log_stuck_state();
++        }
++    }
++
+     let scheme = Rc::new(RefCell::new(RingDiskScheme::new(
+         Some(daemon),
+         scheme_name,
+diff --git a/drivers/storage/nvmed/src/nvme/mod.rs b/drivers/storage/nvmed/src/nvme/mod.rs
+index 34ceef2e530a35836690f2e7b09d49343cb590ea..d52748758c4c873a4f6b51ba3129ec55c8e0543a 100644
+--- a/drivers/storage/nvmed/src/nvme/mod.rs
++++ b/drivers/storage/nvmed/src/nvme/mod.rs
+@@ -75,6 +75,16 @@ impl Caps {
+     fn dstrd(&self) -> u8 {
+         ((self.0 >> 32) & 0b1111) as u8
+     }
++    /// Maximum entries of an I/O queue (MQES + 1).
++    fn max_queue_entries(&self) -> usize {
++        (self.0 & 0xffff) as usize + 1
++    }
++    /// The largest power of two up to `wanted` that the controller allows
++    /// for an I/O queue (some, like the Optane M10, allow only 128).
++    fn io_queue_len(&self, wanted: usize) -> usize {
++        let max = self.max_queue_entries().min(wanted);
++        1 << (usize::BITS - 1 - max.leading_zeros())
++    }
+ }
+ 
+ pub struct Nvme {
+@@ -247,8 +257,8 @@ impl Nvme {
+             let regs = self.regs.get_mut();
+ 
+             let mut queues = main_ctxt.queues.borrow_mut();
+-            let asq = NvmeCmdQueue::new(asq_doorbell)?;
+-            let acq = NvmeCompQueue::new(acq_doorbell)?;
++            let asq = NvmeCmdQueue::new(asq_doorbell, NvmeCmdQueue::DEFAULT_LEN)?;
++            let acq = NvmeCompQueue::new(acq_doorbell, NvmeCompQueue::DEFAULT_LEN)?;
+ 
+             regs.aqa
+                 .write(((acq.data.len() as u32 - 1) << 16) | (asq.data.len() as u32 - 1));
+@@ -345,8 +355,8 @@ impl Nvme {
+         vector: Option<Iv>,
+     ) -> NvmeCompQueue {
+         let doorbell = unsafe { self.get_doorbell(2 * (io_cq_id as usize) + 1) };
+-        let queue =
+-            NvmeCompQueue::new(doorbell).expect("nvmed: failed to allocate I/O completion queue");
++        let queue = NvmeCompQueue::new(doorbell, self.caps.io_queue_len(NvmeCompQueue::DEFAULT_LEN))
++            .expect("nvmed: failed to allocate I/O completion queue");
+ 
+         let len = u16::try_from(queue.data.len())
+             .expect("nvmed: internal error: I/O CQ longer than 2^16 entries");
+@@ -366,18 +376,18 @@ impl Nvme {
+             })
+             .await;
+ 
+-        /*match comp.status.specific {
+-            1 => panic!("invalid queue identifier"),
+-            2 => panic!("invalid queue size"),
+-            8 => panic!("invalid interrupt vector"),
+-            _ => (),
+-        }*/
++        // A queue the controller refused would swallow every command.
++        let status = comp.status >> 1;
++        if status != 0 {
++            panic!("nvmed: creating I/O completion queue {io_cq_id} ({len} entries) failed: status {status:#x}");
++        }
+ 
+         queue
+     }
+     pub async fn create_io_submission_queue(&self, io_sq_id: SqId, io_cq_id: CqId) -> NvmeCmdQueue {
+         let doorbell = unsafe { self.get_doorbell(2 * (io_sq_id as usize)) };
+-        let q = NvmeCmdQueue::new(doorbell).expect("failed to create submission queue");
++        let q = NvmeCmdQueue::new(doorbell, self.caps.io_queue_len(NvmeCmdQueue::DEFAULT_LEN))
++            .expect("failed to create submission queue");
+ 
+         let len = u16::try_from(q.data.len())
+             .expect("nvmed: internal error: I/O SQ longer than 2^16 entries");
+@@ -396,16 +406,47 @@ impl Nvme {
+                 )
+             })
+             .await;
+-        /*match comp.status.specific {
+-            0 => panic!("completion queue invalid"),
+-            1 => panic!("invalid queue identifier"),
+-            2 => panic!("invalid queue size"),
+-            _ => (),
+-        }*/
++        let status = comp.status >> 1;
++        if status != 0 {
++            panic!("nvmed: creating I/O submission queue {io_sq_id} ({len} entries) failed: status {status:#x}");
++        }
+ 
+         q
+     }
+ 
++    /// Logs the state of the I/O queues and the controller, for a command
++    /// that does not complete.
++    pub fn log_stuck_state(&self) {
++        // No register reads: a controller that stopped answering turns
++        // them into completion timeouts, which some host bridges (RK3399)
++        // report as a fatal SError.
++        let ctxts = self.thread_ctxts.read();
++        let Some(ctxt) = ctxts.get(&0) else { return };
++        let ctxt = ctxt.lock();
++        log::warn!(
++            "nvmed: buffer at {:#x}, prp list at {:#x}, prp[0]={:#x}",
++            ctxt.buffer.borrow().physical(),
++            ctxt.buffer_prp.borrow().physical(),
++            ctxt.buffer_prp.borrow()[0]
++        );
++        for (qid, (sq, cq)) in ctxt.queues.borrow().iter() {
++            log::warn!(
++                "nvmed: queue {qid}: sq at {:#x} tail {} head {}, cq at {:#x} head {} phase {}",
++                sq.data.physical(),
++                sq.tail,
++                sq.head,
++                cq.data.physical(),
++                cq.head,
++                cq.phase
++            );
++            for i in 0..2.min(cq.data.len()) {
++                let c = unsafe { core::ptr::read_volatile(cq.data[i].get()) };
++                let (cid, status, sq_head, sq_id) = (c.cid, c.status, c.sq_head, c.sq_id);
++                log::warn!("nvmed:   cqe {i}: cid {cid} status {status:#x} sq_head {sq_head} sq_id {sq_id}");
++            }
++        }
++    }
++
+     pub async fn init_with_queues(&self) -> BTreeMap<u32, NvmeNamespace> {
+         log::trace!("preinit");
+ 
+diff --git a/drivers/storage/nvmed/src/nvme/queues.rs b/drivers/storage/nvmed/src/nvme/queues.rs
+index 13f4d0e429159b4599f16c091d1b8abab0a90d06..2baffbd90962d06269c53d4b04621c20bc2a1ec8 100644
+--- a/drivers/storage/nvmed/src/nvme/queues.rs
++++ b/drivers/storage/nvmed/src/nvme/queues.rs
+@@ -49,6 +49,17 @@ pub struct NvmeComp {
+     pub status: u16,
+ }
+ 
++/// Orders earlier memory accesses before a following doorbell write.
++#[inline]
++fn write_barrier() {
++    #[cfg(target_arch = "aarch64")]
++    unsafe {
++        core::arch::asm!("dsb sy", options(nostack, preserves_flags));
++    }
++    #[cfg(not(target_arch = "aarch64"))]
++    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
++}
++
+ /// Completion queue
+ pub struct NvmeCompQueue {
+     // Size must be a power of two.
+@@ -60,9 +71,13 @@ pub struct NvmeCompQueue {
+ }
+ 
+ impl NvmeCompQueue {
+-    pub fn new(doorbell: &'static mut Mmio<u32>) -> Result<Self> {
++    /// Default (and admin) completion queue length.
++    pub const DEFAULT_LEN: usize = 256;
++
++    /// `len` must be a power of two.
++    pub fn new(doorbell: &'static mut Mmio<u32>, len: usize) -> Result<Self> {
+         Ok(Self {
+-            data: unsafe { Dma::zeroed_slice(256)?.assume_init() },
++            data: unsafe { Dma::zeroed_slice(len)?.assume_init() },
+             head: 0,
+             phase: true,
+             doorbell,
+@@ -99,6 +114,9 @@ impl NvmeCompQueue {
+ 
+     pub fn kick(&mut self) {
+         if self.last_doorbell != self.head {
++            // Finish reading the consumed entries before the controller may
++            // reuse them.
++            write_barrier();
+             self.doorbell.write(u32::from(self.head));
+             self.last_doorbell = self.head;
+         }
+@@ -117,9 +135,13 @@ pub struct NvmeCmdQueue {
+ }
+ 
+ impl NvmeCmdQueue {
+-    pub fn new(doorbell: &'static mut Mmio<u32>) -> Result<Self> {
++    /// Default (and admin) submission queue length.
++    pub const DEFAULT_LEN: usize = 64;
++
++    /// `len` must be a power of two.
++    pub fn new(doorbell: &'static mut Mmio<u32>, len: usize) -> Result<Self> {
+         Ok(Self {
+-            data: unsafe { Dma::zeroed_slice(64)?.assume_init() },
++            data: unsafe { Dma::zeroed_slice(len)?.assume_init() },
+             tail: 0,
+             head: 0,
+             next_cid: 0,
+@@ -143,6 +165,11 @@ impl NvmeCmdQueue {
+     }
+ 
+     pub fn kick(&mut self) {
++        // The entries live in uncached normal memory and the doorbell in
++        // device memory: without a barrier the doorbell write may reach the
++        // controller before the entries do (AArch64), and it fetches a
++        // stale command.
++        write_barrier();
+         self.doorbell.write(u32::from(self.tail));
+     }
+ }

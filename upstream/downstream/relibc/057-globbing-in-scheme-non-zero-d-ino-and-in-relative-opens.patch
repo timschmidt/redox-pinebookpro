@@ -1,0 +1,72 @@
+diff --git a/src/header/dirent/mod.rs b/src/header/dirent/mod.rs
+index 1a89a775dc19b0bde749b988a4bf8e669164067b..aa8861e6053aa1487bc1866abb849b7f2158edd2 100644
+--- a/src/header/dirent/mod.rs
++++ b/src/header/dirent/mod.rs
+@@ -140,7 +140,34 @@ impl DIR {
+             // Don't want memory corruption if a scheme is adversarial.
+             return Err(Errno(EIO));
+         }
+-        let dent_ptr = this_dent.as_ptr() as *mut dirent;
++        // Many schemes (the /scheme root, initfs, most drivers) list their
++        // entries with inode 0, which POSIX programs take for a deleted
++        // entry: bash's globbing skips them all (`echo /scheme/*` matched
++        // nothing). Give such entries a stable non-zero number instead, made
++        // from the name.
++        #[cfg(target_os = "redox")]
++        let made_up_ino = {
++            let ino_off = core::mem::offset_of!(dirent, d_ino);
++            let name_off = core::mem::offset_of!(dirent, d_name);
++            let ino = this_dent
++                .get(ino_off..ino_off + core::mem::size_of::<ino_t>())
++                .map_or(1, |b| b.iter().fold(0u64, |acc, &x| acc | u64::from(x)));
++            (ino == 0).then(|| {
++                let name = this_dent
++                    .get(name_off..usize::from(this_reclen))
++                    .unwrap_or(&[]);
++                let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
++                for &byte in name.iter().take_while(|&&byte| byte != 0) {
++                    hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
++                }
++                (hash | 1) as ino_t
++            })
++        };
++        let dent_ptr = unsafe { self.buf.as_mut_ptr().add(self.buf_offset) } as *mut dirent;
++        #[cfg(target_os = "redox")]
++        if let Some(ino) = made_up_ino {
++            unsafe { core::ptr::addr_of_mut!((*dent_ptr).d_ino).write_unaligned(ino) };
++        }
+ 
+         self.opaque_offset = this_next_opaque;
+         self.buf_offset = next_off;
+diff --git a/src/platform/redox/path.rs b/src/platform/redox/path.rs
+index b159b85ef7d4b21d6844cc5ba2d0f5af5252a879..4338070c534d175d954ebae9c69c23ecef34bcfa 100644
+--- a/src/platform/redox/path.rs
++++ b/src/platform/redox/path.rs
+@@ -284,6 +284,27 @@ pub fn openat(dirfd: c_int, path: RedoxStr<'_>, flags: usize) -> Result<usize> {
+             let link_path = openat2_path(dirfd, link_path?, 0)?;
+             resolve_interscheme_symlink(link_path, flags, false)
+         }
++        // Schemes other than the file systems (the kernel's, drivers')
++        // resolve a path relative to a directory handle without knowing
++        // "." or "..": `cd /scheme/sys; ls .` was ENOENT (and so was
++        // globbing there). Resolve such paths against the working
++        // directory's path and open that instead.
++        Err(e)
++            if e == Error::new(ENOENT)
++                && dirfd == fcntl::AT_FDCWD
++                && path.split('/').any(|c| c == "." || c == "..") =>
++        {
++            let Some(cwd) = clone_cwd() else {
++                return Err(e);
++            };
++            let Some(absolute) = redox_path::canonicalize_using_cwd(Some(&cwd), &path) else {
++                return Err(e);
++            };
++            let Some(absolute) = RedoxStr::new(absolute.into_owned()) else {
++                return Err(e);
++            };
++            open(absolute, flags, false)
++        }
+         Err(e) => Err(e),
+     }
+ }

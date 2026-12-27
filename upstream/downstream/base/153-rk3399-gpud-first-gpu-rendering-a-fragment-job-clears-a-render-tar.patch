@@ -1,0 +1,307 @@
+diff --git a/drivers/graphics/rk3399-gpud/src/main.rs b/drivers/graphics/rk3399-gpud/src/main.rs
+index 53257118ab5a8c8c68f1442717b3fa0190054c0c..1a4ea9eb04ba9b36f3d0d7113304f89263800d5a 100644
+--- a/drivers/graphics/rk3399-gpud/src/main.rs
++++ b/drivers/graphics/rk3399-gpud/src/main.rs
+@@ -112,7 +112,14 @@ fn setup_clock_and_power() -> Result<u64, String> {
+     Ok(cpll / div)
+ }
+ 
+-fn selftest() -> Result<(), String> {
++fn step(msg: &str) {
++    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
++    let t = START.get_or_init(std::time::Instant::now).elapsed();
++    eprintln!("gpud: [{:7.3}] {msg}", t.as_secs_f64());
++}
++
++fn selftest(which: &str) -> Result<(), String> {
++    step("start");
+     let (base, size) = find_gpu()?;
+     let hz = setup_clock_and_power()?;
+     let mut gpu = Mali::new(Mmio::map(base, size.min(0x4000), true)?);
+@@ -123,67 +130,134 @@ fn selftest() -> Result<(), String> {
+     println!("L2, tiler and {} shader cores powered", gpu.features.shader_present.count_ones());
+     gpu.start_cycle_counter();
+ 
+-    // One page: two 64-byte job descriptors, then the targets.
+-    let buf = unsafe { common::dma::Dma::<[u32; 1024]>::zeroed().map_err(|e| format!("DMA buffer: {e}"))?.assume_init() };
+-    let phys = buf.physical() as u64;
+-    let words = unsafe { &mut *buf.virt() };
++    let res = match which {
++        "write" => write_value_test(&gpu),
++        "clear" => clear_test(&gpu),
++        "info" => Ok(()),
++        _ => write_value_test(&gpu).and_then(|()| clear_test(&gpu)),
++    };
++    if res.is_err() {
++        // Nothing may still be running when the buffers are freed.
++        step("error: resetting the GPU");
++        if let Err(err) = gpu.reset() {
++            step(&format!("reset after error: {err}"));
++        }
++    }
++    gpu.power_off();
++    res
++}
++
++/// A physically contiguous DMA buffer of `N` pages, mapped at GPU address =
++/// physical address in a fresh page table on address space 0.
++struct GpuBuffer<const N: usize> {
++    buf: common::dma::Dma<[[u32; 1024]; N]>,
++    _tables: common::dma::Dma<[u64; 2048]>,
++}
++
++impl<const N: usize> GpuBuffer<N> {
++    fn new(gpu: &Mali) -> Result<Self, String> {
++        let buf = unsafe { common::dma::Dma::<[[u32; 1024]; N]>::zeroed().map_err(|e| format!("DMA buffer: {e}"))?.assume_init() };
++        let tables = unsafe { common::dma::Dma::<[u64; 2048]>::zeroed().map_err(|e| format!("page table: {e}"))?.assume_init() };
++        let mut pt = mali::SmallPageTable { entries: unsafe { &mut *tables.virt() }, phys: tables.physical() as u64, region: None };
++        let phys = buf.physical() as u64;
++        for page in 0..N as u64 {
++            pt.map(phys + 4096 * page, phys + 4096 * page)?;
++        }
++        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
++        gpu.set_address_space(0, pt.transtab(), mali::MALI_LPAE_MEMATTR)?;
++        Ok(Self { buf, _tables: tables })
++    }
++
++    fn gpu(&self, word: usize) -> u64 {
++        self.buf.physical() as u64 + 4 * word as u64
++    }
++
++    fn words(&self) -> &mut [u32] {
++        unsafe { std::slice::from_raw_parts_mut(self.buf.virt() as *mut u32, N * 1024) }
++    }
++
++    fn read(&self, word: usize) -> u32 {
++        unsafe { std::ptr::read_volatile((self.buf.virt() as *const u32).add(word)) }
++    }
++}
++
++/// Two chained Write Value jobs: one writes zero, one the cycle counter.
++fn write_value_test(gpu: &Mali) -> Result<(), String> {
++    step("write value: allocating");
++    let b = GpuBuffer::<1>::new(gpu)?;
++    let words = b.words();
+     const T_ZERO: usize = 128; // word index (byte 512)
+     const T_CYCLES: usize = 132; // byte 528
+     words[T_ZERO..T_ZERO + 2].fill(0xdead_beef);
+     words[T_CYCLES..T_CYCLES + 2].fill(0xdead_beef);
+-    mali::write_value_job(&mut words[0..16], 1, phys + 64, phys + 4 * T_ZERO as u64, mali::WRITE_VALUE_ZERO);
+-    mali::write_value_job(&mut words[16..32], 2, 0, phys + 4 * T_CYCLES as u64, mali::WRITE_VALUE_CYCLE_COUNTER);
++    mali::write_value_job(&mut words[0..16], 1, b.gpu(16), b.gpu(T_ZERO), mali::WRITE_VALUE_ZERO);
++    mali::write_value_job(&mut words[16..32], 2, 0, b.gpu(T_CYCLES), mali::WRITE_VALUE_CYCLE_COUNTER);
+     std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
++    gpu.run_chain(1, 0, b.gpu(0), Duration::from_secs(1))?;
++    let zero = u64::from(b.read(T_ZERO)) | (u64::from(b.read(T_ZERO + 1)) << 32);
++    let cycles = u64::from(b.read(T_CYCLES)) | (u64::from(b.read(T_CYCLES + 1)) << 32);
++    if b.read(0) != mali::EXCEPTION_DONE || b.read(16) != mali::EXCEPTION_DONE {
++        return Err(format!("write value: job statuses {:#x} {:#x}", b.read(0), b.read(16)));
++    }
++    if zero != 0 || cycles == 0xdead_beef_dead_beef {
++        return Err(format!("write value: targets {zero:#x} {cycles:#x}"));
++    }
++    println!("PASS: two Write Value jobs (cycle counter {cycles})");
++    Ok(())
++}
+ 
+-    // Address space 0: a page table mapping the page at GPU address =
+-    // physical address. (Identity mode faults on this revision: the MMU
+-    // walks a table at address 0.)
+-    let tables = unsafe { common::dma::Dma::<[u64; 2048]>::zeroed().map_err(|e| format!("page table: {e}"))?.assume_init() };
+-    let mut pt = mali::SmallPageTable { entries: unsafe { &mut *tables.virt() }, phys: tables.physical() as u64, region: None };
+-    pt.map(phys, phys)?;
++/// A fragment job clears a 64×64 RGBA8 render target: the GPU's tile
++/// writeback path, i.e. it draws pixels.
++fn clear_test(gpu: &Mali) -> Result<(), String> {
++    const W: u32 = 64;
++    const H: u32 = 64;
++    // Page 0: job (words 0-15), framebuffer descriptor + render target
++    // (from word 64); page 1: polygon list; pages 4-7: the 64×64 image.
++    step("clear: allocating");
++    let b = GpuBuffer::<8>::new(gpu)?;
++    step(&format!("clear: buffer at {:#x}", b.gpu(0)));
++    let words = b.words();
++    const FBD: usize = 64;
++    const POLY: usize = 1024;
++    const RT: usize = 4096;
++    let color = 0xff33_6699u32; // A=ff B=33 G=66 R=99
++    words[RT..RT + (W * H) as usize].fill(0x1111_1111);
++    step("clear: image filled");
++    mali::clear_framebuffer(&mut words[FBD..], W, H, b.gpu(POLY), b.gpu(RT), 4 * W, color);
++    mali::fragment_job(&mut words[0..16], 1, 0, b.gpu(FBD), W, H);
+     std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+-    gpu.set_address_space(0, pt.transtab(), mali::MALI_LPAE_MEMATTR)?;
+-    let res = gpu.run_chain(1, 0, phys, Duration::from_secs(1));
+-    let read = |i: usize| unsafe { std::ptr::read_volatile(&words[i]) };
+-    println!(
+-        "job statuses {:#x} {:#x}; zero target {:#010x}{:08x}; cycle target {:#010x}{:08x}",
+-        read(0),
+-        read(16),
+-        read(T_ZERO + 1),
+-        read(T_ZERO),
+-        read(T_CYCLES + 1),
+-        read(T_CYCLES)
+-    );
+-    let outcome = match res {
+-        Err(err) => Err(err),
+-        Ok(()) => {
+-            let zero = u64::from(read(T_ZERO)) | (u64::from(read(T_ZERO + 1)) << 32);
+-            let cycles = u64::from(read(T_CYCLES)) | (u64::from(read(T_CYCLES + 1)) << 32);
+-            if read(0) != mali::EXCEPTION_DONE || read(16) != mali::EXCEPTION_DONE {
+-                Err("a job did not report done".into())
+-            } else if zero != 0 || cycles == 0xdead_beef_dead_beef {
+-                Err("the jobs ran but the targets are wrong".into())
+-            } else {
+-                println!("PASS: the GPU ran two Write Value jobs (cycle counter {cycles})");
+-                Ok(())
+-            }
+-        }
+-    };
+-    gpu.power_off();
+-    outcome
++    step("clear: running the fragment job");
++    gpu.run_chain(0, 0, b.gpu(0), Duration::from_secs(1))?;
++    step("clear: job finished, checking pixels");
++    if b.read(0) != mali::EXCEPTION_DONE {
++        return Err(format!("clear: job status {:#x}", b.read(0)));
++    }
++    step("clear: pixels read");
++    let wrong = (0..(W * H) as usize).filter(|&i| b.read(RT + i) != color).count();
++    if wrong != 0 {
++        return Err(format!(
++            "clear: {wrong} of {} pixels wrong (first {:#010x}, last {:#010x})",
++            W * H,
++            b.read(RT),
++            b.read(RT + (W * H) as usize - 1)
++        ));
++    }
++    println!("PASS: a fragment job cleared {W}x{H} pixels to {color:#010x}");
++    Ok(())
+ }
+ 
+ fn main() {
+     common::init();
+     match std::env::args().nth(1).as_deref() {
+         Some("--selftest") => {
+-            if let Err(err) = selftest() {
++            let which = std::env::args().nth(2).unwrap_or_default();
++            if let Err(err) = selftest(&which) {
+                 println!("FAIL: {err}");
+                 process::exit(1);
+             }
+         }
+         _ => {
+-            eprintln!("usage: rk3399-gpud --selftest");
++            eprintln!("usage: rk3399-gpud --selftest [info|write|clear]");
+             process::exit(2);
+         }
+     }
+diff --git a/drivers/graphics/rk3399-gpud/src/mali.rs b/drivers/graphics/rk3399-gpud/src/mali.rs
+index 3e5c56b86e82d1666b8dc45f518da77f69d02303..94df8044139d81a8dce9e9da4c41b1305c85cb20 100644
+--- a/drivers/graphics/rk3399-gpud/src/mali.rs
++++ b/drivers/graphics/rk3399-gpud/src/mali.rs
+@@ -57,8 +57,10 @@ const JS_HEAD_NEXT_HI: usize = 0x44;
+ const JS_AFFINITY_NEXT_LO: usize = 0x50;
+ const JS_AFFINITY_NEXT_HI: usize = 0x54;
+ const JS_CONFIG_NEXT: usize = 0x58;
++const JS_COMMAND: usize = 0x20;
+ const JS_COMMAND_NEXT: usize = 0x60;
+ const JS_COMMAND_START: u32 = 0x01;
++const JS_COMMAND_HARD_STOP: u32 = 0x03;
+ const JS_CONFIG_START_FLUSH_CLEAN_INVALIDATE: u32 = 3 << 8;
+ const JS_CONFIG_START_MMU: u32 = 1 << 10;
+ const JS_CONFIG_END_FLUSH_CLEAN_INVALIDATE: u32 = 3 << 12;
+@@ -296,6 +298,11 @@ impl Mali {
+         );
+         r.w32(s + JS_COMMAND_NEXT, JS_COMMAND_START);
+         let finished = poll(timeout, || r.r32(JOB_INT_RAWSTAT) & (done_bit | err_bit) != 0);
++        if !finished {
++            // Stop it before the caller frees the memory it uses.
++            r.w32(s + JS_COMMAND, JS_COMMAND_HARD_STOP);
++            poll(Duration::from_millis(100), || r.r32(JOB_INT_RAWSTAT) & (done_bit | err_bit) != 0);
++        }
+         let raw = r.r32(JOB_INT_RAWSTAT);
+         r.w32(JOB_INT_CLEAR, done_bit | err_bit);
+         if finished && raw & err_bit == 0 {
+@@ -360,6 +367,81 @@ impl SmallPageTable<'_> {
+     }
+ }
+ 
++pub const JOB_TYPE_FRAGMENT: u32 = 9;
++/// Tiles are 16×16 pixels (MALI_TILE_SHIFT).
++pub const TILE_SHIFT: u32 = 4;
++/// Size of the Midgard framebuffer descriptor (local storage, parameters,
++/// tiler context, tiler weights); render targets follow it.
++pub const FBD_SIZE: usize = 128;
++const MIDGARD_TILER_MINIMUM_HEADER_SIZE: u32 = 512;
++const MIDGARD_TILER_DISABLED: u32 = 0x1000;
++const COLOR_BUFFER_INTERNAL_FORMAT_R8G8B8A8: u32 = 1;
++const COLOR_FORMAT_R8G8B8A8: u32 = 19;
++const BLOCK_FORMAT_LINEAR: u32 = 2;
++const TIE_BREAK_RULE_MINUS_180_IN_0_OUT: u32 = 2;
++const Z_INTERNAL_FORMAT_D24: u32 = 1;
++/// log2 of MALI_LOCAL_STORAGE_NO_WORKGROUP_MEM (0x80000000).
++const WLS_INSTANCES_NONE: u32 = 31;
++/// Identity swizzle (X, Y, Z, W at 3 bits each).
++const SWIZZLE_XYZW: u32 = 0x688;
++
++/// Fills a framebuffer descriptor plus one RGBA8 linear render target
++/// (`words`: at least (FBD_SIZE + 64) / 4 words) for a frame without draws
++/// that clears every pixel to `color` (R in the low byte). Built like
++/// Mesa's pan_emit_fbd/pan_emit_rt for v5 with the tiler disabled;
++/// `polygon_list` must point to at least 516 zeroed bytes.
++pub fn clear_framebuffer(words: &mut [u32], width: u32, height: u32, polygon_list: u64, rt: u64, row_stride: u32, color: u32) {
++    words[..(FBD_SIZE + 64) / 4].fill(0);
++    // Local storage (words 0-7): no thread or workgroup storage.
++    words[1] = WLS_INSTANCES_NONE;
++    // Parameters (words 8-13).
++    words[8] = (width - 1) | ((height - 1) << 16);
++    words[9] = 0;
++    words[10] = (width - 1) | ((height - 1) << 16);
++    words[11] = (TIE_BREAK_RULE_MINUS_180_IN_0_OUT << 6)
++        | (8 << 9) // effective tile size: log2(16 × 16)
++        | (1 << 24); // colour buffer allocation: 1024 bytes >> 10
++    words[12] = Z_INTERNAL_FORMAT_D24 << 16;
++    // Tiler context (words 14-23), disabled: nothing was drawn.
++    words[14] = MIDGARD_TILER_MINIMUM_HEADER_SIZE;
++    words[15] = MIDGARD_TILER_DISABLED;
++    let body = polygon_list + u64::from(MIDGARD_TILER_MINIMUM_HEADER_SIZE);
++    for (i, v) in [polygon_list, body, polygon_list, polygon_list].into_iter().enumerate() {
++        words[16 + 2 * i] = v as u32;
++        words[17 + 2 * i] = (v >> 32) as u32;
++    }
++    // Tiler weights (words 24-31): zero. Render target 0 (words 32-47).
++    let r = &mut words[FBD_SIZE / 4..FBD_SIZE / 4 + 16];
++    r[0] = COLOR_BUFFER_INTERNAL_FORMAT_R8G8B8A8 << 26;
++    r[1] = 1 // write enable
++        | (COLOR_FORMAT_R8G8B8A8 << 3)
++        | (BLOCK_FORMAT_LINEAR << 10)
++        | (1 << 15) // dithering
++        | (SWIZZLE_XYZW << 16)
++        | (1 << 31); // write clean tiles: with no draws every tile is clean
++    r[8] = rt as u32;
++    r[9] = (rt >> 32) as u32;
++    r[10] = row_stride;
++    r[11] = row_stride * height;
++    r[12..16].fill(color);
++}
++
++/// Fills a 64-byte fragment job descriptor for the whole of a
++/// `width`×`height` framebuffer at GPU address `fbd` (one render target).
++pub fn fragment_job(words: &mut [u32], index: u16, next: u64, fbd: u64, width: u32, height: u32) {
++    words[..16].fill(0);
++    words[4] = 1 | (JOB_TYPE_FRAGMENT << 1) | (u32::from(index) << 16);
++    words[6] = next as u32;
++    words[7] = (next >> 32) as u32;
++    words[8] = 0;
++    words[9] = ((width - 1) >> TILE_SHIFT) | (((height - 1) >> TILE_SHIFT) << 16);
++    // Framebuffer pointer: bit 0 = multi-target framebuffer, render target
++    // count - 1 in bits 2-5 (0), 64-byte aligned address.
++    let ptr = fbd | 1;
++    words[10] = ptr as u32;
++    words[11] = (ptr >> 32) as u32;
++}
++
+ /// Fills a 64-byte Write Value job descriptor (job header + payload) in
+ /// `words` (16 little-endian u32 words).
+ pub fn write_value_job(words: &mut [u32], index: u16, next: u64, target: u64, kind: u32) {

@@ -1,0 +1,53 @@
+diff --git a/src/filesystem.rs b/src/filesystem.rs
+index 320ab38..9824bd5 100644
+--- a/src/filesystem.rs
++++ b/src/filesystem.rs
+@@ -30,10 +30,31 @@ pub struct FileSystem<D: Disk> {
+ impl<D: Disk> FileSystem<D> {
+     /// Open a file system on a disk
+     pub fn open(
+-        mut disk: D,
++        disk: D,
+         password_opt: Option<&[u8]>,
+         block_opt: Option<u64>,
+         squash: bool,
++    ) -> Result<Self> {
++        Self::open_with(disk, password_opt, block_opt, Some(squash))
++    }
++
++    /// Open for reading only: the allocator is left empty (replaying the
++    /// allocation log is most of the cost of opening a large file system),
++    /// and nothing is written.
++    pub fn open_read_only(
++        disk: D,
++        password_opt: Option<&[u8]>,
++        block_opt: Option<u64>,
++    ) -> Result<Self> {
++        Self::open_with(disk, password_opt, block_opt, None)
++    }
++
++    /// `squash`: None to open read-only.
++    fn open_with(
++        mut disk: D,
++        password_opt: Option<&[u8]>,
++        block_opt: Option<u64>,
++        squash: Option<bool>,
+     ) -> Result<Self> {
+         for ring_block in block_opt.map_or(0..65536, |x| x..x + 1) {
+             let mut header = Header::default();
+@@ -92,10 +113,12 @@ impl<D: Disk> FileSystem<D> {
+                 compress_cache: compress_cache(),
+             };
+ 
+-            unsafe { fs.reset_allocator()? };
++            if let Some(squash) = squash {
++                unsafe { fs.reset_allocator()? };
+ 
+-            // Squash allocations and sync
+-            Transaction::new(&mut fs).commit(squash)?;
++                // Squash allocations and sync
++                Transaction::new(&mut fs).commit(squash)?;
++            }
+ 
+             return Ok(fs);
+         }

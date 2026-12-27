@@ -1,0 +1,25 @@
+diff --git a/src/ld_so/start.rs b/src/ld_so/start.rs
+index 37370909daecfac747b0a4af24a55fb8adf20dd1..57a036bb662490e2babe273ef5026187945e4be7 100644
+--- a/src/ld_so/start.rs
++++ b/src/ld_so/start.rs
+@@ -38,13 +38,13 @@ unsafe fn get_argv(mut ptr: *const usize) -> (Vec<String>, *const usize) {
+     let mut argv = Vec::new();
+     while unsafe { *ptr != 0 } {
+         let arg = unsafe { *ptr };
+-        match unsafe { CStr::from_ptr(arg as *const c_char).to_str() } {
+-            Ok(arg_str) => argv.push(arg_str.to_owned()),
+-            _ => {
+-                eprintln!("ld.so: failed to parse argv[{}]", argv.len());
+-                unistd::_exit(1);
+-            }
+-        }
++        // Arguments are bytes, not necessarily UTF-8 (Linux passes any):
++        // a program started with a Latin-1 argument exited here ("failed
++        // to parse argv", CPython test_cmd_line test_invalid_utf8_arg).
++        // ld.so itself only uses the program's name and path; the program
++        // gets the original bytes from the stack.
++        let bytes = unsafe { CStr::from_ptr(arg as *const c_char) }.to_bytes();
++        argv.push(String::from_utf8_lossy(bytes).into_owned());
+         ptr = unsafe { ptr.add(1) };
+     }
+ 

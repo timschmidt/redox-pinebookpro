@@ -1,0 +1,31 @@
+diff --git a/redox-rt/src/signal.rs b/redox-rt/src/signal.rs
+index cee3b772bb0c391ee617a301b9a06d29c5fb0e3e..6b1f34039f2cea56afd28eaab6c11ba033917d82 100644
+--- a/redox-rt/src/signal.rs
++++ b/redox-rt/src/signal.rs
+@@ -500,6 +500,12 @@ fn set_allowset_raw(words: &[AtomicU64; 2], old: u64, new_raw: u64) -> u64 {
+         ((new >> 32) << 32).wrapping_sub((old >> 32) << 32),
+         Ordering::Relaxed,
+     ) & 0xffff_ffff;
++    // A sender sets a process-pending bit and then looks for a thread
++    // that allows it; this thread changes what it allows and then looks
++    // at the pending bits. Without a full barrier on both sides, each can
++    // miss the other's store (weakly ordered CPUs reorder a store with a
++    // later load) and the signal is left pending with nobody woken.
++    core::sync::atomic::fence(Ordering::SeqCst);
+ 
+     prev_w0 | (prev_w1 << 32)
+ }
+@@ -1086,8 +1092,12 @@ pub fn await_signal_sync(inner_allowset: u64, timeout: Option<&TimeSpec>) -> Res
+     let control = &unsafe { Tcb::current().unwrap() }.os_specific.control;
+ 
+     let old_allowset = get_allowset_raw(&control.word);
+-    let proc_pending = PROC_CONTROL_STRUCT.pending.load(Ordering::Acquire);
+     let thread_pending = set_allowset_raw(&control.word, old_allowset, inner_allowset);
++    // Read the process-pending bits only now that the signals are allowed:
++    // one sent earlier is in them, one sent later finds this thread allowing
++    // it and interrupts the sleep below. Read first, a signal sent in between
++    // was in neither, and the wait slept through it.
++    let proc_pending = PROC_CONTROL_STRUCT.pending.load(Ordering::Acquire);
+ 
+     // Check if there are already signals matching the requested set, before waiting.
+     if let Some(info) = try_claim_multiple(proc_pending, thread_pending, inner_allowset, control) {

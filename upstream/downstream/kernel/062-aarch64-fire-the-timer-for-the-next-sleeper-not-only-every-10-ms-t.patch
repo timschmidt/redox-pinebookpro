@@ -1,0 +1,166 @@
+diff --git a/src/arch/aarch64/device/generic_timer.rs b/src/arch/aarch64/device/generic_timer.rs
+index 475530e925bea22b3476052405c6b21b3a2ed7b2..8684ce9d3484a9dcad8af18d005d81ab7ac58efe 100644
+--- a/src/arch/aarch64/device/generic_timer.rs
++++ b/src/arch/aarch64/device/generic_timer.rs
+@@ -1,3 +1,5 @@
++use core::sync::atomic::{AtomicU64, Ordering};
++
+ use spin::Once;
+ 
+ use super::{cpu::registers::control_regs, ic_for_chip, irqchip};
+@@ -29,6 +31,74 @@ struct TimerConfig {
+ 
+ static TIMER: Once<TimerConfig> = Once::new();
+ 
++const CPUS: usize = syscall::MAX_CPU_COUNT as usize;
++/// Per CPU, in counter units: when the next scheduler tick is due (0 = not
++/// known yet), and when the interrupt currently armed fires. Ticks stay
++/// periodic (time slices, timeouts, statistics); the interrupt fires earlier
++/// when a sleeper on this CPU is due before the next tick, which used to
++/// make every short sleep last until a tick (a 2 ms nanosleep took 17 ms).
++static NEXT_TICK: [AtomicU64; CPUS] = [const { AtomicU64::new(0) }; CPUS];
++static ARMED: [AtomicU64; CPUS] = [const { AtomicU64::new(0) }; CPUS];
++
++fn counter() -> u64 {
++    let ticks: u64;
++    unsafe { core::arch::asm!("isb", "mrs {}, cntpct_el0", out(reg) ticks) };
++    ticks
++}
++
++/// Monotonic nanoseconds (see arch::time) to counter units, rounded up.
++fn ns_to_counter(config: &TimerConfig, ns: u128) -> u64 {
++    let freq = config.clk_freq as u128;
++    u64::try_from((ns * freq).div_ceil(time::NANOS_PER_SEC)).unwrap_or(u64::MAX)
++}
++
++/// Arm this CPU's timer for `deadline` (counter units).
++fn arm(config: &TimerConfig, cpu: usize, deadline: u64) {
++    let now = counter();
++    // At least 50 us: a sleeper that is due but cannot be woken yet (its
++    // context locked by the code this interrupt preempted) must not turn
++    // into an interrupt storm that keeps that code from finishing.
++    let min = (config.reload_count as u64 / 200).max(1);
++    let delta = deadline
++        .saturating_sub(now)
++        .clamp(min, 2 * config.reload_count as u64) as u32;
++    ARMED[cpu].store(now + delta as u64, Ordering::Relaxed);
++    if config.use_virtual {
++        unsafe { control_regs::vtmr_tval_write(delta) };
++    } else {
++        unsafe { control_regs::ptmr_tval_write(delta) };
++    }
++    let mut ctrl = read_ctrl(config);
++    ctrl.insert(TimerCtrlFlags::ENABLE);
++    ctrl.remove(TimerCtrlFlags::IMASK);
++    write_ctrl(config, ctrl);
++}
++
++/// Arm for the next tick or this CPU's earliest sleeper, whichever is first.
++fn rearm(config: &TimerConfig, cpu: usize) {
++    let mut deadline = NEXT_TICK[cpu].load(Ordering::Relaxed);
++    if let Some(wake) = context::switch::earliest_timer(crate::percpu::PercpuBlock::current()) {
++        deadline = deadline.min(ns_to_counter(config, wake));
++    }
++    arm(config, cpu, deadline);
++}
++
++/// A sleeper was queued on this CPU (interrupts masked): fire for it if it is
++/// due before the interrupt already armed.
++pub(crate) fn timer_registered(wake: u128) {
++    let Some(config) = TIMER.get() else {
++        return;
++    };
++    let cpu = crate::cpu_id().get() as usize;
++    if NEXT_TICK[cpu].load(Ordering::Relaxed) == 0 {
++        return;
++    }
++    let deadline = ns_to_counter(config, wake);
++    if deadline < ARMED[cpu].load(Ordering::Relaxed) {
++        arm(config, cpu, deadline);
++    }
++}
++
+ pub(crate) fn ready() -> bool {
+     TIMER.get().is_some()
+ }
+@@ -205,9 +275,28 @@ pub(crate) fn handle(hwirq: u32, raw_iar: u32, token: &mut CleanLockToken) -> bo
+     }
+ 
+     let cpu_id = crate::cpu_id();
+-    super::hangdiag::tick(cpu_id.get() as usize);
++    let cpu = cpu_id.get() as usize;
+ 
+-    if cpu_id == crate::cpu_set::LogicalCpuId::BSP {
++    // A tick, or an earlier interrupt for a sleeper (see NEXT_TICK)? Allow a
++    // little slack so a tick that fires a bit early still counts.
++    let now = counter();
++    let reload = config.reload_count as u64;
++    let next_tick = NEXT_TICK[cpu].load(Ordering::Relaxed);
++    let is_tick = next_tick == 0 || now + reload / 16 >= next_tick;
++    if is_tick {
++        let mut next = if next_tick == 0 { now } else { next_tick } + reload;
++        if next <= now {
++            // Interrupts were held off for more than a tick: resynchronise.
++            next = now + reload;
++        }
++        NEXT_TICK[cpu].store(next, Ordering::Relaxed);
++    }
++
++    if is_tick {
++        super::hangdiag::tick(cpu);
++    }
++
++    if is_tick && cpu_id == crate::cpu_set::LogicalCpuId::BSP {
+         *time::OFFSET.write(token.token()) += config.clk_freq as u128;
+     }
+ 
+@@ -215,7 +304,12 @@ pub(crate) fn handle(hwirq: u32, raw_iar: u32, token: &mut CleanLockToken) -> bo
+     // interrupt. Complete it and re-arm the local timer before tick() can
+     // switch to a context which may subsequently resume on another CPU.
+     irqchip::end_root(raw_iar);
+-    program_current(config);
++    rearm(config, cpu);
++
++    if !is_tick {
++        context::switch::timer_wakeup(token);
++        return true;
++    }
+ 
+     if cpu_id == crate::cpu_set::LogicalCpuId::BSP {
+         super::watchdog::pet();
+diff --git a/src/context/switch.rs b/src/context/switch.rs
+index 88e70d6396d5bebd552ec8d09289d665ac51c13c..b5bdd8290536185c959796692260efdb79a9bd23 100644
+--- a/src/context/switch.rs
++++ b/src/context/switch.rs
+@@ -126,6 +126,20 @@ pub fn tick(token: &mut CleanLockToken) {
+     }
+ }
+ 
++/// The earliest sleeper's wake-up time on this CPU (monotonic ns), if its run
++/// queue is free (an interrupt handler must not wait for it).
++pub(crate) fn earliest_timer(percpu: &PercpuBlock) -> Option<u128> {
++    let run_queue = percpu.switch_internals.run_queue.try_lock()?;
++    run_queue.timers.first().map(|(wake, _)| *wake)
++}
++
++/// A timer interrupt that came before the next tick, for a sleeper due now:
++/// reschedule so it runs, without counting a tick.
++pub fn timer_wakeup(token: &mut CleanLockToken) {
++    switch(token);
++    crate::context::signal::signal_handler(token);
++}
++
+ /// Finishes the context switch by clearing any temporary data and resetting the lock.
+ ///
+ /// This function is called after a context switch is completed to perform cleanup, including
+@@ -324,6 +338,10 @@ fn register_timer_or_defer(
+                 .lock()
+                 .timers
+                 .insert((wake, WeakContextRef(Arc::downgrade(&context))));
++            // Interrupt this CPU when the sleeper is due, not at the next
++            // scheduler tick (up to 10 ms later).
++            #[cfg(target_arch = "aarch64")]
++            crate::arch::device::generic_timer::timer_registered(wake);
+         }
+         return;
+     }

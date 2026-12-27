@@ -1,0 +1,110 @@
+diff --git a/src/error.rs b/src/error.rs
+index d5924b15971ee7896d782d9049db50cc2308af39..d38a76bfb2a12ee67bb275361be6745eacd079c2 100644
+--- a/src/error.rs
++++ b/src/error.rs
+@@ -21,7 +21,12 @@ pub type Result<T, E = Errno> = core::result::Result<T, E>;
+ impl From<syscall::Error> for Errno {
+     #[inline]
+     fn from(value: syscall::Error) -> Self {
+-        Errno(value.errno)
++        // See EWOULDBLOCK.
++        if value.errno == syscall::EWOULDBLOCK {
++            Errno(crate::header::errno::EAGAIN)
++        } else {
++            Errno(value.errno)
++        }
+     }
+ }
+ #[cfg(target_os = "redox")]
+diff --git a/src/header/errno/mod.rs b/src/header/errno/mod.rs
+index aceb0311384f26ecb60c10afb53382a09e03ac35..84c251b7a9859731a584cc5ba1d22dbdd4cca9e9 100644
+--- a/src/header/errno/mod.rs
++++ b/src/header/errno/mod.rs
+@@ -84,7 +84,10 @@ pub const ENOLCK: c_int = 37; /* No record locks available */
+ pub const ENOSYS: c_int = 38; /* Function not implemented */
+ pub const ENOTEMPTY: c_int = 39; /* Directory not empty */
+ pub const ELOOP: c_int = 40; /* Too many symbolic links encountered */
+-pub const EWOULDBLOCK: c_int = 41; /* Operation would block */
++/// The same as EAGAIN, as on Linux, the BSDs and macOS: programs test one
++/// or the other for a nonblocking operation that would block. (The kernel
++/// and schemes have a separate EWOULDBLOCK, 41: relibc reports it as this.)
++pub const EWOULDBLOCK: c_int = EAGAIN; /* Operation would block */
+ pub const ENOMSG: c_int = 42; /* No message of desired type */
+ pub const EIDRM: c_int = 43; /* Identifier removed */
+ pub const ECHRNG: c_int = 44; /* Channel number out of range */
+diff --git a/src/platform/redox/mod.rs b/src/platform/redox/mod.rs
+index 0e96af5d98fe209dd52d60cf05e37d09622b707f..b43ddc39dedae0e443dd87efb7532add187fd537 100644
+--- a/src/platform/redox/mod.rs
++++ b/src/platform/redox/mod.rs
+@@ -492,11 +492,8 @@ impl Pal for Sys {
+                             flock.l_pid
+                         );
+                         // A conflicting lock is EAGAIN for fcntl (the
+-                        // scheme says EWOULDBLOCK, a separate errno here).
+-                        return r.map(|_| 0).map_err(|err| match err.errno {
+-                            EWOULDBLOCK => Errno(EAGAIN),
+-                            errno => Errno(errno),
+-                        });
++                        // scheme says EWOULDBLOCK, which From makes EAGAIN).
++                        return r.map(|_| 0).map_err(Errno::from);
+                     }
+ 
+                     _ => return Err(Errno(EINVAL)),
+@@ -544,7 +541,7 @@ impl Pal for Sys {
+                         }
+ 
+                         Ok(val) => val,
+-                        Err(err) => return Err(Errno(err.errno)),
++                        Err(err) => return Err(Errno::from(err)),
+                     };
+ 
+                 debug_assert_ne!(payload[0] & (1 << 63), 1 << 63);
+@@ -842,7 +839,7 @@ impl Pal for Sys {
+                 let posix_prio = -(kernel_prio as i32) + 40_i32;
+                 Ok(posix_prio)
+             }
+-            Err(e) => Err(Errno(e.errno)),
++            Err(e) => Err(Errno::from(e)),
+         }
+     }
+ 
+@@ -880,7 +877,7 @@ impl Pal for Sys {
+                 if err.errno == EBADF {
+                     CACHED_RANDOM_FD.set(None);
+                 }
+-                Err(Errno(err.errno))
++                Err(Errno::from(err))
+             }
+         }
+     }
+@@ -1439,7 +1436,7 @@ impl Pal for Sys {
+         let res = unsafe { redox_rt::thread::rlct_clone_impl(stack, os_specific) };
+ 
+         res.map(|thread_fd| crate::pthread::OsTid { thread_fd })
+-            .map_err(|error| Errno(error.errno))
++            .map_err(Errno::from)
+     }
+ 
+     unsafe fn rlct_kill(os_tid: crate::pthread::OsTid, signal: usize) -> Result<()> {
+@@ -1592,7 +1589,7 @@ impl Pal for Sys {
+ 
+         match redox_rt::sys::posix_setpriority(which, who, kernel_prio) {
+             Ok(()) => Ok(()),
+-            Err(e) => Err(Errno(e.errno)),
++            Err(e) => Err(Errno::from(e)),
+         }
+     }
+ 
+diff --git a/src/platform/redox/poll.rs b/src/platform/redox/poll.rs
+index 9db5c4549cf080fd5357ac9fe75e9f07537fbd75..00911c3d024f398f7be3060962aa83c4431a5117 100644
+--- a/src/platform/redox/poll.rs
++++ b/src/platform/redox/poll.rs
+@@ -195,7 +195,7 @@ impl Sys {
+                     if err.errno == errno::EBADF {
+                         CACHED_EVENT_FD.set(None);
+                     }
+-                    return Err(Errno(err.errno));
++                    return Err(Errno::from(err));
+                 }
+             };
+ 

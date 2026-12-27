@@ -1,0 +1,154 @@
+diff --git a/drivers/power/rk3399-powerd/src/dt.rs b/drivers/power/rk3399-powerd/src/dt.rs
+index 92f2f88d9b141a85248a5ede61cc7fde99e01f74..e7500ac13cc43ab5f5d7395c9525a64a98f8c95b 100644
+--- a/drivers/power/rk3399-powerd/src/dt.rs
++++ b/drivers/power/rk3399-powerd/src/dt.rs
+@@ -251,3 +251,51 @@ pub fn machine_is(fdt: &Fdt<'_>, compatible: &[&str]) -> bool {
+     fdt.find_node("/")
+         .is_some_and(|root| has_compatible(&root, compatible))
+ }
++
++/// An RK808 LDO the device tree marks `regulator-always-on`.
++#[derive(Clone, Debug)]
++pub struct AlwaysOnLdo {
++    /// LDO number, 1-8.
++    pub num: u8,
++    pub name: String,
++    /// The voltage, if the node fixes it (min == max).
++    pub microvolts: Option<u32>,
++}
++
++/// The always-on LDOs of the first RK808 (`regulators/LDO_REGn` nodes).
++pub fn rk808_always_on_ldos(fdt: &Fdt<'_>, compatible: &[&str]) -> Vec<AlwaysOnLdo> {
++    let mut out = Vec::new();
++    let Some(pmic) = fdt.all_compatible(compatible).next() else {
++        return out;
++    };
++    for regulators in pmic.children().iter() {
++        if node_name(&regulators) != "regulators" {
++            continue;
++        }
++        for reg in regulators.children().iter() {
++            let node = node_name(&reg);
++            let Some(num) = node
++                .strip_prefix("LDO_REG")
++                .and_then(|n| n.parse::<u8>().ok())
++                .filter(|n| (1..=8).contains(n))
++            else {
++                continue;
++            };
++            if reg.raw_property("regulator-always-on").is_none() {
++                continue;
++            }
++            let name = prop_bytes(&reg, "regulator-name")
++                .and_then(|v| v.split(|&b| b == 0).next())
++                .map(|v| String::from_utf8_lossy(v).into_owned())
++                .unwrap_or_else(|| node.clone());
++            let min = prop_u32(&reg, "regulator-min-microvolt");
++            let max = prop_u32(&reg, "regulator-max-microvolt");
++            out.push(AlwaysOnLdo {
++                num,
++                name,
++                microvolts: min.filter(|_| min == max),
++            });
++        }
++    }
++    out
++}
+diff --git a/drivers/power/rk3399-powerd/src/main.rs b/drivers/power/rk3399-powerd/src/main.rs
+index c0123c5b3ae5bd32b4ce8505214f4e2c1f3f52ad..df748f2f9896d72f64a5a3b8092ae6a0bd213fde 100644
+--- a/drivers/power/rk3399-powerd/src/main.rs
++++ b/drivers/power/rk3399-powerd/src/main.rs
+@@ -155,6 +155,7 @@ fn daemon_main(daemon: daemon::Daemon) -> ! {
+             let i2c = setup_bus(&soc, &bus)?;
+             let chip = rk808::Rk808::new(addr);
+             chip.log_state(&i2c);
++            chip.enable_always_on_ldos(&i2c, &dt::rk808_always_on_ldos(&fdt, RK808_COMPATIBLE));
+             Some(scheme::Pmic { i2c, chip })
+         },
+     );
+diff --git a/drivers/power/rk3399-powerd/src/rk808.rs b/drivers/power/rk3399-powerd/src/rk808.rs
+index 24619ba90e76a1443b9fec8f61a024aab509687f..bbdad34a38e57f6f7fa0a88777adbd8e3641217e 100644
+--- a/drivers/power/rk3399-powerd/src/rk808.rs
++++ b/drivers/power/rk3399-powerd/src/rk808.rs
+@@ -211,6 +211,81 @@ impl Rk808 {
+         }
+     }
+ 
++    /// Enable the LDOs the device tree marks always-on, as Linux's
++    /// regulator core does at boot. U-Boot leaves some off (the ES8316
++    /// codec's analog supplies on the Pinebook Pro). A fixed voltage is
++    /// programmed first if the LDO is off and set to something else.
++    pub fn enable_always_on_ldos(&self, i2c: &I2c, ldos: &[crate::dt::AlwaysOnLdo]) {
++        const REG_LDO_EN: u8 = 0x24;
++        let en = match i2c.read_reg(self.addr, REG_LDO_EN) {
++            Ok(v) => v,
++            Err(e) => {
++                warn!("RK808: cannot read LDO_EN: {e}");
++                return;
++            }
++        };
++        let mut new_en = en;
++        for ldo in ldos {
++            let bit = 1u8 << (ldo.num - 1);
++            let vsel_reg = 0x3b + 2 * (ldo.num - 1);
++            // LDO3/6/7: 0.8-2.5 V, others 1.8-3.4 V; 100 mV steps.
++            let (min_uv, max_sel) = match ldo.num {
++                3 | 6 | 7 => (800_000u32, 17u8),
++                _ => (1_800_000u32, 16u8),
++            };
++            if en & bit != 0 {
++                match i2c.read_reg(self.addr, vsel_reg) {
++                    Ok(cur) => info!(
++                        "RK808 LDO{} ({}): on, {} uV",
++                        ldo.num,
++                        ldo.name,
++                        min_uv + u32::from(cur & 0x1f) * 100_000
++                    ),
++                    Err(e) => warn!("RK808 LDO{}: cannot read voltage: {e}", ldo.num),
++                }
++                continue;
++            }
++            if let Some(uv) = ldo.microvolts {
++                let sel = uv.saturating_sub(min_uv) / 100_000;
++                if uv < min_uv || sel > u32::from(max_sel) || min_uv + sel * 100_000 != uv {
++                    warn!("RK808 LDO{} ({}): cannot set {uv} uV, leaving it off", ldo.num, ldo.name);
++                    continue;
++                }
++                match i2c.read_reg(self.addr, vsel_reg) {
++                    Ok(cur) if cur & 0x1f == sel as u8 => {}
++                    Ok(cur) => {
++                        let val = (cur & !0x1f) | sel as u8;
++                        if let Err(e) = i2c.write_reg(self.addr, vsel_reg, val) {
++                            warn!("RK808 LDO{}: cannot set voltage: {e}", ldo.num);
++                            continue;
++                        }
++                    }
++                    Err(e) => {
++                        warn!("RK808 LDO{}: cannot read voltage: {e}", ldo.num);
++                        continue;
++                    }
++                }
++            }
++            new_en |= bit;
++            info!(
++                "RK808: enabling always-on LDO{} ({}{})",
++                ldo.num,
++                ldo.name,
++                ldo.microvolts.map_or(String::new(), |uv| format!(", {uv} uV"))
++            );
++        }
++        if new_en != en {
++            if let Err(e) = i2c.write_reg(self.addr, REG_LDO_EN, new_en) {
++                warn!("RK808: cannot write LDO_EN: {e}");
++                return;
++            }
++        }
++        info!(
++            "RK808: LDO_EN {en:#04x} -> {:#04x}",
++            i2c.read_reg(self.addr, REG_LDO_EN).unwrap_or(0xff)
++        );
++    }
++
+     /// Turn the board off. Only called on an explicit request.
+     pub fn power_off(&self, i2c: &I2c) -> Result<(), I2cError> {
+         let devctrl = i2c.read_reg(self.addr, REG_DEVCTRL)?;

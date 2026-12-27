@@ -1,0 +1,33 @@
+diff --git a/src/platform/redox/socket.rs b/src/platform/redox/socket.rs
+index 8e7ccf064f719fe55721d2afa8796c3b6a43717f..b689385b355df417c2bb2aafa21b184d9e94068a 100644
+--- a/src/platform/redox/socket.rs
++++ b/src/platform/redox/socket.rs
+@@ -22,7 +22,8 @@ use crate::{
+             EPIPE, EPROTONOSUPPORT,
+         },
+         fcntl,
+-        netinet_in::{in_addr, in_addr_t, in_port_t, sockaddr_in},
++        netinet_in::{IPPROTO_TCP, in_addr, in_addr_t, in_port_t, sockaddr_in},
++        netinet_tcp::{TCP_KEEPCNT, TCP_KEEPIDLE, TCP_KEEPINTVL, TCP_NODELAY},
+         signal::SIGPIPE,
+         sys_select::timeval,
+         sys_socket::{
+@@ -1060,6 +1061,18 @@ impl PalSocket for Sys {
+             }
+         }
+ 
++        // Nagle and keepalive tuning are hints the network stack has no
++        // knob for yet. Every TCP client sets them, so ignore them quietly.
++        if level == c_int::from(IPPROTO_TCP)
++            && matches!(
++                option_name,
++                TCP_NODELAY | TCP_KEEPIDLE | TCP_KEEPINTVL | TCP_KEEPCNT
++            )
++        {
++            log::debug!("setsockopt({socket}, IPPROTO_TCP, {option_name}) ignored");
++            return Ok(());
++        }
++
+         todo_skip!(
+             0,
+             "setsockopt({}, {}, {}, {:?}) - unknown option",

@@ -1,0 +1,46 @@
+diff --git a/src/pthread/mod.rs b/src/pthread/mod.rs
+index b68f37eb591fa4cff8dc74ad4d2d4f5b8937e2a5..083c12a836c6a64813c0b7a71504597e4a2cd4f9 100644
+--- a/src/pthread/mod.rs
++++ b/src/pthread/mod.rs
+@@ -70,6 +70,8 @@ pub unsafe fn terminate_from_main_thread() {
+ bitflags::bitflags! {
+     pub struct PthreadFlags: usize {
+         const DETACHED = 1;
++        /// Set by the exiting thread before it posts its return value.
++        const EXITED = 2;
+     }
+ }
+ 
+@@ -282,9 +284,18 @@ pub unsafe fn join(thread: &Pthread) -> Result<Retval, Errno> {
+ }
+ 
+ pub unsafe fn detach(thread: &Pthread) -> Result<(), Errno> {
+-    thread
++    let prev = thread
+         .flags
+         .fetch_or(PthreadFlags::DETACHED.bits(), Ordering::AcqRel);
++    // A thread that has already exited is no longer around to free itself:
++    // free it here, once its return value is posted (after which it does
++    // not touch its state, as for join). Rust detaches every JoinHandle it
++    // drops, usually after the thread has finished; each such thread used
++    // to leak its TCB and thread handle.
++    if prev & PthreadFlags::EXITED.bits() != 0 && prev & PthreadFlags::DETACHED.bits() == 0 {
++        thread.waitval.wait();
++        unsafe { dealloc_thread(thread) };
++    }
+     Ok(())
+ }
+ 
+@@ -331,7 +342,11 @@ pub unsafe fn exit_current_thread(retval: Retval) -> ! {
+         thread_fd.dup_into_upper(b"status").unwrap()
+     };
+ 
+-    if this.flags.load(Ordering::Acquire) & PthreadFlags::DETACHED.bits() != 0 {
++    // Exiting and detaching race: whichever comes second frees the thread.
++    let prev = this
++        .flags
++        .fetch_or(PthreadFlags::EXITED.bits(), Ordering::AcqRel);
++    if prev & PthreadFlags::DETACHED.bits() != 0 {
+         // When detached, the thread state no longer makes any sense, and can immediately be
+         // deallocated.
+         unsafe { dealloc_thread(this) };

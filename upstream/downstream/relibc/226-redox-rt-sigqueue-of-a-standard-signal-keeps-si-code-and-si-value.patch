@@ -1,0 +1,84 @@
+diff --git a/redox-rt/src/signal.rs b/redox-rt/src/signal.rs
+index b4a2758c00737ac00dde783e9fc923e24ef40087..f063d3c3d76f3e89dd07a8d8d29bbb71cbbca131 100644
+--- a/redox-rt/src/signal.rs
++++ b/redox-rt/src/signal.rs
+@@ -140,6 +140,14 @@ unsafe fn inner(stack: &mut SigStack) {
+         if (stack.sig_num - 1) / 32 == 1 && !targeted_thread_not_process {
+             stack.sig_code = area.tmp_rt_inf.code.cast_unsigned();
+             (area.tmp_rt_inf.pid, area.tmp_rt_inf.uid)
++        } else if let Some(queued) = (!targeted_thread_not_process)
++            .then(|| dequeue_standard(stack.sig_num - 1, area.tmp_id_inf))
++            .flatten()
++        {
++            // A standard signal sent by sigqueue.
++            stack.sig_code = queued.code.cast_unsigned();
++            stack.sival = queued.arg;
++            (queued.pid, queued.uid)
+         } else {
+             stack.sig_code = 0; // TODO: SI_USER constant?
+             // TODO: Handle SIGCHLD. Maybe that should always be queued though?
+@@ -1203,6 +1211,30 @@ pub fn await_signal_sync(inner_allowset: u64, timeout: Option<&TimeSpec>) -> Res
+         .ok_or(Error::new(EAGAIN))
+ }
+ 
++/// Marks the pid of a standard signal's sender info when sigqueue sent it:
++/// its information is then dequeued from procmgr (Sigdeq 32 + n).
++const QUEUED_SENDER: u32 = 1 << 31;
++
++/// The information of standard signal `sig_idx` if sigqueue sent it, as
++/// `sender_info` (its sender info) says.
++fn dequeue_standard(sig_idx: u32, sender_info: u64) -> Option<RtSigInfo> {
++    if sig_idx >= 32 || SenderInfo::from_raw(sender_info).pid & QUEUED_SENDER == 0 {
++        return None;
++    }
++    let mut buf = [0_u8; size_of::<RtSigInfo>()];
++    buf[..4].copy_from_slice(&(32 + sig_idx).to_ne_bytes());
++    unsafe {
++        sys_call_rw(
++            static_proc_info().proc_fd.as_ref()?.as_raw_fd(),
++            &mut buf,
++            CallFlags::empty(),
++            &[ProcCall::Sigdeq as u64],
++        )
++        .ok()?;
++        Some(core::mem::transmute::<[u8; size_of::<RtSigInfo>()], RtSigInfo>(buf))
++    }
++}
++
+ fn try_claim_multiple(
+     mut proc_pending: u64,
+     mut thread_pending: u64,
+@@ -1281,6 +1313,18 @@ fn try_claim_single(sig_idx: u32, thread_control: Option<&Sigcontrol>) -> Option
+                     // already claimed
+                     return None;
+                 }
++                if let Some(queued) = dequeue_standard(sig_idx, info) {
++                    return Some(SiginfoAbi {
++                        si_signo: sig_idx as i32 + 1,
++                        si_errno: 0,
++                        si_code: queued.code,
++                        si_pid: queued.pid as i32,
++                        si_uid: queued.uid as i32,
++                        si_status: 0,
++                        si_value: queued.arg,
++                        si_addr: core::ptr::null_mut(),
++                    });
++                }
+                 info
+             }
+         });
+diff --git a/redox-rt/src/sys.rs b/redox-rt/src/sys.rs
+index 5e1c49128b4f955f0c3f86831aabbe7373fc837d..032ab7c3b48977ab54fcd4ff75aabbb4d1de74a9 100644
+--- a/redox-rt/src/sys.rs
++++ b/redox-rt/src/sys.rs
+@@ -81,7 +81,9 @@ pub fn posix_sigqueue(pid: usize, sig: usize, arg: usize) -> Result<()> {
+     if !matches!(target, ProcKillTarget::SingleProc(_)) {
+         return Err(Error::new(ESRCH));
+     }
+-    if sig <= 32 {
++    // Signal 0 only checks the process exists; standard signals are queued
++    // too (one instance each), so that si_code and si_value arrive.
++    if sig == 0 {
+         return posix_kill(target, sig);
+     }
+     let mut siginf = RtSigInfo {

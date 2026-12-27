@@ -1,0 +1,117 @@
+diff --git a/src/context/mod.rs b/src/context/mod.rs
+index f130479a31dc0590d54d5cbbb383c1f3f4cb0006..90bece9cd6a2f482b195cc461fee2c27e6b07610 100644
+--- a/src/context/mod.rs
++++ b/src/context/mod.rs
+@@ -191,7 +191,7 @@ pub fn cpu_capacity(percpu: &PercpuBlock) -> u32 {
+ /// otherwise stayed where they started: with work stealing taking only
+ /// queued contexts, a busy process kept a little core while the big ones
+ /// idled (CPython ran two to three times slower than it could).
+-fn wake_cpu(prev: LogicalCpuId, affinity: &LogicalCpuSet) -> LogicalCpuId {
++pub(crate) fn wake_cpu(prev: LogicalCpuId, affinity: &LogicalCpuSet) -> LogicalCpuId {
+     let Some(prev_block) = get_percpu_block(prev) else {
+         return prev;
+     };
+diff --git a/src/context/switch.rs b/src/context/switch.rs
+index 904c379f23eb2dd4bb2a84af2e87001d27977b30..8a9e994afa75f7d4fe359d7f84a485afc0a0e339 100644
+--- a/src/context/switch.rs
++++ b/src/context/switch.rs
+@@ -157,6 +157,7 @@ pub unsafe extern "C" fn switch_finish_hook() {
+         match PercpuBlock::current().switch_internals.switch_result.take() {
+             Some(switch_result) => {
+                 drop(switch_result);
++                hand_over_migrating();
+             }
+             _ => {
+                 // TODO: unreachable_unchecked()?
+@@ -167,6 +168,26 @@ pub unsafe extern "C" fn switch_finish_hook() {
+     }
+ }
+ 
++/// Queues the context select_next_context took off this CPU on its new one,
++/// now that it no longer runs here.
++fn hand_over_migrating() {
++    let percpu = PercpuBlock::current();
++    let Some((context_ref, target)) = percpu.switch_internals.migrating.take() else {
++        return;
++    };
++    let Some(target_percpu) = get_percpu_block(target) else {
++        percpu.switch_internals.local_wakeup_list.borrow_mut().push(context_ref);
++        return;
++    };
++    let mut token = unsafe { CleanLockToken::new() };
++    target_percpu
++        .switch_internals
++        .ipi_context_wakeup_list
++        .lock(token.token())
++        .push(context_ref);
++    crate::arch::ipi::ipi_single(crate::arch::ipi::IpiKind::Wakeup, target_percpu);
++}
++
+ /// Drains the cross_cpu_wakeup_list into local_wakeup_list.
+ /// This is called from the ipi handler.
+ pub fn drain_ipi_context_wakeups(token: &mut CleanLockToken) {
+@@ -620,7 +641,7 @@ fn select_next_context(
+     // Lock the previous context.
+     let prev_context_lock = Arc::clone(ArcRwLockWriteGuard::rwlock(prev_context_guard));
+     let is_idle = Arc::ptr_eq(&prev_context_lock, &idle_context);
+-    let prev_runnable = !is_idle && prev_context_guard.status.is_runnable();
++    let mut prev_runnable = !is_idle && prev_context_guard.status.is_runnable();
+ 
+     let elapsed_ticks = elapsed_time as u128 * SCALE / NANOS_PER_TICK;
+ 
+@@ -665,6 +686,37 @@ fn select_next_context(
+         }
+     }
+ 
++    // A context preempted on a little core while a big one idles moves
++    // there (handed over in switch_finish_hook, once it is off this CPU).
++    // Stealing takes only queued contexts and wakeups go to where a context
++    // blocked, so a busy loop otherwise stayed on the core it started on.
++    if prev_runnable
++        && !was_idle
++        && prev_context_guard.userspace
++        && elapsed_time as u128 >= (TICK_INTERVAL as u128 * NANOS_PER_TICK) / 2
++        && context::is_current(&prev_context_lock)
++    {
++        let target = context::wake_cpu(cpu_id, &prev_context_guard.sched_affinity);
++        if target != cpu_id {
++            if prev_context_guard.is_active {
++                prev_context_guard.is_active = false;
++                let weight = SCHED_PRIO_TO_WEIGHT[prev_context_guard.prio] as u64;
++                contexts_data.total_weight = contexts_data.total_weight.saturating_sub(weight);
++            }
++            if let Some(key) = prev_context_guard.queue_key.take() {
++                contexts_data.queue.remove(&key);
++            }
++            // Its place in the target queue is set there, as for a wakeup.
++            prev_context_guard.vtime = 0;
++            prev_context_guard.rem_slice = 0;
++            percpu.switch_internals.migrating.set(Some((
++                WeakContextRef(Arc::downgrade(&prev_context_lock)),
++                target,
++            )));
++            prev_runnable = false;
++        }
++    }
++
+     let mut eligible_best = None;
+     let mut prev_is_eligible = false;
+ 
+@@ -1424,6 +1476,9 @@ pub struct ContextSwitchPercpu {
+     /// The idle process.
+     idle_ctxt: RefCell<Option<Arc<ContextLock>>>,
+     pub(crate) being_sigkilled: Cell<bool>,
++    /// A context leaving this CPU for another, queued there by the next
++    /// switch_finish_hook.
++    migrating: Cell<Option<(WeakContextRef, LogicalCpuId)>>,
+ 
+     // wakeups
+     pub(crate) ipi_context_wakeup_list: Mutex<L4, Vec<WeakContextRef>>,
+@@ -1456,6 +1511,7 @@ impl ContextSwitchPercpu {
+             sched_ctxt: RefCell::new(None),
+             idle_ctxt: RefCell::new(None),
+             being_sigkilled: Cell::new(false),
++            migrating: Cell::new(None),
+             ipi_context_wakeup_list: Mutex::new(Vec::new()),
+             local_wakeup_list: RefCell::new(Vec::new()),
+             tmp_wakeups: RefCell::new(Vec::new()),

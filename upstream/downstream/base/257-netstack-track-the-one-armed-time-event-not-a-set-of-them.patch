@@ -1,0 +1,64 @@
+diff --git a/netstack/src/scheme/mod.rs b/netstack/src/scheme/mod.rs
+index 32218708e2578206893142a452da0a960aa3038d..0804550cdf1051f9f27d293747a330ac0ffbcee1 100644
+--- a/netstack/src/scheme/mod.rs
++++ b/netstack/src/scheme/mod.rs
+@@ -133,9 +133,9 @@ pub struct Smolnetd {
+ 
+     socket_set: Rc<RefCell<SocketSet>>,
+     timer: ::std::time::Instant,
+-    /// Time events asked of the time scheme and not yet due, in
+-    /// milliseconds since `timer`. Each write to the time file adds one.
+-    wakeups: std::collections::BTreeSet<u64>,
++    /// The time event armed on the time file, in milliseconds since
++    /// `timer`. A handle has one: each write replaces the deadline before.
++    wakeup: Option<u64>,
+ 
+     ip_scheme: IpScheme,
+     udp_scheme: UdpScheme,
+@@ -207,7 +207,7 @@ impl Smolnetd {
+             router_device: network_device,
+             socket_set: Rc::clone(&socket_set),
+             timer: ::std::time::Instant::now(),
+-            wakeups: std::collections::BTreeSet::new(),
++            wakeup: None,
+             time_file: unsafe { File::from_raw_fd(time_file.into_raw() as RawFd) },
+             devices: Rc::clone(&devices),
+             route_table: Rc::clone(&route_table),
+@@ -398,10 +398,10 @@ impl Smolnetd {
+         if self.last_adapter_scan.elapsed() >= ADAPTER_SCAN_INTERVAL {
+             self.scan_adapters();
+         }
+-        // The earliest wakeup is the one that fired, even if this clock
+-        // reads a millisecond short of it: never let it stand for the
+-        // next one, or the time events would stop.
+-        self.wakeups.pop_first();
++        // The armed deadline fired, even if this clock reads a millisecond
++        // short of it: never let it stand for the next one, or the time
++        // events would stop.
++        self.wakeup = None;
+         let timeout = self.poll()?;
+         self.request_wakeup(timeout)?;
+         //TODO: Fix network scheme to ensure events are not missed
+@@ -419,16 +419,18 @@ impl Smolnetd {
+     /// their poll's deadline: a deadline that came up between time events
+     /// waited for the one already scheduled, up to MAX_CHECK_TIMEOUT. The
+     /// first delayed ACK of a connection took about 280 ms on loopback, a
+-    /// TLS handshake 500 ms.
++    /// TLS handshake 500 ms. The time file holds one deadline, so this
++    /// only arms one when the armed one would come too late.
+     fn request_wakeup(&mut self, timeout: Duration) -> Result<()> {
+         let now = self.timer.elapsed().as_millis() as u64;
+         let due = now + timeout.total_millis();
+-        self.wakeups = self.wakeups.split_off(&(now + 1));
+-        if self.wakeups.range(..=due).next().is_some() {
++        // A later deadline is replaced by this one; one already passed may
++        // have fired (its event not read yet), so it is armed again too.
++        if self.wakeup.is_some_and(|armed| armed > now && armed <= due) {
+             return Ok(());
+         }
+         self.schedule_time_event(timeout)?;
+-        self.wakeups.insert(due);
++        self.wakeup = Some(due);
+         Ok(())
+     }
+ 

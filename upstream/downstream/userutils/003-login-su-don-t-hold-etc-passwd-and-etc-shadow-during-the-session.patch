@@ -1,0 +1,126 @@
+diff --git a/src/bin/login.rs b/src/bin/login.rs
+index deaedcd79329b3c5ccb6e7d2a5efc5dd7c7adefb..c1f65ab67c8f2659b0cb5b53569245f77c3cc81d 100644
+--- a/src/bin/login.rs
++++ b/src/bin/login.rs
+@@ -168,7 +168,9 @@ pub fn main() {
+                             libredox::flag::F_SETFD as usize,
+                             libredox::flag::O_CLOEXEC as usize,
+                         );
+-                        spawn_login_shell(user).unwrap_or_exit(1);
++                        let (command, name) = (user.shell_cmd(), user.user.clone());
++                        drop(sys_users);
++                        spawn_login_shell(command, &name).unwrap_or_exit(1);
+                         let _ = libredox::call::fcntl(
+                             before_ns_fd.raw(),
+                             libredox::flag::F_SETFD as usize,
+@@ -194,7 +196,9 @@ pub fn main() {
+                                 stdout.flush().r#try(&mut stderr);
+                             }
+ 
+-                            spawn_login_shell(user).unwrap_or_exit(1);
++                            let (command, name) = (user.shell_cmd(), user.user.clone());
++                            drop(sys_users);
++                            spawn_login_shell(command, &name).unwrap_or_exit(1);
+                             break;
+                         }
+                     }
+diff --git a/src/bin/su.rs b/src/bin/su.rs
+index 49c3496706fab1c59bd0e365dad26fd1cfdff838..099f1552492bca3d1d63f5085d298fa68cd1ba71 100644
+--- a/src/bin/su.rs
++++ b/src/bin/su.rs
+@@ -53,13 +53,15 @@ pub fn main() {
+     let uid = get_uid().unwrap_or_exit(1);
+ 
+     let users = AllUsers::basic(Config::default()).unwrap_or_exit(1);
+-    let user = users.get_by_name(&target_user).unwrap_or_exit(1);
++    let command = users.get_by_name(&target_user).unwrap_or_exit(1).shell_cmd();
++    // Not held while the shell runs (see spawn_shell).
++    drop(users);
+ 
+     // If the user executing su is root, then they can do anything without a password.
+     // Same if the user we're being asked to login as doesn't have a password.
+     if uid == 0 {
+         writeln!(stdout).unwrap_or_exit(1);
+-        exit(spawn_shell(user).unwrap_or_exit(1));
++        exit(spawn_shell(command).unwrap_or_exit(1));
+     } else {
+         let file = libredox::call::open("/scheme/sudo/su", O_CLOEXEC, 0).unwrap();
+ 
+@@ -73,7 +75,7 @@ pub fn main() {
+             .unwrap_or(String::new());
+ 
+         match libredox::call::write(file, password.as_bytes()) {
+-            Ok(_) => exit(spawn_shell(user).unwrap_or_exit(1)),
++            Ok(_) => exit(spawn_shell(command).unwrap_or_exit(1)),
+             Err(err) if err.errno() == EPERM => {
+                 writeln!(stderr, "su: authentication failed").unwrap_or_exit(1);
+                 exit(1);
+diff --git a/src/lib.rs b/src/lib.rs
+index 1d232ae36645f5b62e0116ff0cb41cd79cc3dbf4..7d1ea2fffaab4fc01f610aa5cf74155192b65e7b 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -16,6 +16,7 @@
+ //! - `whoami`: Display effective user ID.
+ 
+ use std::io::Result as IoResult;
++use std::process::Command;
+ 
+ use libredox::call::{fchown, open};
+ use libredox::error::Result as SysResult;
+@@ -57,24 +58,24 @@ impl AllGroupsExt for AllGroups {
+     }
+ }
+ 
+-/// Spawns a shell for the given `User`.
++/// Runs a user's shell (`User::shell_cmd`) and waits for it.
+ ///
+-/// This function wraps the shell_cmd function of the User struct
+-/// from redox_users and manages the child process. It is a blocking
+-/// operation.
++/// Take the command and then drop the `AllUsers` it came from before
++/// calling this: `AllUsers` keeps /etc/passwd and /etc/shadow open with a
++/// shared lock, and holding that for the whole session made useradd,
++/// usermod, passwd and chsh wait until the session ended.
+ ///
+ /// # Examples
+ ///
+-/// ```
+-/// use redox_users::AllUsers;
++/// ```no_run
++/// use redox_users::{All, AllUsers, Config};
+ ///
+-/// let sys_users = AllUsers::new().unwrap();
+-/// let user = sys_users.get_by_name("goyox86");
+-/// spawn_shell(user).unwrap();
++/// let sys_users = AllUsers::basic(Config::default()).unwrap();
++/// let command = sys_users.get_by_name("goyox86").unwrap().shell_cmd();
++/// drop(sys_users);
++/// userutils::spawn_shell(command).unwrap();
+ /// ```
+-pub fn spawn_shell<T: Default>(user: &User<T>) -> IoResult<i32> {
+-    let mut command = user.shell_cmd();
+-
++pub fn spawn_shell(mut command: Command) -> IoResult<i32> {
+     let mut child = command.spawn()?;
+     match child.wait()?.code() {
+         Some(code) => Ok(code),
+@@ -82,14 +83,13 @@ pub fn spawn_shell<T: Default>(user: &User<T>) -> IoResult<i32> {
+     }
+ }
+ 
+-/// Spawns the user's shell for a login session and waits for it, with
+-/// login records (utmpx) for its start and end.
+-pub fn spawn_login_shell<T: Default>(user: &User<T>) -> IoResult<i32> {
+-    let mut command = user.shell_cmd();
+-
++/// Runs a user's shell for a login session and waits for it, with login
++/// records (utmpx) for its start and end. As with `spawn_shell`, drop the
++/// `AllUsers` first.
++pub fn spawn_login_shell(mut command: Command, user_name: &str) -> IoResult<i32> {
+     let mut child = command.spawn()?;
+     let line = utmp::terminal_line().unwrap_or_default();
+-    utmp::login(&line, &user.user, child.id());
++    utmp::login(&line, user_name, child.id());
+     let code = child.wait()?.code();
+     utmp::logout(&line, child.id(), code);
+     Ok(code.unwrap_or(1))

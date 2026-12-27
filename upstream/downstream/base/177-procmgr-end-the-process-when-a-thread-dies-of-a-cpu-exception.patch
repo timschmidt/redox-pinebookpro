@@ -1,0 +1,89 @@
+diff --git a/bootstrap/src/procmgr.rs b/bootstrap/src/procmgr.rs
+index d708a185a384d79bbe0bcc5ebb5d7040a640fa7f..fb02f2bf109170d432210c0cfbe789bef6885141 100644
+--- a/bootstrap/src/procmgr.rs
++++ b/bootstrap/src/procmgr.rs
+@@ -17,8 +17,9 @@ use arrayvec::ArrayString;
+ use hashbrown::hash_map::{Entry, OccupiedEntry, VacantEntry};
+ use hashbrown::{DefaultHashBuilder, HashMap};
+ use libredox::protocol::{
+-    CrashDumpContext, PidfdCall, ProcCall, ProcKillTarget, ProcMeta, Rlimit, RtSigInfo, SIGCHLD,
+-    SIGCONT, SIGHUP, SIGKILL, SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU, ThreadCall, WaitFlags,
++    CrashDumpContext, PidfdCall, ProcCall, ProcKillTarget, ProcMeta, Rlimit, RtSigInfo, SIGBUS,
++    SIGCHLD, SIGCONT, SIGFPE, SIGHUP, SIGILL, SIGKILL, SIGSEGV, SIGSTOP, SIGTRAP, SIGTSTP, SIGTTIN,
++    SIGTTOU, ThreadCall, WaitFlags,
+ };
+ use redox_rt::proc::FdGuard;
+ use redox_scheme::scheme::{IntoTag, Op, OpCall};
+@@ -145,16 +146,15 @@ pub fn run(write_fd: FdGuard, socket: Socket, auth: FdGuard, event: FdGuard) ->
+             let mut sts_buf = CtxtStsBuf::default();
+             thread.status_hndl.read(&mut sts_buf).unwrap();
+ 
++            let unhandled_excp = sts_buf.status == ContextStatus::UnhandledExcp as usize;
+             let status = if sts_buf.status == ContextStatus::Dead as usize {
+                 // dont-care, already called explicit exit()
+                 0
+             } else if sts_buf.status == ContextStatus::ForceKilled as usize {
+                 (SIGKILL << 8) as u16
+-            } else if sts_buf.status == ContextStatus::UnhandledExcp as usize {
+-                // TODO: translate arch-specific exception kind
++            } else if unhandled_excp {
+                 // TODO: generate coredump (or let some other process do that)
+-                // into signal (SIGSEGV, SIGBUS, SIGILL, SIGFPE)
+-                1
++                (excp_signal(&sts_buf.excp) << 8) as u16
+             } else {
+                 // spurious event
+                 continue;
+@@ -171,7 +171,12 @@ pub fn run(write_fd: FdGuard, socket: Socket, auth: FdGuard, event: FdGuard) ->
+             if matches!(proc.status, ProcessStatus::Exiting { .. }) {
+                 log::trace!("WAKING UP {}", proc.awaiting_threads_term.len(),);
+                 awoken.extend(proc.awaiting_threads_term.drain(..)); // TODO(opt)
+-            } else if proc.threads.is_empty() {
++            } else if proc.threads.is_empty() || unhandled_excp {
++                // A CPU exception the thread did not handle (there is no
++                // userspace exception handler on aarch64 yet) ends the whole
++                // process, as the signal it maps to would. Waiting for the
++                // other threads instead left the process running without
++                // the faulting thread, often its main thread, forever.
+                 let internal_id = scheme.next_internal_id;
+                 scheme.next_internal_id += 1;
+                 let Entry::Vacant(entry) = states.entry(VirtualId::InternalId(internal_id)) else {
+@@ -191,6 +196,38 @@ pub fn run(write_fd: FdGuard, socket: Socket, auth: FdGuard, event: FdGuard) ->
+ 
+     unreachable!()
+ }
++/// The signal reported for a thread killed by an unhandled CPU exception.
++fn excp_signal(excp: &syscall::Exception) -> usize {
++    #[cfg(target_arch = "aarch64")]
++    {
++        // The exception class, ESR_EL1.EC.
++        match excp.code {
++            0x00 | 0x0e => SIGILL,  // unknown (undefined) instruction, illegal state
++            0x22 | 0x26 => SIGBUS,  // PC or SP misaligned
++            0x2f => SIGBUS,         // SError: external abort
++            0x28 | 0x2c => SIGFPE,  // trapped floating point
++            0x30..=0x3c => SIGTRAP, // breakpoints, single step, watchpoints, BRK
++            _ => SIGSEGV,           // instruction and data aborts
++        }
++    }
++    #[cfg(target_arch = "x86_64")]
++    {
++        // The interrupt vector, as relibc maps it.
++        match excp.kind {
++            0 => SIGFPE,
++            3 => SIGTRAP,
++            6 => SIGILL,
++            17 | 18 => SIGBUS,
++            _ => SIGSEGV,
++        }
++    }
++    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
++    {
++        let _ = excp;
++        SIGSEGV
++    }
++}
++
+ fn handle_scheme<'a>(
+     req: Request,
+     socket: &'a Socket,

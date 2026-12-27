@@ -1,0 +1,49 @@
+diff --git a/src/header/stdio/memstream.rs b/src/header/stdio/memstream.rs
+index bea5dd83ae4339be036dffed510ff3f1f7a70268..12b74a4c00959e62d8a806faa7f33f0e51b1f59f 100644
+--- a/src/header/stdio/memstream.rs
++++ b/src/header/stdio/memstream.rs
+@@ -27,7 +27,8 @@ enum Kind {
+         sizep: *mut size_t,
+     },
+     /// `fmemopen()`: a buffer of fixed size, freed at close if `owned`.
+-    Fixed { owned: bool },
++    /// Write-only streams keep the last byte for a terminating null.
++    Fixed { owned: bool, keep_nul: bool },
+ }
+ 
+ pub struct MemFile {
+@@ -72,8 +73,9 @@ impl MemFile {
+                 }
+                 data.len()
+             }
+-            Kind::Fixed { .. } => {
+-                let n = self.cap.saturating_sub(self.pos).min(data.len());
++            Kind::Fixed { keep_nul, .. } => {
++                let limit = self.cap - usize::from(keep_nul);
++                let n = limit.saturating_sub(self.pos).min(data.len());
+                 if n == 0 && !data.is_empty() {
+                     return Err(Errno(ENOSPC));
+                 }
+@@ -140,8 +142,8 @@ impl Drop for MemFile {
+     fn drop(&mut self) {
+         match self.kind {
+             Kind::Dynamic { .. } => self.publish(),
+-            Kind::Fixed { owned: true } => unsafe { free(self.buf.cast()) },
+-            Kind::Fixed { owned: false } => {}
++            Kind::Fixed { owned: true, .. } => unsafe { free(self.buf.cast()) },
++            Kind::Fixed { owned: false, .. } => {}
+         }
+     }
+ }
+@@ -192,7 +194,10 @@ pub unsafe extern "C" fn fmemopen(buf: *mut c_void, size: size_t, mode: *const c
+             append: first == b'a',
+             readable: first == b'r' || plus,
+             writable: first != b'r' || plus,
+-            kind: Kind::Fixed { owned },
++            kind: Kind::Fixed {
++                owned,
++                keep_nul: first != b'r' && !plus,
++            },
+         };
+         let flags = if plus {
+             0

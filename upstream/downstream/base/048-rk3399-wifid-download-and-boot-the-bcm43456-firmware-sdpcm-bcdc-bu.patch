@@ -1,0 +1,399 @@
+diff --git a/drivers/net/rk3399-wifid/src/backplane.rs b/drivers/net/rk3399-wifid/src/backplane.rs
+index 13172ccb685c9a5e04add26e0247636340342017..6821904c4b7fcd3ad75873548077d5bed4bedb8b 100644
+--- a/drivers/net/rk3399-wifid/src/backplane.rs
++++ b/drivers/net/rk3399-wifid/src/backplane.rs
+@@ -58,6 +58,11 @@ impl Backplane {
+         Ok(())
+     }
+ 
++    /// Linux points the window at ChipCommon for F2 frame transfers.
++    pub fn set_window_for_f2(&mut self) -> SdioResult<()> {
++        self.set_window(crate::chip::SI_ENUM_BASE)
++    }
++
+     pub fn read32(&mut self, addr: u32) -> SdioResult<u32> {
+         self.set_window(addr)?;
+         let mut b = [0u8; 4];
+diff --git a/drivers/net/rk3399-wifid/src/board.rs b/drivers/net/rk3399-wifid/src/board.rs
+index 8332b502f907899f7c69de2225d3cb548c6c12bd..4f1929422b4e2931b88b1e786540ca5527c0e037 100644
+--- a/drivers/net/rk3399-wifid/src/board.rs
++++ b/drivers/net/rk3399-wifid/src/board.rs
+@@ -26,6 +26,10 @@ const CRU_BASE: usize = 0xff76_0000;
+ const CRU_CLKSEL_CON15: usize = 0x100 + 4 * 15;
+ const CRU_CLKGATE_CON6: usize = 0x300 + 4 * 6;
+ const CRU_CLKGATE_CON34: usize = 0x300 + 4 * 34;
++const CRU_GPLL_CON0: usize = 0x80;
++const CRU_SDIO_CON0: usize = 0x588;
++const CRU_SDIO_CON1: usize = 0x58c;
++const CLK_SDIO_MUX_GPLL: u32 = 1;
+ const CLK_SDIO_MUX_XIN24M: u32 = 5;
+ const XIN24M_HZ: u64 = 24_000_000;
+ 
+@@ -224,25 +228,64 @@ pub fn apply_pinmux(pins: &[PinMux]) -> Result<(), String> {
+     Ok(())
+ }
+ 
+-/// Run `clk_sdio` from the 24 MHz crystal (a known rate without PLL
+-/// readout) and ungate it and its AHB clock. Returns the CIU input rate as
+-/// the controller sees it (after the RK3288+ internal divide-by-two).
+-pub fn setup_clocks() -> Result<u64, String> {
+-    let cru = Mmio::map(CRU_BASE, 0x400, true)?;
++/// Read a CRU PLL's output rate (integer and fractional mode).
++fn pll_rate(cru: &Mmio, off: usize) -> Option<u64> {
++    let con0 = cru.r32(off);
++    let con1 = cru.r32(off + 4);
++    let con2 = cru.r32(off + 8);
++    let con3 = cru.r32(off + 12);
++    let fbdiv = u64::from(con0 & 0xfff);
++    let refdiv = u64::from(con1 & 0x3f);
++    let postdiv1 = u64::from((con1 >> 8) & 7);
++    let postdiv2 = u64::from((con1 >> 12) & 7);
++    match (con3 >> 8) & 3 {
++        0 => Some(XIN24M_HZ),
++        1 if con3 & 1 == 0 && fbdiv != 0 && refdiv != 0 && postdiv1 != 0 && postdiv2 != 0 => {
++            let mut rate = XIN24M_HZ * fbdiv / refdiv;
++            if (con3 >> 3) & 1 == 0 {
++                rate += ((XIN24M_HZ * u64::from(con2 & 0xff_ffff)) / refdiv) >> 24;
++            }
++            Some(rate / postdiv1 / postdiv2)
++        }
++        _ => None,
++    }
++}
++
++/// Set up `clk_sdio` for a card clock of at most `card_hz` (like Linux,
++/// the controller input is twice the card clock and the controller divider
++/// is bypassed), ungate it and its AHB clock, and set the drive/sample
++/// phases Linux uses for default/high-speed timing (90 and 0 degrees).
++/// Returns the CIU rate as the controller sees it, after the RK3288+
++/// internal divide-by-two.
++pub fn setup_clocks(card_hz: u64) -> Result<u64, String> {
++    let cru = Mmio::map(CRU_BASE, 0x600, true)?;
+     let before = cru.r32(CRU_CLKSEL_CON15);
++    let want = 2 * card_hz;
++    let gpll = pll_rate(&cru, CRU_GPLL_CON0).filter(|_| want > XIN24M_HZ);
++    let (mux, div, rate) = match gpll {
++        Some(gpll) => {
++            let div = gpll.div_ceil(want).clamp(1, 128);
++            (CLK_SDIO_MUX_GPLL, div, gpll / div)
++        }
++        None => (CLK_SDIO_MUX_XIN24M, 1, XIN24M_HZ),
++    };
+     cru.w32(
+         CRU_CLKSEL_CON15,
+-        hiword_update(CLK_SDIO_MUX_XIN24M, 7, 8) | hiword_update(0, 0x7f, 0),
++        hiword_update(mux, 7, 8) | hiword_update(div as u32 - 1, 0x7f, 0),
+     );
+     cru.w32(CRU_CLKGATE_CON6, hiword_update(0, 1, 0));
+     cru.w32(CRU_CLKGATE_CON34, hiword_update(0, 1, 4));
++    // Phase registers: degrees / 90 in bits [2:1], no fine delay.
++    cru.w32(CRU_SDIO_CON0, hiword_update(1, 0x7ff, 1));
++    cru.w32(CRU_SDIO_CON1, hiword_update(0, 0x7ff, 1));
+     info!(
+-        "clk_sdio: CLKSEL_CON15 {before:#010x} -> {:#010x} (xin24m / 1), CLKGATE_CON6 {:#010x}, CLKGATE_CON34 {:#010x}",
++        "clk_sdio: CLKSEL_CON15 {before:#010x} -> {:#010x} ({} / {div} = {rate} Hz), SDIO_CON0/1 {:#x}/{:#x}",
+         cru.r32(CRU_CLKSEL_CON15),
+-        cru.r32(CRU_CLKGATE_CON6),
+-        cru.r32(CRU_CLKGATE_CON34)
++        if mux == CLK_SDIO_MUX_GPLL { "GPLL" } else { "xin24m" },
++        cru.r32(CRU_SDIO_CON0),
++        cru.r32(CRU_SDIO_CON1),
+     );
+-    Ok(XIN24M_HZ / 2)
++    Ok(rate / 2)
+ }
+ 
+ /// Drive a GPIO output to the given logical level.
+diff --git a/drivers/net/rk3399-wifid/src/fw.rs b/drivers/net/rk3399-wifid/src/fw.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..415bd7452af3a5de8e693d0253d8d900127618b2
+--- /dev/null
++++ b/drivers/net/rk3399-wifid/src/fw.rs
+@@ -0,0 +1,157 @@
++//! Firmware and NVRAM download into the dongle's RAM.
++//!
++//! References: Linux brcmfmac firmware.c (brcmf_fw_nvram_strip and its
++//! state machine), sdio.c (brcmf_sdio_download_code_file,
++//! brcmf_sdio_download_nvram, brcmf_sdio_download_firmware,
++//! brcmf_sdio_buscore_activate).
++
++use log::info;
++
++use crate::backplane::Backplane;
++use crate::chip::{self, Chip};
++
++pub const FW_DIR: &str = "/usr/lib/firmware/brcm";
++const MAX_NVRAM: usize = 64000;
++
++/// Convert NVRAM text into the NUL-separated `key=value` blob the firmware
++/// expects, followed by the length token. Mirrors Linux's parser: comments
++/// (`#` to end of line) and lines with invalid keys are dropped, and a
++/// final value without a line terminator is dropped too.
++pub fn nvram_blob(text: &[u8]) -> Result<Vec<u8>, String> {
++    let text = &text[..text.len().min(MAX_NVRAM)];
++    let is_nv = |c: u8| (0x20..0x7f).contains(&c) && c != b'#';
++    let is_ws = |c: u8| matches!(c, b' ' | b'\r' | b'\n' | b'\t');
++    #[derive(PartialEq)]
++    enum St {
++        Idle,
++        Key,
++        Value,
++        Comment,
++    }
++    let mut out = Vec::new();
++    let mut st = St::Idle;
++    let mut entry = 0;
++    let mut pos = 0;
++    let mut boardrev = false;
++    while pos < text.len() {
++        let c = text[pos];
++        match st {
++            St::Idle => {
++                if c == b'\n' || c == b'#' {
++                    st = St::Comment;
++                    continue;
++                }
++                if is_nv(c) && !is_ws(c) {
++                    entry = pos;
++                    st = St::Key;
++                }
++                pos += 1;
++            }
++            St::Key => {
++                if c == b'=' {
++                    let key = &text[entry..pos];
++                    if key.starts_with(b"RAW1") {
++                        st = St::Comment;
++                    } else {
++                        boardrev |= key == b"boardrev";
++                        st = St::Value;
++                    }
++                } else if !is_nv(c) || c == b' ' {
++                    st = St::Comment;
++                    continue;
++                }
++                pos += 1;
++            }
++            St::Value => {
++                if !is_nv(c) {
++                    if out.len() + (pos - entry) + 1 >= MAX_NVRAM {
++                        break;
++                    }
++                    out.extend_from_slice(&text[entry..pos]);
++                    out.push(0);
++                    st = St::Idle;
++                    continue;
++                }
++                pos += 1;
++            }
++            St::Comment => {
++                while pos < text.len() && text[pos] != b'\n' && text[pos] != 0 {
++                    pos += 1;
++                }
++                pos += 1;
++                st = St::Idle;
++            }
++        }
++    }
++    if out.is_empty() {
++        return Err("NVRAM file has no entries".into());
++    }
++    if !boardrev {
++        out.extend_from_slice(b"boardrev=0xff\0");
++    }
++    let len = out.len();
++    let padded = (len + 1).next_multiple_of(4);
++    out.resize(padded, 0);
++    let words = (padded / 4) as u32;
++    let token = (!words << 16) | (words & 0xffff);
++    out.extend_from_slice(&token.to_le_bytes());
++    Ok(out)
++}
++
++/// Write the firmware image and NVRAM into RAM, verify them, and start the
++/// CR4. The caller must hold the ALP clock.
++pub fn download(
++    bp: &mut Backplane,
++    chip: &Chip,
++    image: &[u8],
++    nvram: &[u8],
++) -> Result<(), String> {
++    if image.len() < 4 || image.len() as u32 > chip.ram_size {
++        return Err(format!("firmware size {} does not fit", image.len()));
++    }
++    let e = |what: &'static str| move |err| format!("{what}: {err:?}");
++    let start = std::time::Instant::now();
++    let mut img = image.to_vec();
++    img.resize(image.len().next_multiple_of(4), 0);
++    bp.ram_write(chip.ram_base, &img)
++        .map_err(e("firmware write failed"))?;
++    let nv_addr = chip.ram_base + chip.ram_size - nvram.len() as u32;
++    bp.ram_write(nv_addr, nvram)
++        .map_err(e("NVRAM write failed"))?;
++    let written = start.elapsed();
++
++    let mut check = vec![0u8; img.len()];
++    bp.ram_read(chip.ram_base, &mut check)
++        .map_err(e("firmware read-back failed"))?;
++    if check != img {
++        let at = check.iter().zip(&img).position(|(a, b)| a != b).unwrap_or(0);
++        return Err(format!("firmware verify failed at offset {at:#x}"));
++    }
++    let mut check = vec![0u8; nvram.len()];
++    bp.ram_read(nv_addr, &mut check)
++        .map_err(e("NVRAM read-back failed"))?;
++    if check != nvram {
++        return Err("NVRAM verify failed".into());
++    }
++    info!(
++        "wrote {} bytes of firmware and {} bytes of NVRAM (at {nv_addr:#x}) in {:?}, verified in {:?}",
++        img.len(),
++        nvram.len(),
++        written,
++        start.elapsed() - written
++    );
++
++    // Clear the SDIO core's interrupts, put the reset vector at address 0
++    // and let the CR4 run.
++    let sdio = chip.sdio_core();
++    bp.write32(sdio.base + crate::bus::SD_INTSTATUS, 0xffff_ffff)
++        .map_err(e("intstatus clear failed"))?;
++    let rstvec = u32::from_le_bytes([image[0], image[1], image[2], image[3]]);
++    if rstvec != 0 {
++        bp.ram_write(0, &rstvec.to_le_bytes())
++            .map_err(e("reset vector write failed"))?;
++    }
++    chip::set_active(bp, chip)?;
++    info!("CR4 started (reset vector {rstvec:#010x})");
++    Ok(())
++}
+diff --git a/drivers/net/rk3399-wifid/src/main.rs b/drivers/net/rk3399-wifid/src/main.rs
+index d34037164cb8f87ac8ab4776f1b7fcf2a1776c97..34b7ebac5a6a86edd111dfe96146831e7804becc 100644
+--- a/drivers/net/rk3399-wifid/src/main.rs
++++ b/drivers/net/rk3399-wifid/src/main.rs
+@@ -11,6 +11,9 @@ use log::{error, info};
+ 
+ mod backplane;
+ mod board;
++mod bus;
++mod chip;
++mod fw;
+ mod hw;
+ mod sdio;
+ 
+@@ -26,7 +29,7 @@ const SBSDIO_ALP_AVAIL: u8 = 0x40;
+ /// is the chip id.
+ const SI_ENUM_BASE: u32 = 0x1800_0000;
+ 
+-fn bring_up() -> Result<Backplane, String> {
++fn bring_up() -> Result<(Backplane, u16), String> {
+     let dtb = board::read_dtb().ok_or("no device tree")?;
+     let fdt: board::Fdt<'_> =
+         fdt::Fdt::new_unaligned(&dtb).map_err(|e| format!("bad device tree: {e:?}"))?;
+@@ -35,11 +38,15 @@ fn bring_up() -> Result<Backplane, String> {
+ 
+     board::apply_pinmux(&wifi.pins)?;
+     board::apply_pinmux(&wifi.reset_pins)?;
+-    let ciu_hz = board::setup_clocks()?;
++    let ciu_hz = board::setup_clocks(u64::from(sdio::HS_CLOCK_HZ))?;
+     board::power_cycle(&wifi, 50)?;
+ 
+     let mut host = sdio::SdioHost::new(wifi.reg, wifi.size, ciu_hz, wifi.fifo_depth)?;
+     let card = host.init_card(wifi.bus_width, wifi.high_speed)?;
++    if let Some(hz) = std::env::var("WIFI_SDIO_HZ").ok().and_then(|v| v.parse().ok()) {
++        host.set_clock(hz)
++            .map_err(|e| format!("WIFI_SDIO_HZ clock change failed: {e:?}"))?;
++    }
+     info!(
+         "SDIO card: {} functions, vendor {:#06x} device {:#06x}, {} at {} Hz",
+         card.functions,
+@@ -93,7 +100,34 @@ fn bring_up() -> Result<Backplane, String> {
+         (id >> 24) & 0xf,
+         if (id >> 28) & 0xf == 1 { "AXI" } else { "SB" }
+     );
+-    Ok(bp)
++    Ok((bp, card.device))
++}
++
++fn read_fw(name: &str) -> Result<Vec<u8>, String> {
++    let path = format!("{}/{name}", fw::FW_DIR);
++    std::fs::read(&path).map_err(|e| format!("cannot read {path}: {e}"))
++}
++
++/// Bring the chip up, download the firmware and start the SDPCM bus.
++fn start_firmware() -> Result<bus::Bus, String> {
++    let (bp, device) = bring_up()?;
++    let image = read_fw("brcmfmac43456-sdio.bin")?;
++    let nvram = fw::nvram_blob(&read_fw("brcmfmac43456-sdio.txt")?)?;
++    let mut bus = bus::Bus::start(bp, device, &image, &nvram)?;
++    let e = |what: &'static str| move |err| format!("{what}: {err:?}");
++    for _ in 0..20 {
++        bus.poll().map_err(e("poll"))?;
++        hw::sleep_ms(5);
++    }
++    if let Err(err) = bus.set_var_u32("bus:txglom", 0) {
++        log::warn!("bus:txglom=0 failed: {err:?}");
++    }
++    let mac = bus.get_var("cur_etheraddr", 6).map_err(e("cur_etheraddr"))?;
++    info!("MAC address {:02x?}", mac);
++    let ver = bus.get_var("ver", 256).map_err(e("ver"))?;
++    let ver = String::from_utf8_lossy(&ver);
++    info!("firmware: {}", ver.trim_end_matches('\0').trim());
++    Ok(bus)
+ }
+ 
+ fn main() {
+@@ -106,7 +140,7 @@ fn main() {
+             log::LevelFilter::Debug,
+             common::file_level(),
+         );
+-        match bring_up() {
++        match start_firmware() {
+             Ok(_) => info!("probe done"),
+             Err(e) => {
+                 error!("probe failed: {e}");
+@@ -128,7 +162,7 @@ fn daemon(daemon: daemon::Daemon) -> ! {
+     );
+     if common::driver_disabled("rk3399-wifid") {
+         info!("disabled by DRIVER_DISABLE");
+-    } else if let Err(e) = bring_up() {
++    } else if let Err(e) = start_firmware() {
+         error!("{e}");
+     }
+     daemon.ready();
+diff --git a/drivers/net/rk3399-wifid/src/sdio.rs b/drivers/net/rk3399-wifid/src/sdio.rs
+index a6dc9330f6776f01879123c185e75690ad186c87..8965c855172602ab614d277936e998b41ddf8248 100644
+--- a/drivers/net/rk3399-wifid/src/sdio.rs
++++ b/drivers/net/rk3399-wifid/src/sdio.rs
+@@ -530,7 +530,31 @@ impl SdioHost {
+         self.ext(func, addr, incr, Dir::Write(buf))
+     }
+ 
++    /// Transfers that are not a whole number of blocks are split into a
++    /// block-mode part and a byte-mode remainder, like the Linux MMC core.
+     fn ext(&mut self, func: u32, addr: u32, incr: bool, dir: Dir<'_>) -> SdioResult<()> {
++        let len = dir.len();
++        let bs = self.block_size[func as usize & 7];
++        if bs > 0 && len > 512 && !len.is_multiple_of(bs) {
++            let head = len / bs * bs;
++            let tail_addr = if incr { addr + head as u32 } else { addr };
++            return match dir {
++                Dir::Read(buf) => {
++                    let (a, b) = buf.split_at_mut(head);
++                    self.ext_one(func, addr, incr, Dir::Read(a))?;
++                    self.ext(func, tail_addr, incr, Dir::Read(b))
++                }
++                Dir::Write(buf) => {
++                    let (a, b) = buf.split_at(head);
++                    self.ext_one(func, addr, incr, Dir::Write(a))?;
++                    self.ext(func, tail_addr, incr, Dir::Write(b))
++                }
++            };
++        }
++        self.ext_one(func, addr, incr, dir)
++    }
++
++    fn ext_one(&mut self, func: u32, addr: u32, incr: bool, dir: Dir<'_>) -> SdioResult<()> {
+         let len = dir.len();
+         if func > 7 || addr > 0x1_ffff || len == 0 {
+             return Err(SdioError::Arg("CMD53 function/address/length out of range"));

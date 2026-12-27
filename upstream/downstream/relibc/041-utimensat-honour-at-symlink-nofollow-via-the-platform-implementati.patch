@@ -1,0 +1,29 @@
+diff --git a/src/header/sys_stat/mod.rs b/src/header/sys_stat/mod.rs
+index 21f60c3333af588df67002b6a0716e3d41a069ef..11d9e602b9f301d7e9aa36b5574cc39577d94d9c 100644
+--- a/src/header/sys_stat/mod.rs
++++ b/src/header/sys_stat/mod.rs
+@@ -5,8 +5,7 @@
+ use crate::{
+     c_str::CStr,
+     error::ResultExt,
+-    fs::File,
+-    header::{fcntl::AT_SYMLINK_NOFOLLOW, time::timespec},
++    header::time::timespec,
+     out::Out,
+     platform::{
+         Pal, Sys,
+@@ -265,9 +264,9 @@ pub unsafe extern "C" fn utimensat(
+ ) -> c_int {
+     let path = unsafe { CStr::from_ptr(path) };
+     let times = unsafe { times.cast::<[timespec; 2]>().as_ref() };
+-    match File::openat(fd, path, flag & AT_SYMLINK_NOFOLLOW) {
+-        Ok(fd) => Sys::futimens(*fd, times).map(|()| 0),
+-        Err(e) => Err(e),
+-    }
+-    .or_minus_one_errno()
++    // The platform resolves AT_SYMLINK_NOFOLLOW (this used to pass it to
++    // open as an open flag, so the times of a link's target were changed).
++    Sys::utimensat(fd, path, times, flag)
++        .map(|()| 0)
++        .or_minus_one_errno()
+ }

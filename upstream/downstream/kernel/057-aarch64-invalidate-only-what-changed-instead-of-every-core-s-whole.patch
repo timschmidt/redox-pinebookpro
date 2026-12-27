@@ -1,0 +1,193 @@
+diff --git a/src/context/memory.rs b/src/context/memory.rs
+index c78cb9d1f0ab06810b3e99432548c3872aedac42..058ec3db4d0573929f314c1b9e4d368cee37493e 100644
+--- a/src/context/memory.rs
++++ b/src/context/memory.rs
+@@ -2205,7 +2205,7 @@ impl Grant {
+                     clean_dcache_to_pou(phys, PAGE_SIZE);
+                 }
+ 
+-                flusher.queue(Frame::containing(phys), None, TlbShootdownActions::FREE);
++                flusher.queue_page(page, Frame::containing(phys), None, TlbShootdownActions::FREE);
+             }
+             if sync_code {
+                 invalidate_icache_all();
+@@ -3130,6 +3130,19 @@ pub trait GenericFlusher {
+         phys_contiguous_count: Option<NonZeroUsize>,
+         actions: TlbShootdownActions,
+     );
++
++    /// Like [`Self::queue`], for a change to the single mapping of `page`,
++    /// which lets the flush invalidate only that page.
++    fn queue_page(
++        &mut self,
++        page: Page,
++        frame: Frame,
++        phys_contiguous_count: Option<NonZeroUsize>,
++        actions: TlbShootdownActions,
++    ) {
++        let _ = page;
++        self.queue(frame, phys_contiguous_count, actions);
++    }
+ }
+ pub struct NopFlusher;
+ impl GenericFlusher for NopFlusher {
+@@ -3184,7 +3197,16 @@ fn handle_free_action(base: Frame, phys_contiguous_count: Option<NonZeroUsize>)
+ struct FlusherState<'addrsp> {
+     // TODO: what capacity?
+     pagequeue: ArrayVec<PageQueueEntry, 32>,
++    /// The whole TLB must be invalidated.
+     dirty: bool,
++    /// Pages whose mappings changed, invalidated one by one (unless the
++    /// whole TLB is), see [`Flusher::flush`].
++    #[cfg(target_arch = "aarch64")]
++    dirty_pages: ArrayVec<Page, DIRTY_PAGES_MAX>,
++    /// Entries were added to the page tables, which only need to be visible
++    /// to translation table walks.
++    #[cfg(target_arch = "aarch64")]
++    new_mappings: bool,
+ 
+     ackword: &'addrsp AtomicU32,
+ }
+@@ -3201,6 +3223,11 @@ enum PageQueueEntry {
+     },
+ }
+ 
++/// At most this many changed pages are invalidated one by one; more than
++/// that invalidate the whole TLB.
++#[cfg(target_arch = "aarch64")]
++const DIRTY_PAGES_MAX: usize = 8;
++
+ #[derive(Debug)]
+ pub struct Flusher<'a, 'addrsp> {
+     active_cpus: &'a LogicalCpuSet,
+@@ -3214,6 +3241,10 @@ impl<'a, 'addrsp> Flusher<'a, 'addrsp> {
+             state: FlusherState {
+                 pagequeue: ArrayVec::new(),
+                 dirty: false,
++                #[cfg(target_arch = "aarch64")]
++                dirty_pages: ArrayVec::new(),
++                #[cfg(target_arch = "aarch64")]
++                new_mappings: false,
+                 ackword,
+             },
+         }
+@@ -3226,6 +3257,10 @@ impl<'a, 'addrsp> Flusher<'a, 'addrsp> {
+                 pagequeue: ArrayVec::new(),
+                 ackword: &DUMMY,
+                 dirty: false,
++                #[cfg(target_arch = "aarch64")]
++                dirty_pages: ArrayVec::new(),
++                #[cfg(target_arch = "aarch64")]
++                new_mappings: false,
+             },
+         );
+         core::mem::forget(self);
+@@ -3235,26 +3270,53 @@ impl<'a, 'addrsp> Flusher<'a, 'addrsp> {
+     pub fn flush(&mut self) {
+         let pages = core::mem::take(&mut self.state.pagequeue);
+ 
+-        #[expect(clippy::bool_comparison)]
+-        if pages.is_empty() && core::mem::replace(&mut self.state.dirty, false) == false {
+-            return;
+-        }
+-
+         // AArch64 TLB maintenance is broadcast in hardware: `tlbi vmalle1is`
+         // invalidates every core in the inner-shareable domain and the
+         // trailing `dsb ish` waits for all of them. IPI shootdowns are not
+         // needed, and their acknowledgements can be lost when the target has
+         // switched address spaces, deadlocking the flusher while it holds
+         // address-space and context locks.
++        //
++        // Invalidating everything also empties the TLBs of all the other
++        // cores, whatever they run, and every call to a userspace scheme
++        // with a buffer mapped the buffer into the scheme and unmapped it
++        // again, flushing twice. New mappings need no invalidation at all
++        // (entries that fault are never cached), and a few changed pages
++        // are invalidated by address (`tlbi vaae1is`, all ASIDs).
+         #[cfg(target_arch = "aarch64")]
+         {
+-            <crate::memory::RmmA as rmm::Arch>::invalidate_all();
++            let dirty = core::mem::replace(&mut self.state.dirty, false);
++            let dirty_pages = core::mem::take(&mut self.state.dirty_pages);
++            let new_mappings = core::mem::replace(&mut self.state.new_mappings, false);
++            if dirty {
++                <crate::memory::RmmA as rmm::Arch>::invalidate_all();
++            } else if !dirty_pages.is_empty() {
++                unsafe {
++                    core::arch::asm!("dsb ishst");
++                    for page in &dirty_pages {
++                        core::arch::asm!(
++                            "tlbi vaae1is, {}",
++                            in(reg) page.start_address().data() >> <RmmA as rmm::Arch>::PAGE_SHIFT,
++                        );
++                    }
++                    core::arch::asm!("dsb ish", "isb");
++                }
++            } else if new_mappings {
++                // Make the new entries visible to table walks on all cores.
++                unsafe { core::arch::asm!("dsb ishst", "isb") };
++            }
+             Self::free_pages(pages);
+             return;
+         }
+ 
+         #[cfg(not(target_arch = "aarch64"))]
+-        self.flush_ipi(pages);
++        {
++            #[expect(clippy::bool_comparison)]
++            if pages.is_empty() && core::mem::replace(&mut self.state.dirty, false) == false {
++                return;
++            }
++            self.flush_ipi(pages);
++        }
+     }
+ 
+     #[cfg(not(target_arch = "aarch64"))]
+@@ -3309,12 +3371,47 @@ impl<'a, 'addrsp> Flusher<'a, 'addrsp> {
+     }
+ }
+ impl GenericFlusher for Flusher<'_, '_> {
++    #[cfg(target_arch = "aarch64")]
++    fn queue_page(
++        &mut self,
++        page: Page,
++        frame: Frame,
++        phys_contiguous_count: Option<NonZeroUsize>,
++        actions: TlbShootdownActions,
++    ) {
++        if self.state.dirty || self.state.dirty_pages.is_full() {
++            self.queue(frame, phys_contiguous_count, actions);
++            return;
++        }
++        let entry = if actions.contains(TlbShootdownActions::FREE) {
++            PageQueueEntry::Free {
++                base: frame,
++                phys_contiguous_count,
++            }
++        } else {
++            PageQueueEntry::Other { actions }
++        };
++        if self.state.pagequeue.is_full() {
++            self.flush();
++        }
++        self.state.dirty_pages.push(page);
++        self.state.pagequeue.push(entry);
++    }
++
+     fn queue(
+         &mut self,
+         frame: Frame,
+         phys_contiguous_count: Option<NonZeroUsize>,
+         actions: TlbShootdownActions,
+     ) {
++        // A mapping where there was none: nothing to invalidate (only
++        // exactly NEW_MAPPING; e.g. permission upgrades queue no actions
++        // at all, and may be cached).
++        #[cfg(target_arch = "aarch64")]
++        if actions.bits() == TlbShootdownActions::NEW_MAPPING.bits() {
++            self.state.new_mappings = true;
++            return;
++        }
+         let actions = actions & !TlbShootdownActions::NEW_MAPPING;
+ 
+         let entry = if actions.contains(TlbShootdownActions::FREE) {

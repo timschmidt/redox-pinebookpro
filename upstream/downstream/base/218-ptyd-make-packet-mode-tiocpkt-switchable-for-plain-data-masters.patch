@@ -1,0 +1,161 @@
+diff --git a/ptyd/src/controlterm.rs b/ptyd/src/controlterm.rs
+index c0e7908890695d06d67d5673de79e25f22609409..d03ecb1f10c75e92159db34882abf606cb9833d7 100644
+--- a/ptyd/src/controlterm.rs
++++ b/ptyd/src/controlterm.rs
+@@ -44,12 +44,42 @@ impl Resource for PtyControlTerm {
+         })
+     }
+ 
++    fn is_master(&self) -> bool {
++        true
++    }
++
+     fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+         self.notified_read = false;
+ 
++        if buf.is_empty() {
++            return Ok(0);
++        }
++
+         let mut pty = self.pty.borrow_mut();
+ 
+-        if let Some(packet) = pty.miso.pop_front() {
++        if !pty.packet {
++            // Plain data: strip each packet's status byte, and fill the buffer
++            // from as many packets as are queued.
++            let mut i = 0;
++            while i < buf.len() {
++                let Some(packet) = pty.miso.pop_front() else {
++                    break;
++                };
++                let data = &packet[1..];
++                let n = data.len().min(buf.len() - i);
++                buf[i..i + n].copy_from_slice(&data[..n]);
++                i += n;
++                if n < data.len() {
++                    let mut rest = Vec::with_capacity(data.len() - n + 1);
++                    rest.push(packet[0]);
++                    rest.extend_from_slice(&data[n..]);
++                    pty.miso.push_front(rest);
++                }
++            }
++            if i > 0 {
++                return Ok(i);
++            }
++        } else if let Some(packet) = pty.miso.pop_front() {
+             let mut i = 0;
+ 
+             while i < buf.len() && i < packet.len() {
+diff --git a/ptyd/src/pty.rs b/ptyd/src/pty.rs
+index e5165ef526e573929693c9e22fb48de2f20498b6..02963290a6457d7d44e0fa978893c5bc128439a1 100644
+--- a/ptyd/src/pty.rs
++++ b/ptyd/src/pty.rs
+@@ -25,6 +25,11 @@ pub struct Pty {
+     pub mode: u16,
+     pub uid: u32,
+     pub gid: u32,
++    /// Packet mode (Linux TIOCPKT): every master read starts with a status
++    /// byte (0 for data). On by default because Redox's own terminals
++    /// (getty, orbterm, redoxerd) expect it; relibc's posix_openpt turns it
++    /// off, so programs written for other systems read plain data.
++    pub packet: bool,
+ }
+ 
+ impl Pty {
+@@ -45,6 +50,7 @@ impl Pty {
+             mode: 0o666,
+             uid: 0,
+             gid: 0,
++            packet: true,
+         }
+     }
+ 
+@@ -223,6 +229,9 @@ impl Pty {
+ 
+     pub fn output(&mut self, buf: &[u8]) {
+         //TODO: more output flags
++        if buf.is_empty() {
++            return;
++        }
+ 
+         let ofl = &self.termios.c_oflag;
+ 
+diff --git a/ptyd/src/resource.rs b/ptyd/src/resource.rs
+index ac300b54ef93df4058159a4afa2d90907d1d9201..c70d453cdd10eedadc0f14cf0bc4d11fbad34722 100644
+--- a/ptyd/src/resource.rs
++++ b/ptyd/src/resource.rs
+@@ -17,6 +17,10 @@ pub trait Resource {
+     fn fcntl(&mut self, cmd: usize, arg: usize) -> Result<usize>;
+     fn fevent(&mut self) -> Result<EventFlags>;
+     fn events(&mut self) -> EventFlags;
++    /// Packet mode (TIOCPKT) is a property of the manager side only.
++    fn is_master(&self) -> bool {
++        false
++    }
+     fn timeout(&self, _count: u64) {
+         // Handled only by PTY control term
+     }
+diff --git a/ptyd/src/scheme.rs b/ptyd/src/scheme.rs
+index 019b8519f40e5762c75a50a96c775f148297fb9e..be50c621e1795b790aacf85d023f426e39d104cf 100644
+--- a/ptyd/src/scheme.rs
++++ b/ptyd/src/scheme.rs
+@@ -7,11 +7,15 @@ use libredox::protocol::TtyCall;
+ use redox_scheme::scheme::SchemeSync;
+ use redox_scheme::{CallerCtx, OpenResult, Socket};
+ use syscall::data::Stat;
+-use syscall::error::{Error, Result, EACCES, EBADF, EINVAL, ENOENT, EPIPE};
++use syscall::error::{Error, Result, EACCES, EBADF, EINVAL, ENOENT, ENOTTY, EPIPE};
+ use syscall::flag::{EventFlags, MODE_CHR};
+ use syscall::schemev2::NewFdFlags;
+ use syscall::FobtainFdFlags;
+ 
++/// Call verb for packet mode (TIOCPKT), after libredox's `TtyCall::Winsize`
++/// (7). relibc's ioctl sends the same number.
++const TTY_CALL_PACKET: u64 = 8;
++
+ use crate::controlterm::PtyControlTerm;
+ use crate::pgrp::PtyPgrp;
+ use crate::ptflow::PtFlow;
+@@ -260,8 +264,6 @@ impl SchemeSync for PtyScheme {
+         let &[verb_raw, request] = metadata.get(0..2).ok_or(Error::new(EINVAL))? else {
+             return Err(Error::new(EINVAL));
+         };
+-        let verb = TtyCall::try_from_raw(verb_raw as usize).ok_or(Error::new(EINVAL))?;
+-
+         let old_handle = self.handles.get(&id).ok_or(Error::new(EBADF))?;
+ 
+         let old_resource = match old_handle {
+@@ -269,6 +271,33 @@ impl SchemeSync for PtyScheme {
+             Handle::SchemeRoot => return Err(Error::new(EBADF)),
+         };
+ 
++        // TIOCPKT (not in libredox's TtyCall yet; relibc uses the same number):
++        // payload is a native-endian u32, nonzero for packet mode.
++        if verb_raw == TTY_CALL_PACKET {
++            if !old_resource.is_master() {
++                return Err(Error::new(ENOTTY));
++            }
++            let pty_lock = old_resource.pty().upgrade().ok_or(Error::new(EPIPE))?;
++            let mut pty = pty_lock.borrow_mut();
++            let value = payload
++                .get_mut(..4)
++                .and_then(|b| <&mut [u8; 4]>::try_from(b).ok())
++                .ok_or(Error::new(EINVAL))?;
++            return match request {
++                REQ_READ => {
++                    *value = u32::from(pty.packet).to_ne_bytes();
++                    Ok(4)
++                }
++                REQ_WRITE => {
++                    pty.packet = u32::from_ne_bytes(*value) != 0;
++                    Ok(4)
++                }
++                _ => Err(Error::new(EINVAL)),
++            };
++        }
++
++        let verb = TtyCall::try_from_raw(verb_raw as usize).ok_or(Error::new(EINVAL))?;
++
+         match verb {
+             TtyCall::Termios => {
+                 let mut termios = PtyTermios::new(old_resource.pty(), old_resource.flags());

@@ -1,0 +1,41 @@
+diff --git a/src/context/timeout.rs b/src/context/timeout.rs
+index 1387f42e7f54007a0ca92db01d0d48a515c15a89..b718c568846bf4ee466367ee372f63d24e5be931 100644
+--- a/src/context/timeout.rs
++++ b/src/context/timeout.rs
+@@ -40,6 +40,11 @@ pub fn register(
+     token: &mut CleanLockToken,
+ ) {
+     let mut registry = registry(token.token());
++    // A new deadline replaces the handle's pending one (as timerfd_settime
++    // does). Keeping them all made event loops that re-arm their timer
++    // pile up entries: every tick scanned them and stale ones fired
++    // spurious events.
++    registry.retain(|t| !(t.scheme_id == scheme_id && t.event_id == event_id));
+     registry.push_back(Timeout {
+         scheme_id,
+         event_id,
+@@ -48,6 +53,12 @@ pub fn register(
+     });
+ }
+ 
++/// Drop the pending deadline of a handle that is being closed (its id can
++/// be reused, and the event would wake whoever gets it next).
++pub fn unregister(scheme_id: SchemeId, event_id: usize, token: &mut CleanLockToken) {
++    registry(token.token()).retain(|t| !(t.scheme_id == scheme_id && t.event_id == event_id));
++}
++
+ pub fn trigger(token: &mut CleanLockToken) {
+     let mono = time::monotonic(token);
+     let real = time::realtime(token);
+diff --git a/src/scheme/time.rs b/src/scheme/time.rs
+index 2a76a6d8433728c0d61f7a629a5c306bc73ef7ab..1191a859635a30f9b0b1d029f63f4918fb36479c 100644
+--- a/src/scheme/time.rs
++++ b/src/scheme/time.rs
+@@ -128,6 +128,7 @@ impl KernelScheme for TimeScheme {
+     }
+ 
+     fn close(&self, id: usize, token: &mut CleanLockToken) -> Result<()> {
++        timeout::unregister(GlobalSchemes::Time.scheme_id(), id, token);
+         HANDLES.write(token.token()).remove(id).and(Ok(()))
+     }
+     fn kread(

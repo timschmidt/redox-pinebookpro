@@ -1,0 +1,12 @@
+diff --git a/devmem/src/main.rs b/devmem/src/main.rs
+index c33c67f2aaf28f7e299e4a4238ea0511dff257f0..e49d9f7463bca62a441f63390b37be69672a9d1e 100644
+--- a/devmem/src/main.rs
++++ b/devmem/src/main.rs
+@@ -29,6 +29,7 @@ fn map(addr: usize, words: usize) -> (*mut u32, usize) {
+ }
+ 
+ fn main() {
++    common::init();
+     let args: Vec<String> = std::env::args().skip(1).collect();
+     match args.as_slice() {
+         [w, addr, value] if w == "-w" => {

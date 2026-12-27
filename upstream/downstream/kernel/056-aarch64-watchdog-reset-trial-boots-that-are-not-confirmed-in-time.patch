@@ -1,0 +1,145 @@
+diff --git a/src/arch/aarch64/device/watchdog.rs b/src/arch/aarch64/device/watchdog.rs
+index a2acbcbf5ec7374b82bde2aa29bee9b34d8dcd05..fb9f44f917ea6a19c5262ea6cfc8a940d221ad91 100644
+--- a/src/arch/aarch64/device/watchdog.rs
++++ b/src/arch/aarch64/device/watchdog.rs
+@@ -4,9 +4,18 @@
+ //! from the BSP timer interrupt. A kernel hang that stops BSP timer interrupts
+ //! for longer than the timeout resets the board, which keeps unattended
+ //! hardware testing recoverable.
++//!
++//! A trial boot of an A/B system slot (`REDOX_SLOT_TRIAL=1` from the
++//! bootloader) must also be confirmed: unless userspace writes
++//! `/scheme/sys/trial_ok` (`redox-slot mark-good` does) within
++//! `TRIAL_SECONDS`, the kernel stops restarting the watchdog, the board
++//! resets, and the bootloader counts down the trial's boots and then goes
++//! back to the default slot. A trial system that hangs in userspace (the
++//! timer interrupts still running) then recovers without anyone at the
++//! power button.
+ 
+ use core::ptr::{read_volatile, write_volatile};
+-use core::sync::atomic::{AtomicUsize, Ordering};
++use core::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
+ 
+ use crate::dtb::{get_mmio_address, Fdt};
+ 
+@@ -63,10 +72,90 @@ pub unsafe fn init(fdt: &Fdt<'_>) {
+     info!("Watchdog {:#x} armed, restarted from BSP timer tick", phys);
+ }
+ 
++/// How long a trial boot may take to confirm itself.
++const TRIAL_SECONDS: u64 = 420;
++
++const TRIAL_UNKNOWN: u8 = 0;
++const TRIAL_NONE: u8 = 1;
++const TRIAL_RUNNING: u8 = 2;
++const TRIAL_CONFIRMED: u8 = 3;
++const TRIAL_EXPIRED: u8 = 4;
++static TRIAL: AtomicU8 = AtomicU8::new(TRIAL_UNKNOWN);
++/// Counter value (CNTVCT_EL0) by which a running trial must be confirmed.
++static TRIAL_DEADLINE: AtomicU64 = AtomicU64::new(0);
++
++fn counter() -> (u64, u64) {
++    let (count, freq): (u64, u64);
++    unsafe {
++        core::arch::asm!("isb", "mrs {}, cntvct_el0", out(reg) count);
++        core::arch::asm!("mrs {}, cntfrq_el0", out(reg) freq);
++    }
++    (count, freq)
++}
++
++/// Whether the watchdog may be restarted (trial boot bookkeeping).
++fn trial_allows_pet() -> bool {
++    match TRIAL.load(Ordering::Relaxed) {
++        TRIAL_UNKNOWN => {
++            // Called from the timer interrupt, possibly before the boot
++            // environment is known.
++            let Some(env) = crate::startup::try_init_env() else {
++                return true;
++            };
++            let trial = env
++                .split(|&b| b == b'\n')
++                .any(|line| line.trim_ascii() == b"REDOX_SLOT_TRIAL=1");
++            if trial {
++                let (now, freq) = counter();
++                TRIAL_DEADLINE.store(now + TRIAL_SECONDS * freq, Ordering::Relaxed);
++            }
++            // A confirmation may have come first.
++            let _ = TRIAL.compare_exchange(
++                TRIAL_UNKNOWN,
++                if trial { TRIAL_RUNNING } else { TRIAL_NONE },
++                Ordering::AcqRel,
++                Ordering::Relaxed,
++            );
++            true
++        }
++        TRIAL_RUNNING => {
++            if counter().0 < TRIAL_DEADLINE.load(Ordering::Relaxed) {
++                return true;
++            }
++            // Expired unless confirmed meanwhile.
++            TRIAL
++                .compare_exchange(
++                    TRIAL_RUNNING,
++                    TRIAL_EXPIRED,
++                    Ordering::AcqRel,
++                    Ordering::Relaxed,
++                )
++                .is_err()
++        }
++        TRIAL_EXPIRED => false,
++        _ => true,
++    }
++}
++
++/// `/scheme/sys/trial_ok`: the trial boot got far enough.
++pub fn trial_ok(_arg: &[u8], _token: &mut crate::sync::CleanLockToken) -> crate::syscall::error::Result<usize> {
++    let old = TRIAL.swap(TRIAL_CONFIRMED, Ordering::AcqRel);
++    match old {
++        TRIAL_RUNNING => {
++            info!("Trial boot confirmed; watchdog deadline cleared");
++        }
++        TRIAL_EXPIRED => {
++            warn!("Trial boot confirmed after its deadline");
++        }
++        _ => {}
++    }
++    Ok(_arg.len())
++}
++
+ #[inline]
+ pub fn pet() {
+     let base = BASE.load(Ordering::Relaxed);
+-    if base != 0 {
++    if base != 0 && trial_allows_pet() {
+         unsafe { write_volatile((base + WDT_CRR) as *mut u32, WDT_CRR_RESTART) };
+     }
+ }
+diff --git a/src/scheme/sys/mod.rs b/src/scheme/sys/mod.rs
+index 287f89b152b611e7ec1785633f8c473086cda13b..31c7cd126bffd677b7fbf43355ef3e70336bb79f 100644
+--- a/src/scheme/sys/mod.rs
++++ b/src/scheme/sys/mod.rs
+@@ -106,6 +106,8 @@ const FILES: &[(&str, Kind)] = &[
+     #[cfg(target_arch = "aarch64")]
+     ("suspend", Wr(crate::arch::suspend::system_suspend)),
+     #[cfg(target_arch = "aarch64")]
++    ("trial_ok", Wr(crate::arch::device::watchdog::trial_ok)),
++    #[cfg(target_arch = "aarch64")]
+     ("resume_count", Live(crate::arch::suspend::resume_count)),
+     (
+         "kstop",
+diff --git a/src/startup/mod.rs b/src/startup/mod.rs
+index ea11bc0559067ce70412a03e718767b9ff7ecb9f..bc99d4e2764bf823ac1cea2d892469ec7718f8f3 100644
+--- a/src/startup/mod.rs
++++ b/src/startup/mod.rs
+@@ -133,6 +133,11 @@ impl KernelArgs {
+     }
+ }
+ 
++/// The boot environment, if userspace startup has been prepared yet.
++pub(crate) fn try_init_env() -> Option<&'static [u8]> {
++    BOOTSTRAP.get().map(|bootstrap| bootstrap.env)
++}
++
+ pub(crate) fn init_env() -> &'static [u8] {
+     BOOTSTRAP.get().expect("BOOTSTRAP was not set").env
+ }

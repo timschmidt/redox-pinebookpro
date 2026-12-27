@@ -1,0 +1,219 @@
+diff --git a/src/context/arch/aarch64.rs b/src/context/arch/aarch64.rs
+index af8949f6befbbc0ba6dd24e638447f265f696554..b6d6294e8eaf090053dc83a50493947ab5be9d36 100644
+--- a/src/context/arch/aarch64.rs
++++ b/src/context/arch/aarch64.rs
+@@ -36,6 +36,12 @@ pub struct Context {
+ }
+ 
+ impl Context {
++    /// Saved kernel (sp, fp, lr) of a switched-out context. Diagnostics only.
++    #[cfg(feature = "busy_panic")]
++    pub fn saved_kernel_frame(&self) -> (usize, usize, usize) {
++        (self.sp, self.fp, self.lr)
++    }
++
+     pub fn new() -> Context {
+         Context {
+             elr_el1: 0,
+diff --git a/src/context/memory.rs b/src/context/memory.rs
+index fc2a9bc998de5cfae9efd9cf17cc7aa19135b507..613c9ffb59044fac2407585ad5abdfc5e4a9f666 100644
+--- a/src/context/memory.rs
++++ b/src/context/memory.rs
+@@ -58,6 +58,13 @@ pub struct UnmapResult {
+     pub file_desc: Option<GrantFileRef>,
+     pub size: usize,
+     pub flags: MunmapFlags,
++    /// The address space a `Provider::External` grant borrowed from. Kept
++    /// here so that it is dropped when the result is processed, after the
++    /// unmapping address space's lock is released: if this was the last
++    /// reference (the owner has exited), dropping it tears that address space
++    /// down, which can call into schemes (funmap) and block. Blocking while
++    /// holding an address-space lock deadlocks every other user of that lock.
++    pub foreign_addr_space: Option<Arc<AddrSpaceWrapper>>,
+ }
+ pub type UnmapVec = SmallVec<[UnmapResult; 16]>;
+ 
+@@ -111,30 +118,35 @@ impl AddrSpaceWrapper {
+             used_by: LogicalCpuSet::empty(),
+         }))
+     }
++    #[track_caller]
+     pub fn acquire_read<'a>(
+         &'a self,
+         lock_token: LockToken<'a, L4>,
+     ) -> RwLockReadGuard<'a, L5, AddrSpace> {
+         self.inner.read(lock_token)
+     }
++    #[track_caller]
+     pub fn acquire_upgradeable_read<'a>(
+         &'a self,
+         lock_token: LockToken<'a, L4>,
+     ) -> RwLockUpgradableGuard<'a, L5, AddrSpace> {
+         self.inner.upgradeable_read(lock_token)
+     }
++    #[track_caller]
+     pub fn acquire_write<'a>(
+         &'a self,
+         lock_token: LockToken<'a, L4>,
+     ) -> RwLockWriteGuard<'a, L5, AddrSpace> {
+         self.inner.write(lock_token)
+     }
++    #[track_caller]
+     pub unsafe fn acquire_reupgradeable_read<'a>(
+         &'a self,
+         lock_token: LockToken<'a, L5>,
+     ) -> RwLockUpgradableGuard<'a, L5, AddrSpace> {
+         unsafe { self.inner.reupgradeable_read(lock_token) }
+     }
++    #[track_caller]
+     pub unsafe fn acquire_rewrite<'a>(
+         &'a self,
+         lock_token: LockToken<'a, L5>,
+@@ -683,8 +695,10 @@ impl AddrSpace {
+             let mut token = unsafe { CleanLockToken::new() };
+             let unmap_result = grant.unmap(this_mapper, this_flusher, &mut token);
+ 
+-            // Notify scheme that holds grant
+-            if unmap_result.file_desc.is_some() {
++            // Notify scheme that holds grant. Results holding a borrowed
++            // address space are also returned, so that it is released only
++            // after this address space's lock (see UnmapResult).
++            if unmap_result.file_desc.is_some() || unmap_result.foreign_addr_space.is_some() {
+                 notify_files.push(unmap_result);
+             }
+         }
+@@ -2142,14 +2156,17 @@ impl Grant {
+             is_fmap_shared.unwrap_or(false) && self.info.flags.has_write(),
+         );
+ 
++        let (file_desc, foreign_addr_space) = match provider {
++            Provider::Allocated { cow_file_ref, .. } => (cow_file_ref, None),
++            Provider::FmapBorrowed { file_ref, .. } => (Some(file_ref), None),
++            Provider::External { address_space, .. } => (None, Some(address_space)),
++            _ => (None, None),
++        };
+         UnmapResult {
+             size: self.info.page_count * PAGE_SIZE,
+-            file_desc: match provider {
+-                Provider::Allocated { cow_file_ref, .. } => cow_file_ref,
+-                Provider::FmapBorrowed { file_ref, .. } => Some(file_ref),
+-                _ => None,
+-            },
++            file_desc,
+             flags: munmap_flags,
++            foreign_addr_space,
+         }
+     }
+ 
+diff --git a/src/context/mod.rs b/src/context/mod.rs
+index 13fe2c9c5780b6eecd6d3bb9710e25eab035cadc..53a62d46ca1b614760895eeee89568413aaceaab 100644
+--- a/src/context/mod.rs
++++ b/src/context/mod.rs
+@@ -414,3 +414,41 @@ pub fn get_contexts_stats(token: &mut CleanLockToken) -> [usize; 6] {
+         idling_cpu,
+     ]
+ }
++
++/// busy_panic diagnostics: print the context that last took a lock
++/// exclusively, and walk its saved kernel frame-pointer chain. Reads the
++/// context without locking it (the system is already deadlocked).
++#[cfg(feature = "busy_panic")]
++pub fn debug_dump_lock_owner(ctx: *const ContextLock) {
++    if ctx.is_null() {
++        println!("lock owner context: unknown");
++        return;
++    }
++    let context = unsafe { &*(*ctx).as_mut_ptr() };
++    println!(
++        "lock owner context {:p}: debug_id {} pid {} name {} status {:?} running {} cpu {:?}",
++        ctx,
++        context.debug_id,
++        context.pid,
++        context.name,
++        context.status,
++        context.running,
++        context.cpu_id
++    );
++    #[cfg(target_arch = "aarch64")]
++    {
++        let (sp, mut fp, lr) = context.arch.saved_kernel_frame();
++        println!("  saved sp {:#x} fp {:#x} lr {:#x}", sp, fp, lr);
++        for _ in 0..24 {
++            if fp < 0xffff_8000_0000_0000 || fp % 16 != 0 {
++                break;
++            }
++            let (next, ret) = unsafe { (*(fp as *const usize), *((fp + 8) as *const usize)) };
++            println!("  frame fp {:#x} lr {:#x}", fp, ret);
++            if next <= fp {
++                break;
++            }
++            fp = next;
++        }
++    }
++}
+diff --git a/src/context/switch.rs b/src/context/switch.rs
+index 7b0544b97d27d8fccf373d90124726bde4cb5e75..690f713c9eea0586c43462611560e584c60a5d37 100644
+--- a/src/context/switch.rs
++++ b/src/context/switch.rs
+@@ -1399,6 +1399,16 @@ impl ContextSwitchPercpu {
+         self.current_ctxt.borrow()
+     }
+ 
++    /// Pointer to the current context without taking a reference; null if
++    /// unknown (no context yet, or the cell is being updated). Diagnostics only.
++    #[cfg(feature = "busy_panic")]
++    pub fn current_context_ptr(&self) -> *const ContextLock {
++        match self.current_ctxt.try_borrow() {
++            Ok(c) => c.as_ref().map_or(core::ptr::null(), Arc::as_ptr),
++            Err(_) => core::ptr::null(),
++        }
++    }
++
+     /// Gets a reference to the current context, which will always be populated after the startup
+     /// code (unless there are kernel bugs).
+     pub fn current_context(&self) -> Ref<'_, Arc<ContextLock>> {
+diff --git a/src/sync/ordered.rs b/src/sync/ordered.rs
+index 6fcc7d27f53c154cc00134e917ff92823385a683..762547b8c4290d87ae9b7658dd5418f9265e0b5b 100644
+--- a/src/sync/ordered.rs
++++ b/src/sync/ordered.rs
+@@ -355,6 +355,9 @@ pub struct RwLock<L: Level, T> {
+     owner_loc: core::sync::atomic::AtomicPtr<core::panic::Location<'static>>,
+     #[cfg(feature = "busy_panic")]
+     owner_cpu: core::sync::atomic::AtomicUsize,
++    /// busy_panic diagnostics: context of the last exclusive acquirer.
++    #[cfg(feature = "busy_panic")]
++    owner_ctx: core::sync::atomic::AtomicPtr<()>,
+ }
+ 
+ impl<L: Level, T: Default> Default for RwLock<L, T> {
+@@ -383,6 +386,8 @@ impl<L: Level, T> RwLock<L, T> {
+             owner_loc: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
+             #[cfg(feature = "busy_panic")]
+             owner_cpu: core::sync::atomic::AtomicUsize::new(usize::MAX),
++            #[cfg(feature = "busy_panic")]
++            owner_ctx: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
+         }
+     }
+ 
+@@ -395,6 +400,11 @@ impl<L: Level, T> RwLock<L, T> {
+             self.owner_loc.store(loc, core::sync::atomic::Ordering::Relaxed);
+             self.owner_cpu
+                 .store(crate::cpu_id().get() as usize, core::sync::atomic::Ordering::Relaxed);
++            let ctx = crate::percpu::PercpuBlock::current()
++                .switch_internals
++                .current_context_ptr();
++            self.owner_ctx
++                .store(ctx as *mut (), core::sync::atomic::Ordering::Relaxed);
+         }
+     }
+ 
+@@ -405,6 +415,9 @@ impl<L: Level, T> RwLock<L, T> {
+         let cpu = self.owner_cpu.load(core::sync::atomic::Ordering::Relaxed);
+         #[cfg(target_arch = "aarch64")]
+         crate::arch::device::hangdiag::report(what);
++        crate::context::debug_dump_lock_owner(
++            self.owner_ctx.load(core::sync::atomic::Ordering::Relaxed) as *const _,
++        );
+         if loc.is_null() {
+             panic!(
+                 "Deadlock at {} may have triggered: readers={} writers={} owner unknown",

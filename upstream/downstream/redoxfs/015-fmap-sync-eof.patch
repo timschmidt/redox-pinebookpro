@@ -1,0 +1,19 @@
+diff -ruN a/src/mount/redox/resource.rs b/src/mount/redox/resource.rs
+--- a/src/mount/redox/resource.rs	2026-12-18 14:27:57.052184627 -0500
++++ b/src/mount/redox/resource.rs	2026-12-18 14:31:23.224679571 -0500
+@@ -513,6 +513,15 @@
+         tx: &mut Transaction<D>,
+     ) -> Result<()> {
+         if self.flags & PROT_WRITE == PROT_WRITE {
++            // Mappings are whole pages, but writing to them never makes the
++            // file longer (POSIX): write back only what lies inside the
++            // file. (Writing the whole last page made a 6-byte file 4096
++            // bytes long, padded with zeros, on munmap.)
++            let file_size = block_on(tx.read_tree(node_ptr))?.data().size();
++            if offset >= file_size {
++                return Ok(());
++            }
++            let size = size.min((file_size - offset) as usize);
+             let mtime = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+             block_on(tx.write_node(
+                 node_ptr,

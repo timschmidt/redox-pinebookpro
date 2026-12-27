@@ -1,0 +1,53 @@
+diff --git a/bootstrap/src/procmgr.rs b/bootstrap/src/procmgr.rs
+index d66fce2d6b470948554187903c9ad0059fc2b1d7..eed63b97fbfe4beebce870fd2643af8318c0c965 100644
+--- a/bootstrap/src/procmgr.rs
++++ b/bootstrap/src/procmgr.rs
+@@ -3031,8 +3031,46 @@ impl<'a> ProcScheme<'a> {
+         let any_thread = proc.threads.first().ok_or(Error::new(EINVAL))?;
+         let sigcontrol_fd = any_thread.borrow().fd.dup(b"sighandler")?;
+         let [_, pctl_off] = Self::real_tctl_pctl_intra_page_offsets(&sigcontrol_fd)?;
+-        proc.sig_pctl
+-            .replace(Page::map(&sigcontrol_fd, PAGE_SIZE, pctl_off)?);
++        let new: Page<SigProcControl> = Page::map(&sigcontrol_fd, PAGE_SIZE, pctl_off)?;
++
++        // exec gives the process a new control struct. Signals sent since the
++        // old program last looked are pending in the old one: carry them over,
++        // as POSIX keeps pending signals across exec. They were dropped, so a
++        // SIGTERM sent while a child was still starting its program never
++        // arrived (asyncio test_subprocess_terminate hung on the child).
++        let carried = proc
++            .sig_pctl
++            .as_ref()
++            .map_or(0, |old| old.pending.load(Ordering::Acquire));
++        if carried != 0 {
++            let old = proc.sig_pctl.as_ref().expect("checked above");
++            for idx in 0..32 {
++                if carried & (1 << idx) != 0 {
++                    new.sender_infos[idx]
++                        .store(old.sender_infos[idx].load(Ordering::Relaxed), Ordering::Relaxed);
++                }
++            }
++            new.pending.fetch_or(carried, Ordering::Release);
++            core::sync::atomic::fence(Ordering::SeqCst);
++        }
++        proc.sig_pctl.replace(new);
++
++        if carried != 0 {
++            // As when sending: interrupt the threads that allow one of them.
++            for thread in proc.threads.iter() {
++                let thread = thread.borrow();
++                let Some(ref tctl) = thread.sig_ctrl else {
++                    continue;
++                };
++                let allowed = (tctl.word[0].load(Ordering::Relaxed) >> 32)
++                    | (tctl.word[1].load(Ordering::Relaxed) & !0xffff_ffff);
++                if allowed & carried != 0 {
++                    let _ = thread
++                        .status_hndl
++                        .write(&(ContextVerb::Interrupt as usize).to_ne_bytes());
++                }
++            }
++        }
+         Ok(())
+     }
+     fn on_sigdeq(&mut self, pid: ProcessId, payload: &mut [u8]) -> Result<()> {

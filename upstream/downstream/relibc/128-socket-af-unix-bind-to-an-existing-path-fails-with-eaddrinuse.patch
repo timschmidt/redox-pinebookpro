@@ -1,0 +1,26 @@
+diff --git a/src/platform/redox/socket.rs b/src/platform/redox/socket.rs
+index 32341871b94770842d7fa020962e5a3f0961075e..a8a4b783b342ee68b6458e59751a5ab69e3ba22d 100644
+--- a/src/platform/redox/socket.rs
++++ b/src/platform/redox/socket.rs
+@@ -20,7 +20,7 @@ use crate::{
+         bits_safamily_t::sa_family_t,
+         bits_ucred::ucred,
+         errno::{
+-            EAFNOSUPPORT, EDOM, EFAULT, EINPROGRESS, EINVAL, EMSGSIZE, ENOMEM, ENOPROTOOPT, ENOSYS,
++            EADDRINUSE, EAFNOSUPPORT, EDOM, EEXIST, EFAULT, EINPROGRESS, EINVAL, EMSGSIZE, ENOMEM, ENOPROTOOPT, ENOSYS,
+             ENOTSOCK, EOPNOTSUPP, EPIPE, EPROTONOSUPPORT,
+         },
+         fcntl,
+@@ -725,6 +725,12 @@ impl PalSocket for Sys {
+                         );
+                     }
+ 
++                    // The path exists (a socket or any other file): bind
++                    // fails with EADDRINUSE, as on Linux, not the file
++                    // system's EEXIST (asyncio test_unix_events).
++                    if original_error == Errno(EEXIST) {
++                        return Err(Errno(EADDRINUSE));
++                    }
+                     return Err(original_error);
+                 }
+             }

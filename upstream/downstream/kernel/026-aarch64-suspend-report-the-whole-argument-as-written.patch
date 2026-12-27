@@ -1,0 +1,15 @@
+diff --git a/src/arch/aarch64/suspend.rs b/src/arch/aarch64/suspend.rs
+index ba6e60cd5a397f6a102e0fcc7ad61fe43e9c74ad..a8e26e26c0859e9c39cfa96fa9b55d018a3c351b 100644
+--- a/src/arch/aarch64/suspend.rs
++++ b/src/arch/aarch64/suspend.rs
+@@ -426,7 +426,9 @@ pub fn system_suspend(arg: &[u8], token: &mut CleanLockToken) -> Result<usize> {
+         .sched_affinity
+         .override_from(&old_affinity);
+     SUSPENDING.store(false, Ordering::Release);
+-    outcome
++    // The result is the write count: report the whole argument as written,
++    // so a writer does not repeat the rest (and suspend again).
++    outcome.map(|_| arg.len())
+ }
+ 
+ fn suspend_on_bsp(park_test: bool, token: &mut CleanLockToken) -> Result<usize> {

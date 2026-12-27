@@ -1,0 +1,107 @@
+diff --git a/bootstrap/src/procmgr.rs b/bootstrap/src/procmgr.rs
+index 65a7c47b4d4c3ac4afb04c97a250545249152be1..3f0a90372441aa9cc4ac1fbd5d7bddf2a3fcb391 100644
+--- a/bootstrap/src/procmgr.rs
++++ b/bootstrap/src/procmgr.rs
+@@ -446,6 +446,12 @@ impl<T> Drop for Page<T> {
+ 
+ const NAME_CAPAC: usize = 32;
+ 
++// waitid() flags relibc passes with the waitpid ones: WNOWAIT (its POSIX
++// value), and one to report no terminated children (waitid without
++// WEXITED).
++const WAIT_NOWAIT: usize = 0x0100_0000;
++const WAIT_NOEXITED: usize = 0x0200_0000;
++
+ #[derive(Debug)]
+ struct Process {
+     threads: Vec<Rc<RefCell<Thread>>>,
+@@ -1322,8 +1328,11 @@ impl<'a> ProcScheme<'a> {
+                             (ProcCall::Waitpgid, false) => WaitpidTarget::ProcGroup(req_pid),
+                             _ => unreachable!(),
+                         };
+-                        let flags = match WaitFlags::from_bits(metadata[2] as usize) {
+-                            Some(fl) => fl,
++                        // Besides the waitpid flags, waitid's (relibc):
++                        // WNOWAIT, and one reporting no terminated children.
++                        let raw = metadata[2] as usize;
++                        let flags = match WaitFlags::from_bits(raw & !(WAIT_NOWAIT | WAIT_NOEXITED)) {
++                            Some(_) => WaitFlags::from_bits_retain(raw),
+                             None => {
+                                 return Response::ready_err(EINVAL, op);
+                             }
+@@ -1960,11 +1969,15 @@ impl<'a> ProcScheme<'a> {
+         // there were none. They were taken and the call left pending
+         // without being queued for a wakeup, so a WNOHANG waitpid() on a
+         // child that had been stopped and continued blocked forever.
++        let nowait = flags.bits() & WAIT_NOWAIT != 0;
++        let exited = flags.bits() & WAIT_NOEXITED == 0;
+         let reportable = |status: &WaitpidStatus| match status {
+             WaitpidStatus::Continued => flags.contains(WaitFlags::WCONTINUED),
+             WaitpidStatus::Stopped { .. } => flags.contains(WaitFlags::WUNTRACED),
+-            WaitpidStatus::Terminated { .. } => true,
++            WaitpidStatus::Terminated { .. } => exited,
+         };
++        // With WNOWAIT the status is reported and left as it was: queued,
++        // and the child not reaped.
+         let grim_reaper =
+             |w_pid: ProcessId, status: WaitpidStatus, scheme: &mut ProcScheme| match status {
+                 WaitpidStatus::Continued => Ready((w_pid.0, 0xffff)),
+@@ -1972,7 +1985,9 @@ impl<'a> ProcScheme<'a> {
+                     Ready((w_pid.0, 0x7f | (i32::from(signal.get()) << 8)))
+                 }
+                 WaitpidStatus::Terminated { signal, status } => {
+-                    scheme.reap(w_pid);
++                    if !nowait {
++                        scheme.reap(w_pid);
++                    }
+                     Ready((
+                         w_pid.0,
+                         i32::from(signal.map_or(0, NonZeroU8::get)) | (i32::from(status) << 8),
+@@ -1990,7 +2005,9 @@ impl<'a> ProcScheme<'a> {
+                     .find(|(k, (_, status))| (any || k.pgid == Some(pgid)) && reportable(status))
+                     .map(|(k, v)| (*k, *v));
+                 if let Some((wid, (w_pid, status))) = kv {
+-                    let _ = proc.waitpid.remove(&wid);
++                    if !nowait {
++                        let _ = proc.waitpid.remove(&wid);
++                    }
+                     drop(proc_guard);
+                     grim_reaper(w_pid, status, self).map(Ok)
+                 } else if flags.contains(WaitFlags::WNOHANG) {
+@@ -2014,8 +2031,14 @@ impl<'a> ProcScheme<'a> {
+                     pid: Some(pid),
+                     pgid: None,
+                 };
+-                if let ProcessStatus::Exited { status, signal } = target_proc.status {
+-                    let _ = proc.waitpid.remove(&key);
++                let exited_status = match target_proc.status {
++                    ProcessStatus::Exited { status, signal } if exited => Some((status, signal)),
++                    _ => None,
++                };
++                if let Some((status, signal)) = exited_status {
++                    if !nowait {
++                        let _ = proc.waitpid.remove(&key);
++                    }
+                     drop(proc_guard);
+                     drop(target_proc);
+                     grim_reaper(pid, WaitpidStatus::Terminated { signal, status }, self).map(Ok)
+@@ -2025,7 +2048,7 @@ impl<'a> ProcScheme<'a> {
+                         .get(&key)
+                         .copied()
+                         .filter(|(_, status)| reportable(status));
+-                    if res.is_some() {
++                    if res.is_some() && !nowait {
+                         proc.waitpid.remove(&key);
+                     }
+                     if let Some((w_pid, status)) = res {
+@@ -2063,7 +2086,9 @@ impl<'a> ProcScheme<'a> {
+                     .map(|(k, v)| (*k, *v));
+ 
+                 if let Some((wid, (w_pid, status))) = found {
+-                    let _ = proc.waitpid.remove(&wid);
++                    if !nowait {
++                        let _ = proc.waitpid.remove(&wid);
++                    }
+                     drop(proc_guard);
+                     grim_reaper(w_pid, status, self).map(Ok)
+                 } else if flags.contains(WaitFlags::WNOHANG) {

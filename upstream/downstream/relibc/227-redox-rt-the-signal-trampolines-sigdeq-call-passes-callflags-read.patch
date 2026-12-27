@@ -1,0 +1,57 @@
+diff --git a/redox-rt/src/arch/aarch64.rs b/redox-rt/src/arch/aarch64.rs
+index f0d03d59a259af850d740a5eb3ca7978c651217a..66f0fd3979b1e127111526724b0f8c5595e353eb 100644
+--- a/redox-rt/src/arch/aarch64.rs
++++ b/redox-rt/src/arch/aarch64.rs
+@@ -263,7 +263,9 @@ asmfunction!(__relibc_internal_sigentry: ["
+     mov x2, #{RTINF_SIZE}
+     adrp x4, {proc_call}
+     add x4, x4, :lo12:{proc_call}
+-    mov x3, #1
++    // 1 metadata word, CallFlags::WRITE | READ: procmgr writes the
++    // dequeued info into the payload, which needs READ to come back.
++    mov x3, #0x601
+     svc 0
+     mov x3, x0
+     mov x0, x5 // restore TCB pointer
+diff --git a/redox-rt/src/arch/i686.rs b/redox-rt/src/arch/i686.rs
+index 9472a14b23226bee9c0507af02b0b613aefb11db..b507fbf8e79ac4f721a7859f5ca2f48b91ca8640 100644
+--- a/redox-rt/src/arch/i686.rs
++++ b/redox-rt/src/arch/i686.rs
+@@ -207,7 +207,8 @@ asmfunction!(__relibc_internal_sigentry: ["
+     mov [ecx], eax
+     mov gs:[{tcb_sa_off} + {sa_tmp_signo}], eax
+     mov edx, {RTINF_SIZE}
+-    mov esi, 1
++    // 1 metadata word, CallFlags::WRITE | READ (the dequeued info comes back)
++    mov esi, 0x601
+     lea edi, [{proc_call}]
+     mov eax, {SYS_CALL}
+     int 0x80
+diff --git a/redox-rt/src/arch/riscv64.rs b/redox-rt/src/arch/riscv64.rs
+index 33f2a62d0ff01e8a8efcad56bd48f0f88d208d14..a92ed6d354f21936719f63147f729ca38a5c959e 100644
+--- a/redox-rt/src/arch/riscv64.rs
++++ b/redox-rt/src/arch/riscv64.rs
+@@ -284,7 +284,8 @@ asmfunction!(__relibc_internal_sigentry: ["
+     add  a1, t0, {tcb_sa_off} + {sa_tmp_rt_inf} // out pointer of dequeued realtime sig
+     sd a2, (a1)
+     li a2, {RTINF_SIZE}
+-    li a3, 1
++    // 1 metadata word, CallFlags::WRITE | READ (the dequeued info comes back)
++    li a3, 0x601
+ 1337:
+     auipc a4, %pcrel_hi({proc_fd})
+     addi a4, a4, %pcrel_lo(1337b)
+diff --git a/redox-rt/src/arch/x86_64.rs b/redox-rt/src/arch/x86_64.rs
+index 0271f6bd80e5b32819e577ad4d55ae0c391321b0..5e27ba62adbda5adfd62128ddb9966b0e0b0f5b5 100644
+--- a/redox-rt/src/arch/x86_64.rs
++++ b/redox-rt/src/arch/x86_64.rs
+@@ -266,7 +266,8 @@ asmfunction!(__relibc_internal_sigentry: ["
+     mov rdx, {RTINF_SIZE}
+     mov [rsi], eax
+     lea r8, [rip + {proc_call_sigdeq}]
+-    mov r10, 1
++    // 1 metadata word, CallFlags::WRITE | READ (the dequeued info comes back)
++    mov r10, 0x601
+     mov eax, {SYS_CALL}
+ 
+     fxsave64 [rsi+{sa_tmp_fxsave}-{sa_tmp_rt_inf}]

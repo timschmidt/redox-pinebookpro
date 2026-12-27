@@ -1,0 +1,26 @@
+diff --git a/src/scheme/user.rs b/src/scheme/user.rs
+index b2fd4d2647052deadc3f4875ee5f16058ac56676..2205384a6f37c5cd7e2c71d90f542a1f7386c64b 100644
+--- a/src/scheme/user.rs
++++ b/src/scheme/user.rs
+@@ -638,7 +638,11 @@ impl UserInner {
+         let head_buf_opt = if !head_part_of_buf.is_empty() {
+             // FIXME: Signal context can probably recursively use head/tail.
+             let mut array = BorrowedHtBuf::head_locked(token.downgrade())?;
+-            if READ {
++            // Also when the scheme only writes: the whole page range is
++            // copied back, and a zeroed bounce page overwrote the caller's
++            // bytes past what the scheme wrote (a 4-byte read() into an
++            // 8-byte buffer zeroed the other 4).
++            if READ || WRITE {
+                 array.buf_mut()[..offset].fill(0_u8);
+                 array.buf_mut()[offset + head_len..].fill(0_u8);
+                 let slice = &mut array.buf_mut()[offset..][..head_len];
+@@ -658,7 +662,7 @@ impl UserInner {
+             // FIXME: Signal context can probably recursively use head/tail.
+             let mut array = BorrowedHtBuf::tail_locked(token.downgrade())?;
+ 
+-            if READ {
++            if READ || WRITE {
+                 let (to_copy, to_zero) = array.buf_mut().split_at_mut(tail_size);
+                 to_zero.fill(0_u8);
+ 

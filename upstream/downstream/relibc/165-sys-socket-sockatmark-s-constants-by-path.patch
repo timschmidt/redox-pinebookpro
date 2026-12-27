@@ -1,0 +1,13 @@
+diff --git a/src/header/sys_socket/mod.rs b/src/header/sys_socket/mod.rs
+index 1d620510470c90fc5cad8db3e671c32793261713..b530eae63cfc289bf3ec5c15469c17756f8e2d6d 100644
+--- a/src/header/sys_socket/mod.rs
++++ b/src/header/sys_socket/mod.rs
+@@ -357,7 +357,7 @@ pub unsafe extern "C" fn getsockname(
+ pub unsafe extern "C" fn sockatmark(s: c_int) -> c_int {
+     let mut ty: c_int = 0;
+     let mut len = mem::size_of::<c_int>() as socklen_t;
+-    if unsafe { getsockopt(s, SOL_SOCKET, SO_TYPE, (&raw mut ty).cast(), &mut len) } < 0 {
++    if unsafe { getsockopt(s, constants::SOL_SOCKET, constants::SO_TYPE, (&raw mut ty).cast(), &mut len) } < 0 {
+         if crate::platform::ERRNO.get() == crate::header::errno::ENOTSOCK {
+             crate::platform::ERRNO.set(crate::header::errno::ENOTTY);
+         }

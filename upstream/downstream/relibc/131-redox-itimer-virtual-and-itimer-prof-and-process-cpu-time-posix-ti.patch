@@ -1,0 +1,173 @@
+diff --git a/src/platform/redox/mod.rs b/src/platform/redox/mod.rs
+index 4e430f15417888c9b8719a9768bda96f569f8c34..4a6d51fa179485adc8632a25e1fde50d6e7b6511 100644
+--- a/src/platform/redox/mod.rs
++++ b/src/platform/redox/mod.rs
+@@ -1938,7 +1938,9 @@ impl Pal for Sys {
+ 
+         let path = match clock_id {
+             CLOCK_REALTIME => "/scheme/time/1",
+-            CLOCK_MONOTONIC => "/scheme/time/4",
++            // CPU time is checked against monotonic wake-ups
++            // (timer::kernel_deadline).
++            CLOCK_MONOTONIC | CLOCK_PROCESS_CPUTIME_ID => "/scheme/time/4",
+             _ => return Err(Errno(EINVAL)),
+         };
+         let timerfd = FdGuard::open_into_upper(path, syscall::O_RDWR)?;
+@@ -2035,7 +2037,7 @@ impl Pal for Sys {
+             0,
+         )?;
+ 
+-        let buf_to_write = syscall::TimeSpec::from(&timer_st.next_wake_time.it_value);
++        let buf_to_write = timer::kernel_deadline(timer_st)?;
+         let bytes_written = timer_st.timerfd.write(&buf_to_write)?;
+         if bytes_written < mem::size_of::<timespec>() {
+             return Err(Errno(EIO));
+diff --git a/src/platform/redox/signal.rs b/src/platform/redox/signal.rs
+index ac36550be96827221fba6a3ff76428faab52462e..a15bc3462c0a75d9a57669d19f7e1ad333f57752 100644
+--- a/src/platform/redox/signal.rs
++++ b/src/platform/redox/signal.rs
+@@ -8,14 +8,16 @@ use crate::{
+     error::{Errno, Result},
+     header::{
+         bits_sigset_t::sigset_t,
+-        errno::{EAGAIN, EINVAL, ENOSYS},
++        errno::{EAGAIN, EINVAL},
+         signal::{
+-            SIG_BLOCK, SIG_DFL, SIG_IGN, SIG_SETMASK, SIG_UNBLOCK, SS_DISABLE, SS_ONSTACK,
+-            sigaction, siginfo_t, sigval, stack_t, ucontext_t,
++            SIG_BLOCK, SIG_DFL, SIG_IGN, SIG_SETMASK, SIG_UNBLOCK, SIGEV_SIGNAL, SIGPROF,
++            SIGVTALRM, SS_DISABLE, SS_ONSTACK, sigaction, sigevent, siginfo_t, sigval, stack_t,
++            ucontext_t,
+         },
+-        time::{itimerspec, timespec},
++        time::{CLOCK_PROCESS_CPUTIME_ID, itimerspec, timespec},
+         unistd::alarm::real_timer,
+     },
++    sync::Mutex,
+ };
+ use core::mem::offset_of;
+ use redox_protocols::protocol::ProcKillTarget;
+@@ -49,7 +51,7 @@ impl PalSignal for Sys {
+     #[allow(deprecated)]
+     fn getitimer(which: c_int, out: &mut itimerval) -> Result<()> {
+         check_itimer(which)?;
+-        *out = match real_timer(false) {
++        *out = match itimer(which, false) {
+             Some(timer) => to_itimerval(&Sys::timer_gettime(timer)?),
+             None => itimerval::default(),
+         };
+@@ -99,7 +101,7 @@ impl PalSignal for Sys {
+         };
+         // Disarming needs no timer: only create one to arm it.
+         let disarm = spec.it_value.tv_sec == 0 && spec.it_value.tv_nsec == 0;
+-        let timer = real_timer(!disarm);
++        let timer = itimer(which, !disarm);
+         if let Some(old) = old {
+             *old = match timer {
+                 Some(timer) => to_itimerval(&Sys::timer_gettime(timer)?),
+@@ -287,16 +289,41 @@ impl PalSignal for Sys {
+     }
+ }
+ 
+-/// Only `ITIMER_REAL` exists here: there are no CPU-time timer clocks.
+ #[allow(deprecated)]
+ fn check_itimer(which: c_int) -> Result<()> {
+     match which {
+-        ITIMER_REAL => Ok(()),
+-        ITIMER_VIRTUAL | ITIMER_PROF => Err(Errno(ENOSYS)),
++        ITIMER_REAL | ITIMER_VIRTUAL | ITIMER_PROF => Ok(()),
+         _ => Err(Errno(EINVAL)),
+     }
+ }
+ 
++/// The POSIX timers (as addresses) behind ITIMER_VIRTUAL and ITIMER_PROF,
++/// created on first arming. Both count the process CPU time: the kernel
++/// does not tell user time from system time, so ITIMER_VIRTUAL also
++/// counts time in syscalls.
++static CPU_ITIMERS: Mutex<[Option<usize>; 2]> = Mutex::new([None, None]);
++
++/// The timer of an interval timer, created if `create` (ITIMER_REAL is
++/// alarm()'s).
++#[allow(deprecated)]
++fn itimer(which: c_int, create: bool) -> Option<timer_t> {
++    let (slot, signal) = match which {
++        ITIMER_VIRTUAL => (0, SIGVTALRM),
++        ITIMER_PROF => (1, SIGPROF),
++        _ => return real_timer(create),
++    };
++    let mut timers = CPU_ITIMERS.lock();
++    if timers[slot].is_none() && create {
++        let mut evp = unsafe { core::mem::zeroed::<sigevent>() };
++        evp.sigev_notify = SIGEV_SIGNAL;
++        evp.sigev_signo = signal as c_int;
++        timers[slot] = Sys::timer_create(CLOCK_PROCESS_CPUTIME_ID, &evp)
++            .ok()
++            .map(|timer| timer.addr());
++    }
++    timers[slot].map(core::ptr::without_provenance_mut)
++}
++
+ /// An interval timer's state as `itimerval`, rounding the time left up to a
+ /// whole microsecond: an armed timer never reads as zero (disarmed).
+ #[allow(deprecated)]
+diff --git a/src/platform/redox/timer.rs b/src/platform/redox/timer.rs
+index d30dbfe33fe62bf717c798837fc103baffb568a2..7cfd1ae6282a251a5021c8c99f34754d21872f7c 100644
+--- a/src/platform/redox/timer.rs
++++ b/src/platform/redox/timer.rs
+@@ -5,7 +5,8 @@ use crate::{
+     header::{
+         errno::EIO,
+         signal,
+-        time::{itimerspec, timespec},
++        time::{CLOCK_MONOTONIC, CLOCK_PROCESS_CPUTIME_ID, itimerspec, timespec},
++        unistd::get_cpu_count,
+     },
+     out::Out,
+     platform::{
+@@ -160,6 +161,37 @@ fn timer_expired(timer_st: &mut RlctTimer) -> Result<()> {
+ }
+ 
+ /// Ask the kernel to wake the timer thread at next_wake_time.it_value.
++/// The monotonic time at which the kernel should wake the timer thread.
++///
++/// The process CPU-time clock (ITIMER_PROF, ITIMER_VIRTUAL) has no kernel
++/// timer: the thread wakes when the process could have used the CPU time
++/// left with every CPU busy, and checks the clock again (timer_expired).
++pub(crate) fn kernel_deadline(timer_st: &RlctTimer) -> Result<syscall::TimeSpec> {
++    let due = &timer_st.next_wake_time.it_value;
++    if timer_st.clockid != CLOCK_PROCESS_CPUTIME_ID {
++        return Ok(syscall::TimeSpec::from(due));
++    }
++    static CPUS: AtomicUsize = AtomicUsize::new(0);
++    let mut cpus = CPUS.load(Ordering::Relaxed);
++    if cpus == 0 {
++        cpus = get_cpu_count()
++            .ok()
++            .flatten()
++            .map_or(1, |n| usize::try_from(n).unwrap_or(1).max(1));
++        CPUS.store(cpus, Ordering::Relaxed);
++    }
++    let mut cpu_now = timespec::default();
++    Sys::clock_gettime(CLOCK_PROCESS_CPUTIME_ID, Out::from_mut(&mut cpu_now))?;
++    let mut mono_now = timespec::default();
++    Sys::clock_gettime(CLOCK_MONOTONIC, Out::from_mut(&mut mono_now))?;
++    let left = (ns(due) - ns(&cpu_now)).max(0);
++    let at = ns(&mono_now) + (left / cpus as i128).max(1_000_000);
++    Ok(syscall::TimeSpec {
++        tv_sec: (at / 1_000_000_000) as _,
++        tv_nsec: (at % 1_000_000_000) as _,
++    })
++}
++
+ fn timer_request_wakeup(timer_st: &mut RlctTimer) -> Result<()> {
+     event::queue_ctl(
+         timer_st.eventfd.as_raw_fd(),
+@@ -167,7 +199,7 @@ fn timer_request_wakeup(timer_st: &mut RlctTimer) -> Result<()> {
+         1,
+         0,
+     )?;
+-    let buf_to_write = syscall::TimeSpec::from(&timer_st.next_wake_time.it_value);
++    let buf_to_write = kernel_deadline(timer_st)?;
+     let bytes_written = timer_st.timerfd.write(&buf_to_write)?;
+     if bytes_written < size_of::<timespec>() {
+         return Err(Errno(EIO));

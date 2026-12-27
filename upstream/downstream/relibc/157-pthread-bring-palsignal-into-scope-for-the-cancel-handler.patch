@@ -1,0 +1,17 @@
+diff --git a/src/pthread/mod.rs b/src/pthread/mod.rs
+index 94736f38f29db80dc4aab2743a025dec0a332925..ef275377b06f564b99aa57686a7cfaf53fbce522 100644
+--- a/src/pthread/mod.rs
++++ b/src/pthread/mod.rs
+@@ -65,7 +65,11 @@ pub unsafe fn init() {
+         sa_restorer: None,
+         sa_mask: 0,
+     };
+-    let _ = Sys::sigaction(SIGRT_RLCT_CANCEL as c_int, Some(&action), None);
++    let _ = <Sys as crate::platform::PalSignal>::sigaction(
++        SIGRT_RLCT_CANCEL as c_int,
++        Some(&action),
++        None,
++    );
+ }
+ 
+ //static NEXT_INDEX: AtomicU32 = AtomicU32::new(FIRST_THREAD_IDX + 1);

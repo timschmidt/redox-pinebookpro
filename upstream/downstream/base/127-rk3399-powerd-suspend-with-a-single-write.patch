@@ -1,0 +1,15 @@
+diff --git a/drivers/power/rk3399-powerd/src/main.rs b/drivers/power/rk3399-powerd/src/main.rs
+index 833fa5b5458f35fdebd56732f1b9dd104e526d01..603de828eaa642a5a934dcada4c23f3de6d8f6af 100644
+--- a/drivers/power/rk3399-powerd/src/main.rs
++++ b/drivers/power/rk3399-powerd/src/main.rs
+@@ -591,7 +591,9 @@ pub(crate) fn kernel_suspend(arg: &[u8]) -> std::io::Result<()> {
+     let mut file = SUSPEND
+         .get()
+         .ok_or_else(|| std::io::Error::from_raw_os_error(syscall::ENODEV))?;
+-    file.write_all(arg)
++    // One write: every write suspends, and kernels before 3affaa7 report
++    // 0 bytes written, which write_all would answer with a second suspend.
++    file.write(arg).map(|_| ())
+ }
+ 
+ pub(crate) fn set_system_time(epoch: i64) {

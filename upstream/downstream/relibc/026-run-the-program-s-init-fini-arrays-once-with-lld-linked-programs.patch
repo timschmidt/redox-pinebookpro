@@ -1,0 +1,69 @@
+diff --git a/src/header/stdlib/mod.rs b/src/header/stdlib/mod.rs
+index aa68a64b648d81d8b47ac6a4bafd0d6dc25bdfd3..8f498a7738096cf0bb515f0dc893fb9f49d7bacb 100644
+--- a/src/header/stdlib/mod.rs
++++ b/src/header/stdlib/mod.rs
+@@ -385,11 +385,15 @@ pub unsafe extern "C" fn exit(status: c_int) -> ! {
+         }
+     }
+ 
+-    // Look for the neighbor functions in memory until the end
+-    let mut f = core::ptr::from_ref(unsafe { &__fini_array_end });
+-    while f > &raw const __fini_array_start {
+-        f = unsafe { f.sub(1) };
+-        (unsafe { *f })();
++    // Look for the neighbor functions in memory until the end (only in
++    // static programs: ld.so::fini runs a dynamic program's, see
++    // RUN_EXE_INIT_FINI).
++    if crate::start::RUN_EXE_INIT_FINI.load(core::sync::atomic::Ordering::Relaxed) {
++        let mut f = core::ptr::from_ref(unsafe { &__fini_array_end });
++        while f > &raw const __fini_array_start {
++            f = unsafe { f.sub(1) };
++            (unsafe { *f })();
++        }
+     }
+ 
+     unsafe { ld_so::fini() };
+diff --git a/src/start.rs b/src/start.rs
+index 1164b78cd77cb73aa09a4ebbc113d48aef6f1fd2..112668d41bb438222a9209defe6721e737d8984c 100644
+--- a/src/start.rs
++++ b/src/start.rs
+@@ -146,6 +146,18 @@ pub(crate) unsafe fn init_argv_and_environ(sp: &Stack) {
+     unsafe { platform::environ = platform::OUR_ENVIRON.unsafe_mut().as_mut_ptr() };
+ }
+ 
++/// Whether the program's own init and fini arrays are run here (static
++/// programs) rather than by ld.so (dynamic programs, which ld.so runs as one
++/// of its objects). In a dynamic program libc.so's references to
++/// `__init_array_start` etc. resolve to whatever the executable exports: GNU
++/// ld keeps those symbols local (they resolve to null), but lld exports them,
++/// and then every initializer ran twice (crtbegin registered the
++/// executable's unwind tables twice, which turned libgcc's object list into
++/// a cycle, so exit spun in `__deregister_frame_info`) and every finalizer
++/// too.
++pub(crate) static RUN_EXE_INIT_FINI: core::sync::atomic::AtomicBool =
++    core::sync::atomic::AtomicBool::new(false);
++
+ #[inline(never)]
+ #[unsafe(no_mangle)]
+ pub unsafe extern "C" fn relibc_start_v1(
+@@ -242,8 +254,10 @@ pub unsafe extern "C" fn relibc_start_v1(
+         log::info!("Relibc commit hash: {commit_hash}");
+     }
+ 
++    RUN_EXE_INIT_FINI.store(!is_dynamically_linked, core::sync::atomic::Ordering::Relaxed);
++
+     // Run preinit array
+-    {
++    if !is_dynamically_linked {
+         let mut f = core::ptr::from_ref(unsafe { &__preinit_array_start });
+         while f < &raw const __preinit_array_end {
+             (unsafe { *f })();
+@@ -252,7 +266,7 @@ pub unsafe extern "C" fn relibc_start_v1(
+     }
+ 
+     // Run init array
+-    {
++    if !is_dynamically_linked {
+         let mut f = core::ptr::from_ref(unsafe { &__init_array_start });
+         while f < &raw const __init_array_end {
+             (unsafe { *f })();

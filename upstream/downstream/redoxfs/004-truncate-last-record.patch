@@ -1,0 +1,73 @@
+--- a/src/transaction.rs
++++ b/src/transaction.rs
+@@ -1947,9 +1947,11 @@
+             }
+             assert_eq!(offset, size);
+         } else if !node.data().has_inline_data() {
+-            // Deallocate records
+-            for record in
+-                (size.div_ceil(record_level.bytes())..old_size / record_level.bytes()).rev()
++            // Deallocate records, including a partial last record: it holds
++            // data past the new size that a later extension must not expose.
++            for record in (size.div_ceil(record_level.bytes())
++                ..old_size.div_ceil(record_level.bytes()))
++                .rev()
+             {
+                 self.remove_node_record_ptr(node, record).await?;
+             }
+--- a/src/tests.rs
++++ b/src/tests.rs
+@@ -1169,3 +1169,53 @@
+     })
+     .await;
+ }
++
++#[pollster::test]
++async fn truncate_frees_partial_last_record() {
++    with_redoxfs(async |mut fs| {
++        let root = TreePtr::<Node>::root();
++        let node = fs
++            .tx(async |tx| tx.create_node(root, "t", Node::MODE_FILE | 0o644, 1, 0).await)
++            .await
++            .unwrap();
++        let ptr = node.ptr();
++        let free_empty = fs.allocator().free();
++        // One and a half records of incompressible data.
++        let mut x = 0x1234_5678u32;
++        let data: Vec<u8> = (0..(192 * 1024))
++            .map(|_| {
++                x ^= x << 13;
++                x ^= x >> 17;
++                x ^= x << 5;
++                x as u8
++            })
++            .collect();
++        fs.tx(async |tx| tx.write_node(ptr, 0, &data, 1, 0).await)
++            .await
++            .unwrap();
++        // Shrink into the first record, then grow past the old end.
++        for size in [100, 200 * 1024] {
++            fs.tx(async |tx| tx.truncate_node(ptr, size, 1, 0).await)
++                .await
++                .unwrap();
++        }
++        let got = fs
++            .tx(async |tx| {
++                let mut buf = vec![0u8; 200 * 1024];
++                let n = tx.read_node(ptr, 0, &mut buf, 1, 0).await?;
++                buf.truncate(n);
++                Ok(buf)
++            })
++            .await
++            .unwrap();
++        assert_eq!(got.len(), 200 * 1024);
++        assert_eq!(&got[..100], &data[..100]);
++        assert!(got[100..].iter().all(|&b| b == 0), "old data exposed after regrowing");
++        // Truncating to zero gives back every data block.
++        fs.tx(async |tx| tx.truncate_node(ptr, 0, 1, 0).await)
++            .await
++            .unwrap();
++        assert_eq!(fs.allocator().free(), free_empty);
++    })
++    .await;
++}

@@ -1,0 +1,68 @@
+diff --git a/redox-rt/src/arch/aarch64.rs b/redox-rt/src/arch/aarch64.rs
+index a6d583cfc5f1e3778c0f9cd8f7716ec0270a7f4b..f0d03d59a259af850d740a5eb3ca7978c651217a 100644
+--- a/redox-rt/src/arch/aarch64.rs
++++ b/redox-rt/src/arch/aarch64.rs
+@@ -13,7 +13,11 @@ use super::ForkScratchpad;
+ 
+ // Setup a stack starting from the very end of the address space, and then growing downwards.
+ pub const STACK_TOP: usize = 1 << 47;
+-pub const STACK_SIZE: usize = 1024 * 1024;
++/// The main thread's stack: 8 MiB, as Linux's default limit. Its pages are
++/// only allocated when touched. With 1 MiB, deep recursion that other
++/// systems handle overflowed it (CPython's C recursion limit assumes the
++/// usual size: test_json test_endless_recursion crashed).
++pub const STACK_SIZE: usize = 8 * 1024 * 1024;
+ 
+ /// Return from a signal or exception handler (this port's kernel): x0 is the
+ /// address of the `ArchIntRegs` frame, from which the kernel restores x0-x30,
+diff --git a/redox-rt/src/arch/i686.rs b/redox-rt/src/arch/i686.rs
+index d14389cd5fd183f74ecba8872e91a9c51546b99b..9472a14b23226bee9c0507af02b0b613aefb11db 100644
+--- a/redox-rt/src/arch/i686.rs
++++ b/redox-rt/src/arch/i686.rs
+@@ -20,7 +20,11 @@ use super::ForkScratchpad;
+ 
+ // Setup a stack starting from the very end of the address space, and then growing downwards.
+ pub const STACK_TOP: usize = 1 << 31;
+-pub const STACK_SIZE: usize = 1024 * 1024;
++/// The main thread's stack: 8 MiB, as Linux's default limit. Its pages are
++/// only allocated when touched. With 1 MiB, deep recursion that other
++/// systems handle overflowed it (CPython's C recursion limit assumes the
++/// usual size: test_json test_endless_recursion crashed).
++pub const STACK_SIZE: usize = 8 * 1024 * 1024;
+ 
+ #[derive(Debug, Default)]
+ #[repr(C)]
+diff --git a/redox-rt/src/arch/riscv64.rs b/redox-rt/src/arch/riscv64.rs
+index 281955b41da170d370260b96b60508ec2cab946d..33f2a62d0ff01e8a8efcad56bd48f0f88d208d14 100644
+--- a/redox-rt/src/arch/riscv64.rs
++++ b/redox-rt/src/arch/riscv64.rs
+@@ -13,7 +13,11 @@ use super::ForkScratchpad;
+ 
+ // Setup a stack starting from the very end of the address space, and then growing downwards.
+ pub const STACK_TOP: usize = 1 << 38;
+-pub const STACK_SIZE: usize = 1024 * 1024;
++/// The main thread's stack: 8 MiB, as Linux's default limit. Its pages are
++/// only allocated when touched. With 1 MiB, deep recursion that other
++/// systems handle overflowed it (CPython's C recursion limit assumes the
++/// usual size: test_json test_endless_recursion crashed).
++pub const STACK_SIZE: usize = 8 * 1024 * 1024;
+ 
+ #[derive(Debug, Default)]
+ #[repr(C)]
+diff --git a/redox-rt/src/arch/x86_64.rs b/redox-rt/src/arch/x86_64.rs
+index 1b29cbf234f38adb45572f777e2ec231a59136ee..0271f6bd80e5b32819e577ad4d55ae0c391321b0 100644
+--- a/redox-rt/src/arch/x86_64.rs
++++ b/redox-rt/src/arch/x86_64.rs
+@@ -24,7 +24,11 @@ use super::ForkScratchpad;
+ 
+ // Setup a stack starting from the very end of the address space, and then growing downwards.
+ pub const STACK_TOP: usize = 1 << 47;
+-pub const STACK_SIZE: usize = 1024 * 1024;
++/// The main thread's stack: 8 MiB, as Linux's default limit. Its pages are
++/// only allocated when touched. With 1 MiB, deep recursion that other
++/// systems handle overflowed it (CPython's C recursion limit assumes the
++/// usual size: test_json test_endless_recursion crashed).
++pub const STACK_SIZE: usize = 8 * 1024 * 1024;
+ 
+ #[derive(Debug, Default)]
+ #[repr(C)]

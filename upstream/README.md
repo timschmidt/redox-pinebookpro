@@ -57,3 +57,6 @@ Source IDs refer to the original component history, which the snapshot
 checkout does not retain. Mail IDs refer to the staged revision. Test
 claims in historical messages concern the original port. See the
 [external validation notes](external/README.md) for checks on these revisions.
+
+[Downstream technical review](downstream/README.md) covers Redox components,
+the filesystem library deltas, dependencies, exclusions and replay results.

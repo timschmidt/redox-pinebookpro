@@ -1,0 +1,65 @@
+diff --git a/src/platform/redox/socket.rs b/src/platform/redox/socket.rs
+index a9f323e87a15a0ca0f3bd56366050927194d025d..8e7ccf064f719fe55721d2afa8796c3b6a43717f 100644
+--- a/src/platform/redox/socket.rs
++++ b/src/platform/redox/socket.rs
+@@ -22,7 +22,7 @@ use crate::{
+             EPIPE, EPROTONOSUPPORT,
+         },
+         fcntl,
+-        netinet_in::{in_addr, in_port_t, sockaddr_in},
++        netinet_in::{in_addr, in_addr_t, in_port_t, sockaddr_in},
+         signal::SIGPIPE,
+         sys_select::timeval,
+         sys_socket::{
+@@ -126,32 +126,32 @@ fn inner_af_unix(buf: &[u8], address_dst: &mut [u8]) -> socklen_t {
+     true_len + 1
+ }
+ 
+-/// Copies address data bytes to address_dst, truncating if necessary, and always returns the
+-/// length of the true value.
+-fn inner_af_inet(local: bool, buf: &[u8], address_dst: &mut [u8]) -> socklen_t {
+-    // TODO: any unwrap here is the result of bugs from netstack, but prefer to recover with EIO if possible
++/// Parses the local (or remote) "ADDR:PORT" part of a netstack socket path,
++/// "REMOTE/LOCAL".
++fn parse_inet_path(local: bool, buf: &[u8]) -> Option<(in_addr_t, in_port_t)> {
+     let mut parts = buf.split(|c| *c == b'/');
+     if local {
+         // Skip the remote part
+         parts.next();
+     }
+-    let mut unparsed_addr = Vec::from(parts.next().expect("missing address"));
+-
+-    let sep = memchr::memchr(b':', &unparsed_addr).expect("missing port");
+-    let (raw_addr, rest) = unparsed_addr.split_at_mut(sep);
+-    let (colon, raw_port) = rest.split_at_mut(1);
+-    let port = str::from_utf8(raw_port)
+-        .expect("non-utf8 port")
+-        .parse()
+-        .expect("invalid port");
+-
+-    // Make address be followed by a NUL-byte
+-    colon[0] = b'\0';
+-
++    let unparsed_addr = parts.next()?;
++    let sep = memchr::memchr(b':', unparsed_addr)?;
++    let (raw_addr, rest) = unparsed_addr.split_at(sep);
++    let port = str::from_utf8(&rest[1..]).ok()?.parse().ok()?;
+     trace_log!("address: {:?}, port: {:?}", str::from_utf8(raw_addr), port);
++    let addr = inet_aton_inner(raw_addr).ok()?;
++    Some((addr, port))
++}
+ 
+-    let addr = inet_aton_inner(raw_addr)
+-        .expect("inet_aton might be broken, failed to parse netstack address");
++/// Copies address data bytes to address_dst, truncating if necessary, and always returns the
++/// length of the true value.
++fn inner_af_inet(local: bool, buf: &[u8], address_dst: &mut [u8]) -> socklen_t {
++    // A socket that is not bound or connected yet has no address in its
++    // path: report 0.0.0.0:0 like Linux does, rather than panicking.
++    let (addr, port) = parse_inet_path(local, buf).unwrap_or_else(|| {
++        log::debug!("socket path {:?} has no address", str::from_utf8(buf));
++        (0, 0)
++    });
+ 
+     let ret = sockaddr_in {
+         sin_family: AF_INET as sa_family_t,

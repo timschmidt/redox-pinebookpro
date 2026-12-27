@@ -1,0 +1,48 @@
+{
+  "base": "f5ed774593458e116e69731a3ffa59e2a6408d4e",
+  "tree": "1967fc22d7017a928dee8cc485925629fe6fe3c2",
+  "patches": [
+    {
+      "file": "001-round-ilogb-expl-tgammal-ieee-flags-and-sign.patch",
+      "source": [
+        "3c29fcb21e62bd9cb6863328232bc262dff6bf42"
+      ]
+    },
+    {
+      "file": "002-float-functions-that-lost-precision-evaluate-in-double-round-once.patch",
+      "source": [
+        "df09d0be528515377a99d459f2867e482ac5ff96"
+      ]
+    },
+    {
+      "file": "003-csinf-ccosf-ctanf-keep-them-in-double.patch",
+      "source": [
+        "98de37cdf38d1996ab7d9369d7956c3d81ab17f2"
+      ]
+    },
+    {
+      "file": "004-cacosh-cacoshl-the-principal-value.patch",
+      "source": [
+        "28f8d6d712c0c397bcab6d66c5b576e3547c5fbc"
+      ]
+    },
+    {
+      "file": "005-cacos-casin-catan-and-the-hyperbolic-ones-kahan-s-formulas-annex-g.patch",
+      "source": [
+        "90c97412d912de3a9a137f0a3e0fa9f5caeaa99f"
+      ]
+    },
+    {
+      "file": "006-complex-exp-log-and-trigonometric-functions-special-values-nan-pro.patch",
+      "source": [
+        "7f020116af8ae4f35a535e55303ae0ef36124bce"
+      ]
+    },
+    {
+      "file": "007-hypot-correctly-rounded-by-an-fma-correction.patch",
+      "source": [
+        "44eef4d9b0200e906cdcd9b61e10e460b3050983"
+      ]
+    }
+  ]
+}

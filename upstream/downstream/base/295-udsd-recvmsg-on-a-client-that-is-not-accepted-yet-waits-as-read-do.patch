@@ -1,0 +1,22 @@
+diff --git a/udsd/src/stream.rs b/udsd/src/stream.rs
+index 9b5df8e825cda30b824f922bfd273ce508645ed2..4032ebddac2dffb1101b75d4288edd8815e27109 100644
+--- a/udsd/src/stream.rs
++++ b/udsd/src/stream.rs
+@@ -842,6 +842,17 @@ impl super::scheme::Socket for Socket {
+                 // Remote dropped, send EOF
+                 return Self::write_eof(msg_stream);
+             }
++            // Connected but not accepted yet: wait for data, as read does.
++            // (The queue holds this end's own parked writes until accept.)
++            // It answered ENOTCONN, so a Wayland client's first recvmsg
++            // failed whenever the compositor had not accepted yet.
++            State::Connecting => {
++                return if flags & O_NONBLOCK == O_NONBLOCK || msg_flags.nonblock() {
++                    Err(Error::new(EAGAIN))
++                } else {
++                    Err(Error::new(EWOULDBLOCK))
++                };
++            }
+             // Not connected: ENOTCONN, as POSIX says (it was EOPNOTSUPP).
+             _ => return Err(Error::new(ENOTCONN)),
+         };

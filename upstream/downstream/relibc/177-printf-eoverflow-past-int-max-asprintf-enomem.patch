@@ -1,0 +1,78 @@
+diff --git a/src/c_vec.rs b/src/c_vec.rs
+index 7facbdf6e7fd8eea3d429f1284b2adbdc99ad1de..7b3116fea521081a4fb4a7aa269a0417ef08e391 100644
+--- a/src/c_vec.rs
++++ b/src/c_vec.rs
+@@ -214,6 +214,7 @@ impl<'a, T> IntoIterator for &'a mut CVec<T> {
+ impl Write for CVec<u8> {
+     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+         self.extend_from_slice(buf).map_err(|_| {
++            crate::platform::ERRNO.set(crate::header::errno::ENOMEM);
+             io::Error::new(
+                 io::ErrorKind::Other,
+                 "AllocStringWriter::write failed to allocate",
+diff --git a/src/header/stdio/mod.rs b/src/header/stdio/mod.rs
+index 929e97891ede8a10a9760c31decab0f56fcc2e56..9a47fceb2cd07945572e878451fdf441948566ff 100644
+--- a/src/header/stdio/mod.rs
++++ b/src/header/stdio/mod.rs
+@@ -1661,12 +1661,11 @@ pub unsafe extern "C" fn vasprintf(
+     if ret < 0 {
+         return ret;
+     }
+-    if let Err(crate::c_vec::AllocError) = alloc_writer.push(0)
+-        && let Err(crate::c_vec::AllocError) = alloc_writer.shrink_to_fit()
+-    {
++    if let Err(crate::c_vec::AllocError) = alloc_writer.push(0) {
+         platform::ERRNO.set(errno::ENOMEM);
+         return -1;
+     }
++    let _ = alloc_writer.shrink_to_fit();
+     unsafe { *strp = alloc_writer.leak().cast::<c_char>() };
+     ret
+ }
+diff --git a/src/header/stdio/printf.rs b/src/header/stdio/printf.rs
+index b45c0458469dfbbd8cc5c58c4ebe90000e8642fe..5cd143609574fe1a0fd009d9f79439b3df56d510 100644
+--- a/src/header/stdio/printf.rs
++++ b/src/header/stdio/printf.rs
+@@ -465,8 +465,12 @@ fn pad<W: Write>(
+     range: Range<usize>,
+ ) -> io::Result<()> {
+     if current_side {
+-        for _ in range {
+-            w.write_all(&[pad_char])?;
++        let chunk = [pad_char; 64];
++        let mut left = range.len();
++        while left > 0 {
++            let n = left.min(chunk.len());
++            w.write_all(&chunk[..n])?;
++            left -= n;
+         }
+     }
+     Ok(())
+@@ -970,6 +974,15 @@ pub(crate) unsafe fn inner_printf<T: c_str::Kind>(
+         } else {
+             signed_space.cast_unsigned()
+         };
++        // Every conversion writes at least its width: fail before writing
++        // what could never be counted in an int (printf("%*s", INT_MAX,
++        // ...) wrote 2 GiB first, or ran out of memory without errno).
++        if arg.fmtkind != FmtKind::Percent
++            && w.written.saturating_add(pad_space.max(pad_zero)) > c_int::MAX as usize
++        {
++            platform::ERRNO.set(errno::EOVERFLOW);
++            return Err(io::Error::new(io::ErrorKind::Other, "EOVERFLOW"));
++        }
+         let intkind = arg.intkind;
+         let fmt = arg.fmt;
+         let fmtkind = arg.fmtkind;
+@@ -1353,7 +1366,10 @@ pub(crate) unsafe fn inner_printf<T: c_str::Kind>(
+             }
+         }
+     }
+-    Ok(c_int::try_from(w.written).unwrap_or(c_int::MAX))
++    c_int::try_from(w.written).map_err(|_| {
++        platform::ERRNO.set(errno::EOVERFLOW);
++        io::Error::new(io::ErrorKind::Other, "EOVERFLOW")
++    })
+ }
+ 
+ /// Implementation of `printf` formatting function, generic over a `writer`

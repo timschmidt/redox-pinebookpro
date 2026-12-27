@@ -1,0 +1,130 @@
+diff --git a/src/header/iconv/mod.rs b/src/header/iconv/mod.rs
+index 51a1f031870b5f8006a4c0a3e05ab4b79c0bfa8d..cd4ace3789ab3d0c7955b696b9f09c2f2b0ea860 100644
+--- a/src/header/iconv/mod.rs
++++ b/src/header/iconv/mod.rs
+@@ -32,7 +32,8 @@ enum Endian {
+ enum Charset {
+     Utf8,
+     /// UTF-16 or UTF-32 without an order: a byte order mark decides when
+-    /// reading (big endian without one); written big endian with no mark.
++    /// reading (native order without one); written in native order after a
++    /// mark, as glibc does.
+     Utf16(Option<Endian>),
+     Utf32(Option<Endian>),
+     /// UCS-2: UTF-16 without surrogates.
+@@ -57,6 +58,8 @@ struct Conv {
+     /// The byte order a mark gave the input, for the conversion's life (or
+     /// until a reset).
+     from_order: Option<Endian>,
++    /// A byte order mark is still to be written before the output.
++    to_mark: bool,
+ }
+ 
+ const NATIVE: Endian = if cfg!(target_endian = "little") {
+@@ -84,7 +87,8 @@ fn charset(name: &[u8]) -> Option<Charset> {
+         b"UTF32LE" | b"UCS4LE" => Charset::Utf32(Some(Endian::Little)),
+         b"UTF32BE" | b"UCS4BE" => Charset::Utf32(Some(Endian::Big)),
+         b"WCHART" => Charset::Utf32(Some(NATIVE)),
+-        b"UCS2" | b"UCS2BE" => Charset::Ucs2(Endian::Big),
++        b"UCS2" => Charset::Ucs2(NATIVE),
++        b"UCS2BE" => Charset::Ucs2(Endian::Big),
+         b"UCS2LE" => Charset::Ucs2(Endian::Little),
+         b"ASCII" | b"USASCII" | b"ANSIX3.41968" | b"646" => Charset::Ascii,
+         b"ISO88591" | b"LATIN1" | b"L1" | b"ISO885911987" | b"CP819" => Charset::Latin1,
+@@ -193,7 +197,7 @@ fn decode(cs: Charset, order: Option<Endian>, b: &[u8]) -> Decoded {
+                     _ => {}
+                 }
+             }
+-            let order = order.unwrap_or(Endian::Big);
++            let order = order.unwrap_or(NATIVE);
+             let u = unit16(b, order);
+             match u {
+                 0xD800..=0xDBFF if matches!(cs, Charset::Utf16(_)) => {
+@@ -221,7 +225,7 @@ fn decode(cs: Charset, order: Option<Endian>, b: &[u8]) -> Decoded {
+                     _ => {}
+                 }
+             }
+-            let c = unit32(b, fixed.or(order).unwrap_or(Endian::Big));
++            let c = unit32(b, fixed.or(order).unwrap_or(NATIVE));
+             if valid(c) {
+                 Decoded::Char(c, 4)
+             } else {
+@@ -263,7 +267,7 @@ fn encode(cs: Charset, c: u32, out: &mut [u8; 4]) -> Option<usize> {
+             Some(ch.encode_utf8(out).len())
+         }
+         Charset::Utf16(order) => {
+-            let order = order.unwrap_or(Endian::Big);
++            let order = order.unwrap_or(NATIVE);
+             if c >= 0x10000 {
+                 let c = c - 0x10000;
+                 put16(out, 0, 0xD800 + (c >> 10), order);
+@@ -282,7 +286,7 @@ fn encode(cs: Charset, c: u32, out: &mut [u8; 4]) -> Option<usize> {
+             Some(2)
+         }
+         Charset::Utf32(order) => {
+-            *out = match order.unwrap_or(Endian::Big) {
++            *out = match order.unwrap_or(NATIVE) {
+                 Endian::Big => c.to_be_bytes(),
+                 Endian::Little => c.to_le_bytes(),
+             };
+@@ -318,6 +322,11 @@ fn encode(cs: Charset, c: u32, out: &mut [u8; 4]) -> Option<usize> {
+     }
+ }
+ 
++/// Whether output in `cs` begins with a byte order mark.
++fn marked(cs: Charset) -> bool {
++    matches!(cs, Charset::Utf16(None) | Charset::Utf32(None))
++}
++
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/iconv_open.html>.
+ #[unsafe(no_mangle)]
+ pub unsafe extern "C" fn iconv_open(tocode: *const c_char, fromcode: *const c_char) -> iconv_t {
+@@ -347,6 +356,7 @@ pub unsafe extern "C" fn iconv_open(tocode: *const c_char, fromcode: *const c_ch
+         to,
+         unconvertible,
+         from_order: None,
++        to_mark: marked(to),
+     }))
+     .cast()
+ }
+@@ -380,6 +390,7 @@ pub unsafe extern "C" fn iconv(
+     // No input: back to the initial state (no shift sequence to write).
+     if inbuf.is_null() || unsafe { (*inbuf).is_null() } {
+         conv.from_order = None;
++        conv.to_mark = marked(conv.to);
+         return 0;
+     }
+ 
+@@ -413,6 +424,12 @@ pub unsafe extern "C" fn iconv(
+             }
+         };
+ 
++        let mut mark = [0_u8; 4];
++        let mark_len = if conv.to_mark {
++            encode(conv.to, 0xFEFF, &mut mark).unwrap_or(0)
++        } else {
++            0
++        };
+         let mut bytes = [0_u8; 4];
+         let len = match encode(conv.to, c, &mut bytes) {
+             Some(len) => len,
+@@ -431,6 +448,19 @@ pub unsafe extern "C" fn iconv(
+                 }
+             },
+         };
++        // The mark goes out on its own, as glibc writes it.
++        if mark_len > 0 {
++            if mark_len > out_left {
++                error = E2BIG;
++                break;
++            }
++            unsafe {
++                core::ptr::copy_nonoverlapping(mark.as_ptr(), output, mark_len);
++                output = output.add(mark_len);
++            }
++            out_left -= mark_len;
++            conv.to_mark = false;
++        }
+         if len > out_left {
+             error = E2BIG;
+             break;

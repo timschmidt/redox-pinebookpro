@@ -1,0 +1,59 @@
+diff --git a/src/platform/redox/mod.rs b/src/platform/redox/mod.rs
+index 9f8139fac4d0821a6effcb89c06223f13d774804..a505b1e95e21548f39f7848961bcc3d8fff6ccc9 100644
+--- a/src/platform/redox/mod.rs
++++ b/src/platform/redox/mod.rs
+@@ -31,7 +31,7 @@ use crate::{
+     header::{
+         bits_sigset_t::sigset_t,
+         errno::{
+-            EACCES, EAGAIN, EBADF, EBADFD, EFAULT, EFBIG, EINTR, EINVAL, EIO, EMFILE, ENAMETOOLONG,
++            EACCES, EAGAIN, EBADF, EBADFD, EFAULT, EFBIG, EINTR, EINVAL, EIO, EISDIR, EMFILE, ENAMETOOLONG,
+             ENOENT, ENOEXEC, ENOMEM, ENOSYS, EOPNOTSUPP, EOVERFLOW, EPERM, EPIPE, EWOULDBLOCK,
+         },
+         fcntl::{
+@@ -620,7 +620,17 @@ impl Pal for Sys {
+             }
+         }
+ 
+-        let file = openat2(dirfd, path, flags, fcntl::O_PATH)?;
++        // "name/" must be a directory (ENOTDIR otherwise), and a symlink
++        // there is followed even with AT_SYMLINK_NOFOLLOW (as on Linux).
++        let (flags, oflags) = if ends_with_slash(path) {
++            (
++                flags & !fcntl::AT_SYMLINK_NOFOLLOW,
++                fcntl::O_PATH | fcntl::O_DIRECTORY,
++            )
++        } else {
++            (flags, fcntl::O_PATH)
++        };
++        let file = openat2(dirfd, path, flags, oflags)?;
+         libredox::fstat(*file as usize, Some(buf))?;
+         Ok(())
+     }
+@@ -1202,6 +1212,17 @@ impl Pal for Sys {
+     }
+ 
+     fn openat(dirfd: c_int, path: CStr, oflag: c_int, mode: mode_t) -> Result<c_int> {
++        // A path that ends with '/' names a directory (POSIX): it was
++        // ignored, so open("missing/", O_CREAT) made a regular file and
++        // open("file/") opened the file (CPython shutil.copyfile to a
++        // missing directory). O_CREAT on such a path is EISDIR, as on Linux.
++        let mut oflag = oflag;
++        if ends_with_slash(path) {
++            if oflag & fcntl::O_CREAT == fcntl::O_CREAT {
++                return Err(Errno(EISDIR));
++            }
++            oflag |= fcntl::O_DIRECTORY;
++        }
+         let path = RedoxStr::new_from_c(path.to_cstr()).ok_or(Errno(EINVAL))?;
+ 
+         // POSIX states that umask should affect the following:
+@@ -2311,3 +2332,8 @@ impl Sys {
+         Ok((start, len))
+     }
+ }
++
++/// Whether `path` ends with '/', so that it has to name a directory.
++fn ends_with_slash(path: CStr) -> bool {
++    path.to_bytes().last() == Some(&b'/')
++}

@@ -1,0 +1,304 @@
+# base downstream review
+
+[Downstream only](../README.md). Original changes by Timothy Schmidt with Claude Opus 5.5.
+Base `9aa20b1a39cdbc55b7db23a798ef16e97ea1a198`. [Replay manifest](series.json).
+
+| Diff | Scope | Source commits |
+| --- | --- | --- |
+| [1](001-hwd-only-start-pcid-when-the-device-tree-has-an-ecam-pci-host.patch) | hwd: only start pcid when the device tree has an ECAM PCI host | 9a83ab5b4, d60405e18 |
+| [2](002-rk3399-sd-and-emmc-driver-drivers-storage-rk3399-mmcd-src-dwmmc-rs.patch) | RK3399 SD and eMMC driver / drivers/storage/rk3399-mmcd/src/dwmmc.rs | ff936a979, eeb828030, ef5d154f4, dae86c245 |
+| [3](003-rk3399-sd-and-emmc-driver-drivers-storage-rk3399-mmcd-src-main-rs.patch) | RK3399 SD and eMMC driver / drivers/storage/rk3399-mmcd/src/main.rs | ff936a979, eeb828030, ef5d154f4, dae86c245 |
+| [4](004-rk3399-sd-and-emmc-driver-drivers-storage-rk3399-mmcd-src-sdhci-rs.patch) | RK3399 SD and eMMC driver / drivers/storage/rk3399-mmcd/src/sdhci.rs | ff936a979, eeb828030, ef5d154f4, dae86c245 |
+| [5](005-rk3399-sd-and-emmc-driver.patch) | RK3399 SD and eMMC driver | ff936a979, eeb828030, ef5d154f4, dae86c245 |
+| [6](006-ohci-host-controller-drivers-usb-ohcid-src-hc-rs.patch) | OHCI host controller / drivers/usb/ohcid/src/hc.rs | 8dabffc56, 972a22e10, 659278e13, 310927106 |
+| [7](007-ohci-host-controller-drivers-usb-ohcid-src-main-rs.patch) | OHCI host controller / drivers/usb/ohcid/src/main.rs | 8dabffc56, 972a22e10, 659278e13, 310927106 |
+| [8](008-ohci-host-controller-drivers-usb-ohcid-src-ohci-rs.patch) | OHCI host controller / drivers/usb/ohcid/src/ohci.rs | 8dabffc56, 972a22e10, 659278e13, 310927106 |
+| [9](009-ohci-host-controller-drivers-usb-ohcid-src-scheme-rs.patch) | OHCI host controller / drivers/usb/ohcid/src/scheme.rs | 8dabffc56, 972a22e10, 659278e13, 310927106 |
+| [10](010-ohci-host-controller.patch) | OHCI host controller | 8dabffc56, 972a22e10, 659278e13, 310927106 |
+| [11](011-ohcid-resume-rk3399-usb2-phy-host-port-before-touching-the-control.patch) | ohcid: resume RK3399 USB2 PHY host port before touching the controller | 8ee872725 |
+| [12](012-init-development-overlay-service-order-ohcid-after-it.patch) | init: development overlay service; order ohcid after it | 2d80892ed |
+| [13](013-rk3399-power-and-rtc-service-drivers-power-rk3399-powerd-src-i2c-r.patch) | RK3399 power and RTC service / drivers/power/rk3399-powerd/src/i2c.rs | 2ad146b78 |
+| [14](014-rk3399-power-and-rtc-service-drivers-power-rk3399-powerd-src-main.patch) | RK3399 power and RTC service / drivers/power/rk3399-powerd/src/main.rs | 2ad146b78 |
+| [15](015-rk3399-power-and-rtc-service-drivers-power-rk3399-powerd-src-schem.patch) | RK3399 power and RTC service / drivers/power/rk3399-powerd/src/scheme.rs | 2ad146b78 |
+| [16](016-rk3399-power-and-rtc-service-drivers-power-rk3399-powerd-src-soc-r.patch) | RK3399 power and RTC service / drivers/power/rk3399-powerd/src/soc.rs | 2ad146b78 |
+| [17](017-rk3399-power-and-rtc-service.patch) | RK3399 power and RTC service | 2ad146b78 |
+| [18](018-rk3399-powerd-start-after-dev-overlay.patch) | rk3399-powerd: start after dev overlay | 62e26ce6a |
+| [19](019-devmem-physical-register-peek-poke-tool-for-hardware-bring-up-aarc.patch) | devmem: physical register peek/poke tool for hardware bring-up (aarch64) | 2df7a2ec5 |
+| [20](020-common-driver-disable-bootloader-env-switch-honor-it-in-ohcid-and.patch) | common: DRIVER_DISABLE bootloader env switch; honor it in ohcid and rk3399-powerd | 01b8f5250 |
+| [21](021-devmem-initialize-common.patch) | devmem: initialize common | 5baf4ccc3 |
+| [22](022-ohcid-ungate-the-rk3399-usb2-phy-reference-clock-before-using-the.patch) | ohcid: ungate the RK3399 USB2 PHY reference clock before using the controller | 0d109eac1 |
+| [23](023-usbhidd-ignore-keyboard-usage-0-no-event-instead-of-warning.patch) | usbhidd: ignore keyboard usage 0 (no event) instead of warning | 529d91447 |
+| [24](024-rk3399-powerd-allow-root-to-set-the-rk808-rtc-via-scheme-power-rtc.patch) | rk3399-powerd: allow root to set the RK808 RTC via /scheme/power/rtc | a5fa6a777 |
+| [25](025-rk3399-powerd-keep-update-time-offset-open-across-setrens.patch) | rk3399-powerd: keep update_time_offset open across setrens | 5015bdd66 |
+| [26](026-rk3399-powerd-keep-the-last-valid-battery-soc-instead-of-reporting.patch) | rk3399-powerd: keep the last valid battery SoC instead of reporting 255 as full | d509226ee |
+| [27](027-rk3399-powerd-power-off-through-the-rk808-on-kernel-shutdown.patch) | rk3399-powerd: power off through the RK808 on kernel shutdown | 972183542 |
+| [28](028-rk3399-powerd-cpu-temperature-and-over-temperature-power-off.patch) | rk3399-powerd: CPU temperature and over-temperature power off | 9fff8e12f |
+| [29](029-rk3399-powerd-cpu-frequency-scaling-with-thermal-limits.patch) | rk3399-powerd: CPU frequency scaling with thermal limits | 0cce0cf82 |
+| [30](030-rk3399-powerd-panel-backlight-brightness-via-scheme-power-backligh.patch) | rk3399-powerd: panel backlight brightness via /scheme/power/backlight | e2a09981a |
+| [31](031-usb-dwc3-xhci-on-device-tree-platforms-fix-large-xhci-transfers-en.patch) | USB: DWC3 xHCI on device tree platforms; fix large xHCI transfers; enable usbscsid | 0799198b0 |
+| [32](032-xhcid-bring-up-the-rk3399-type-c-phy-for-usb-3-superspeed.patch) | xhcid: bring up the RK3399 Type-C PHY for USB 3 SuperSpeed | 6fd3fb5d0 |
+| [33](033-xhcid-endpoint-stall-recovery-wrapping-tds-ctl-deadlock.patch) | xhcid: endpoint stall recovery, wrapping TDs, ctl deadlock | bfa589a46 |
+| [34](034-usbscsid-read-10-write-10-stall-recovery-retries.patch) | usbscsid: READ(10)/WRITE(10), stall recovery, retries | f8383690d |
+| [35](035-usbscsid-1-mib-transfers-for-superspeed-devices.patch) | usbscsid: 1 MiB transfers for SuperSpeed devices | 32c8e7079 |
+| [36](036-xhcid-retry-usb3-phy-power-on-on-rk3399.patch) | xhcid: retry USB3 PHY power-on on rk3399 | 86dcba313 |
+| [37](037-rk3399-powerd-enable-always-on-rk808-ldos-from-the-device-tree.patch) | rk3399-powerd: enable always-on RK808 LDOs from the device tree | 6f98b3475 |
+| [38](038-rk3399-audiod-drivers-audio-rk3399-audiod-src-hw-rs.patch) | rk3399-audiod / drivers/audio/rk3399-audiod/src/hw.rs | 756a565dc |
+| [39](039-rk3399-audiod-drivers-audio-rk3399-audiod-src-main-rs.patch) | rk3399-audiod / drivers/audio/rk3399-audiod/src/main.rs | 756a565dc |
+| [40](040-rk3399-audiod-pinebook-pro-audio-es8316-over-i2s1.patch) | rk3399-audiod: Pinebook Pro audio (ES8316 over I2S1) | 756a565dc |
+| [41](041-rk3399-powerd-power-key-and-lid-switch-rk808-load-switches.patch) | rk3399-powerd: power key and lid switch; RK808 load switches | 7c7dca487 |
+| [42](042-ohcid-completion-interrupts-from-the-device-tree.patch) | ohcid: completion interrupts from the device tree | 93cd745a3 |
+| [43](043-rk3399-wifid-drivers-net-rk3399-wifid-src-board-rs.patch) | rk3399-wifid / drivers/net/rk3399-wifid/src/board.rs | c4d610886 |
+| [44](044-rk3399-wifid-drivers-net-rk3399-wifid-src-sdio-rs.patch) | rk3399-wifid / drivers/net/rk3399-wifid/src/sdio.rs | c4d610886 |
+| [45](045-rk3399-wifid-sdio-bring-up-of-the-pinebook-pro-bcm43456-powerd-rk8.patch) | rk3399-wifid: SDIO bring-up of the Pinebook Pro BCM43456; powerd: RK808 CLKOUT2 | c4d610886 |
+| [46](046-rk3399-wifid-drivers-net-rk3399-wifid-src-bus-rs.patch) | rk3399-wifid / drivers/net/rk3399-wifid/src/bus.rs | 6197c6f27 |
+| [47](047-rk3399-wifid-drivers-net-rk3399-wifid-src-chip-rs.patch) | rk3399-wifid / drivers/net/rk3399-wifid/src/chip.rs | 6197c6f27 |
+| [48](048-rk3399-wifid-download-and-boot-the-bcm43456-firmware-sdpcm-bcdc-bu.patch) | rk3399-wifid: download and boot the BCM43456 firmware; SDPCM/BCDC bus | 6197c6f27 |
+| [49](049-rk3399-wifid-drivers-net-rk3399-wifid-src-main-rs.patch) | rk3399-wifid / drivers/net/rk3399-wifid/src/main.rs | e2b8033b2 |
+| [50](050-rk3399-wifid-drivers-net-rk3399-wifid-src-wl-rs.patch) | rk3399-wifid / drivers/net/rk3399-wifid/src/wl.rs | e2b8033b2 |
+| [51](051-rk3399-wifid-wpa2-station-mode-and-network-wifi-adapter.patch) | rk3399-wifid: WPA2 station mode and network.wifi adapter | e2b8033b2 |
+| [52](052-netstack-answer-icmp-echo-requests-256-kib-tcp-receive-buffers.patch) | netstack: answer ICMP echo requests; 256 KiB TCP receive buffers | 62e67cf9c |
+| [53](053-rk3399-mmcd-sd-card-at-50-mhz-high-speed.patch) | rk3399-mmcd: SD card at 50 MHz high speed | 71b4393c3 |
+| [54](054-rk3399-mmcd-sd-block-transfers-through-the-idmac.patch) | rk3399-mmcd: SD block transfers through the IDMAC | 50f493836 |
+| [55](055-ohcid-drivers-usb-ohcid-src-ehci-rs.patch) | ohcid / drivers/usb/ohcid/src/ehci.rs | 077228859 |
+| [56](056-ohcid-ehci-backend-for-usb-2-0-high-speed.patch) | ohcid: EHCI backend for USB 2.0 high speed | 077228859 |
+| [57](057-init-d-ohcid-also-drives-ehci.patch) | init.d: ohcid also drives EHCI | 1587dcce4 |
+| [58](058-rk3399-mmcd-interrupt-driven-sd-dma-sleeping-busy-waits.patch) | rk3399-mmcd: interrupt-driven SD DMA, sleeping busy waits | 6d64e42b4 |
+| [59](059-xhcid-use-the-device-tree-interrupt-for-dwc3-controllers.patch) | xhcid: use the device tree interrupt for DWC3 controllers | cb309d033 |
+| [60](060-xhcid-debounce-root-port-connects-and-retry-failed-attaches.patch) | xhcid: debounce root port connects and retry failed attaches | 6590e5e76 |
+| [61](061-usbhubd-enumerate-hub-ports-one-at-a-time-survive-failed-attaches.patch) | usbhubd: enumerate hub ports one at a time; survive failed attaches | 7da308466 |
+| [62](062-xhcid-warm-reset-usb-3-ports-stuck-in-ss-inactive-or-compliance.patch) | xhcid: warm-reset USB 3 ports stuck in SS.Inactive or Compliance | 6d9474a0d |
+| [63](063-rk3399-mmcd-emmc-read-write-with-adma2-interrupts-and-high-speed.patch) | rk3399-mmcd: eMMC read/write with ADMA2, interrupts and high speed | 697a6e2de |
+| [64](064-rk3399-btd-drivers-bluetooth-rk3399-btd-src-board-rs.patch) | rk3399-btd / drivers/bluetooth/rk3399-btd/src/board.rs | 5b7eaaca8 |
+| [65](065-rk3399-btd-drivers-bluetooth-rk3399-btd-src-hci-rs.patch) | rk3399-btd / drivers/bluetooth/rk3399-btd/src/hci.rs | 5b7eaaca8 |
+| [66](066-rk3399-btd-drivers-bluetooth-rk3399-btd-src-scheme-rs.patch) | rk3399-btd / drivers/bluetooth/rk3399-btd/src/scheme.rs | 5b7eaaca8 |
+| [67](067-rk3399-btd-pinebook-pro-bluetooth-bcm4345c5-on-uart0.patch) | rk3399-btd: Pinebook Pro Bluetooth (BCM4345C5 on UART0) | 5b7eaaca8 |
+| [68](068-rk3399-mmcd-1-mib-emmc-commands-29-34-mb-s-reads.patch) | rk3399-mmcd: 1 MiB eMMC commands (29 -> 34 MB/s reads) | 4ee9420bb |
+| [69](069-rk3399-audiod-microphone-capture.patch) | rk3399-audiod: microphone capture | 18d6eb212 |
+| [70](070-audiod-record-handle-drop-handles-on-close.patch) | audiod: record handle; drop handles on close | 0a8fc438f |
+| [71](071-audiod-fstat-and-fpath-rk3399-audiod-deliver-capture-in-blocks.patch) | audiod: fstat and fpath; rk3399-audiod: deliver capture in blocks | a60e2156e |
+| [72](072-rk3399-mmcd-sd-card-hot-plug.patch) | rk3399-mmcd: SD card hot-plug | 8ea8666d4 |
+| [73](073-driver-block-stat-only-opens-partition-rescan-i-o-bounds.patch) | driver-block: stat-only opens, partition rescan, I/O bounds | c396b1525 |
+| [74](074-mountd-fsd-fsd-src-exfat-disk-rs.patch) | mountd, fsd / fsd/src/exfat/disk.rs | 76e5795c7 |
+| [75](075-mountd-fsd-fsd-src-exfat-mod-rs.patch) | mountd, fsd / fsd/src/exfat/mod.rs | 76e5795c7 |
+| [76](076-mountd-fsd-fsd-src-exfat-tests-rs.patch) | mountd, fsd / fsd/src/exfat/tests.rs | 76e5795c7 |
+| [77](077-mountd-fsd-fsd-src-exfat-volume-rs.patch) | mountd, fsd / fsd/src/exfat/volume.rs | 76e5795c7 |
+| [78](078-mountd-fsd-fsd-src-fat-rs.patch) | mountd, fsd / fsd/src/fat.rs | 76e5795c7 |
+| [79](079-mountd-fsd-fsd-src-scheme-rs.patch) | mountd, fsd / fsd/src/scheme.rs | 76e5795c7 |
+| [80](080-mountd-fsd-mountd-src-main-rs.patch) | mountd, fsd / mountd/src/main.rs | 76e5795c7 |
+| [81](081-mountd-fsd-removable-media-mounted-only-on-request.patch) | mountd, fsd: removable media, mounted only on request | 76e5795c7 |
+| [82](082-initnsmgr-resolve-namespace-wildcards-live.patch) | initnsmgr: resolve namespace wildcards live | f62f1938b |
+| [83](083-xhcid-acknowledge-port-changes-retry-missed-connections.patch) | xhcid: acknowledge port changes; retry missed connections | eef62e05f |
+| [84](084-udsd-implement-shutdown-2-on-stream-sockets.patch) | udsd: implement shutdown(2) on stream sockets | 83dc0dffa |
+| [85](085-udsd-accept-so-rcvbuf-on-stream-sockets-like-so-sndbuf.patch) | udsd: accept SO_RCVBUF on stream sockets like SO_SNDBUF | ba80a5243 |
+| [86](086-procmgr-always-deliver-sigchld-to-the-parent-of-an-exiting-process.patch) | procmgr: always deliver SIGCHLD to the parent of an exiting process | 244be6755 |
+| [87](087-rk3399-wifid-scheme-wifi-for-scanning-and-choosing-the-network.patch) | rk3399-wifid: /scheme/wifi for scanning and choosing the network | e4d99f930 |
+| [88](088-rk3399-mmcd-fall-back-to-25-mhz-when-a-card-fails-at-50-mhz.patch) | rk3399-mmcd: fall back to 25 MHz when a card fails at 50 MHz | 8e9a62fae |
+| [89](089-redox-slot-redox-slot-cargo-lock.patch) | redox-slot / redox-slot/Cargo.lock | 00ac7f170 |
+| [90](090-redox-slot-redox-slot-src-main-rs.patch) | redox-slot / redox-slot/src/main.rs | 00ac7f170 |
+| [91](091-redox-slot-a-b-system-slots.patch) | redox-slot: A/B system slots | 00ac7f170 |
+| [92](092-redox-slot-work-in-the-initfs-and-on-real-disks.patch) | redox-slot: work in the initfs and on real disks | b33dcd33b |
+| [93](093-redox-slot-status-say-when-a-slot-is-mounted-and-when-a-trial-is-c.patch) | redox-slot status: say when a slot is mounted, and when a trial is confirmed | a19cb9932 |
+| [94](094-redox-slot-run-on-a-thread-with-a-64-mib-stack.patch) | redox-slot: run on a thread with a 64 MiB stack | 0c5b2a138 |
+| [95](095-dhcpd-retry-until-the-link-comes-up.patch) | dhcpd: retry until the link comes up | b775dfae1 |
+| [96](096-randd-seed-from-the-rk3399-trng-pool-all-entropy-sources.patch) | randd: seed from the RK3399 TRNG, pool all entropy sources | 25940fded |
+| [97](097-ohcid-drivers-usb-ohcid-src-ehci-rs.patch) | ohcid / drivers/usb/ohcid/src/ehci.rs | 9605aa02b |
+| [98](098-ohcid-drivers-usb-uvcd-src-main-rs.patch) | ohcid / drivers/usb/uvcd/src/main.rs | 9605aa02b |
+| [99](099-ohcid-drivers-usb-uvcd-src-uvc-rs.patch) | ohcid / drivers/usb/uvcd/src/uvc.rs | 9605aa02b |
+| [100](100-ohcid-ehci-isochronous-in-streams-uvcd-usb-video-class-driver.patch) | ohcid: EHCI isochronous IN streams; uvcd: USB video class driver | 9605aa02b |
+| [101](101-ohcid-copy-isochronous-records-in-slices.patch) | ohcid: copy isochronous records in slices | 98cb3c20b |
+| [102](102-uvcd-survive-interrupted-scheme-socket-reads.patch) | uvcd: survive interrupted scheme socket reads | 58db6af33 |
+| [103](103-scheme-utils-blocking-retries-interrupted-socket-reads.patch) | scheme-utils: Blocking retries interrupted socket reads | 5a2eea612 |
+| [104](104-initnsmgr-let-a-restarted-daemon-take-over-its-scheme-name.patch) | initnsmgr: let a restarted daemon take over its scheme name | 74bca4c47 |
+| [105](105-initnsmgr-probe-a-scheme-s-provider-with-fstat.patch) | initnsmgr: probe a scheme's provider with fstat | 570caf41a |
+| [106](106-rk3399-mmcd-hs200-with-hardware-tuning-on-the-emmc.patch) | rk3399-mmcd: HS200 with hardware tuning on the eMMC | a79608796 |
+| [107](107-rk3399-btd-drivers-bluetooth-rk3399-btd-src-gatt-rs.patch) | rk3399-btd / drivers/bluetooth/rk3399-btd/src/gatt.rs | b8dab3210 |
+| [108](108-rk3399-btd-drivers-bluetooth-rk3399-btd-src-le-rs.patch) | rk3399-btd / drivers/bluetooth/rk3399-btd/src/le.rs | b8dab3210 |
+| [109](109-rk3399-btd-drivers-bluetooth-rk3399-btd-src-smp-rs.patch) | rk3399-btd / drivers/bluetooth/rk3399-btd/src/smp.rs | b8dab3210 |
+| [110](110-rk3399-btd-bluetooth-le-hid-host-pairing-bonding-hogp.patch) | rk3399-btd: Bluetooth LE HID host (pairing, bonding, HOGP) | b8dab3210 |
+| [111](111-redox-slot-do-not-carry-the-image-being-installed-over-into-the-ne.patch) | redox-slot: do not carry the image being installed over into the new slot | 588acf79c |
+| [112](112-redox-slot-keep-bluetooth-bonds-across-updates.patch) | redox-slot: keep Bluetooth bonds across updates | 53f0c77e3 |
+| [113](113-inputd-don-t-log-opens-of-the-scheme-root.patch) | inputd: don't log opens of the scheme root | f93ae3e1f |
+| [114](114-rk3399-powerd-ondemand-cpu-frequency-governor.patch) | rk3399-powerd: ondemand CPU frequency governor | 71c439433 |
+| [115](115-rk3399-powerd-sample-cpu-load-every-20-ms-jump-to-top-speed-at-60.patch) | rk3399-powerd: sample CPU load every 20 ms, jump to top speed at 60% | d8738315a |
+| [116](116-rk3399-btd-drivers-bluetooth-rk3399-btd-src-bredr-rs.patch) | rk3399-btd / drivers/bluetooth/rk3399-btd/src/bredr.rs | d6014c7e4 |
+| [117](117-rk3399-btd-classic-br-edr-hid-host.patch) | rk3399-btd: classic (BR/EDR) HID host | d6014c7e4 |
+| [118](118-rk3399-btd-drivers-bluetooth-rk3399-btd-src-a2dp-rs.patch) | rk3399-btd / drivers/bluetooth/rk3399-btd/src/a2dp.rs | 27e708c9d |
+| [119](119-rk3399-btd-a2dp-source-bluetooth-headphones-and-speakers.patch) | rk3399-btd: A2DP source (Bluetooth headphones and speakers) | 27e708c9d |
+| [120](120-rk3399-mmcd-re-initialize-the-emmc-after-a-system-suspend.patch) | rk3399-mmcd: re-initialize the eMMC after a system suspend | 8e3c8617d |
+| [121](121-rk3399-powerd-suspend-file-and-rk808-sleep-state-preparation.patch) | rk3399-powerd: suspend file and RK808 sleep-state preparation | 2fd4febf0 |
+| [122](122-rk3399-wifid-restart-the-chip-after-a-system-suspend.patch) | rk3399-wifid: restart the chip after a system suspend | f305a35cb |
+| [123](123-ohcid-restart-ohci-ehci-controllers-after-a-system-suspend.patch) | ohcid: restart OHCI/EHCI controllers after a system suspend | ff8ddecd3 |
+| [124](124-rk3399-audiod-restart-codec-i2s-and-dma-after-a-system-suspend.patch) | rk3399-audiod: restart codec, I2S and DMA after a system suspend | 8c70b2ce3 |
+| [125](125-rk3399-powerd-restore-the-panel-and-arm-the-power-key-around-suspe.patch) | rk3399-powerd: restore the panel and arm the power key around suspend | 90b831dcc |
+| [126](126-rk3399-powerd-power-key-wake-modes-level-low-without-debounce-by-d.patch) | rk3399-powerd: power key wake modes; level low without debounce by default | 48b4e33c8 |
+| [127](127-rk3399-powerd-suspend-with-a-single-write.patch) | rk3399-powerd: suspend with a single write | d16607024 |
+| [128](128-rk3399-powerd-hold-the-gpio0-interrupt-so-the-power-key-can-wake-v.patch) | rk3399-powerd: hold the GPIO0 interrupt so the power key can wake via the GIC | 4262dcde6 |
+| [129](129-rk3399-powerd-open-the-gpio0-interrupt-with-o-creat.patch) | rk3399-powerd: open the GPIO0 interrupt with O_CREAT | e9b62cc17 |
+| [130](130-rk3399-btd-restart-the-controller-after-a-system-suspend-powerd-ra.patch) | rk3399-btd: restart the controller after a system suspend; powerd rails-off test mode | 9ac2fbf08 |
+| [131](131-usbhidd-volume-media-and-brightness-keys.patch) | usbhidd: volume, media and brightness keys | 60fce5561 |
+| [132](132-pcid-rk3399-pcie-root-complex-nvmed-fixes-for-intx-and-small-queue.patch) | pcid: RK3399 PCIe root complex; nvmed: fixes for INTx and small queues | 9b10b1cfc |
+| [133](133-rk3399-pcie-probe-late-from-the-rootfs-skip-a-device-that-stalled.patch) | RK3399 PCIe: probe late from the rootfs, skip a device that stalled | e5e684edc |
+| [134](134-driver-block-honour-byte-offsets-in-the-ring-disk-scheme-nvmed.patch) | driver-block: honour byte offsets in the ring disk scheme (nvmed) | b28036bd8 |
+| [135](135-pcid-hold-perst-500-ms-on-the-rk3399-nvmed-mark-a-panicked-probe.patch) | pcid: hold PERST# 500 ms on the RK3399; nvmed: mark a panicked probe | 6000b5941 |
+| [136](136-rk3399-powerd-usb-c-port-fusb302-attach-detection-vbus-switch.patch) | rk3399-powerd: USB-C port (FUSB302 attach detection, VBUS switch) | 00edacef4 |
+| [137](137-xhcid-superspeed-on-the-pinebook-pro-usb-c-port.patch) | xhcid: SuperSpeed on the Pinebook Pro USB-C port | a38689ba7 |
+| [138](138-xhcid-serve-the-scheme-from-several-threads.patch) | xhcid: serve the scheme from several threads | 9514109a9 |
+| [139](139-usbnetd-usb-ethernet-cdc-ecm.patch) | usbnetd: USB Ethernet (CDC ECM) | 1d56eb6e5 |
+| [140](140-redox-slot-carry-var-lib-pcid-into-the-new-slot.patch) | redox-slot: carry /var/lib/pcid into the new slot | 6c9d08b32 |
+| [141](141-rk3399-powerd-write-replug-to-scheme-power-typec.patch) | rk3399-powerd: write 'replug' to /scheme/power/typec | 03a0c554d |
+| [142](142-xhcid-re-enumerate-a-replugged-device-no-locks-held-across-command.patch) | xhcid: re-enumerate a replugged device; no locks held across commands | f4ed4583a |
+| [143](143-xhcid-superspeed-for-usb-c-devices-plugged-in-after-boot.patch) | xhcid: SuperSpeed for USB-C devices plugged in after boot | 1510bdbf5 |
+| [144](144-rk3399-btd-avrcp-target-media-keys-and-a-discoverable-window.patch) | rk3399-btd: AVRCP target (media keys) and a discoverable window | f1e1dd1d2 |
+| [145](145-rk3399-spinord-spi-nor-flash-driver.patch) | rk3399-spinord: SPI NOR flash driver | edd8cf3b1 |
+| [146](146-caps-lock-inputd-applies-it-to-letters-usbhidd-lights-the-led.patch) | Caps Lock: inputd applies it to letters, usbhidd lights the LED | 36affeffb |
+| [147](147-rk3399-btd-drivers-bluetooth-rk3399-btd-src-hfp-rs.patch) | rk3399-btd / drivers/bluetooth/rk3399-btd/src/hfp.rs | d3c8155f0 |
+| [148](148-rk3399-btd-hands-free-profile-audio-gateway-rfcomm-at-sco-voice.patch) | rk3399-btd: hands-free profile audio gateway (RFCOMM, AT, SCO voice) | d3c8155f0 |
+| [149](149-usbnetd-cdc-ncm.patch) | usbnetd: CDC NCM | d7bed0245 |
+| [150](150-netstack-give-smoltcp-a-running-clock.patch) | netstack: give smoltcp a running clock | 24148983e |
+| [151](151-rk3399-btd-give-the-radio-back-to-wi-fi-when-bluetooth-is-idle.patch) | rk3399-btd: give the radio back to Wi-Fi when Bluetooth is idle | 6edb3c4ad |
+| [152](152-rk3399-gpud-mali-t860-bring-up-first-gpu-jobs.patch) | rk3399-gpud: Mali-T860 bring-up, first GPU jobs | ea880d07a |
+| [153](153-rk3399-gpud-first-gpu-rendering-a-fragment-job-clears-a-render-tar.patch) | rk3399-gpud: first GPU rendering, a fragment job clears a render target | 7188809b4 |
+| [154](154-rk3399-gpud-keep-the-gpu-powered-down-while-unused.patch) | rk3399-gpud: keep the GPU powered down while unused | 4848150ec |
+| [155](155-rk3399-gpud-drivers-graphics-rk3399-gpud-src-drm-rs.patch) | rk3399-gpud / drivers/graphics/rk3399-gpud/src/drm.rs | 3112738c2 |
+| [156](156-rk3399-gpud-panfrost-compatible-drm-render-node.patch) | rk3399-gpud: Panfrost-compatible DRM render node | 3112738c2 |
+| [157](157-cargo-lock-rk3399-gpud-scheme-dependencies.patch) | Cargo.lock: rk3399-gpud scheme dependencies | 3403d9b62 |
+| [158](158-rk3399-gpud-t860-quirk-registers-gltri-gles-test.patch) | rk3399-gpud: T860 quirk registers; gltri GLES test | ec556cca3 |
+| [159](159-rk3399-gpud-spin-before-sleeping-when-polling-the-gpu.patch) | rk3399-gpud: spin before sleeping when polling the GPU | 7359635d4 |
+| [160](160-rk3399-gpud-glwin-test-gles2-in-an-orbital-window-via-egl.patch) | rk3399-gpud: glwin test (GLES2 in an Orbital window via EGL) | c70ddbbc3 |
+| [161](161-rk3399-gpud-sdlgl-test-legacy-gl-through-sdl2-s-orbital-backend.patch) | rk3399-gpud: sdlgl test (legacy GL through SDL2's Orbital backend) | f56bd7d31 |
+| [162](162-rk3399-gpud-read-thread-tls-alloc-and-afbc-features-from-the-gpu.patch) | rk3399-gpud: read THREAD_TLS_ALLOC and AFBC_FEATURES from the GPU | fd5c9fae6 |
+| [163](163-rk3399-gpud-don-t-misreport-a-gpu-domain-power-up-as-failed.patch) | rk3399-gpud: don't misreport a GPU domain power-up as failed | 0ed1874d8 |
+| [164](164-redox-slot-do-not-panic-when-stdout-is-closed.patch) | redox-slot: do not panic when stdout is closed | 7317bdd3c |
+| [165](165-netstack-don-t-hand-out-a-tcp-connection-before-its-handshake-comp.patch) | netstack: don't hand out a TCP connection before its handshake completes | c5cf5cfce |
+| [166](166-netstack-close-accepted-tcp-connections-properly-and-stop-leaking.patch) | netstack: close accepted TCP connections properly, and stop leaking them | b5d3cf67c |
+| [167](167-netstack-a-connected-dup-waits-for-a-tcp-handshake.patch) | netstack: a 'connected' dup waits for a TCP handshake | 97f0f28fc |
+| [168](168-xhcid-interrupts-under-load-reactor-never-sleeps-through-a-request.patch) | xhcid: interrupts under load; reactor never sleeps through a request | 53d072d5d |
+| [169](169-usbnetd-prefer-ecm-over-ncm-traffic-counters.patch) | usbnetd: prefer ECM over NCM; traffic counters | 12c22cee7 |
+| [170](170-netstack-several-network-adapters-added-and-removed-while-running.patch) | netstack: several network adapters, added and removed while running | 011214555 |
+| [171](171-dhcpd-watch-every-interface-resend-discover-claim-the-interface.patch) | dhcpd: watch every interface; resend Discover; claim the interface | 563740c45 |
+| [172](172-netstack-drop-an-adapter-whose-driver-went-away.patch) | netstack: drop an adapter whose driver went away | 949ddeb3e |
+| [173](173-netstack-refresh-arp-entries-in-use-before-they-expire.patch) | netstack: refresh ARP entries in use before they expire | f13ee3be8 |
+| [174](174-rk3399-audiod-poll-once-a-second-when-idle.patch) | rk3399-audiod: poll once a second when idle | ab8e87dce |
+| [175](175-audiod-stop-feeding-the-driver-while-nothing-plays.patch) | audiod: stop feeding the driver while nothing plays | 7ce7fcba2 |
+| [176](176-audiod-keep-mixing-while-a-record-handle-is-open.patch) | audiod: keep mixing while a record handle is open | 110e4a801 |
+| [177](177-procmgr-end-the-process-when-a-thread-dies-of-a-cpu-exception.patch) | procmgr: end the process when a thread dies of a CPU exception | 9426c265e |
+| [178](178-ptyd-report-the-pty-number-while-the-pty-is-still-locked.patch) | ptyd: report the pty number while the pty is still locked | 0ec320ed0 |
+| [179](179-udsd-give-the-second-socket-of-a-dgram-socketpair-a-send-buffer.patch) | udsd: give the second socket of a dgram socketpair a send buffer | b07d39731 |
+| [180](180-nvmed-honor-mdts-and-use-prp-lists-instead-of-8-kib-commands.patch) | nvmed: honor MDTS and use PRP lists instead of 8 KiB commands | ac1dd157a |
+| [181](181-rk3399-wifid-read-frames-the-card-never-announced.patch) | rk3399-wifid: read frames the card never announced | 74cacb060 |
+| [182](182-zerod-dev-null-and-dev-zero-poll-as-ready-null-s-fpath-says-null.patch) | zerod: /dev/null and /dev/zero poll as ready; null's fpath says null | a42582086 |
+| [183](183-makefile-dev-fd-scheme-libc-fd.patch) | Makefile: /dev/fd -> /scheme/libc/fd | 5021632fd |
+| [184](184-mountd-mount-umount-and-lsblk-commands.patch) | mountd: mount, umount and lsblk commands | f3fd3c303 |
+| [185](185-xhcid-ohcid-list-directories-with-getdents.patch) | xhcid, ohcid: list directories with getdents | 91b364fc9 |
+| [186](186-lsusb-list-usb-devices.patch) | lsusb: list USB devices | 3f08f9d97 |
+| [187](187-pcid-read-only-config-file-per-device-lspci.patch) | pcid: read-only config file per device; lspci | 2260a2760 |
+| [188](188-netstack-netcfg-directories-answer-getdents-enoent-for-missing-nod.patch) | netstack: netcfg directories answer getdents; ENOENT for missing nodes | e3ec8839c |
+| [189](189-ip-iproute2-style-network-configuration-command.patch) | ip: iproute2-style network configuration command | 4fe0d4a57 |
+| [190](190-logd-scheme-log-backlog-drop-sinks-whose-reader-is-gone.patch) | logd: /scheme/log/backlog; drop sinks whose reader is gone | 832177c34 |
+| [191](191-netstack-netcfg-sockets-list-netstat-and-ss.patch) | netstack: netcfg sockets list; netstat and ss | cbebd3670 |
+| [192](192-netstack-released-ports-come-back-icmp-errors-for-a-udp-port.patch) | netstack: released ports come back; ICMP errors for a UDP port | f1a15429a |
+| [193](193-netstack-settings-of-unbound-sockets-eagain-on-socket-timeouts.patch) | netstack: settings of unbound sockets; EAGAIN on socket timeouts | 082381bc5 |
+| [194](194-init-clear-the-login-records-var-run-utmp-at-boot.patch) | init: clear the login records (/var/run/utmp) at boot | 527b0184d |
+| [195](195-procmgr-root-only-fds-pid-and-fds-pid-n.patch) | procmgr: root-only fds/PID and fds/PID/N | df9b34e56 |
+| [196](196-init-reap-all-children-waitpid-1-not-only-its-process-group.patch) | init: reap all children (waitpid -1), not only its process group | f50b4318c |
+| [197](197-procmgr-give-init-the-exiting-process-s-pending-child-statuses.patch) | procmgr: give init the exiting process's pending child statuses | 5281f6453 |
+| [198](198-procmgr-accept-fcntl-and-fsync-on-the-ps-and-fds-text-files.patch) | procmgr: accept fcntl and fsync on the ps and fds text files | 0782d5ff6 |
+| [199](199-procmgr-answer-fstat-and-fsync-std-fs-calls-on-the-ps-and-fds-file.patch) | procmgr: answer fstat and fsync (std fs calls) on the ps and fds files | 48ab61371 |
+| [200](200-ptyd-send-sigwinch-to-the-foreground-group-when-the-window-size-ch.patch) | ptyd: send SIGWINCH to the foreground group when the window size changes | a42850ec8 |
+| [201](201-ptyd-signal-the-tcsetpgrp-foreground-group-first.patch) | ptyd: signal the tcsetpgrp foreground group first | 6b3ffa713 |
+| [202](202-redox-slot-keep-the-ssh-host-keys-and-the-sshd-switch-across-insta.patch) | redox-slot: keep the SSH host keys and the sshd switch across installs | 881a33ecb |
+| [203](203-redox-slot-keep-the-ml-dsa-ssh-host-key-too.patch) | redox-slot: keep the ML-DSA SSH host key too | ec8857513 |
+| [204](204-ptyd-terminals-have-a-mode-and-owner-fchmod-fchown.patch) | ptyd: terminals have a mode and owner (fchmod, fchown) | 95af3df21 |
+| [205](205-netstack-a-tcp-handle-keeps-its-port-release-it-from-there.patch) | netstack: a TCP handle keeps its port; release it from there | 5f560222d |
+| [206](206-netstack-listen-again-on-a-port-that-only-old-connections-hold.patch) | netstack: listen again on a port that only old connections hold | 3edb169a7 |
+| [207](207-procmgr-scheme-proc-trace-pid-a-trace-handle-of-the-main-thread.patch) | procmgr: /scheme/proc/trace/PID, a trace handle of the main thread | dc0a2fcf3 |
+| [208](208-procmgr-trace-pid-regs-int-regs-float-and-debug-regs-for-debuggers.patch) | procmgr: trace/PID/regs/int, regs/float and debug-regs for debuggers | c18608a45 |
+| [209](209-redox-slot-mark-good-tell-the-kernel-the-trial-boot-made-it.patch) | redox-slot mark-good: tell the kernel the trial boot made it | b0b70fa3a |
+| [210](210-redox-slot-put-copy-a-file-into-the-slot-that-is-not-running.patch) | redox-slot put: copy a file into the slot that is not running | d964191bc |
+| [211](211-redox-slot-boot-ls-boot-get-and-boot-put-for-the-boot-partition.patch) | redox-slot: boot-ls, boot-get and boot-put for the boot partition | 58687d77a |
+| [212](212-initfs-strip-the-binaries.patch) | initfs: strip the binaries | ff87238d6 |
+| [213](213-rk3399-audiod-record-and-play-through-a-bluetooth-hands-free-heads.patch) | rk3399-audiod: record and play through a Bluetooth hands-free headset | d4731811a |
+| [214](214-rk3399-audiod-poll-timer-for-one-deadline-per-timer-handle.patch) | rk3399-audiod: poll timer for one deadline per timer handle | 27cec1674 |
+| [215](215-ipcd-example-arm-the-timer-s-next-deadline-after-each-event.patch) | ipcd example: arm the timer's next deadline after each event | d6d487fd0 |
+| [216](216-procmgr-fence-between-a-process-signal-s-pending-bit-and-the-threa.patch) | procmgr: fence between a process signal's pending bit and the thread masks | 5723e58b5 |
+| [217](217-init-d-keep-the-last-four-boots-kernel-logs-in-var-log-kernel.patch) | init.d: keep the last four boots' kernel logs in /var/log/kernel | 6362c72a3 |
+| [218](218-ptyd-make-packet-mode-tiocpkt-switchable-for-plain-data-masters.patch) | ptyd: make packet mode (TIOCPKT) switchable, for plain-data masters | 560e4c618 |
+| [219](219-ptyd-fix-the-build-of-the-master-read-s-plain-data-branch.patch) | ptyd: fix the build of the master read's plain-data branch | 9cbdc0969 |
+| [220](220-netstack-fstat-on-sockets-reports-s-ifsock.patch) | netstack: fstat on sockets reports S_IFSOCK | 7213d86bd |
+| [221](221-procmgr-kill-1-leaves-out-init-and-the-caller.patch) | procmgr: kill(-1) leaves out init and the caller | 5adf40b9f |
+| [222](222-udsd-bound-stream-socket-buffers-256-kib.patch) | udsd: bound stream socket buffers (256 KiB) | a63d5a3c7 |
+| [223](223-udsd-bound-datagram-socket-queues-256-kib.patch) | udsd: bound datagram socket queues (256 KiB) | 137db10a6 |
+| [224](224-udsd-accept-so-reuseaddr-so-reuseport-so-keepalive-so-sndbuf-floor.patch) | udsd: accept SO_REUSEADDR/SO_REUSEPORT/SO_KEEPALIVE; SO_SNDBUF floor | ad84efae5 |
+| [225](225-ptyd-master-reports-hang-up-eio-readable-when-the-slaves-close.patch) | ptyd: master reports hang-up (EIO, readable) when the slaves close | c1483af47 |
+| [226](226-netstack-a-listening-tcp-socket-is-readable-only-with-a-connection.patch) | netstack: a listening TCP socket is readable only with a connection | f6270fd3d |
+| [227](227-netstack-tcp-listen-backlog.patch) | netstack: TCP listen backlog | db7587226 |
+| [228](228-netstack-keep-so-reuseaddr-and-other-on-off-socket-options.patch) | netstack: keep SO_REUSEADDR and other on/off socket options | c467cff2c |
+| [229](229-netstack-enotconn-for-i-o-and-getpeername-on-an-unconnected-socket.patch) | netstack: ENOTCONN for I/O and getpeername on an unconnected socket | a7a744f5c |
+| [230](230-netstack-bind-an-unbound-udp-socket-on-its-first-send-or-connect.patch) | netstack: bind an unbound UDP socket on its first send or connect | c8b37e830 |
+| [231](231-netstack-an-event-reports-all-the-readiness-of-the-socket.patch) | netstack: an event reports all the readiness of the socket | e51e8c151 |
+| [232](232-netstack-refill-tcp-listeners-between-the-packets-of-a-poll.patch) | netstack: refill TCP listeners between the packets of a poll | 14232ca92 |
+| [233](233-netstack-a-write-that-leaves-room-is-no-new-event-write-edge.patch) | netstack: a write that leaves room is no new EVENT_WRITE edge | 175c0ea0d |
+| [234](234-udsd-send-a-datagram-to-an-address-two-fd-sendmsg.patch) | udsd: send a datagram to an address (two-fd SendMsg) | f5a83c949 |
+| [235](235-netstack-connect-on-a-bound-tcp-socket-connects-from-its-port.patch) | netstack: connect() on a bound TCP socket connects from its port | c427499c6 |
+| [236](236-netstack-tcp-recvmsg-returns-an-empty-message-at-end-of-stream.patch) | netstack: TCP recvmsg returns an empty message at end of stream | 66812d8ea |
+| [237](237-netstack-no-panics-on-short-udp-buffers-or-failed-sends-msg-peek.patch) | netstack: no panics on short UDP buffers or failed sends; MSG_PEEK | 64a299a20 |
+| [238](238-udsd-a-stream-connect-completes-once-queued-at-the-listener.patch) | udsd: a stream connect completes once queued at the listener | 47f211589 |
+| [239](239-netstack-reset-a-tcp-connection-closed-with-unread-data.patch) | netstack: reset a TCP connection closed with unread data | 87d15944f |
+| [240](240-netstack-udp-recvmsg-reports-the-datagram-s-length-msg-trunc.patch) | netstack: UDP recvmsg reports the datagram's length (MSG_TRUNC) | 43265a012 |
+| [241](241-udsd-getpeername-reports-a-peer-that-has-closed.patch) | udsd: getpeername reports a peer that has closed | a9da5d8f4 |
+| [242](242-udsd-keep-a-stream-connection-whose-client-closed-before-accept.patch) | udsd: keep a stream connection whose client closed before accept | e5e18a1f0 |
+| [243](243-udsd-msg-peek-on-stream-sockets-repeat-connect-gives-eisconn.patch) | udsd: MSG_PEEK on stream sockets; repeat connect gives EISCONN | 222242dd6 |
+| [244](244-udsd-sendmsg-and-fd-passing-before-accept-park-with-the-client.patch) | udsd: sendmsg and fd passing before accept() park with the client | 462fd26af |
+| [245](245-udsd-a-stream-send-takes-only-what-fits-under-the-send-limit.patch) | udsd: a stream send takes only what fits under the send limit | 935273572 |
+| [246](246-procmgr-keep-pending-signals-across-exec.patch) | procmgr: keep pending signals across exec | f9d0dcf6f |
+| [247](247-netstack-tcp-nodelay.patch) | netstack: TCP_NODELAY | 24bc27eb3 |
+| [248](248-netstack-report-tcp-resets-like-other-systems.patch) | netstack: report TCP resets like other systems | c063a4f43 |
+| [249](249-procmgr-a-forked-child-starts-with-no-pending-signals.patch) | procmgr: a forked child starts with no pending signals | 3df1c77a7 |
+| [250](250-netstack-socket-level-options-work-again.patch) | netstack: socket-level options work again | 141af683b |
+| [251](251-udsd-do-not-notify-the-listener-of-data-sent-before-accept.patch) | udsd: do not notify the listener of data sent before accept | f46bb4361 |
+| [252](252-netstack-an-unbound-socket-can-be-watched-and-is-writable.patch) | netstack: an unbound socket can be watched and is writable | 6d7ffccf0 |
+| [253](253-netstack-fragment-and-reassemble-ipv4-datagrams.patch) | netstack: fragment and reassemble IPv4 datagrams | dd1511d21 |
+| [254](254-netstack-receive-full-size-ethernet-frames-mtu-1500.patch) | netstack: receive full-size Ethernet frames; MTU 1500 | 49ee89b79 |
+| [255](255-netstack-keep-up-to-64-connections-waiting-for-accept.patch) | netstack: keep up to 64 connections waiting for accept() | 285334475 |
+| [256](256-netstack-wake-up-for-every-socket-deadline-not-only-after-a-time-e.patch) | netstack: wake up for every socket deadline, not only after a time event | 3dadb3aa1 |
+| [257](257-netstack-track-the-one-armed-time-event-not-a-set-of-them.patch) | netstack: track the one armed time event, not a set of them | 3f4316b9d |
+| [258](258-procmgr-trace-pid-n-names-thread-n-of-a-process.patch) | procmgr: trace/PID.N names thread N of a process | ee9271c18 |
+| [259](259-ipcd-an-unlinked-shm-object-no-longer-answers-to-its-name.patch) | ipcd: an unlinked shm object no longer answers to its name | 019f4ddf2 |
+| [260](260-udsd-unbind-a-stream-socket-that-bind-already-set-listening.patch) | udsd: unbind a stream socket that bind already set listening | 9082e8c2a |
+| [261](261-udsd-refuse-connections-to-a-closed-unix-socket.patch) | udsd: refuse connections to a closed Unix socket | 2f709013f |
+| [262](262-netstack-a-tcp-connect-fails-with-etimedout-after-127-s-without-an.patch) | netstack: a TCP connect fails with ETIMEDOUT after 127 s without answer | b0dc8db1b |
+| [263](263-netstack-a-bound-tcp-socket-takes-connections-only-after-listen.patch) | netstack: a bound TCP socket takes connections only after listen() | f7ec1d6b5 |
+| [264](264-netstack-tcp-getpeername-is-enotconn-without-a-peer.patch) | netstack: TCP getpeername is ENOTCONN without a peer | df9a215d1 |
+| [265](265-netstack-connected-udp-sockets-take-the-route-s-source-address.patch) | netstack: connected UDP sockets take the route's source address | d61336268 |
+| [266](266-procmgr-waitpid-skips-stop-continue-statuses-it-was-not-asked-for.patch) | procmgr: waitpid() skips stop/continue statuses it was not asked for | 67bec31ff |
+| [267](267-procmgr-waitid-s-wnowait-and-waiting-without-terminated-children.patch) | procmgr: waitid's WNOWAIT, and waiting without terminated children | da9f3cb91 |
+| [268](268-netstack-recvmsg-after-shutdown-shut-rd-is-end-of-file.patch) | netstack: recvmsg after shutdown(SHUT_RD) is end of file | a930e6201 |
+| [269](269-udsd-posix-errors-and-readiness-for-unix-stream-sockets.patch) | udsd: POSIX errors and readiness for Unix stream sockets | bc8ece541 |
+| [270](270-ptyd-procmgr-controlling-terminals-belong-to-sessions.patch) | ptyd, procmgr: controlling terminals belong to sessions | d7704fc0d |
+| [271](271-getty-make-the-terminal-the-login-session-s-controlling-terminal.patch) | getty: make the terminal the login session's controlling terminal | 60478d4f1 |
+| [272](272-netstack-bind-twice-is-einval-bind-to-another-host-s-address-is-ea.patch) | netstack: bind twice is EINVAL; bind to another host's address is EADDRNOTAVAIL | 1a84bcc8f |
+| [273](273-netstack-errors-of-a-udp-socket-without-a-peer-as-on-linux.patch) | netstack: errors of a UDP socket without a peer, as on Linux | 0f75027a8 |
+| [274](274--dev-console-the-kernel-s-debug-console.patch) | /dev/console: the kernel's debug console | c787aa0f4 |
+| [275](275-udsd-a-hung-up-stream-socket-is-not-writable.patch) | udsd: a hung-up stream socket is not writable | cf347e588 |
+| [276](276-procmgr-priorities-of-process-groups-and-users.patch) | procmgr: priorities of process groups and users | 12c04c265 |
+| [277](277-netstack-a-subnet-s-broadcast-address-is-bindable.patch) | netstack: a subnet's broadcast address is bindable | 0b9135946 |
+| [278](278-ipcd-system-v-shared-memory-scheme-sysvshm.patch) | ipcd: System V shared memory scheme (sysvshm) | b2df0d1fa |
+| [279](279-ipcd-ipcd-src-sysvmsg-rs.patch) | ipcd / ipcd/src/sysvmsg.rs | 4d0e09206, d60c44940 |
+| [280](280-ipcd-ipcd-src-sysvsem-rs.patch) | ipcd / ipcd/src/sysvsem.rs | 4d0e09206, d60c44940 |
+| [281](281-ipcd-system-v-message-queues-sysvmsg-and-semaphores-sysvsem.patch) | ipcd: System V message queues (sysvmsg) and semaphores (sysvsem) | 4d0e09206, d60c44940 |
+| [282](282-ipcd-posix-message-queues-mqueue.patch) | ipcd: POSIX message queues (mqueue) | 20e096e7d |
+| [283](283-ipcd-mqueue-the-attr-handle-reads-from-the-start.patch) | ipcd mqueue: the attr handle reads from the start | 34be99d66 |
+| [284](284-procmgr-queue-the-information-of-standard-signals-sent-by-sigqueue.patch) | procmgr: queue the information of standard signals sent by sigqueue | 904fcfcec |
+| [285](285-netstack-econnrefused-after-a-udp-datagram-to-a-closed-local-port.patch) | netstack: ECONNREFUSED after a UDP datagram to a closed local port | 20149a6a5 |
+| [286](286-netstack-pollerr-while-a-socket-error-is-pending-pollin-after-shut.patch) | netstack: POLLERR while a socket error is pending, POLLIN after SHUT_RD | f7c4ce673 |
+| [287](287-netstack-name-event-err-itself-and-keep-it-in-fevent-s-answer.patch) | netstack: name EVENT_ERR itself and keep it in fevent's answer | c38b6d0c1 |
+| [288](288-netstack-deliver-packets-to-the-host-s-own-addresses-through-loopb.patch) | netstack: deliver packets to the host's own addresses through loopback | 6014a2a50 |
+| [289](289-netstack-udp-peer-0-0-0-0-peers-on-port-0-and-reconnecting.patch) | netstack: UDP peer 0.0.0.0, peers on port 0, and reconnecting | 7673e5f72 |
+| [290](290-netstack-udp-sockets-that-all-set-so-reuseaddr-share-a-port.patch) | netstack: UDP sockets that all set SO_REUSEADDR share a port | 15231eb0d |
+| [291](291-netstack-getpeername-of-a-udp-socket-whose-peer-port-is-0-is-enotc.patch) | netstack: getpeername() of a UDP socket whose peer port is 0 is ENOTCONN | ddb3a4272 |
+| [292](292-netstack-a-udp-socket-connected-to-a-broadcast-address-gets-a-sour.patch) | netstack: a UDP socket connected to a broadcast address gets a source address | 154071a32 |
+| [293](293-rk3399-mmcd-pick-the-sd-sample-phase-that-works-at-50-mhz.patch) | rk3399-mmcd: pick the SD sample phase that works at 50 MHz | 4159a4e36 |
+| [294](294-rk3399-powerd-setting-the-rtc-keeps-a-system-clock-already-in-that.patch) | rk3399-powerd: setting the RTC keeps a system clock already in that second | 783aa6b50 |
+| [295](295-udsd-recvmsg-on-a-client-that-is-not-accepted-yet-waits-as-read-do.patch) | udsd: recvmsg on a client that is not accepted yet waits, as read does | 2c43175d3 |
+| [296](296-procmgr-rlimit-nofile-starts-at-1024-hard-limit-65536.patch) | procmgr: RLIMIT_NOFILE starts at 1024, hard limit 65536 | 0b3d4634a |
+| [297](297-procmgr-sigkill-a-child-that-was-never-started.patch) | procmgr: SIGKILL a child that was never started | 4c297598a, 2d0356c47 |

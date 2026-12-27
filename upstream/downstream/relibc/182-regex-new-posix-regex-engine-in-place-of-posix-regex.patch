@@ -1,0 +1,316 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index e66545b6149356ac205038149ca13208555427f9..b535c875c3279dc516f10f4e04ae688b1f9a1eee 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -389,12 +389,6 @@ version = "0.2.3"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
+ 
+-[[package]]
+-name = "posix-regex"
+-version = "0.1.4"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "66df580334caab2f744839ab1be85493d7ec731a92d6cf928008ab0b212bf3bc"
+-
+ [[package]]
+ name = "proc-macro2"
+ version = "1.0.107"
+@@ -548,7 +542,6 @@ dependencies = [
+  "object",
+  "pbkdf2",
+  "plain",
+- "posix-regex",
+  "rand",
+  "rand_jitter",
+  "rand_xorshift",
+diff --git a/Cargo.toml b/Cargo.toml
+index 2131b6675ead5c7b71e8dafa0d3f267532b59ef3..5bdd180d11a3e07288def40a5aafb585ce812396 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -81,7 +81,6 @@ cc = "1"
+ bitflags.workspace = true
+ arrayvec = { version = "0.7.6", default-features = false }
+ cbitset = "0.2"
+-posix-regex = { version = "0.1.4", features = ["no_std"] }
+ 
+ rand = { version = "0.10", default-features = false }
+ rand_xorshift = "0.5"
+diff --git a/src/header/regex/cbindgen.toml b/src/header/regex/cbindgen.toml
+index 4eb25bebfaaac6336a6b831e57b1592d4540e90a..9a8a087421d6cfc4f5dc6ef121e40710f46fd7a1 100644
+--- a/src/header/regex/cbindgen.toml
++++ b/src/header/regex/cbindgen.toml
+@@ -2,8 +2,11 @@
+ #
+ # Spec quotations relating to includes:
+ # - "The <regex.h> header shall define the size_t type as described in <sys/types.h>."
++# - "regoff_t Signed integer type capable of representing the largest value
++#   that can be stored in either a ptrdiff_t type or a ssize_t type."
+ after_includes = """
+ #include <bits/size-t.h> // for size_t from sys/types.h
++#include <bits/ssize-t.h> // for regoff_t
+ """
+ include_guard = "_RELIBC_REGEX_H"
+ language = "C"
+diff --git a/src/header/regex/mod.rs b/src/header/regex/mod.rs
+index 176cbe912f482b68db3f7ac9790669967e7a77a0..6af550823f3f1bc43ae1ba065b912307b85ad2cd 100644
+--- a/src/header/regex/mod.rs
++++ b/src/header/regex/mod.rs
+@@ -3,20 +3,22 @@
+ //! See <https://pubs.opengroup.org/onlinepubs/9799919799/basedefs/regex.h.html>.
+ 
+ use crate::{
+-    header::string::strlen,
+-    platform::types::{c_char, c_int, c_void, size_t},
++    c_str::CStr,
++    header::wctype::{iswctype, towlower, towupper, wctype},
++    platform::types::{c_char, c_int, c_void, size_t, ssize_t},
+ };
+-use alloc::{borrow::Cow, boxed::Box};
+-use core::{ptr, slice};
+-use posix_regex::{PosixRegex, PosixRegexBuilder, compile::Error as CompileError, tree::Tree};
++use alloc::boxed::Box;
++use core::ptr;
++
++mod engine;
+ 
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/basedefs/regex.h.html>.
+-pub type regoff_t = size_t;
++pub type regoff_t = ssize_t;
+ 
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/basedefs/regex.h.html>.
+ #[repr(C)]
+ pub struct regex_t {
+-    // Points to a posix_regex::Tree
++    // Points to an engine::Regex
+     ptr: *mut c_void,
+     cflags: c_int,
+     re_nsub: size_t,
+@@ -52,39 +54,58 @@ pub const REG_ERANGE: c_int = 12;
+ pub const REG_ESPACE: c_int = 13;
+ pub const REG_BADRPT: c_int = 14;
+ 
++fn class(name: &[u8]) -> Option<usize> {
++    let mut buf = [0_u8; 33];
++    buf.get_mut(..name.len())?.copy_from_slice(name);
++    let desc = unsafe { wctype(buf.as_ptr().cast()) };
++    (desc != 0).then_some(desc as usize)
++}
++
++const ENV: engine::Env = engine::Env {
++    lower: |c| towlower(c),
++    upper: |c| towupper(c),
++    class,
++    in_class: |c, k| iswctype(c, k as _) != 0,
++};
++
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/regcomp.html>.
+ #[unsafe(no_mangle)]
+ #[linkage = "weak"] // redefined in GIT
+ pub unsafe extern "C" fn regcomp(out: *mut regex_t, pat: *const c_char, cflags: c_int) -> c_int {
+-    let pat = unsafe { slice::from_raw_parts(pat.cast::<u8>(), strlen(pat)) };
+-    let res = PosixRegexBuilder::new(pat)
+-        .with_default_classes()
+-        .extended(cflags & REG_EXTENDED == REG_EXTENDED)
+-        .compile_tokens();
+-
+-    match res {
+-        Ok(branches) => {
+-            let re_nsub = PosixRegex::new(Cow::Borrowed(&branches)).count_groups() - 1;
++    let pat = unsafe { CStr::from_ptr(pat) }.to_bytes();
++    let flags = engine::Flags {
++        extended: cflags & REG_EXTENDED != 0,
++        icase: cflags & REG_ICASE != 0,
++        newline: cflags & REG_NEWLINE != 0,
++    };
++    match engine::compile(pat, flags, &ENV) {
++        Ok(re) => {
++            let re_nsub = re.nsub;
+             unsafe {
+                 *out = regex_t {
+-                    ptr: Box::into_raw(Box::new(branches)).cast::<c_void>(),
+-
++                    ptr: Box::into_raw(Box::new(re)).cast::<c_void>(),
+                     cflags,
+                     re_nsub,
+                 }
+             };
+             0
+         }
+-        Err(
+-            CompileError::EmptyRepetition
+-            | CompileError::IntegerOverflow
+-            | CompileError::IllegalRange,
+-        ) => REG_BADBR,
+-        Err(CompileError::UnclosedRepetition) => REG_EBRACE,
+-        Err(CompileError::LeadingRepetition) => REG_BADRPT,
+-        Err(CompileError::UnknownCollation) => REG_ECOLLATE,
+-        Err(CompileError::UnknownClass(_)) => REG_ECTYPE,
+-        Err(_) => REG_BADPAT,
++        Err(e) => {
++            use engine::Error::*;
++            match e {
++                Collate => REG_ECOLLATE,
++                CType => REG_ECTYPE,
++                Escape => REG_EESCAPE,
++                SubReg => REG_ESUBREG,
++                Brack => REG_EBRACK,
++                Paren => REG_EPAREN,
++                Brace => REG_EBRACE,
++                BadBr => REG_BADBR,
++                Range => REG_ERANGE,
++                Space => REG_ESPACE,
++                BadRpt => REG_BADRPT,
++            }
++        }
+     }
+ }
+ 
+@@ -92,7 +113,11 @@ pub unsafe extern "C" fn regcomp(out: *mut regex_t, pat: *const c_char, cflags:
+ #[unsafe(no_mangle)]
+ #[linkage = "weak"] // redefined in GIT
+ pub unsafe extern "C" fn regfree(regex: *mut regex_t) {
+-    unsafe { drop(Box::from_raw((*regex).ptr.cast::<Tree>())) };
++    let regex = unsafe { &mut *regex };
++    if !regex.ptr.is_null() {
++        drop(unsafe { Box::from_raw(regex.ptr.cast::<engine::Regex>()) });
++        regex.ptr = ptr::null_mut();
++    }
+ }
+ 
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/regexec.html>.
+@@ -106,69 +131,71 @@ pub unsafe extern "C" fn regexec(
+     eflags: c_int,
+ ) -> c_int {
+     let regex = unsafe { &*regex };
+-
+-    // Allow specifying a compiler argument to the executor and viceversa
+-    // because why not?
+-    let flags = regex.cflags | eflags;
+-
+-    let input = unsafe { slice::from_raw_parts(input.cast::<u8>(), strlen(input)) };
+-    let branches = unsafe { &*(regex.ptr.cast::<Tree>()) };
+-
+-    let matches = PosixRegex::new(Cow::Borrowed(branches))
+-        .case_insensitive(flags & REG_ICASE == REG_ICASE)
+-        .newline(flags & REG_NEWLINE == REG_NEWLINE)
+-        .no_start(flags & REG_NOTBOL == REG_NOTBOL)
+-        .no_end(flags & REG_NOTEOL == REG_NOTEOL)
+-        .matches(input, Some(1));
+-
+-    if !matches.is_empty() && eflags & REG_NOSUB != REG_NOSUB && !pmatch.is_null() && nmatch > 0 {
+-        let first = &matches[0];
+-
+-        for i in 0..nmatch {
+-            let (start, end) = first.get(i).and_then(|&range| range).unwrap_or((!0, !0));
+-            unsafe {
+-                *pmatch.add(i) = regmatch_t {
+-                    rm_so: start,
+-                    rm_eo: end,
+-                }
+-            };
+-        }
++    let re = unsafe { &*regex.ptr.cast::<engine::Regex>() };
++    let input = unsafe { CStr::from_ptr(input) }.to_bytes();
++
++    // With REG_NOSUB, nmatch and pmatch are ignored.
++    let nmatch = if regex.cflags & REG_NOSUB != 0 || pmatch.is_null() {
++        0
++    } else {
++        nmatch
++    };
++    let Some(found) = re.exec(
++        input,
++        eflags & REG_NOTBOL != 0,
++        eflags & REG_NOTEOL != 0,
++        nmatch > 1,
++    ) else {
++        return REG_NOMATCH;
++    };
++    for i in 0..nmatch {
++        let (so, eo) = match found.get(i) {
++            Some(&Some((so, eo))) => (so as regoff_t, eo as regoff_t),
++            _ => (-1, -1),
++        };
++        unsafe {
++            *pmatch.add(i) = regmatch_t {
++                rm_so: so,
++                rm_eo: eo,
++            }
++        };
+     }
+-
+-    if matches.is_empty() { REG_NOMATCH } else { 0 }
++    0
+ }
+ 
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/regerror.html>.
+ #[unsafe(no_mangle)]
+ #[linkage = "weak"] // redefined in GIT
+-pub extern "C" fn regerror(
++pub unsafe extern "C" fn regerror(
+     code: c_int,
+     _regex: *const regex_t,
+     out: *mut c_char,
+     max: size_t,
+ ) -> size_t {
+-    let string = match code {
+-        0 => "No error\0",
+-        REG_NOMATCH => "No match\0",
+-        REG_BADPAT => "Invalid regexp\0",
+-        REG_ECOLLATE => "Unknown collating element\0",
+-        REG_ECTYPE => "Unknown character class name\0",
+-        REG_EESCAPE => "Trailing backslash\0",
+-        REG_ESUBREG => "Invalid back reference\0",
+-        REG_EBRACK => "Missing ']'\0",
+-        REG_ENOSYS => "Unsupported operation\0",
+-        REG_EPAREN => "Missing ')'\0",
+-        REG_EBRACE => "Missing '}'\0",
+-        REG_BADBR => "Invalid contents of {}\0",
+-        REG_ERANGE => "Invalid character range\0",
+-        REG_ESPACE => "Out of memory\0",
+-        REG_BADRPT => "Repetition not preceded by valid expression\0",
+-        _ => "Unknown error\0",
++    let msg: &[u8] = match code {
++        0 => b"Success",
++        REG_NOMATCH => b"No match",
++        REG_BADPAT => b"Invalid regular expression",
++        REG_ECOLLATE => b"Invalid collating element",
++        REG_ECTYPE => b"Invalid character class name",
++        REG_EESCAPE => b"Trailing backslash",
++        REG_ESUBREG => b"Invalid back reference",
++        REG_EBRACK => b"Unmatched [ or [^",
++        REG_ENOSYS => b"Unsupported operation",
++        REG_EPAREN => b"Unmatched ( or \\(",
++        REG_EBRACE => b"Unmatched \\{",
++        REG_BADBR => b"Invalid content of \\{\\}",
++        REG_ERANGE => b"Invalid range end",
++        REG_ESPACE => b"Memory exhausted",
++        REG_BADRPT => b"Invalid preceding regular expression",
++        _ => b"Unknown error",
+     };
+-
+-    unsafe {
+-        ptr::copy_nonoverlapping(string.as_ptr(), out.cast::<u8>(), string.len().min(max));
++    if max > 0 && !out.is_null() {
++        let n = msg.len().min(max - 1);
++        unsafe {
++            ptr::copy_nonoverlapping(msg.as_ptr(), out.cast::<u8>(), n);
++            *out.add(n) = 0;
++        }
+     }
+-
+-    string.len()
++    msg.len() + 1
+ }
+diff --git a/src/lib.rs b/src/lib.rs
+index 4d9415a2fdd1e71306dc22b34572d21bb1093bb1..7de6832b0e3d9fc3c497bf886e2d88a70727d252 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -28,7 +28,6 @@
+ extern crate alloc;
+ extern crate cbitset;
+ extern crate memchr;
+-extern crate posix_regex;
+ extern crate rand;
+ 
+ #[cfg(target_os = "linux")]

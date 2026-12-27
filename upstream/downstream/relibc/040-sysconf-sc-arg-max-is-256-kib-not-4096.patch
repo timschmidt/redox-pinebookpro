@@ -1,0 +1,17 @@
+diff --git a/src/header/unistd/sysconf/redox.rs b/src/header/unistd/sysconf/redox.rs
+index 6e38eb9853eefa50b32ce63f88d1753b71eb603f..2410ab4e58cbbd41b253fe650c65c0d0d8aae8d0 100644
+--- a/src/header/unistd/sysconf/redox.rs
++++ b/src/header/unistd/sysconf/redox.rs
+@@ -35,7 +35,11 @@ pub(super) fn sysconf_impl(name: c_int) -> c_long {
+     };
+     //TODO: Real values
+     match name {
+-        _SC_ARG_MAX => 4096,
++        // Bytes of argv and envp strings plus their pointers an exec takes.
++        // The strings get their own mapping; the pointer arrays go on the
++        // new 1 MiB stack, so allow a quarter of it, as Linux does with its
++        // stack limit. 4096 left xargs and find -exec + no room at all.
++        _SC_ARG_MAX => 256 * 1024,
+         _SC_CHILD_MAX => 65536,
+         _SC_CLK_TCK => 100,
+         _SC_NGROUPS_MAX => limits::NGROUPS_MAX as c_long,

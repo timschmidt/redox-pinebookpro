@@ -1,0 +1,12 @@
+{
+  "base": "3290f78d73b80e60cf18a6f5a0931fdcfe5b82d3",
+  "tree": "3ab8f181fcc68e2a2b010557b590c9ab6a0442a4",
+  "patches": [
+    {
+      "file": "001-fat-dot-entries-and-parent-clusters-on-rename.patch",
+      "source": [
+        "76e5795c7e112ea9becc566e03780f70379d8a6c"
+      ]
+    }
+  ]
+}

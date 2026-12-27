@@ -1,0 +1,73 @@
+diff --git a/netstack/src/scheme/socket.rs b/netstack/src/scheme/socket.rs
+index d1750dc20c4fc2043ae0cb33a9a49045346b54f5..b2cba8a3a46963528a2fe0f9140cedaa53c1dba5 100644
+--- a/netstack/src/scheme/socket.rs
++++ b/netstack/src/scheme/socket.rs
+@@ -852,6 +852,17 @@ where
+ 
+                         SocketT::handle_recvmsg(socket, file, payload, flags)
+                     }
++                    // A datagram socket that is not bound yet has nothing
++                    // to receive, as one that is bound has nothing yet.
++                    Handle::Null(ref null) if SocketT::AUTOBIND => {
++                        if null.flags & syscall::O_NONBLOCK != 0
++                            || flags & libredox::flag::MSG_DONTWAIT as usize != 0
++                        {
++                            Err(SyscallError::new(syscall::EAGAIN))
++                        } else {
++                            Err(SyscallError::new(syscall::EWOULDBLOCK))
++                        }
++                    }
+                     Handle::Null(_) => Err(SyscallError::new(syscall::ENOTCONN)),
+                     Handle::SchemeRoot | Handle::NullSetting { .. } => {
+                         Err(SyscallError::new(syscall::EBADF))
+@@ -869,6 +880,10 @@ where
+ 
+                         SocketT::handle_shutdown(socket, file, how)
+                     }
++                    // Shutting down a datagram socket that has no peer.
++                    Handle::Null(_) if SocketT::AUTOBIND => {
++                        return Err(SyscallError::new(syscall::ENOTCONN));
++                    }
+                     Handle::Null(null_file) => {
+                         match how {
+                             0 => null_file.read_enabled = false,
+@@ -1081,6 +1096,10 @@ where
+                     }
+                     return ret;
+                 }
++                // send() on a datagram socket with no peer: no address.
++                Handle::Null(_) if SocketT::AUTOBIND => {
++                    return Err(SyscallError::new(syscall::EDESTADDRREQ));
++                }
+                 Handle::Null(_) => return Err(SyscallError::new(syscall::ENOTCONN)),
+                 _ => return Err(SyscallError::new(syscall::EBADF)),
+             }
+@@ -1116,6 +1135,13 @@ where
+ 
+                     return ret;
+                 }
++                Handle::Null(ref null) if SocketT::AUTOBIND => {
++                    return Err(SyscallError::new(if null.flags & syscall::O_NONBLOCK != 0 {
++                        syscall::EAGAIN
++                    } else {
++                        syscall::EWOULDBLOCK
++                    }));
++                }
+                 Handle::Null(_) => return Err(SyscallError::new(syscall::ENOTCONN)),
+                 _ => return Err(SyscallError::new(syscall::EBADF)),
+             }
+diff --git a/netstack/src/scheme/udp.rs b/netstack/src/scheme/udp.rs
+index 746311dfe1477226427ddab03f32eb589a57cfd1..5f96a39dd955c3ed4a0d715cc202b1a70d2ed789 100644
+--- a/netstack/src/scheme/udp.rs
++++ b/netstack/src/scheme/udp.rs
+@@ -518,6 +518,10 @@ impl<'a> SchemeSocket for UdpSocket<'a> {
+             SchemeFile::Socket(ref mut file) => file,
+             _ => return Err(SyscallError::new(syscall::EBADF)),
+         };
++        // As on Linux: only a connected datagram socket can be shut down.
++        if !socket_file.data.is_specified() {
++            return Err(SyscallError::new(syscall::ENOTCONN));
++        }
+ 
+         match how {
+             0 => socket_file.read_enabled = false,  // SHUT_RD

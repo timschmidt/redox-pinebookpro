@@ -1,0 +1,320 @@
+diff --git a/drivers/usb/ohcid/src/ehci.rs b/drivers/usb/ohcid/src/ehci.rs
+index 659abce411db6bce07add93c10c387f8c4fa5da2..90e8dd1d2c78412560c21d41ba41715a3ef39608 100644
+--- a/drivers/usb/ohcid/src/ehci.rs
++++ b/drivers/usb/ohcid/src/ehci.rs
+@@ -31,10 +31,12 @@ use std::time::{Duration, Instant};
+ 
+ use common::dma::Dma;
+ use log::{debug, error, info, trace, warn};
+-use syscall::error::{Error, Result, EINVAL, EIO, ENODEV, ENOMEM, ETIMEDOUT, EXDEV};
++use syscall::error::{
++    Error, Result, EBUSY, EINVAL, EIO, ENODEV, ENOMEM, EOPNOTSUPP, ETIMEDOUT, EXDEV,
++};
+ 
+ use crate::hcd::{
+-    cc, CtrlData, Dir, EpKind, HostController, PortStatus, Speed, Tt, XferResult,
++    cc, iso_flags, CtrlData, Dir, EpKind, HostController, PortStatus, Speed, Tt, XferResult,
+ };
+ use crate::regs::{dma_barrier, Regs};
+ 
+@@ -121,6 +123,28 @@ const TOK_BYTES_SHIFT: u32 = 16;
+ const TOK_BYTES_MASK: u32 = 0x7FFF;
+ const TOK_DT: u32 = 1 << 31;
+ 
++// Isochronous transfer descriptor (iTD, EHCI 3.3).
++const ITD_ACTIVE: u32 = 1 << 31;
++const ITD_DBE: u32 = 1 << 30;
++const ITD_BABBLE: u32 = 1 << 29;
++const ITD_XACT: u32 = 1 << 28;
++const ITD_LEN_SHIFT: u32 = 16;
++const ITD_LEN_MASK: u32 = 0xFFF;
++const ITD_IOC: u32 = 1 << 15;
++const ITD_PG_SHIFT: u32 = 12;
++const ITD_DIR_IN: u32 = 1 << 11;
++/// iTD slot size: 16 words, plus the 7 extended buffer pointer words of 64-bit controllers
++/// (left zero), rounded up.
++const ITD_WORDS: usize = 32;
++/// iTDs in an isochronous ring. iTD `i` is linked into every frame `f` with `f % ISO_RING
++/// == i`, in front of the interrupt tree node `f % 32`, so this has to be a multiple of 32.
++/// It is also the buffering: 64 ms.
++const ISO_RING: usize = 64;
++/// An interrupt is raised after every this many frames of a stream.
++const ISO_IRQ_FRAMES: usize = 4;
++/// FRINDEX counts 2048 frames (bits 13:3).
++const FRAME_MASK: u32 = 2047;
++
+ const FRAME_LIST_ENTRIES: usize = 1024;
+ const QH_POOL: usize = 128;
+ const QH_WORDS: usize = 16;
+@@ -202,6 +226,83 @@ pub struct Hc {
+     n_ports: u8,
+     stopped: bool,
+     completion_irq: bool,
++    /// An isochronous stream is linked into the frame list (only one is supported).
++    iso_active: bool,
++}
++
++/// A running isochronous IN stream: a ring of `ISO_RING` iTDs with their buffers.
++///
++/// The controller executes iTD `f % ISO_RING` in frame `f`, each armed microframe slot once
++/// (it clears the slot's Active bit). `iso_poll` collects the iTDs of all frames that have
++/// passed, oldest first, and re-arms them for their next turn `ISO_RING` frames later. iTDs
++/// of the frame being executed are never touched.
++pub struct IsoStream {
++    itds: Dma<[[u32; ITD_WORDS]]>,
++    buf: Dma<[u8]>,
++    /// Buffer bytes per iTD (page multiple).
++    itd_bytes: usize,
++    /// Bytes per transaction slot: max packet size times the high bandwidth multiplier.
++    slot_bytes: usize,
++    /// Microframes between transactions (1, 2, 4 or 8).
++    stride: usize,
++    armed: [bool; ISO_RING],
++    /// The next frame (FRINDEX >> 3) whose iTD gets collected.
++    next_frame: u32,
++    /// Packets were lost since the last packet was passed on.
++    gap: bool,
++}
++
++impl std::fmt::Debug for IsoStream {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.debug_struct("IsoStream")
++            .field("slot_bytes", &self.slot_bytes)
++            .field("stride", &self.stride)
++            .field("next_frame", &self.next_frame)
++            .finish()
++    }
++}
++
++impl IsoStream {
++    fn word_ptr(&self, itd: usize, word: usize) -> *mut u32 {
++        unsafe { (self.itds.virt() as *mut u32).add(itd * ITD_WORDS + word) }
++    }
++
++    fn read(&self, itd: usize, word: usize) -> u32 {
++        unsafe { ptr::read_volatile(self.word_ptr(itd, word)) }
++    }
++
++    fn write(&self, itd: usize, word: usize, value: u32) {
++        unsafe { ptr::write_volatile(self.word_ptr(itd, word), value) }
++    }
++
++    fn itd_phys(&self, itd: usize) -> u32 {
++        phys32(self.itds.physical() + itd * ITD_WORDS * 4)
++    }
++
++    /// Byte offset of a microframe slot within the iTD's buffer.
++    fn slot_offset(&self, uframe: usize) -> usize {
++        (uframe / self.stride) * self.slot_bytes
++    }
++
++    /// Activates all transaction slots of an iTD.
++    fn arm(&mut self, itd: usize) {
++        let last = 8 - self.stride;
++        for uframe in (0..8).step_by(self.stride) {
++            let off = self.slot_offset(uframe);
++            let ioc = if uframe == last && itd % ISO_IRQ_FRAMES == ISO_IRQ_FRAMES - 1 {
++                ITD_IOC
++            } else {
++                0
++            };
++            let status = ITD_ACTIVE
++                | ((self.slot_bytes as u32) << ITD_LEN_SHIFT)
++                | ioc
++                | (((off >> 12) as u32) << ITD_PG_SHIFT)
++                | (off & 0xFFF) as u32;
++            self.write(itd, 1 + uframe, status);
++        }
++        self.armed[itd] = true;
++    }
+ }
+ 
+ impl Hc {
+@@ -253,6 +354,7 @@ impl Hc {
+             n_ports,
+             stopped: false,
+             completion_irq: false,
++            iso_active: false,
+         })
+     }
+ 
+@@ -662,6 +764,179 @@ impl Hc {
+ impl HostController for Hc {
+     type Endpoint = HwEndpoint;
+     type Pending = Pending;
++    type IsoStream = IsoStream;
++
++    fn iso_start(
++        &mut self,
++        address: u8,
++        endpoint_number: u8,
++        speed: Speed,
++        max_packet_size: u16,
++        interval: u8,
++    ) -> Result<IsoStream> {
++        if speed != Speed::High {
++            // Full speed isochronous endpoints behind a hub need split iTDs (siTD).
++            warn!("isochronous transfers are only supported for high speed devices");
++            return Err(Error::new(EOPNOTSUPP));
++        }
++        if self.iso_active {
++            warn!("only one isochronous stream at a time is supported");
++            return Err(Error::new(EBUSY));
++        }
++        let mps = usize::from(max_packet_size & 0x7FF);
++        let mult = usize::from((max_packet_size >> 11) & 3) + 1;
++        let stride = match interval {
++            1 => 1,
++            2 => 2,
++            3 => 4,
++            4 => 8,
++            _ => {
++                warn!("isochronous interval {} is not supported", interval);
++                return Err(Error::new(EOPNOTSUPP));
++            }
++        };
++        if mps == 0 || mult > 3 {
++            return Err(Error::new(EINVAL));
++        }
++        let slot_bytes = mps * mult;
++        // At most 8 x 3072 bytes = 6 pages, within the iTD's 7 page pointers.
++        let itd_bytes = (slot_bytes * (8 / stride)).next_multiple_of(4096);
++        let itds = unsafe { Dma::<[[u32; ITD_WORDS]]>::zeroed_slice(ISO_RING)?.assume_init() };
++        let buf = unsafe { Dma::<[u8]>::zeroed_slice(ISO_RING * itd_bytes)?.assume_init() };
++        if itds.physical() + ISO_RING * ITD_WORDS * 4 > 1 << 32
++            || buf.physical() + buf.len() > 1 << 32
++            || buf.physical() & 0xFFF != 0
++        {
++            error!("isochronous buffers are not usable by the controller");
++            return Err(Error::new(ENOMEM));
++        }
++        let mut stream = IsoStream {
++            itds,
++            buf,
++            itd_bytes,
++            slot_bytes,
++            stride,
++            armed: [false; ISO_RING],
++            next_frame: 0,
++            gap: true,
++        };
++        let pages = itd_bytes / 4096;
++        for i in 0..ISO_RING {
++            let base = phys32(stream.buf.physical() + i * itd_bytes);
++            let page = |k: usize| if k < pages { base + (k as u32) * 4096 } else { 0 };
++            stream.write(
++                i,
++                9,
++                page(0) | (u32::from(endpoint_number) << 8) | u32::from(address),
++            );
++            stream.write(i, 10, page(1) | ITD_DIR_IN | mps as u32);
++            stream.write(i, 11, page(2) | mult as u32);
++            for k in 3..7 {
++                stream.write(i, 9 + k, page(k));
++            }
++        }
++
++        // Arm everything except the iTDs of this and the next frame, which the controller
++        // may already be executing; they are armed when their frame has passed.
++        let now = self.frame_index() >> 3;
++        let skip = [now as usize % ISO_RING, (now as usize + 1) % ISO_RING];
++        for i in 0..ISO_RING {
++            if !skip.contains(&i) {
++                stream.arm(i);
++            }
++        }
++        stream.next_frame = now.wrapping_add(2) & FRAME_MASK;
++
++        // Link: iTD i in front of what frame i (and i + ISO_RING, ...) pointed at.
++        let fl = self.frame_list.virt() as *mut u32;
++        for i in 0..ISO_RING {
++            let next = unsafe { ptr::read_volatile(fl.add(i)) };
++            stream.write(i, 0, next);
++        }
++        dma_barrier();
++        for f in 0..FRAME_LIST_ENTRIES {
++            let i = f % ISO_RING;
++            debug_assert_eq!(unsafe { ptr::read_volatile(fl.add(f)) }, stream.read(i, 0));
++            // Typ 00: iTD.
++            unsafe { ptr::write_volatile(fl.add(f), stream.itd_phys(i)) };
++        }
++        dma_barrier();
++        self.iso_active = true;
++        info!(
++            "isochronous stream started: address {} endpoint {}, {} x {} bytes every {} microframe(s)",
++            address, endpoint_number, mult, mps, stride
++        );
++        Ok(stream)
++    }
++
++    fn iso_poll(&mut self, s: &mut IsoStream, out: &mut dyn FnMut(&[u8], u16)) {
++        let now = self.frame_index() >> 3;
++        let behind = now.wrapping_sub(s.next_frame) & FRAME_MASK;
++        // `behind` frames have passed since the last collection. More than a full ring means
++        // the controller found iTDs still waiting to be collected and skipped them.
++        let overrun = behind as usize > ISO_RING;
++        let count = (behind as usize).min(ISO_RING);
++        dma_barrier();
++        for j in 0..count {
++            let i = (s.next_frame as usize + j) % ISO_RING;
++            if !s.armed[i] {
++                s.arm(i);
++                continue;
++            }
++            for uframe in (0..8).step_by(s.stride) {
++                let status = s.read(i, 1 + uframe);
++                if status & ITD_ACTIVE != 0 {
++                    // Armed too late for this turn of the frame.
++                    s.gap = true;
++                    continue;
++                }
++                let len = ((status >> ITD_LEN_SHIFT) & ITD_LEN_MASK) as usize;
++                let mut flags = 0;
++                if status & (ITD_DBE | ITD_BABBLE | ITD_XACT) != 0 {
++                    flags |= iso_flags::ERROR;
++                }
++                if len == 0 && flags == 0 {
++                    continue;
++                }
++                if s.gap {
++                    flags |= iso_flags::GAP;
++                    s.gap = false;
++                }
++                let off = i * s.itd_bytes + s.slot_offset(uframe);
++                let len = len.min(s.slot_bytes);
++                out(&s.buf[off..off + len], flags);
++            }
++            s.arm(i);
++        }
++        // iTDs left unarmed at the start, once the controller is past their frame.
++        let busy = [now as usize % ISO_RING, (now as usize + 1) % ISO_RING];
++        for i in 0..ISO_RING {
++            if !s.armed[i] && !busy.contains(&i) {
++                s.arm(i);
++            }
++        }
++        dma_barrier();
++        if overrun {
++            s.gap = true;
++            s.next_frame = now;
++        } else {
++            s.next_frame = (s.next_frame + count as u32) & FRAME_MASK;
++        }
++    }
++
++    fn iso_stop(&mut self, s: IsoStream) {
++        let fl = self.frame_list.virt() as *mut u32;
++        for f in 0..FRAME_LIST_ENTRIES {
++            let next = s.read(f % ISO_RING, 0);
++            unsafe { ptr::write_volatile(fl.add(f), next) };
++        }
++        dma_barrier();
++        // The controller may still hold an iTD of the current frame.
++        self.wait_frames(2);
++        self.iso_active = false;
++        info!("isochronous stream stopped");
++        drop(s);
++    }
+ 
+     const MAX_TRANSFER_BYTES: usize = MAX_TRANSFER_BYTES;
+     const MAX_CONTROL_BYTES: usize = MAX_CONTROL_BYTES;

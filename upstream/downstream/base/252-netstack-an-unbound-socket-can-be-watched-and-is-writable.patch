@@ -1,0 +1,17 @@
+diff --git a/netstack/src/scheme/socket.rs b/netstack/src/scheme/socket.rs
+index 52aebee76d0aace208edd7a1df19b508b5f42320..92bd9d8ed4994e955244076b2eb7da561d95a518 100644
+--- a/netstack/src/scheme/socket.rs
++++ b/netstack/src/scheme/socket.rs
+@@ -1315,6 +1315,12 @@ where
+ 
+         let file = match *file {
+             Handle::File(ref mut f) => f,
++            // Not bound or connected yet. Linux reports such a socket
++            // writable, and it can be watched: epoll_ctl failed with EBADF
++            // (asyncio registers a datagram socket before its first
++            // sendto binds it). Binding or connecting replaces the file, so
++            // nothing ever changes here.
++            Handle::Null(_) => return Ok(events & SyscallEventFlags::EVENT_WRITE),
+             _ => return Err(SyscallError::new(syscall::EBADF)),
+         };
+ 

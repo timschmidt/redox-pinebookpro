@@ -1,0 +1,332 @@
+diff --git a/drivers/pcid/src/driver_interface/irq_helpers.rs b/drivers/pcid/src/driver_interface/irq_helpers.rs
+index cd866bf485902346d20350320e3819d1a8058275..c8c36b7972321c4bd5241308eb5b16c3b5b40c49 100644
+--- a/drivers/pcid/src/driver_interface/irq_helpers.rs
++++ b/drivers/pcid/src/driver_interface/irq_helpers.rs
+@@ -328,6 +328,16 @@ unsafe impl Send for InterruptVectorKind {}
+ unsafe impl Sync for InterruptVectorKind {}
+ 
+ impl InterruptVector {
++    /// A level-triggered interrupt line opened by the driver itself, e.g. a
++    /// device tree interrupt from `/scheme/irq/phandle-…`.
++    pub fn from_line(irq_handle: File) -> Self {
++        Self {
++            irq_handle,
++            vector: 0,
++            kind: InterruptVectorKind::Legacy,
++        }
++    }
++
+     pub fn irq_handle(&self) -> &File {
+         &self.irq_handle
+     }
+diff --git a/drivers/usb/xhcid/src/main.rs b/drivers/usb/xhcid/src/main.rs
+index eac258afb11073994f9c67dcc037b889ec732ec9..286d4536cc028f437675fee1e16affed4c8c3136 100644
+--- a/drivers/usb/xhcid/src/main.rs
++++ b/drivers/usb/xhcid/src/main.rs
+@@ -157,11 +157,33 @@ fn platform_daemon(daemon: daemon::Daemon) -> ! {
+             std::process::exit(1);
+         }
+     };
++    // The controller's interrupt line from the device tree, unless disabled
++    // (`DRIVER_DISABLE=xhcid-irq` polls the event ring instead).
++    let irq = controller
++        .irq
++        .as_deref()
++        .filter(|_| !common::driver_disabled("xhcid-irq"))
++        .and_then(|path| {
++            std::fs::OpenOptions::new()
++                .read(true)
++                .write(true)
++                .create(true)
++                .open(path)
++                .inspect(|_| log::info!("using interrupt {path}"))
++                .inspect_err(|err| log::warn!("cannot open interrupt {path}: {err}; polling"))
++                .ok()
++        })
++        .map(InterruptVector::from_line);
++    let method = if irq.is_some() {
++        InterruptMethod::Intx
++    } else {
++        InterruptMethod::Polling
++    };
+     let cap = unsafe { &mut *(address as *mut xhci::CapabilityRegs) };
+     if cap.csz() {
+-        run::<{ xhci::CONTEXT_64 }>(daemon, name, address, InterruptMethod::Polling, None, None)
++        run::<{ xhci::CONTEXT_64 }>(daemon, name, address, method, irq, None)
+     } else {
+-        run::<{ xhci::CONTEXT_32 }>(daemon, name, address, InterruptMethod::Polling, None, None)
++        run::<{ xhci::CONTEXT_32 }>(daemon, name, address, method, irq, None)
+     }
+ }
+ 
+diff --git a/drivers/usb/xhcid/src/platform.rs b/drivers/usb/xhcid/src/platform.rs
+index 581e6b5052674dbc8a1d5e0ce9c2f9edfd3e61a3..4a11bc9f9b392b31dc7004c44da922ac5a5fb76f 100644
+--- a/drivers/usb/xhcid/src/platform.rs
++++ b/drivers/usb/xhcid/src/platform.rs
+@@ -22,11 +22,13 @@ use std::time::Duration;
+ use fdt::Fdt;
+ use log::{info, warn};
+ 
+-#[derive(Clone, Copy, Debug)]
++#[derive(Clone, Debug)]
+ pub struct Controller {
+     pub phys: usize,
+     pub size: usize,
+     rk3399: bool,
++    /// `/scheme/irq/phandle-…` path of the controller's interrupt.
++    pub irq: Option<String>,
+ }
+ 
+ /// The xHCI registers are the first 32 KiB; the DWC3 globals follow at 0xc100.
+@@ -128,12 +130,49 @@ pub fn find_controllers() -> Result<Vec<Controller>, String> {
+                 phys: entry.address,
+                 size: entry.len,
+                 rk3399,
++                irq: irq_path(&fdt, &node),
+             });
+         }
+     }
+     Ok(controllers)
+ }
+ 
++type DtParser<'a> = (
++    fdt::parsing::unaligned::UnalignedParser<'a>,
++    fdt::parsing::Panic,
++);
++
++/// The kernel IRQ scheme path for a node's first interrupt: its `interrupts`
++/// cells under the `interrupt-parent` phandle (the node's own or the root's).
++fn irq_path<'a>(
++    fdt: &Fdt<'a, DtParser<'a>>,
++    node: &fdt::nodes::Node<'a, DtParser<'a>>,
++) -> Option<String> {
++    let be32 = |b: &[u8]| -> Vec<u32> {
++        b.chunks_exact(4)
++            .map(|c| u32::from_be_bytes([c[0], c[1], c[2], c[3]]))
++            .collect()
++    };
++    let cells = be32(node.raw_property("interrupts")?.value);
++    let parent = node
++        .raw_property("interrupt-parent")
++        .or_else(|| fdt.find_node("/")?.raw_property("interrupt-parent"))
++        .map(|p| be32(p.value))?;
++    let parent = *parent.first()?;
++    let ic = fdt.all_nodes().map(|(_, n)| n).find(|n| {
++        n.raw_property("phandle")
++            .is_some_and(|p| be32(p.value).first() == Some(&parent))
++    })?;
++    let ncells = ic
++        .raw_property("#interrupt-cells")
++        .and_then(|p| be32(p.value).first().copied())? as usize;
++    if ncells == 0 || cells.len() < ncells {
++        return None;
++    }
++    let addr: Vec<String> = cells[..ncells].iter().map(u32::to_string).collect();
++    Some(format!("/scheme/irq/phandle-{parent}/{}", addr.join(",")))
++}
++
+ /// Pick this process's controller; start children for the others.
+ pub fn select_controller() -> Option<Controller> {
+     let controllers = match find_controllers() {
+@@ -155,15 +194,16 @@ pub fn select_controller() -> Option<Controller> {
+             controllers
+                 .iter()
+                 .find(|c| c.phys == phys)
+-                .copied()
++                .cloned()
+                 .unwrap_or(Controller {
+                     phys,
+                     size: MAP_SIZE,
+                     rk3399: false,
++                    irq: None,
+                 }),
+         );
+     }
+-    let first = controllers.first().copied()?;
++    let first = controllers.first().cloned()?;
+     let exe = env::args()
+         .next()
+         .filter(|a| a.starts_with('/'))
+diff --git a/drivers/usb/xhcid/src/xhci/transfer/irq_reactor.rs b/drivers/usb/xhcid/src/xhci/transfer/irq_reactor.rs
+index 5fe53cdc10bb8018adc56d0408d16c9f1581651b..541b4787c61dd6a01e54644590748398d5512e2e 100644
+--- a/drivers/usb/xhcid/src/xhci/transfer/irq_reactor.rs
++++ b/drivers/usb/xhcid/src/xhci/transfer/irq_reactor.rs
+@@ -102,6 +102,20 @@ pub struct IrqReactor<const N: usize> {
+ 
+ pub type NewPendingTrb = State;
+ 
++const IRQ_EVENT: usize = 0;
++const TIMER_EVENT: usize = 1;
++/// How often the event ring is checked without an interrupt while transfers
++/// are outstanding.
++const SAFETY_NET_PERIOD: std::time::Duration = std::time::Duration::from_millis(50);
++
++unsafe fn plain_bytes<T>(t: &T) -> &[u8] {
++    unsafe { std::slice::from_raw_parts(t as *const T as *const u8, std::mem::size_of::<T>()) }
++}
++
++unsafe fn plain_bytes_mut<T>(t: &mut T) -> &mut [u8] {
++    unsafe { std::slice::from_raw_parts_mut(t as *mut T as *mut u8, std::mem::size_of::<T>()) }
++}
++
+ enum EventProcessResult {
+     NoEvent,
+     EventRingFull,
+@@ -170,27 +184,42 @@ impl<const N: usize> IrqReactor<N> {
+         }
+     }
+ 
+-    fn mask_interrupts(&mut self) {
++    /// Sets IMAN.IE. IMAN.IP is write-1-to-clear, so it is written as 0: a
++    /// read-modify-write would clear an interrupt that became pending.
++    fn set_interrupt_enable(&mut self, enabled: bool) {
++        const IMAN_IP: u32 = 1 << 0;
++        const IMAN_IE: u32 = 1 << 1;
+         let mut run = self.hci.run.lock().unwrap();
+-
+-        debug!("Masking interrupts!");
+-
+-        if !run.ints[0].iman.readf(1 << 1) {
+-            warn!("Attempted to mask interrupts when they were already disabled!")
++        let iman = run.ints[0].iman.read() & !IMAN_IP;
++        if (iman & IMAN_IE != 0) == enabled {
++            warn!("interrupter 0 already {}", if enabled { "enabled" } else { "disabled" });
+         }
++        let iman = if enabled { iman | IMAN_IE } else { iman & !IMAN_IE };
++        run.ints[0].iman.write(iman);
++    }
+ 
+-        run.ints[0].iman.writef(1 << 1, false);
++    fn mask_interrupts(&mut self) {
++        trace!("Masking interrupts!");
++        self.set_interrupt_enable(false);
+     }
+ 
+     fn unmask_interrupts(&mut self) {
+-        let mut run = self.hci.run.lock().unwrap();
++        trace!("unmasking interrupts!");
++        self.set_interrupt_enable(true);
++    }
+ 
+-        debug!("unmasking interrupts!");
+-        if run.ints[0].iman.readf(1 << 1) {
+-            warn!("Attempted to unmask interrupts when they were already enabled!")
++    /// Arms the safety-net timer used while transfers are outstanding.
++    fn arm_timer(timer: &mut std::fs::File, after: std::time::Duration) -> bool {
++        let mut now = syscall::TimeSpec::default();
++        if timer.read(unsafe { plain_bytes_mut(&mut now) }).is_err() {
++            return false;
+         }
+-
+-        run.ints[0].iman.writef(1 << 1, true);
++        let deadline = std::time::Duration::new(now.tv_sec as u64, now.tv_nsec as u32) + after;
++        let deadline = syscall::TimeSpec {
++            tv_sec: deadline.as_secs() as i64,
++            tv_nsec: deadline.subsec_nanos() as i32,
++        };
++        timer.write(unsafe { plain_bytes(&deadline) }).is_ok()
+     }
+ 
+     fn run_with_irq_file(mut self) -> ! {
+@@ -201,9 +230,25 @@ impl<const N: usize> IrqReactor<N> {
+             RawEventQueue::new().expect("xhcid irq_reactor: failed to create IRQ event queue");
+         let irq_fd = self.irq_file.as_ref().unwrap().irq_handle().as_raw_fd();
+         event_queue
+-            .subscribe(irq_fd as usize, 0, event::EventFlags::READ)
++            .subscribe(irq_fd as usize, IRQ_EVENT, event::EventFlags::READ)
+             .unwrap();
+ 
++        // A missed interrupt would stall every transfer, so while transfers
++        // are outstanding the event ring is also checked on a timer.
++        let mut timer = std::fs::OpenOptions::new()
++            .read(true)
++            .write(true)
++            .open(format!("/scheme/time/{}", syscall::CLOCK_MONOTONIC))
++            .inspect_err(|err| warn!("no safety-net timer: {err}"))
++            .ok();
++        if let Some(timer) = &timer {
++            event_queue
++                .subscribe(timer.as_raw_fd() as usize, TIMER_EVENT, event::EventFlags::READ)
++                .unwrap();
++        }
++        let mut timer_armed = false;
++        let mut missed = 0usize;
++
+         trace!("IRQ Reactor has created its event queue.");
+         let mut event_trb_index = {
+             hci_clone
+@@ -216,11 +261,49 @@ impl<const N: usize> IrqReactor<N> {
+ 
+         trace!("IRQ reactor has grabbed the next index in the event ring.");
+         'trb_loop: loop {
+-            let _event = event_queue.next_event().unwrap();
++            if !timer_armed && (!self.states.is_empty() || !self.irq_receiver.is_empty()) {
++                if let Some(timer) = timer.as_mut() {
++                    timer_armed = Self::arm_timer(timer, SAFETY_NET_PERIOD);
++                }
++            }
++            let event = event_queue.next_event().unwrap();
+             trace!("IRQ event queue notified");
++
++            if event.user_data == TIMER_EVENT {
++                timer_armed = false;
++                let mut event_ring = hci_clone.primary_event_ring.lock().unwrap();
++                let mut found = 0;
++                loop {
++                    match self.process_one_event(&mut event_ring, &mut event_trb_index) {
++                        EventProcessResult::NoEvent => break,
++                        EventProcessResult::EventRingFull => {}
++                        EventProcessResult::RegularEvent => found += 1,
++                    }
++                }
++                drop(event_ring);
++                if found > 0 {
++                    missed += 1;
++                    if missed.is_power_of_two() {
++                        let iman = self.hci.run.lock().unwrap().ints[0].iman.read();
++                        let mut count = [0u8; 8];
++                        let pending = self
++                            .irq_file
++                            .as_mut()
++                            .unwrap()
++                            .irq_handle()
++                            .read(&mut count)
++                            .unwrap_or(0);
++                        warn!(
++                            "missed interrupt #{missed}: found {found} event(s) on the timer, IMAN {iman:#x}, unacknowledged IRQ {}",
++                            if pending == count.len() { "yes" } else { "no" },
++                        );
++                    }
++                }
++                continue 'trb_loop;
++            }
+             let mut buffer = [0u8; 8];
+ 
+-            let _ = self
++            let n = self
+                 .irq_file
+                 .as_mut()
+                 .unwrap()
+@@ -231,6 +314,10 @@ impl<const N: usize> IrqReactor<N> {
+             if !self.hci.received_irq() {
+                 // continue only when an IRQ to this device was received
+                 trace!("no interrupt pending");
++                if n == buffer.len() {
++                    // Unmask the (shared) line again.
++                    let _ = self.irq_file.as_mut().unwrap().irq_handle().write(&buffer);
++                }
+                 continue 'trb_loop;
+             }
+ 
+@@ -252,7 +339,10 @@ impl<const N: usize> IrqReactor<N> {
+                 match self.process_one_event(&mut event_ring, &mut event_trb_index) {
+                     EventProcessResult::NoEvent => {
+                         if count == 0 {
+-                            warn!("xhci: Received interrupt, but no event was found in the event ring. Ignoring interrupt.")
++                            // Events that arrive while interrupts are masked
++                            // are handled before unmasking, but still raise
++                            // an interrupt afterwards.
++                            trace!("xhci: Received interrupt, but no event was found in the event ring. Ignoring interrupt.")
+                         }
+                         self.unmask_interrupts();
+ 

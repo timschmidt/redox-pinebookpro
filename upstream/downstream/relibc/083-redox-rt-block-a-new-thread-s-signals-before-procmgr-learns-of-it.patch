@@ -1,0 +1,39 @@
+diff --git a/redox-rt/src/signal.rs b/redox-rt/src/signal.rs
+index 45e1f0844b1ac296292c6bd96b09ea8539f1c712..d5a1bddbb3e172e3dd06eb410fe750848513aee6 100644
+--- a/redox-rt/src/signal.rs
++++ b/redox-rt/src/signal.rs
+@@ -871,6 +871,16 @@ const fn sig_bit(sig: u32) -> u64 {
+ }
+ 
+ pub fn setup_sighandler(tcb: &RtTcb, first_thread: bool) {
++    // A thread other than the process's first blocks everything before
++    // procmgr learns of its control word below, until its caller applies
++    // the right mask (pthread: the creator's; a dynamic program's start:
++    // the one ld.so inherited across exec). Allowing more, even briefly,
++    // let a process signal land on a thread that should have had it
++    // blocked: uutils timeout lost the SIGCHLD it was about to sigwait for
++    // to its starting timer thread, and waited out its whole timeout.
++    if !first_thread {
++        let _ = set_sigmask(Some(!0), None);
++    }
+     if first_thread {
+         let _guard = SIGACTIONS_LOCK.lock();
+         for (sig_idx, action) in PROC_CONTROL_STRUCT.actions.iter().enumerate() {
+@@ -926,14 +936,9 @@ pub fn setup_sighandler(tcb: &RtTcb, first_thread: bool) {
+ 
+     // TODO: Inherited set of ignored signals
+     // TODO: handle error
+-    // Only a process's first thread starts from an empty mask. Any other
+-    // blocks everything until its caller applies the right mask (pthread:
+-    // the creator's; a dynamic program's start: the one ld.so inherited
+-    // across exec). Allowing every signal here, even briefly, let a
+-    // process signal land on a thread that should have had it blocked
+-    // (uutils timeout lost the SIGCHLD it was about to sigwait for to its
+-    // timer thread, and waited out its whole timeout).
+-    let _ = set_sigmask(Some(if first_thread { 0 } else { !0 }), None);
++    if first_thread {
++        let _ = set_sigmask(Some(0), None);
++    }
+ }
+ pub type RtSigarea = RtTcb; // TODO
+ pub fn current_setsighandler_struct() -> SetSighandlerData {

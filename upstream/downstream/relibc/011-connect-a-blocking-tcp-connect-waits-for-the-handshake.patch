@@ -1,0 +1,25 @@
+diff --git a/src/platform/redox/socket.rs b/src/platform/redox/socket.rs
+index b689385b355df417c2bb2aafa21b184d9e94068a..d9f61b18a3c475876fe8cee3d2b5222979e2a4b4 100644
+--- a/src/platform/redox/socket.rs
++++ b/src/platform/redox/socket.rs
+@@ -656,7 +656,19 @@ impl PalSocket for Sys {
+ 
+     fn connect(socket: c_int, address_raw: &[u8]) -> Result<c_int> {
+         match extract_sa_family(address_raw)? {
+-            AF_INET => bind_or_connect_into(SocketCall::Connect, socket, address_raw),
++            AF_INET => {
++                bind_or_connect_into(SocketCall::Connect, socket, address_raw)?;
++                // netstack starts the TCP handshake and returns at once. A
++                // blocking connect waits for the handshake, so a refused
++                // connection fails here rather than at the first write.
++                // Non-blocking sockets keep returning at once.
++                let nonblocking = Sys::fcntl(socket, fcntl::F_GETFL, 0)
++                    .is_ok_and(|flags| flags & fcntl::O_NONBLOCK == fcntl::O_NONBLOCK);
++                if !nonblocking && matches!(socket_domain_type(socket), Ok((_, SOCK_STREAM))) {
++                    drop(FdGuard::new(redox_rt::sys::dup(socket as usize, b"connected")?));
++                }
++                Ok(0)
++            }
+             AF_UNIX => {
+                 let path_bytes = address_raw
+                     .get(mem::offset_of!(sockaddr_un, sun_path)..)

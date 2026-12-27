@@ -1,0 +1,13 @@
+diff --git a/drivers/input/usbhidd/src/input/keyboard.rs b/drivers/input/usbhidd/src/input/keyboard.rs
+index 33ba90d15223acbadc08359e2994e17428a2ec85..8e718064fd8307b954bb531c6ba7af0b8efbd643 100644
+--- a/drivers/input/usbhidd/src/input/keyboard.rs
++++ b/drivers/input/usbhidd/src/input/keyboard.rs
+@@ -9,6 +9,8 @@ pub(crate) fn send_key_event(
+ ) {
+     let scancode = match usage_page {
+         0x07 => match usage {
++            // "No event indicated": array slots without a key, sent on every release.
++            0x00 => return,
+             0x04 => orbclient::K_A,
+             0x05 => orbclient::K_B,
+             0x06 => orbclient::K_C,

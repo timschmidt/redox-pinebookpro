@@ -1,0 +1,33 @@
+diff --git a/src/header/libintl/mod.rs b/src/header/libintl/mod.rs
+index 4a2f8fc051751794feeba8765182c0fedae78481..923a53034c44352e039ace1ebf7b7d8f94936983 100644
+--- a/src/header/libintl/mod.rs
++++ b/src/header/libintl/mod.rs
+@@ -5,8 +5,8 @@
+ //! Messages come from GNU .mo catalogs at
+ //! `DIR/LANG/CATEGORY/DOMAIN.mo`, DIR as bindtextdomain set it
+ //! (/usr/share/locale by default) and LANG from the category's locale (as
+-//! setlocale has it; `de_DE.UTF-8` is tried as itself, `de_DE` and `de`),
+-//! after the languages of `$LANGUAGE`. In the C or POSIX locale every
++//! setlocale has it, or the languages of `$LANGUAGE` instead; `de_DE.UTF-8`
++//! is tried as itself, `de_DE` and `de`). In the C or POSIX locale every
+ //! function gives back its own argument. The locale_t of the `_l`
+ //! functions is not consulted yet: they use the global locale.
+ 
+@@ -322,13 +322,16 @@ fn languages(category: c_int) -> Vec<String> {
+     if is_c_locale(&name) {
+         return Vec::new();
+     }
++    // $LANGUAGE, when set, replaces the locale's language (as in glibc).
+     let mut wanted: Vec<String> = Vec::new();
+     if let Some(list) = stdlib::getenv_cstr(c"LANGUAGE") {
+         if let Ok(list) = str::from_utf8(list.to_bytes()) {
+             wanted.extend(list.split(':').filter(|l| !l.is_empty()).map(String::from));
+         }
+     }
+-    wanted.push(name);
++    if wanted.is_empty() {
++        wanted.push(name);
++    }
+ 
+     // "ll_CC.codeset@mod": itself, then without the codeset, then "ll".
+     let mut out = Vec::new();

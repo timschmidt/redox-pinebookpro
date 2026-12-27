@@ -1,0 +1,165 @@
+diff --git a/netstack/src/port_set.rs b/netstack/src/port_set.rs
+index 88011ec337437452b8ac978d92ce468af44ad1f5..16712b38bb98dfca1597508b316d1ca3a22a3654 100644
+--- a/netstack/src/port_set.rs
++++ b/netstack/src/port_set.rs
+@@ -14,28 +14,32 @@ impl PortSet {
+         }
+         Some(PortSet {
+             from,
+-            range: to - from + 1,
++            // The number of ports less one when the range is all of u16.
++            range: (to - from).saturating_add(1),
+             next: 0,
+             ports: BTreeMap::new(),
+         })
+     }
+ 
++    /// A free port of the range, starting after the last one given out.
++    /// The set is keyed by port number, as claim_port, acquire_port and
++    /// release_port expect (keying it by offset in the range, as before,
++    /// meant released ports never came back: the range ran out after as
++    /// many connections as it has ports).
+     pub fn get_port(&mut self) -> Option<u16> {
+-        if self.ports.len() >= self.range as usize {
+-            return None;
+-        }
+-
+-        let port = loop {
+-            if let Entry::Vacant(entry) = self.ports.entry(self.next) {
++        for _ in 0..self.range as u32 {
++            let port = self.from.wrapping_add(self.next);
++            self.next = if self.next + 1 >= self.range {
++                0
++            } else {
++                self.next + 1
++            };
++            if let Entry::Vacant(entry) = self.ports.entry(port) {
+                 entry.insert(1);
+-                let port = self.from + self.next;
+-                self.next = self.next.wrapping_add(1);
+-                break port;
++                return Some(port);
+             }
+-            self.next = self.next.wrapping_add(1);
+-        };
+-
+-        Some(port)
++        }
++        None
+     }
+ 
+     pub fn claim_port(&mut self, port: u16) -> bool {
+@@ -60,3 +64,46 @@ impl PortSet {
+         }
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::PortSet;
++
++    #[test]
++    fn released_ports_come_back() {
++        let mut set = PortSet::new(49_152, 49_155).unwrap();
++        let ports: Vec<u16> = (0..4).map(|_| set.get_port().unwrap()).collect();
++        assert_eq!(ports, [49_152, 49_153, 49_154, 49_155]);
++        assert_eq!(set.get_port(), None);
++        set.release_port(49_153);
++        assert_eq!(set.get_port(), Some(49_153));
++        // Many short-lived connections.
++        for _ in 0..100_000 {
++            set.release_port(49_154);
++            assert_eq!(set.get_port(), Some(49_154));
++        }
++    }
++
++    #[test]
++    fn claimed_ports_are_skipped() {
++        let mut set = PortSet::new(1, 3).unwrap();
++        assert!(set.claim_port(1));
++        assert_eq!(set.get_port(), Some(2));
++        assert!(!set.claim_port(2));
++        assert_eq!(set.get_port(), Some(3));
++        assert_eq!(set.get_port(), None);
++        // A port shared by accepted connections stays until the last goes.
++        set.acquire_port(3);
++        set.release_port(3);
++        assert_eq!(set.get_port(), None);
++        set.release_port(3);
++        assert_eq!(set.get_port(), Some(3));
++    }
++
++    #[test]
++    fn whole_range() {
++        let mut set = PortSet::new(1, 0xffff).unwrap();
++        assert_eq!(set.get_port(), Some(1));
++        assert_eq!(set.get_port(), Some(2));
++    }
++}
+diff --git a/netstack/src/scheme/icmp.rs b/netstack/src/scheme/icmp.rs
+index 45ee972a83b6fecc24048979ff8d560499a74559..75c558bc55b016784b48f0135fefa89c45f6743d 100644
+--- a/netstack/src/scheme/icmp.rs
++++ b/netstack/src/scheme/icmp.rs
+@@ -121,12 +121,24 @@ impl<'a> SchemeSocket for IcmpSocket<'a> {
+                 };
+                 Ok((handle, socket_data))
+             }
++            // udp/ADDR/PORT: the ICMP errors (Time Exceeded, Destination
++            // Unreachable) for UDP datagrams sent from local PORT, as
++            // traceroute needs. Without PORT the socket gets an unused one.
+             "udp" => {
+                 let addr = parts
+                     .next()
+                     .ok_or_else(|| syscall::Error::new(syscall::EINVAL))?;
+                 let ip =
+                     IpAddress::from_str(addr).map_err(|_| syscall::Error::new(syscall::EINVAL))?;
++                let port = match parts.next() {
++                    Some(port) => Some(
++                        port.parse::<u16>()
++                            .ok()
++                            .filter(|&port| port != 0)
++                            .ok_or_else(|| syscall::Error::new(syscall::EINVAL))?,
++                    ),
++                    None => None,
++                };
+ 
+                 let socket = IcmpSocket::new(
+                     IcmpSocketBuffer::new(
+@@ -144,7 +156,9 @@ impl<'a> SchemeSocket for IcmpSocket<'a> {
+                     .get_port()
+                     .ok_or_else(|| SyscallError::new(syscall::EINVAL))?;
+                 icmp_socket
+-                    .bind(IcmpEndpoint::Udp(IpListenEndpoint::from(ident)))
++                    .bind(IcmpEndpoint::Udp(IpListenEndpoint::from(
++                        port.unwrap_or(ident),
++                    )))
+                     .map_err(|_| syscall::Error::new(syscall::EINVAL))?;
+                 let socket_data = IcmpData {
+                     socket_type: IcmpSocketType::Udp,
+@@ -215,7 +229,25 @@ impl<'a> SchemeSocket for IcmpSocket<'a> {
+             return Ok(0);
+         }
+         while self.can_recv(&file.data) {
+-            let (payload, _) = self.recv().expect("Can't recv icmp packet");
++            let (payload, source) = self.recv().expect("Can't recv icmp packet");
++            if let IcmpSocketType::Udp = file.data.socket_type {
++                // An error for a datagram we sent, as 8 bytes: ICMP type
++                // and code, the IPv4 address of the router or host that
++                // sent it, and the destination port of the datagram.
++                let IpAddress::Ipv4(source) = source;
++                let ihl = usize::from(payload.get(8).copied().unwrap_or(0) & 0xf) * 4;
++                let Some(port) = payload.get(8 + ihl + 2..8 + ihl + 4) else {
++                    continue;
++                };
++                if buf.len() < 8 {
++                    return Err(SyscallError::new(syscall::EINVAL));
++                }
++                buf[0] = payload[0];
++                buf[1] = payload[1];
++                buf[2..6].copy_from_slice(&source.octets());
++                buf[6..8].copy_from_slice(port);
++                return Ok(8);
++            }
+             let icmp_packet = Icmpv4Packet::new_unchecked(&payload);
+             //TODO: replace default with actual caps
+             let icmp_repr = Icmpv4Repr::parse(&icmp_packet, &Default::default()).unwrap();

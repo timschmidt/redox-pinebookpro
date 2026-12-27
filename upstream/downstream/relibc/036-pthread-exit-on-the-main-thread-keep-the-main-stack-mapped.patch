@@ -1,0 +1,22 @@
+diff --git a/src/pthread/mod.rs b/src/pthread/mod.rs
+index 1a5ee23262b8635c99fde55a2de035918c4ef8a2..27d2c2c6425515d803129e176074ec9b794eb91f 100644
+--- a/src/pthread/mod.rs
++++ b/src/pthread/mod.rs
+@@ -310,6 +310,17 @@ pub unsafe fn exit_current_thread(retval: Retval) -> ! {
+ 
+     let this = current_thread().expect("failed to obtain current thread when exiting");
+     let stack_base = this.stack_base;
++    // The main thread's stack (set up by exec, see init) stays mapped when
++    // the main thread exits with pthread_exit, as on Linux: it also holds
++    // argv and auxv, and the remaining threads may still use data on it
++    // (Rust's thread::scope does). Unmapping it made them fault.
++    #[cfg(target_os = "redox")]
++    let stack_size = if stack_base == (STACK_TOP - STACK_SIZE) as *mut c_void {
++        0
++    } else {
++        this.stack_size
++    };
++    #[cfg(not(target_os = "redox"))]
+     let stack_size = this.stack_size;
+ 
+     // dealloc_thread() or waitval.post() might unmaps the tcb so extract the thread_fd now

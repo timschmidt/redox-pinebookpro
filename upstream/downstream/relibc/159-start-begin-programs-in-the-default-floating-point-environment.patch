@@ -1,0 +1,24 @@
+diff --git a/src/start.rs b/src/start.rs
+index 7673da70a79f607d5c09b1c2e9a693006e5950bd..dd9961e9a07de05f65ebae903f30c2248311c8cb 100644
+--- a/src/start.rs
++++ b/src/start.rs
+@@ -175,6 +175,19 @@ pub unsafe extern "C" fn relibc_start_v1(
+         static __init_array_end: extern "C" fn();
+     }
+ 
++    // Programs start in the default floating-point environment (C17
++    // 7.6.1): no exception flags raised, round to nearest, no traps. exec
++    // happens in userspace on Redox, so the previous image's would remain.
++    #[cfg(target_arch = "aarch64")]
++    unsafe {
++        core::arch::asm!("msr fpcr, xzr", "msr fpsr, xzr", options(nostack));
++    }
++    #[cfg(target_arch = "x86_64")]
++    unsafe {
++        let mxcsr: u32 = 0x1f80;
++        core::arch::asm!("fninit", "ldmxcsr [{}]", in(reg) &mxcsr, options(nostack));
++    }
++
+     // Ensure correct host system before executing more system calls
+     unsafe { relibc_verify_host() };
+ 

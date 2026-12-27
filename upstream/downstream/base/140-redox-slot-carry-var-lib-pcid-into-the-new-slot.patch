@@ -1,0 +1,14 @@
+diff --git a/redox-slot/src/main.rs b/redox-slot/src/main.rs
+index ab46003332e96db1dd88e97466948d46ecf502ef..05dbfbc6ee24bcdf7fde87789ad9f120766fe8f5 100644
+--- a/redox-slot/src/main.rs
++++ b/redox-slot/src/main.rs
+@@ -63,6 +63,9 @@ const KEEP: &[&str] = &[
+     "/etc/net/wifi.conf",
+     // Bluetooth bonds (rk3399-btd)
+     "/var/lib/bluetooth",
++    // PCIe/NVMe probe state (pcid, nvmed): it describes the hardware, and a
++    // new slot must not probe a device that hung the last boot again.
++    "/var/lib/pcid",
+ ];
+ 
+ type Result<T> = std::result::Result<T, String>;

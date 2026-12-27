@@ -1,0 +1,18 @@
+{
+  "base": null,
+  "tree": "d5499a3598d7200173bd55711397420cb839fcdd",
+  "patches": [
+    {
+      "file": "001-gdbserver-for-redox-on-aarch64-ker-src-main-rs.patch",
+      "source": [
+        "87f994f184cc9cf958cf049fdfd0c34a83395fb5"
+      ]
+    },
+    {
+      "file": "002-gdbserver-for-redox-on-aarch64-kernel-trace-sessions-hardware-brea.patch",
+      "source": [
+        "87f994f184cc9cf958cf049fdfd0c34a83395fb5"
+      ]
+    }
+  ]
+}

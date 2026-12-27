@@ -1,0 +1,120 @@
+diff --git a/ld128/e_expl.c b/ld128/e_expl.c
+index 24c7b50ce5d93a7bfa997b38bfe9d53f85c366f4..64e3e41b2be42fb4e4d330bec3f0ad6203381c18 100644
+--- a/ld128/e_expl.c
++++ b/ld128/e_expl.c
+@@ -116,6 +116,10 @@ expl(long double x)
+ long double px, xx;
+ int n;
+ 
++/* NaN (no FE_INVALID for a quiet one), +inf and -inf (exact). */
++if( !isfinite(x) )
++	return( isnan(x) ? x + x : (x > 0 ? x : 0.0L) );
++
+ if( x > MAXLOGL)
+ 	return (huge*huge);		/* overflow */
+ 
+diff --git a/ld128/e_tgammal.c b/ld128/e_tgammal.c
+index 6c78c244f3265f4766f54ed5b654e2188d8f6b0d..063ac796127a54daca017b6ff23682b786f32c03 100644
+--- a/ld128/e_tgammal.c
++++ b/ld128/e_tgammal.c
+@@ -35,5 +35,8 @@ tgammal(long double x)
+ 	if (i0==0xffff000000000000ULL && i1==0)
+ 		return (x-x);
+ 
+-	return expl(lgammal(x));
++	/* lgammal is log|gamma(x)|: gamma(x) is negative where signgam is. */
++	int sign;
++	long double r = expl(lgammal_r(x, &sign));
++	return (sign < 0 ? -r : r);
+ }
+diff --git a/src/s_ilogb.c b/src/s_ilogb.c
+index 897e6d6ddbbea1054d47c1f5d07ec59657b33eaf..c25155b11a55d656dc36ed64d88a86ee2e021fde 100644
+--- a/src/s_ilogb.c
++++ b/src/s_ilogb.c
+@@ -33,8 +33,10 @@ ilogb(double x)
+ 	EXTRACT_WORDS(hx,lx,x);
+ 	hx &= 0x7fffffff;
+ 	if(hx<0x00100000) {
+-	    if((hx|lx)==0)
++	    if((hx|lx)==0) {
++		{ volatile double z = 0.0; z = z / z; }	/* FE_INVALID */
+ 		return FP_ILOGB0;
++	    }
+ 	    else			/* subnormal x */
+ 		if(hx==0) {
+ 		    for (ix = -1043; lx>0; lx<<=1) ix -=1;
+@@ -44,6 +46,8 @@ ilogb(double x)
+ 	    return ix;
+ 	}
+ 	else if (hx<0x7ff00000) return (hx>>20)-1023;
+-	else if (hx>0x7ff00000 || lx!=0) return FP_ILOGBNAN;
++	/* A domain error for 0, infinities and NaNs. */
++	{ volatile double z = 0.0; z = z / z; }	/* FE_INVALID */
++	if (hx>0x7ff00000 || lx!=0) return FP_ILOGBNAN;
+ 	else return INT_MAX;
+ }
+diff --git a/src/s_ilogbf.c b/src/s_ilogbf.c
+index 79e359ddd3c12136b68e7fd0eebbc206f8ea1d18..043f9b60147a3615adf8f28fb26e7f79dfc9f104 100644
+--- a/src/s_ilogbf.c
++++ b/src/s_ilogbf.c
+@@ -29,13 +29,17 @@ ilogbf(float x)
+ 	GET_FLOAT_WORD(hx,x);
+ 	hx &= 0x7fffffff;
+ 	if(hx<0x00800000) {
+-	    if(hx==0)
++	    if(hx==0) {
++		{ volatile double z = 0.0; z = z / z; }	/* FE_INVALID */
+ 		return FP_ILOGB0;
++	    }
+ 	    else			/* subnormal x */
+ 	        for (ix = -126,hx<<=8; hx>0; hx<<=1) ix -=1;
+ 	    return ix;
+ 	}
+ 	else if (hx<0x7f800000) return (hx>>23)-127;
+-	else if (hx>0x7f800000) return FP_ILOGBNAN;
++	/* A domain error for 0, infinities and NaNs. */
++	{ volatile double z = 0.0; z = z / z; }	/* FE_INVALID */
++	if (hx>0x7f800000) return FP_ILOGBNAN;
+ 	else return INT_MAX;
+ }
+diff --git a/src/s_ilogbl.c b/src/s_ilogbl.c
+index d67eea862327dd406ca6a0f0e52bda5f01d674ec..c12fc9e3a80b0cf429feb5305eec0973c2d72586 100644
+--- a/src/s_ilogbl.c
++++ b/src/s_ilogbl.c
+@@ -29,8 +29,10 @@ ilogbl(long double x)
+ 
+ 	u.e = x;
+ 	if (u.bits.exp == 0) {
+-		if ((u.bits.manl | u.bits.manh) == 0)
++		if ((u.bits.manl | u.bits.manh) == 0) {
++			{ volatile double z = 0.0; z = z / z; }	/* FE_INVALID */
+ 			return (FP_ILOGB0);
++		}
+ 		/* denormalized */
+ 		if (u.bits.manh == 0) {
+ 			m = 1lu << (LDBL_MANL_SIZE - 1);
+@@ -47,7 +49,9 @@ ilogbl(long double x)
+ 		return (LDBL_MIN_EXP - b - 1);
+ 	} else if (u.bits.exp < (LDBL_MAX_EXP << 1) - 1)
+ 		return (u.bits.exp - LDBL_MAX_EXP + 1);
+-	else if (u.bits.manl != 0 || u.bits.manh != 0)
++	/* A domain error for 0, infinities and NaNs. */
++	{ volatile double z = 0.0; z = z / z; }	/* FE_INVALID */
++	if (u.bits.manl != 0 || u.bits.manh != 0)
+ 		return (FP_ILOGBNAN);
+ 	else
+ 		return (INT_MAX);
+diff --git a/src/s_round.c b/src/s_round.c
+index a982ec3bb209ac51cdbbc90f00c1164b83b6aeeb..f5df3bedead85c9cac3a2e881f153ac73a293872 100644
+--- a/src/s_round.c
++++ b/src/s_round.c
+@@ -38,7 +38,8 @@ round(double x)
+ 	uint32_t hx;
+ 
+ 	GET_HIGH_WORD(hx, x);
+-	if ((hx & 0x7fffffff) == 0x7ff00000)
++	/* Infinities and NaNs (a quiet NaN must not raise FE_INVALID). */
++	if ((hx & 0x7fffffff) >= 0x7ff00000)
+ 		return (x + x);
+ 
+ 	if (!(hx & 0x80000000)) {

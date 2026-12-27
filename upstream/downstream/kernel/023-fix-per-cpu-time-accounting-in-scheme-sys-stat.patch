@@ -1,0 +1,163 @@
+diff --git a/src/context/switch.rs b/src/context/switch.rs
+index 690f713c9eea0586c43462611560e584c60a5d37..48a3f46a9dc3f8240809b64fe82c9ac42a1b241b 100644
+--- a/src/context/switch.rs
++++ b/src/context/switch.rs
+@@ -212,7 +212,16 @@ fn switch_inner(
+             ),
+             // didn't change sched context, so will not change current context
+             ScheduleResult::AllContextsIdle => {
+-                percpu.stats.set_state(cpu_stats::CpuState::Idle);
++                // Nothing else to run. Only the idle context halts on this;
++                // a preempted context just keeps running in its state.
++                let in_idle_context = {
++                    let current = percpu.switch_internals.current_ctxt.borrow();
++                    let idle = percpu.switch_internals.idle_ctxt.borrow();
++                    matches!((current.as_ref(), idle.as_ref()), (Some(c), Some(i)) if Arc::ptr_eq(c, i))
++                };
++                if in_idle_context {
++                    percpu.stats.set_state(cpu_stats::CpuState::Idle, schedule_time);
++                }
+ 
+                 return SwitchResult::AllContextsIdle;
+             }
+@@ -225,7 +234,13 @@ fn switch_inner(
+         ArcContextLockWriteGuard::rwlock(&next_sched_guard),
+     ) {
+         // We had already switched the current context to the one now picked by the scheduler, so
+-        // no switch needs to be done.
++        // no switch needs to be done. The CPU may have been idling in it, though.
++        let state = if next_sched_guard.userspace {
++            cpu_stats::CpuState::User
++        } else {
++            cpu_stats::CpuState::Kernel
++        };
++        percpu.stats.set_state(state, schedule_time);
+         return SwitchResult::Switched;
+     }
+     let current_context_guard = if Arc::ptr_eq(
+@@ -493,8 +508,7 @@ fn schedule(
+     // Update per-cpu times
+     let percpu_nanos =
+         schedule_time.saturating_sub(percpu.switch_internals.schedule_time.get()) as u64;
+-    let percpu_ms = percpu_nanos / 1_000_000;
+-    let was_idle = percpu.stats.add_time(percpu_ms) == CpuState::Idle as u8;
++    let was_idle = percpu.stats.add_time(schedule_time) == CpuState::Idle as u8;
+     percpu.switch_internals.schedule_time.set(schedule_time);
+ 
+     let Some((mut next_sched_context, next_address_space)) = select_next_context(
+@@ -1251,9 +1265,9 @@ unsafe fn switch_to(
+     }
+     next_context.switch_time = switch_time;
+     if next_context.userspace {
+-        percpu.stats.set_state(cpu_stats::CpuState::User);
++        percpu.stats.set_state(cpu_stats::CpuState::User, switch_time);
+     } else {
+-        percpu.stats.set_state(cpu_stats::CpuState::Kernel);
++        percpu.stats.set_state(cpu_stats::CpuState::Kernel, switch_time);
+     }
+     unsafe {
+         percpu
+diff --git a/src/cpu_stats.rs b/src/cpu_stats.rs
+index e8777c20d08fad553d8c2da645e8587da157d255..6a9b9f5610513bd492b212f2800b5cc747abfe4f 100644
+--- a/src/cpu_stats.rs
++++ b/src/cpu_stats.rs
+@@ -27,18 +27,20 @@ pub enum CpuState {
+ /// Per-cpu statistics
+ #[derive(Debug, Default)]
+ pub struct CpuStats {
+-    /// Number of ticks spent on userspace contexts
++    /// Nanoseconds spent on userspace contexts
+     user: AtomicU64,
+-    /// Number of ticks spent on Niced userspace contexts
++    /// Nanoseconds spent on Niced userspace contexts
+     nice: AtomicU64,
+-    /// Number of ticks spent on kernel contexts
++    /// Nanoseconds spent on kernel contexts
+     kernel: AtomicU64,
+-    /// Number of ticks spent idle
++    /// Nanoseconds spent idle
+     idle: AtomicU64,
+     /// Number of times the CPU handled an interrupt
+     irq: AtomicU64,
+     /// Current state of the CPU
+     state: AtomicU8,
++    /// Monotonic time (ns) up to which time has been credited to a state.
++    since: AtomicU64,
+     /// The number of times this CPU switched from one context to another.
+     context_switches: AtomicU64,
+     /// The number of times this CPU switched while handling a syscall.
+@@ -54,6 +56,7 @@ impl CpuStats {
+             idle: AtomicU64::new(0),
+             irq: AtomicU64::new(0),
+             state: AtomicU8::new(0),
++            since: AtomicU64::new(0),
+             context_switches: AtomicU64::new(0),
+             syscall_switches: AtomicU64::new(0),
+         }
+@@ -61,13 +64,13 @@ impl CpuStats {
+ }
+ 
+ pub struct CpuStatsData {
+-    /// Number of ticks spent on userspace contexts
++    /// Milliseconds spent on userspace contexts
+     pub user: u64,
+-    /// Number of ticks spent on Niced userspace contexts
++    /// Milliseconds spent on Niced userspace contexts
+     pub nice: u64,
+-    /// Number of ticks spent on kernel contexts
++    /// Milliseconds spent on kernel contexts
+     pub kernel: u64,
+-    /// Number of ticks spent idle
++    /// Milliseconds spent idle
+     pub idle: u64,
+     /// Number of times the CPU handled an interrupt
+     pub irq: u64,
+@@ -78,9 +81,12 @@ pub struct CpuStatsData {
+ }
+ 
+ impl CpuStats {
+-    /// Set the CPU's current state for the following ticks.
++    /// Credit the time since the last change to the current state and
++    /// switch to `new_state` (`now` is monotonic ns). Every state change goes
++    /// through here, so time is never credited to a later state.
+     #[inline]
+-    pub fn set_state(&self, new_state: CpuState) {
++    pub fn set_state(&self, new_state: CpuState, now: u128) {
++        self.add_time(now);
+         self.state.store(new_state as u8, Ordering::Relaxed);
+     }
+ 
+@@ -94,11 +100,14 @@ impl CpuStats {
+         }
+     }
+ 
+-    /// Increments time statistics of a CPU, return the state is was accounting to.
+-    ///
+-    /// Which statistic is incremented depends on the [`State`] of the CPU.
++    /// Credit the time since the last call (or state change) to the current
++    /// state, returning that state. `now` is monotonic ns.
+     #[inline]
+-    pub fn add_time(&self, nanos: u64) -> u8 {
++    pub fn add_time(&self, now: u128) -> u8 {
++        let now = now as u64;
++        let since = self.since.swap(now, Ordering::Relaxed);
++        // The first call only starts the clock.
++        let nanos = if since == 0 { 0 } else { now.saturating_sub(since) };
+         let state = self.state.load(Ordering::Relaxed);
+         // Note that these counters are read-only when accessed by other CPUs, which means it's
+         // valid not to use fetch_add (as long as the loads/stores are atomic).
+@@ -161,10 +170,10 @@ impl fmt::Display for CpuStatsData {
+ impl From<&CpuStats> for CpuStatsData {
+     fn from(val: &CpuStats) -> Self {
+         CpuStatsData {
+-            user: val.user.load(Ordering::Relaxed),
+-            nice: val.nice.load(Ordering::Relaxed),
+-            kernel: val.kernel.load(Ordering::Relaxed),
+-            idle: val.idle.load(Ordering::Relaxed),
++            user: val.user.load(Ordering::Relaxed) / 1_000_000,
++            nice: val.nice.load(Ordering::Relaxed) / 1_000_000,
++            kernel: val.kernel.load(Ordering::Relaxed) / 1_000_000,
++            idle: val.idle.load(Ordering::Relaxed) / 1_000_000,
+             irq: val.irq.load(Ordering::Relaxed),
+             context_switches: val.context_switches.load(Ordering::Relaxed),
+             syscall_switches: val.syscall_switches.load(Ordering::Relaxed),

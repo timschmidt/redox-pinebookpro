@@ -1,0 +1,45 @@
+diff --git a/src/header/signal/constants.rs b/src/header/signal/constants.rs
+index 247925b29da5fb093208c5f0a767bec3725a8879..808b99ee5f004b099d0bed36df758199f83409c5 100644
+--- a/src/header/signal/constants.rs
++++ b/src/header/signal/constants.rs
+@@ -114,7 +114,10 @@ pub const SIGSYS: usize = 31;
+ ///
+ /// POSIX added `NSIG_MAX` as a portable replacement based on the size of the
+ /// `sigset_t` type.
+-pub const NSIG: usize = 32;
++///
++/// One more than the highest signal number, `SIGRTMAX`, as on Linux: programs
++/// size signal tables with it and reject numbers `>= NSIG`.
++pub const NSIG: usize = SIGRTMAX + 1;
+ 
+ /// Lower bound (inclusive) of the range of signal numbers reserved for
+ /// application use and for realtime signals.
+diff --git a/src/platform/redox/mod.rs b/src/platform/redox/mod.rs
+index 55fcbdd66e5d849d3289f7733c17cf81c3ae61cf..be67361c14a32d78073468a6059c09641c383ca1 100644
+--- a/src/platform/redox/mod.rs
++++ b/src/platform/redox/mod.rs
+@@ -42,7 +42,7 @@ use crate::{
+         limits::{self},
+         poll::pollfd,
+         signal::{
+-            NSIG, SIGEV_NONE, SIGEV_SIGNAL, SIGEV_THREAD, SIGPIPE, SIGRTMAX, SIGRTMIN, sigevent,
++            SIGEV_NONE, SIGEV_SIGNAL, SIGEV_THREAD, SIGPIPE, SIGRTMAX, SIGRTMIN, SIGSYS, sigevent,
+         },
+         stdio::RENAME_NOREPLACE,
+         sys_file,
+@@ -1853,11 +1853,13 @@ impl Pal for Sys {
+                 return Err(Errno(EINVAL));
+             }
+         } else if evp.sigev_notify == SIGEV_SIGNAL {
+-            const N_SIG: i32 = NSIG as i32;
++            // Standard signals, then the realtime ones (the numbers between
++            // are reserved for relibc).
++            const STD_END: i32 = SIGSYS as i32 + 1;
+             const RT_MIN: i32 = SIGRTMIN as i32;
+             const RT_MAX: i32 = SIGRTMAX as i32;
+             match evp.sigev_signo {
+-                0..N_SIG => {}
++                0..STD_END => {}
+                 RT_MIN..=RT_MAX => {}
+                 _ => {
+                     return Err(Errno(EINVAL));

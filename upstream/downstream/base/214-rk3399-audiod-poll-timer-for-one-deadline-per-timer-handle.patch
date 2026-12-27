@@ -1,0 +1,62 @@
+diff --git a/drivers/audio/rk3399-audiod/src/main.rs b/drivers/audio/rk3399-audiod/src/main.rs
+index fc6fb164c95fc10d025f7c5a0d99e76f72651cd3..169fd59dfa7e73455b3176af0da9e5e073dd0658 100644
+--- a/drivers/audio/rk3399-audiod/src/main.rs
++++ b/drivers/audio/rk3399-audiod/src/main.rs
+@@ -655,13 +655,13 @@ fn daemon(daemon: daemon::Daemon) -> ! {
+     process::exit(0)
+ }
+ 
+-/// The poll timer. Each write to a Redox timer adds a timeout, so this keeps
+-/// the deadlines not yet fired and arms a new one only when none of them is
+-/// soon enough: switching between the active and idle periods then keeps a
+-/// single chain of timeouts going.
++/// The poll timer. A Redox timer handle has one deadline: each write
++/// replaces it. This keeps the deadline armed and moves it only to make a
++/// poll happen sooner, so switching between the active and idle periods
++/// never pushes a due poll further out.
+ #[derive(Default)]
+ struct Ticker {
+-    pending: Vec<Duration>,
++    pending: Option<Duration>,
+ }
+ 
+ impl Ticker {
+@@ -671,14 +671,11 @@ impl Ticker {
+         Some(Duration::new(t.tv_sec as u64, t.tv_nsec as u32))
+     }
+ 
+-    /// A timer event: the earliest deadline fired (events may also have
+-    /// been merged, so drop every deadline that has passed).
++    /// A timer event: the deadline has passed.
+     fn fired(&mut self, fd: &libredox::Fd) {
+-        if let Some(i) = (0..self.pending.len()).min_by_key(|&i| self.pending[i]) {
+-            self.pending.swap_remove(i);
+-        }
+-        if let Some(now) = Self::now(fd) {
+-            self.pending.retain(|d| *d > now);
++        match (self.pending, Self::now(fd)) {
++            (Some(deadline), Some(now)) if deadline > now => {}
++            _ => self.pending = None,
+         }
+     }
+ 
+@@ -686,7 +683,9 @@ impl Ticker {
+     fn arm(&mut self, fd: &libredox::Fd, period: Duration) {
+         let Some(now) = Self::now(fd) else { return };
+         let deadline = now + period;
+-        if self.pending.iter().any(|d| *d <= deadline) {
++        // A deadline long past without its event is re-armed rather than
++        // trusted: waiting on it would stop polling for good.
++        if self.pending.is_some_and(|d| d <= deadline && now < d + Duration::from_millis(100)) {
+             return;
+         }
+         let t = syscall::data::TimeSpec {
+@@ -694,7 +693,7 @@ impl Ticker {
+             tv_nsec: deadline.subsec_nanos() as i32,
+         };
+         if fd.write(&t).is_ok() {
+-            self.pending.push(deadline);
++            self.pending = Some(deadline);
+         }
+     }
+ }

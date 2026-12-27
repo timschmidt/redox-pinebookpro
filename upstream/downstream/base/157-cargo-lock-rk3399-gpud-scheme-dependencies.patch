@@ -1,0 +1,18 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index f6dc2a0966de639267695afcb29e00629a7872c1..3d096a12baecde307886578f742f2d027f69a22e 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -2233,8 +2233,13 @@ name = "rk3399-gpud"
+ version = "0.1.0"
+ dependencies = [
+  "common",
++ "daemon",
+  "fdt",
++ "libredox 0.2.0",
+  "log",
++ "redox-scheme",
++ "redox_syscall 0.9.5",
++ "scheme-utils",
+ ]
+ 
+ [[package]]

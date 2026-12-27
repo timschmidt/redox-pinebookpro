@@ -1,0 +1,68 @@
+diff --git a/udsd/src/stream.rs b/udsd/src/stream.rs
+index 82021c919a7e5042f2e7e87a72ea6bee3f5dc899..87e7274ae3a911584ac19140c71ce3e9d0757440 100644
+--- a/udsd/src/stream.rs
++++ b/udsd/src/stream.rs
+@@ -744,7 +744,7 @@ impl super::scheme::Socket for Socket {
+             };
+             let (pid, uid, gid) = get_uid_gid_from_pid(&scheme.proc_creds_capability, ctx.pid)?;
+ 
+-            let packet = DataPacket::from_stream(
++            let mut packet = DataPacket::from_stream(
+                 msg_stream,
+                 name,
+                 Credential::new(pid as i32, uid as i32, gid as i32),
+@@ -760,13 +760,18 @@ impl super::scheme::Socket for Socket {
+             }
+ 
+             // Stream sockets have a bounded buffer: wait (or EAGAIN) while
+-            // the peer has SEND_LIMIT unread bytes. One send may go past it.
++            // the peer has SEND_LIMIT unread bytes, and take only what fits
++            // (a short write, as on Linux). Taking a whole large send at once
++            // let a 16 MiB sendall to a peer that never reads succeed without
++            // blocking, so a signal could not interrupt it.
+             if connection.queued >= SEND_LIMIT {
+                 None
+             } else {
++                packet.payload.truncate(SEND_LIMIT - connection.queued);
++                let taken = packet.len();
+                 connection.packets.push_back(packet);
+-                connection.queued += payload_len;
+-                Some((payload_len, remote_id, connection.queued >= SEND_LIMIT))
++                connection.queued += taken;
++                Some((taken, remote_id, connection.queued >= SEND_LIMIT))
+             }
+         };
+         let Some((bytes_written, remote_id, now_full)) = pushed else {
+@@ -984,7 +989,7 @@ impl super::scheme::Socket for Socket {
+             return Err(Error::new(EPIPE));
+         }
+         let (receiver_id, receiver_rc) = Self::get_connected_peer(scheme, sender)?;
+-        {
++        let written = {
+             let mut receiver = receiver_rc.borrow_mut();
+             let name = receiver.path.clone();
+ 
+@@ -1006,6 +1011,8 @@ impl super::scheme::Socket for Socket {
+                     EWOULDBLOCK
+                 }));
+             }
++            // Take only what fits under SEND_LIMIT (see handle_sendmsg).
++            let buf = &buf[..buf.len().min(SEND_LIMIT.saturating_sub(connection.queued))];
+             if !buf.is_empty() {
+                 connection.queued += buf.len();
+                 // Send readable only if it wasn't readable before
+@@ -1016,11 +1023,12 @@ impl super::scheme::Socket for Socket {
+                 let packet = DataPacket::new(buf.to_vec(), ancillary_data);
+                 connection.packets.push_back(packet);
+             }
+-        }
++            buf.len()
++        };
+ 
+         scheme.post_fevent(receiver_id, EVENT_READ)?;
+ 
+-        Ok(buf.len())
++        Ok(written)
+     }
+ 
+     fn sendfd_inner(

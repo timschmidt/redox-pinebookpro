@@ -1,0 +1,150 @@
+{
+  "base": "581378a4d6f4e2750478c1d010a65cdaca24cf03",
+  "tree": "bd0bfe8ead9b39889b23dc1d9e865cf8ac6d94cd",
+  "patches": [
+    {
+      "file": "001-unmount-on-sigterm.patch",
+      "source": [
+        "a42dd50a27fd4a073faa7461b430bb929ea3c076"
+      ]
+    },
+    {
+      "file": "002-fmap-cache.patch",
+      "source": [
+        "d662918ba3e6c5c22afef485aa0d6a19204c7195"
+      ]
+    },
+    {
+      "file": "003-read-cache.patch",
+      "source": [
+        "3c3d0971ad6fe8d4b7736ac9fd8595c97ce78c99"
+      ]
+    },
+    {
+      "file": "004-truncate-last-record.patch",
+      "source": [
+        "64f43f0959f08b92ce3d55d3926c39b6e4f02aa0"
+      ]
+    },
+    {
+      "file": "005-record-cache.patch",
+      "source": [
+        "64f43f0959f08b92ce3d55d3926c39b6e4f02aa0"
+      ]
+    },
+    {
+      "file": "006-utimens-now-omit.patch",
+      "source": [
+        "efe8ede5200c7c3047d18adf93d01f60c495d4af"
+      ]
+    },
+    {
+      "file": "007-fifo.patch",
+      "source": [
+        "f4ee751f5298b791eedd1734f136ad9bec6f7e21"
+      ]
+    },
+    {
+      "file": "008-fmap-private-write.patch",
+      "source": [
+        "e7a3a6cf32280af10b3a2a980a8e0328f26563ef"
+      ]
+    },
+    {
+      "file": "009-lock-release-on-close.patch",
+      "source": [
+        "4ebc1982b0648d1cf086abcfc8217934b172f1b4"
+      ]
+    },
+    {
+      "file": "010-fmap-reserve-file.patch",
+      "source": [
+        "2f51be7748dc7945b5b4a3ef65119f409ade7c53"
+      ]
+    },
+    {
+      "file": "011-deferred-commit.patch",
+      "source": [
+        "a33e1c285b8988882841c90cb60138e0a9d1cf06"
+      ]
+    },
+    {
+      "file": "012-deferred-metadata.patch",
+      "source": [
+        "9a6cccb213d817775229b9074e6741439b93fd71"
+      ]
+    },
+    {
+      "file": "013-deferred-lazy-alloc.patch",
+      "source": [
+        "4443f3b2f67645af838d6b4904bf64bd93a63bc8"
+      ]
+    },
+    {
+      "file": "014-fmap-keep-released.patch",
+      "source": [
+        "4ad8dc7b58ff3f28b133a5fe6d77ed08e14964f1"
+      ]
+    },
+    {
+      "file": "015-fmap-sync-eof.patch",
+      "source": [
+        "4ad8dc7b58ff3f28b133a5fe6d77ed08e14964f1"
+      ]
+    },
+    {
+      "file": "016-pending-request-caches.patch",
+      "source": [
+        "892d3ef63f0b50cfd3ad8e2e0230739ca4b5586b"
+      ]
+    },
+    {
+      "file": "017-fmap-release-budget.patch",
+      "source": [
+        "babec088ac1ec20fb21e6665ba180c4eb1ea098f"
+      ]
+    },
+    {
+      "file": "018-alloc-replay-runs.patch",
+      "source": [
+        "cc0e4669fc1c6828069e3dbcdd0e260b4e0edb39"
+      ]
+    },
+    {
+      "file": "019-symlink-loop.patch",
+      "source": [
+        "d4b37ec1e9b817395c4aabb7ceae0686cb8e7647"
+      ]
+    },
+    {
+      "file": "020-colon-names.patch",
+      "source": [
+        "5e9ad275ca04f8f1951ef8ab13fcc4001e7da77a"
+      ]
+    },
+    {
+      "file": "021-symlink-create.patch",
+      "source": [
+        "5f635d5a3035dc7006c972fa85521b583ecba32d"
+      ]
+    },
+    {
+      "file": "022-fifo-identity.patch",
+      "source": [
+        "63efaddb5be826593212c0343fbd9c69fa3e7b2e"
+      ]
+    },
+    {
+      "file": "023-dir-mtime.patch",
+      "source": [
+        "88ae0a6962256b9168b63ee7d2ecdbc46ad87776"
+      ]
+    },
+    {
+      "file": "024-creat-dir-eisdir.patch",
+      "source": [
+        "50672115f37d3f353c86de7725515cc80f466ae0"
+      ]
+    }
+  ]
+}

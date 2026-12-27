@@ -1,0 +1,98 @@
+diff --git a/udsd/src/dgram.rs b/udsd/src/dgram.rs
+index 3fb5f6d10cc3b534857ac626c5e200906c85af36..111c8d776793de5a5fe968a081f7c8c39b4169f7 100644
+--- a/udsd/src/dgram.rs
++++ b/udsd/src/dgram.rs
+@@ -358,6 +358,39 @@ impl super::scheme::Socket for Socket {
+         }
+     }
+ 
++    fn handle_sendmsg_to(
++        scheme: &UdsScheme<Self>,
++        socket_rc: &RefCell<Self>,
++        target_rc: &RefCell<Self>,
++        msg_flags: MsgFlags,
++        msg_stream: &[u8],
++        ctx: &CallerCtx,
++    ) -> Result<usize> {
++        if msg_stream.is_empty() {
++            return Err(Error::new(EINVAL));
++        }
++        let name = socket_rc.borrow().path.clone();
++        let nonblocking =
++            socket_rc.borrow().flags & O_NONBLOCK == O_NONBLOCK || msg_flags.nonblock();
++        let remote_id = target_rc.borrow().primary_id;
++        let remote_rc = scheme
++            .get_socket(remote_id)
++            .map_err(|_| Error::new(ECONNREFUSED))?;
++        if remote_rc.borrow().state == State::Closed {
++            return Err(Error::new(ECONNREFUSED));
++        }
++        let bytes_written = Self::sendmsg_inner(
++            &scheme.proc_creds_capability,
++            &mut remote_rc.borrow_mut(),
++            name,
++            msg_stream,
++            ctx,
++            nonblocking,
++        )?;
++        scheme.post_fevent(remote_id, EVENT_READ)?;
++        Ok(bytes_written)
++    }
++
+     fn handle_sendmsg(
+         scheme: &UdsScheme<Self>,
+         socket_rc: &RefCell<Self>,
+diff --git a/udsd/src/scheme.rs b/udsd/src/scheme.rs
+index 526e173432b3423be7a98040792e73d3f3e5121d..e4dbb83333c1d0b74be6f199abeae86504474127 100644
+--- a/udsd/src/scheme.rs
++++ b/udsd/src/scheme.rs
+@@ -69,6 +69,19 @@ pub trait Socket: Sized {
+         msg_stream: &[u8],
+         ctx: &CallerCtx,
+     ) -> Result<usize>;
++    /// sendto/sendmsg with an address: send to `target` (the socket bound
++    /// there) instead of the connected peer. Stream sockets take no
++    /// address (Linux: EISCONN when connected, else EOPNOTSUPP).
++    fn handle_sendmsg_to(
++        _scheme: &UdsScheme<Self>,
++        _socket: &RefCell<Self>,
++        _target: &RefCell<Self>,
++        _msg_flags: MsgFlags,
++        _msg_stream: &[u8],
++        _ctx: &CallerCtx,
++    ) -> Result<usize> {
++        Err(Error::new(EOPNOTSUPP))
++    }
+     fn handle_recvmsg(
+         scheme: &UdsScheme<Self>,
+         socket: &RefCell<Self>,
+@@ -330,9 +343,9 @@ impl<'sock, S: Socket> SchemeSync for UdsScheme<'sock, S> {
+     fn call_multiple_ids(
+         &mut self,
+         ids: &[usize],
+-        _payload: &mut [u8],
++        payload: &mut [u8],
+         metadata: &[u64],
+-        _ctx: &CallerCtx,
++        ctx: &CallerCtx,
+     ) -> Result<usize> {
+         if ids.len() != 2 {
+             return Err(syscall::Error::new(syscall::EINVAL));
+@@ -357,6 +370,17 @@ impl<'sock, S: Socket> SchemeSync for UdsScheme<'sock, S> {
+                 };
+                 S::handle_connect(self, socket, target_socket)
+             }
++            SocketCall::SendMsg => {
++                let target_handle = self.handles.get(&ids[1]).ok_or(Error::new(EBADF))?;
++                let Handle::Entrypoint(target_socket) = target_handle else {
++                    return Err(Error::new(EINVAL));
++                };
++                let msg_flags = metadata
++                    .get(1)
++                    .map(|x| MsgFlags(*x as _))
++                    .unwrap_or_default();
++                S::handle_sendmsg_to(self, socket, target_socket, msg_flags, payload, ctx)
++            }
+             _ => Err(Error::new(EINVAL)),
+         }
+     }

@@ -1,0 +1,25 @@
+diff --git a/netstack/src/scheme/socket.rs b/netstack/src/scheme/socket.rs
+index 87f7fc148674f3c6ec3c5a9014bb3144f85a8cad..dba08486611a6bfb7561d588fc6dbec6f569fc04 100644
+--- a/netstack/src/scheme/socket.rs
++++ b/netstack/src/scheme/socket.rs
+@@ -1020,10 +1020,16 @@ where
+                     let mut socket_set = self.socket_set.borrow_mut();
+                     let socket = socket_set.get_mut::<SocketT>(file.socket_handle);
+                     let ret = SocketT::write_buf(socket, file, buf);
+-                    match ret {
+-                        Err(e) if e.errno == syscall::EWOULDBLOCK || e.errno == syscall::EAGAIN => {
+-                        }
+-                        _ => file.write_notified = false,
++                    // A writer waits for EVENT_WRITE after EAGAIN or a short
++                    // write, when the buffer is full: its drain must be
++                    // reported even if no notify saw it full (loopback can
++                    // drain it within one poll). A write that left room is
++                    // no new edge: every send posted EVENT_WRITE again, so an
++                    // edge-triggered epoll got EPOLLOUT alone for a socket
++                    // that became readable just after (test_epoll).
++                    let would_block = matches!(&ret, Err(e) if e.errno == syscall::EWOULDBLOCK || e.errno == syscall::EAGAIN);
++                    if would_block || !socket.can_send() {
++                        file.write_notified = false;
+                     }
+                     return ret;
+                 }

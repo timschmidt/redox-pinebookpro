@@ -1,0 +1,132 @@
+diff --git a/src/context/memory.rs b/src/context/memory.rs
+index 007e5eb443dd80aa9d9eae7584fe083cbfe71148..0f6a312afac81fe9fe6ef6ee663e5177f9e10a7c 100644
+--- a/src/context/memory.rs
++++ b/src/context/memory.rs
+@@ -264,7 +264,11 @@ impl AddrSpaceWrapper {
+                 // (program and library text) still take the re-map path
+                 // below: nobody can write them, and copying them made every
+                 // fork of a dynamically linked program copy its libraries.
+-                Provider::FmapBorrowed { private: true, .. } if grant_info.flags.has_write() => {
++                Provider::FmapBorrowed {
++                    private: true,
++                    copied,
++                    ..
++                } if grant_info.flags.has_write() || copied => {
+                     let exec = grant_info.flags.has_execute();
+                     let new_mapper = &mut new.inner.get_mut().table.utable;
+                     for page in PageSpan::new(grant_base, grant_info.page_count).pages() {
+@@ -1043,6 +1047,15 @@ impl UserGrants {
+             .map(|(base, info)| (*base, info))
+     }
+ 
++    /// Returns the grant, if any, which occupies the specified page, mutably
++    pub fn contains_mut(&mut self, page: Page) -> Option<(Page, &mut GrantInfo)> {
++        self.inner
++            .range_mut(..=page)
++            .next_back()
++            .filter(|(base, info)| (**base..base.next_by(info.page_count)).contains(&page))
++            .map(|(base, info)| (*base, info))
++    }
++
+     /// Returns an iterator over all grants that occupy some part of the
+     /// requested region
+     pub fn conflicts(&self, span: PageSpan) -> impl Iterator<Item = (Page, &'_ GrantInfo)> + '_ {
+@@ -1302,6 +1315,10 @@ pub enum Provider {
+         /// MAP_PRIVATE: the scheme's pages are mapped read-only, and a write
+         /// fault gives this address space its own copy (see correct_inner).
+         private: bool,
++        /// Some page is such a private copy: the mapping no longer equals the
++        /// file, even once made read-only (mprotect, e.g. RELRO), so fork must
++        /// copy it rather than let redox-rt map the file again.
++        copied: bool,
+     },
+ }
+ 
+@@ -1747,6 +1764,7 @@ impl Grant {
+                     file_ref,
+                     pin_refcount: 0,
+                     private,
++                    copied: false,
+                 },
+             },
+         })
+@@ -2321,11 +2339,13 @@ impl Grant {
+                     Provider::FmapBorrowed {
+                         ref file_ref,
+                         private,
++                        copied,
+                         ..
+                     } => Provider::FmapBorrowed {
+                         file_ref: file_ref.clone(),
+                         pin_refcount: 0,
+                         private,
++                        copied,
+                     },
+                 },
+             },
+@@ -2391,6 +2411,7 @@ impl Grant {
+                     Provider::FmapBorrowed {
+                         ref file_ref,
+                         private,
++                        copied,
+                         ..
+                     } => Provider::FmapBorrowed {
+                         file_ref: GrantFileRef {
+@@ -2399,6 +2420,7 @@ impl Grant {
+                         },
+                         pin_refcount: 0,
+                         private,
++                        copied,
+                     },
+                 },
+             },
+@@ -2523,13 +2545,15 @@ impl GrantInfo {
+             Provider::PhysBorrowed { .. } => {
+                 flags |= GrantFlags::GRANT_SHARED | GrantFlags::GRANT_PHYS;
+             }
+-            Provider::FmapBorrowed { private, .. } => {
++            Provider::FmapBorrowed {
++                private, copied, ..
++            } => {
+                 flags |= GrantFlags::GRANT_SCHEME;
+-                // Writable private ones are copied by fork (try_clone), and
+-                // redox-rt's fork must not map them again.
++                // Private ones fork copies (try_clone: writable, or holding
++                // private copies of pages) redox-rt's fork must not map again.
+                 flags.set(
+                     GrantFlags::GRANT_SHARED,
+-                    !(private && self.flags.has_write()),
++                    !(private && (self.flags.has_write() || copied)),
+                 );
+             }
+         }
+@@ -2839,6 +2863,7 @@ fn correct_inner<'l>(
+     // TODO: Readahead backwards, i.e. MAP_GROWSDOWN.
+ 
+     let mut allow_writable = true;
++    let mut made_private_copy = false;
+ 
+     let frame = match grant_info.provider {
+         Provider::Allocated { .. } | Provider::AllocatedShared { .. }
+@@ -3047,6 +3072,7 @@ fn correct_inner<'l>(
+                 clean_dcache_to_pou(frame.base(), PAGE_SIZE);
+                 invalidate_icache_all();
+             }
++            made_private_copy = true;
+             frame
+         }
+         // TODO: NonfatalInternalError if !MAP_LAZY and this page fault occurs.
+@@ -3111,6 +3137,13 @@ fn correct_inner<'l>(
+         }
+     };
+ 
++    if made_private_copy
++        && let Some((_, info)) = addr_space.grants.contains_mut(faulting_page)
++        && let Provider::FmapBorrowed { copied, .. } = &mut info.provider
++    {
++        *copied = true;
++    }
++
+     let new_flags = grant_flags.write(grant_flags.has_write() && allow_writable);
+     let Some(flush) = (unsafe {
+         addr_space

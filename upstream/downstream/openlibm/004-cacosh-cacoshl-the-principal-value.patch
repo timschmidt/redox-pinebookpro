@@ -1,0 +1,36 @@
+diff --git a/src/s_cacosh.c b/src/s_cacosh.c
+index f16c14ce81805de5f5f3e6ee3c755e4004d74e26..f3fc1641b30a3971cf8e4d1d0a8c1b4c99df343f 100644
+--- a/src/s_cacosh.c
++++ b/src/s_cacosh.c
+@@ -53,8 +53,12 @@ cacosh(double complex z)
+ {
+ 	double complex w;
+ 
+-	w = I * cacos (z);
+-	return (w);
++	/* i cacos(z) or -i cacos(z), whichever has a real part >= 0 (the
++	 * principal value); by the sign bit, so conj(z) gives the conjugate. */
++	w = cacos(z);
++	if (signbit(cimag(w)))
++		return (CMPLX(-cimag(w), creal(w)));
++	return (CMPLX(cimag(w), -creal(w)));
+ }
+ 
+ #if	LDBL_MANT_DIG == DBL_MANT_DIG
+diff --git a/src/s_cacoshl.c b/src/s_cacoshl.c
+index 5e5ae31d1b3dcf10823c3437eb768a1763e2d297..68fba353fe08db1c52fa5796e2b09c6b418e9970 100644
+--- a/src/s_cacoshl.c
++++ b/src/s_cacoshl.c
+@@ -51,6 +51,10 @@ cacoshl(long double complex z)
+ {
+ 	long double complex w;
+ 
+-	w = I * cacosl(z);
+-	return (w);
++	/* i cacos(z) or -i cacos(z), whichever has a real part >= 0 (the
++	 * principal value); by the sign bit, so conj(z) gives the conjugate. */
++	w = cacosl(z);
++	if (signbit(cimagl(w)))
++		return (CMPLXL(-cimagl(w), creall(w)));
++	return (CMPLXL(cimagl(w), -creall(w)));
+ }

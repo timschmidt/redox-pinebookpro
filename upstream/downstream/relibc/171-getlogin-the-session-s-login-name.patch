@@ -1,0 +1,54 @@
+diff --git a/src/header/unistd/mod.rs b/src/header/unistd/mod.rs
+index be6434794f6dbe3c9fe858a28a326fa83b41a2b1..d299b9b4af828c24a10e74240a59490965e00065 100644
+--- a/src/header/unistd/mod.rs
++++ b/src/header/unistd/mod.rs
+@@ -683,20 +683,41 @@ pub unsafe extern "C" fn gethostname(mut name: *mut c_char, mut len: size_t) ->
+ pub unsafe extern "C" fn getlogin() -> *mut c_char {
+     const LOGIN_LEN: usize = limits::LOGIN_NAME_MAX as usize;
+     static mut LOGIN: [c_char; LOGIN_LEN] = [0; LOGIN_LEN];
+-    if getlogin_r((&raw mut LOGIN).cast(), LOGIN_LEN) == 0 {
+-        (&raw mut LOGIN).cast()
+-    } else {
+-        ptr::null_mut()
++    match getlogin_r((&raw mut LOGIN).cast(), LOGIN_LEN) {
++        0 => (&raw mut LOGIN).cast(),
++        err => {
++            platform::ERRNO.set(err);
++            ptr::null_mut()
++        }
+     }
+ }
+ 
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/getlogin.html>.
++///
++/// There is no record of login sessions (utmp): the name login gave the
++/// session (LOGNAME), or else the real user's.
+ #[unsafe(no_mangle)]
+-#[expect(unused_variables, reason = "function not yet implemented")]
+ pub extern "C" fn getlogin_r(name: *mut c_char, namesize: size_t) -> c_int {
+-    //TODO: Determine correct getlogin result on Redox
+-    platform::ERRNO.set(errno::ENOENT);
+-    -1
++    let saved = platform::ERRNO.get();
++    let mut login = unsafe { crate::header::stdlib::getenv(c"LOGNAME".as_ptr()) };
++    if login.is_null() || unsafe { *login } == 0 {
++        let pw = crate::header::pwd::getpwuid(getuid());
++        login = if pw.is_null() {
++            ptr::null_mut()
++        } else {
++            unsafe { (*pw).pw_name }
++        };
++    }
++    platform::ERRNO.set(saved);
++    if login.is_null() {
++        return errno::ENXIO;
++    }
++    let len = unsafe { crate::header::string::strlen(login) };
++    if len >= namesize {
++        return errno::ERANGE;
++    }
++    unsafe { ptr::copy_nonoverlapping(login, name, len + 1) };
++    0
+ }
+ 
+ /// See <https://pubs.opengroup.org/onlinepubs/7908799/xsh/getpagesize.html>.

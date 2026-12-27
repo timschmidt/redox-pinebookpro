@@ -1,0 +1,60 @@
+{
+  "base": "f3d9261b5fc81418c259c5059f46ee7087e86ed8",
+  "tree": "1868363fa7fba44a33064c5ade490d1b5f9ab639",
+  "patches": [
+    {
+      "file": "001-uefi-arm64-handoff-console-and-assembly.patch",
+      "source": [
+        "21bb6f6be87acc4bcc36d26840750a6b3471d5ec"
+      ]
+    },
+    {
+      "file": "002-uefi-rk3399-vop-rgb565-xrgb8888-scanout-fixup-esp-kernel-initfs-ov.patch",
+      "source": [
+        "3ab7d0d87d9bd6c97e42655b653cb942390e5108"
+      ]
+    },
+    {
+      "file": "003-boot-menu-continue-with-the-default-mode-after-3-s-without-input.patch",
+      "source": [
+        "af398da601af3fff9b1f6d734b4730a351649ead"
+      ]
+    },
+    {
+      "file": "004-append-redox-env-from-the-boot-partition-to-the-boot-environment.patch",
+      "source": [
+        "53a7433f395481d51e1ea199d07a1937050a449c"
+      ]
+    },
+    {
+      "file": "005-a-b-system-slots-boot-the-slot-named-in-redox-slot.patch",
+      "source": [
+        "2cefec5df9f28bbec649231659362bcc7e3e0866"
+      ]
+    },
+    {
+      "file": "006-pass-the-bootloader-s-stage-times-to-the-kernel-boot-times-ms.patch",
+      "source": [
+        "e25d9c4bdbc802942f2092ae0e91c08c63288855"
+      ]
+    },
+    {
+      "file": "007-uefi-read-ahead-256-kib-for-consecutive-single-block-reads-boot-re.patch",
+      "source": [
+        "14fc56b415a05bf4f79878f0210e1b20cb33ecda"
+      ]
+    },
+    {
+      "file": "008-use-the-read-only-redoxfs-open-path-in-bios-and-uefi.patch",
+      "source": [
+        "17bfbf5db110fac7761818bcf2abf7d9856cfe5d"
+      ]
+    },
+    {
+      "file": "009-fewer-console-lines-while-loading-1-2-s-of-the-pinebook-pro-boot.patch",
+      "source": [
+        "f139559973ddbc05db11eed653d9f4e269430eed"
+      ]
+    }
+  ]
+}

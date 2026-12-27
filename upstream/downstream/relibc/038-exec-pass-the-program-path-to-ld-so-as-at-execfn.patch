@@ -1,0 +1,62 @@
+diff --git a/redox-rt/src/proc.rs b/redox-rt/src/proc.rs
+index e540e5bb619f92cbb291aa36320a7b17617d8b3e..36bcf592d4cc545e85bc27f143c833a8be892469 100644
+--- a/redox-rt/src/proc.rs
++++ b/redox-rt/src/proc.rs
+@@ -390,7 +390,8 @@ pub fn fexec_impl(
+ 
+     let total_args_envs_auxvpointee_size = args.iter().map(|arg| arg.len() + 1).sum::<usize>()
+         + envs.iter().map(|env| env.len() + 1).sum::<usize>()
+-        + extrainfo.cwd.map_or(0, |s| s.len() + 1);
++        + extrainfo.cwd.map_or(0, |s| s.len() + 1)
++        + interp_override.as_ref().map_or(0, |o| o.name.len() + 1);
+     let args_envs_size_aligned = total_args_envs_auxvpointee_size.next_multiple_of(PAGE_SIZE);
+     let target_args_env_address = mmap_anon_remote(
+         &grants_fd,
+@@ -433,6 +434,14 @@ pub fn fexec_impl(
+             push(AT_REDOX_INITIAL_CWD_LEN)?;
+         }
+ 
++        // The interpreter (ld.so) must load the program that was executed,
++        // not whatever argv[0] names: argv[0] is chosen by the caller and
++        // need not be a path to the program at all (as with Linux).
++        if let Some(ref o) = interp_override {
++            push(append(&o.name)?)?;
++            push(AT_EXECFN)?;
++        }
++
+         #[cfg(target_pointer_width = "32")]
+         {
+             push((extrainfo.sigignmask >> 32) as usize)?;
+diff --git a/src/ld_so/start.rs b/src/ld_so/start.rs
+index 5441af16e0b750b93ec5f609f918a773deeb921f..729ef9c6902b0f421b7067f12bae6cb182a94917 100644
+--- a/src/ld_so/start.rs
++++ b/src/ld_so/start.rs
+@@ -2,7 +2,7 @@
+ 
+ use core::slice;
+ 
+-use alloc::{borrow::ToOwned, boxed::Box, collections::BTreeMap, string::String, vec::Vec};
++use alloc::{borrow::ToOwned, boxed::Box, collections::BTreeMap, format, string::String, vec::Vec};
+ use object::{
+     NativeEndian, elf,
+     read::elf::{Dyn as _, FileHeader as _, ProgramHeader as _},
+@@ -468,6 +468,19 @@ fn stage2(
+         }
+         unsafe { adjust_stack(sp) };
+         argv[1].clone()
++    } else if let Some(execfn) = crate::platform::get_auxv(&auxv, crate::platform::auxv_defs::AT_EXECFN)
++        .filter(|&ptr| ptr != 0)
++        .and_then(|ptr| unsafe { CStr::from_ptr(ptr as *const c_char) }.to_str().ok())
++    {
++        // The path the program was executed by. argv[0] is whatever the
++        // caller chose (often a bare name, or another name entirely), so
++        // looking it up could load a different file than the one already
++        // mapped, or none.
++        if execfn.contains('/') {
++            execfn.to_owned()
++        } else {
++            format!("./{execfn}")
++        }
+     } else {
+         argv[0].clone()
+     };

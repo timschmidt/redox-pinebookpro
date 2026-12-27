@@ -1,0 +1,90 @@
+diff --git a/netstack/src/scheme/socket.rs b/netstack/src/scheme/socket.rs
+index dba08486611a6bfb7561d588fc6dbec6f569fc04..29c378f914211f8f241a18f8eaec42ba8dabbd54 100644
+--- a/netstack/src/scheme/socket.rs
++++ b/netstack/src/scheme/socket.rs
+@@ -264,6 +264,19 @@ where
+         context: &Context,
+     ) -> SyscallResult<(SocketHandle, Self::DataT)>;
+ 
++    /// connect() to `path` on a socket that bind() opened: make it connect
++    /// from its address instead of whatever it does when bound (TCP:
++    /// listen). Returns whether it did.
++    fn connect_bound(
++        &mut self,
++        _data: &mut Self::DataT,
++        _scheme_data: &mut Self::SchemeDataT,
++        _path: &str,
++        _context: &Context,
++    ) -> SyscallResult<bool> {
++        Ok(false)
++    }
++
+     fn close_file(
+         &self,
+         file: &SchemeFile<Self>,
+@@ -1158,6 +1171,16 @@ where
+                 Handle::File(ref mut file) => file,
+             };
+ 
++            if let SchemeFile::Socket(ref mut socket_file) = *file {
++                let mut socket_set = self.socket_set.borrow_mut();
++                socket_set.get_mut::<SocketT>(socket_file.socket_handle).connect_bound(
++                    &mut socket_file.data,
++                    &mut self.scheme_data,
++                    path,
++                    &self.context,
++                )?;
++            }
++
+             let socket_handle = file.socket_handle();
+ 
+             let (new_handle, update_with) = match path {
+diff --git a/netstack/src/scheme/tcp.rs b/netstack/src/scheme/tcp.rs
+index b83dd1d17cac8fc835451b2e3a29a6d025e0d333..35529c6231cdadf8a847787e97963109e38fbbef 100644
+--- a/netstack/src/scheme/tcp.rs
++++ b/netstack/src/scheme/tcp.rs
+@@ -192,6 +192,44 @@ impl<'a> SchemeSocket for TcpSocket<'a> {
+         ))
+     }
+ 
++    /// A bound TCP socket listens at once (listen() does not reach
++    /// netstack), and connect() then only cloned the handle: the client
++    /// never sent a SYN (CPython create_connection with source_address).
++    /// The listening socket now connects from its port instead.
++    fn connect_bound(
++        &mut self,
++        data: &mut TcpData,
++        port_set: &mut PortSet,
++        path: &str,
++        context: &Context,
++    ) -> SyscallResult<bool> {
++        let Some(listen) = data.listen else {
++            return Ok(false);
++        };
++        let remote = parse_endpoint(path);
++        if self.state() != TcpState::Listen || !remote.is_specified() {
++            return Ok(false);
++        }
++        let remote_addr = remote.addr.expect("checked by is_specified");
++        let local_addr = match listen.addr {
++            Some(addr) if !addr.is_unspecified() => Some(addr),
++            _ => context.route_table.borrow().lookup_src_addr(&remote_addr),
++        };
++        self.abort();
++        self.connect(
++            context.iface.borrow_mut().context(),
++            IpEndpoint::new(remote_addr, remote.port),
++            IpListenEndpoint {
++                addr: local_addr,
++                port: listen.port,
++            },
++        )
++        .map_err(|_| SyscallError::new(syscall::EINVAL))?;
++        data.listen = None;
++        port_set.remove_listener(data.port);
++        Ok(true)
++    }
++
+     fn close_file(
+         &self,
+         file: &SchemeFile<Self>,

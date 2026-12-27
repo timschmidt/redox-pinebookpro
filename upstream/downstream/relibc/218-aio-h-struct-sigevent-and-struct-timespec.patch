@@ -1,0 +1,12 @@
+diff --git a/src/header/aio/cbindgen.toml b/src/header/aio/cbindgen.toml
+index 357e702b68161d022a02a3e7a50c851134a86721..21f4dfcf77d5c73acec2d2606e6f112111ff41bd 100644
+--- a/src/header/aio/cbindgen.toml
++++ b/src/header/aio/cbindgen.toml
+@@ -24,3 +24,7 @@ cpp_compat = true
+ 
+ [enum]
+ prefix_with_name = true
++
++[export.rename]
++"sigevent" = "struct sigevent"
++"timespec" = "struct timespec"

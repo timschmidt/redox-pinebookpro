@@ -1,0 +1,62 @@
+diff --git a/rmm/src/page/mapper.rs b/rmm/src/page/mapper.rs
+index 4360215b2ef9b2b709e3c19b247f9c0add7c2a19..c18f6f3ef0c0491da295c619e0f8fce83bf68d38 100644
+--- a/rmm/src/page/mapper.rs
++++ b/rmm/src/page/mapper.rs
+@@ -79,6 +79,32 @@ impl<A: Arch, F> PageMapper<A, F> {
+         }
+     }
+ 
++    /// When no page table covers `virt` (an entry above the last level is
++    /// not present), the number of pages from `virt` to the end of the
++    /// region that entry would map: none of them is mapped. `None` when a
++    /// last-level table (or a large page) covers `virt`.
++    pub fn absent_pages_at(&self, virt: VirtualAddress) -> Option<usize> {
++        let mut table = self.table();
++        loop {
++            let level = table.level();
++            if level == 0 {
++                return None;
++            }
++            let i = table.index_of(virt)?;
++            let entry = unsafe { table.entry(i) }?;
++            if !entry.present() {
++                let span = 1usize << (level * A::PAGE_ENTRY_SHIFT);
++                let page = virt.data() >> A::PAGE_SHIFT;
++                return Some(span - (page & (span - 1)));
++            }
++            let lvl = NonZeroU8::new(level.try_into().ok()?)?;
++            if A::entry_flag_large(lvl).is_some_and(|f| f & entry.data() != 0) {
++                return None;
++            }
++            table = unsafe { table.next(i) }?;
++        }
++    }
++
+     pub fn translate(&self, virt: VirtualAddress) -> Option<(PhysicalAddress, PageFlags<A>)> {
+         let entry = self.visit(virt, |p1, i| unsafe { p1.entry(i) })??;
+         Some((entry.address().ok()?, entry.flags()))
+diff --git a/src/context/memory.rs b/src/context/memory.rs
+index 0f6a312afac81fe9fe6ef6ee663e5177f9e10a7c..a3ded9d0760f6dd633bca63157e19462823f14f4 100644
+--- a/src/context/memory.rs
++++ b/src/context/memory.rs
+@@ -2231,7 +2231,19 @@ impl Grant {
+             // visible to instruction fetches on every CPU.
+             let sync_code = matches!(self.info.provider, Provider::External { .. })
+                 && self.info.flags.has_write();
+-            for page in self.span().pages() {
++            // Skip what no page table covers: a lazy mapping of a large
++            // region was unmapped one page at a time, which for terabytes
++            // of address space never finished (os-test's ENOMEM tests map
++            // the whole address space and hung in exit).
++            let span = self.span();
++            let mut i = 0;
++            while i < span.count {
++                let page = span.base.next_by(i);
++                if let Some(absent) = mapper.absent_pages_at(page.start_address()) {
++                    i += absent;
++                    continue;
++                }
++                i += 1;
+                 let mut tables = EmptiedTables::new();
+                 let unmapped =
+                     unsafe { mapper.unmap_phys_with(page.start_address(), &mut tables.collector()) };

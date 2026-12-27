@@ -1,0 +1,44 @@
+diff --git a/drivers/usb/ohcid/src/ohci.rs b/drivers/usb/ohcid/src/ohci.rs
+index 99dd873a474538b413f07be61c0b0bfede69382c..10ee0819b625bfed6cdab8d70b9101bac6098f16 100644
+--- a/drivers/usb/ohcid/src/ohci.rs
++++ b/drivers/usb/ohcid/src/ohci.rs
+@@ -1188,18 +1188,23 @@ impl<H: HostController> Ohci<H> {
+         Self::iso_collect(&mut self.hc, ep);
+ 
+         let mut n = 0;
+-        while ep.iso_queue.len() >= 4 {
+-            let len = usize::from(u16::from_le_bytes([ep.iso_queue[0], ep.iso_queue[1]]));
+-            if n + 4 + len > buf.len() {
++        while ep.iso_queue.len() >= n + 4 {
++            let len = usize::from(u16::from_le_bytes([ep.iso_queue[n], ep.iso_queue[n + 1]]));
++            if n + 4 + len > buf.len() || n + 4 + len > ep.iso_queue.len() {
+                 break;
+             }
+-            for (dst, src) in buf[n..n + 4 + len].iter_mut().zip(ep.iso_queue.drain(..4 + len)) {
+-                *dst = src;
+-            }
+             n += 4 + len;
+         }
++        // Whole records: copy them out in (at most two) slices.
++        if n > 0 {
++            let (a, b) = ep.iso_queue.as_slices();
++            let from_a = a.len().min(n);
++            buf[..from_a].copy_from_slice(&a[..from_a]);
++            buf[from_a..n].copy_from_slice(&b[..n - from_a]);
++            ep.iso_queue.drain(..n);
++        }
+         if n == 0 {
+-            if ep.iso_queue.len() >= 4 {
++            if ep.iso_queue.len() >= 4 && buf.len() < 4 + 3072 {
+                 // The next record does not fit.
+                 return Err(Error::new(EINVAL));
+             }
+@@ -1228,7 +1233,7 @@ impl<H: HostController> Ohci<H> {
+             }
+             queue.extend((data.len() as u16).to_le_bytes());
+             queue.extend(flags.to_le_bytes());
+-            queue.extend(data.iter().copied());
++            queue.extend(data);
+         });
+     }
+ 

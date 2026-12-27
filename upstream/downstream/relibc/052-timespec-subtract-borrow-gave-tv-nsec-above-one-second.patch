@@ -1,0 +1,13 @@
+diff --git a/src/header/bits_timespec/mod.rs b/src/header/bits_timespec/mod.rs
+index 171fd928271662d1dc6c93ac22025162370bfc79..22a029c416f3425e5b9d37902c04bba081624caf 100644
+--- a/src/header/bits_timespec/mod.rs
++++ b/src/header/bits_timespec/mod.rs
+@@ -49,7 +49,7 @@ impl timespec {
+             let roundup_sec = -delta_nsec / NANOSECONDS + 1;
+             timespec {
+                 tv_sec: delta_sec - time_t::from(roundup_sec),
+-                tv_nsec: roundup_sec * NANOSECONDS - delta_nsec,
++                tv_nsec: roundup_sec * NANOSECONDS + delta_nsec,
+             }
+         } else {
+             timespec {

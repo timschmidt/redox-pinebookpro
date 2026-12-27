@@ -1,0 +1,30 @@
+diff --git a/redox-rt/src/sys.rs b/redox-rt/src/sys.rs
+index eb7531e6b1405231d6ba0aa97947e058b32ee499..6984f111367b9d74597fb753cbe68cf8df98304e 100644
+--- a/redox-rt/src/sys.rs
++++ b/redox-rt/src/sys.rs
+@@ -724,12 +724,16 @@ pub fn fdcntl(
+     }
+     let _siglock = tmp_disable_signals();
+ 
+-    let fd_guard = current_filetable().fd.lock();
+     let mut old_flags = None;
+     let out;
++    // Both spinlocks are taken inner first, then fd, as everywhere else. This
++    // took fd first: two threads, one here and one in dup (connect() does
++    // both), each held one lock and spun forever on the other.
++    let fd_guard;
+ 
+     {
+         let mut fdtbl_guard = current_filetable().inner.lock();
++        fd_guard = current_filetable().fd.lock();
+ 
+         let _ = fdtbl_guard.get_fd_flags(fd)?;
+ 
+@@ -776,6 +780,7 @@ pub fn fdcntl(
+             &[cmd as u64],
+         )
+     };
++    drop(fd_guard);
+ 
+     let mut fdtbl_guard = current_filetable().inner.lock();
+ 

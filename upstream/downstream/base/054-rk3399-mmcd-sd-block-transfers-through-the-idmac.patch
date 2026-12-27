@@ -1,0 +1,435 @@
+diff --git a/drivers/storage/rk3399-mmcd/src/dwmmc.rs b/drivers/storage/rk3399-mmcd/src/dwmmc.rs
+index b1f76b31d53278aa56f44d6c5fa139ea4804eb03..4a2971d51271b42260d151a0f0d9ae161091915e 100644
+--- a/drivers/storage/rk3399-mmcd/src/dwmmc.rs
++++ b/drivers/storage/rk3399-mmcd/src/dwmmc.rs
+@@ -1,11 +1,14 @@
+ //! Synopsys DesignWare Mobile Storage Host Controller (dw_mshc) driver for
+-//! the RK3399 SD card slot, PIO (FIFO) mode, polled.
++//! the RK3399 SD card slot, polled. Block reads and writes use the internal
++//! DMA controller (IDMAC) through a bounce buffer; other data commands
++//! (CMD6, ACMD51) and controllers without an IDMAC use PIO.
+ //!
+ //! References: Linux drivers/mmc/host/dw_mmc.{c,h}, dw_mmc-rockchip.c and
+ //! U-Boot drivers/mmc/dw_mmc.c. Register offsets/bits below match dw_mmc.h.
+ 
+ use std::time::Duration;
+ 
++use common::dma::Dma;
+ use driver_block::Disk;
+ use log::{debug, error, info, warn};
+ use syscall::{Error, Result, EINVAL, EIO, EOVERFLOW};
+@@ -36,6 +39,8 @@ const VERID: usize = 0x06c;
+ const HCON: usize = 0x070;
+ const UHS_REG: usize = 0x074;
+ const BMOD: usize = 0x080;
++const PLDMND: usize = 0x084;
++const DBADDR: usize = 0x088;
+ const IDSTS: usize = 0x08c;
+ const IDINTEN: usize = 0x090;
+ const DATA_OFFSET: usize = 0x100;
+@@ -95,6 +100,99 @@ fn status_fifo_count(status: u32) -> usize {
+ 
+ // BMOD
+ const BMOD_SWRESET: u32 = 1 << 0;
++const BMOD_FB: u32 = 1 << 1;
++const BMOD_DE: u32 = 1 << 7;
++
++// IDSTS
++const IDSTS_TI: u32 = 1 << 0;
++const IDSTS_RI: u32 = 1 << 1;
++const IDSTS_FBE: u32 = 1 << 2;
++const IDSTS_DU: u32 = 1 << 4;
++const IDSTS_CES: u32 = 1 << 5;
++const IDSTS_ERR: u32 = IDSTS_FBE | IDSTS_DU | IDSTS_CES;
++const IDSTS_NI: u32 = 1 << 8;
++const IDSTS_AI: u32 = 1 << 9;
++
++// HCON
++const fn hcon_trans_mode(hcon: u32) -> u32 {
++    (hcon >> 16) & 3
++}
++const HCON_ADDR_64BIT: u32 = 1 << 27;
++
++// IDMAC descriptor (32-bit addressing): des0 flags, des1 buffer 1 size,
++// des2 buffer 1 address, des3 next descriptor (chained mode).
++const DES0_OWN: u32 = 1 << 31;
++const DES0_ER: u32 = 1 << 5;
++const DES0_CH: u32 = 1 << 4;
++const DES0_FS: u32 = 1 << 3;
++const DES0_LD: u32 = 1 << 2;
++const DES0_DIC: u32 = 1 << 1;
++/// Bytes per descriptor (Linux DW_MCI_DESC_DATA_LENGTH).
++const DESC_DATA_LEN: usize = 4096;
++/// Bounce buffer: the largest single block command.
++const BOUNCE_LEN: usize = MAX_BLOCKS_PER_CMD * BLOCK_SIZE;
++const NDESC: usize = BOUNCE_LEN / DESC_DATA_LEN;
++
++/// IDMAC descriptor ring and bounce buffer, both in uncached DMA memory
++/// below 4 GiB.
++struct Idmac {
++    desc: Dma<[[u32; 4]; NDESC]>,
++    buf: Dma<[u8; BOUNCE_LEN]>,
++}
++
++impl Idmac {
++    fn new() -> std::result::Result<Self, String> {
++        let desc = Dma::<[[u32; 4]; NDESC]>::zeroed()
++            .map(|d| unsafe { d.assume_init() })
++            .map_err(|e| format!("descriptor allocation failed: {e}"))?;
++        let buf = Dma::<[u8; BOUNCE_LEN]>::zeroed()
++            .map(|d| unsafe { d.assume_init() })
++            .map_err(|e| format!("bounce buffer allocation failed: {e}"))?;
++        if desc.physical() + size_of::<[[u32; 4]; NDESC]>() > 1 << 32
++            || buf.physical() + BOUNCE_LEN > 1 << 32
++        {
++            return Err("DMA memory above 4 GiB".into());
++        }
++        Ok(Self { desc, buf })
++    }
++
++    /// True once the IDMAC has handed descriptor `i` back to the CPU.
++    fn released(&self, i: usize) -> bool {
++        let des0 = unsafe { std::ptr::read_volatile(&self.desc[i][0]) };
++        des0 & DES0_OWN == 0
++    }
++
++    /// Describe the first `len` bytes of the bounce buffer as one chain.
++    /// Returns the index of the last descriptor.
++    fn prepare(&mut self, len: usize) -> usize {
++        let desc_phys = self.desc.physical() as u32;
++        let buf_phys = self.buf.physical() as u32;
++        let n = len.div_ceil(DESC_DATA_LEN);
++        for i in 0..n {
++            let size = (len - i * DESC_DATA_LEN).min(DESC_DATA_LEN) as u32;
++            let mut flags = DES0_OWN | DES0_CH | DES0_DIC;
++            if i == 0 {
++                flags |= DES0_FS;
++            }
++            if i == n - 1 {
++                flags = (flags & !(DES0_CH | DES0_DIC)) | DES0_LD;
++            }
++            if i == NDESC - 1 {
++                flags |= DES0_ER;
++            }
++            let next = desc_phys + (((i + 1) % NDESC) * 16) as u32;
++            let d = &mut self.desc[i];
++            unsafe {
++                std::ptr::write_volatile(&mut d[1], size);
++                std::ptr::write_volatile(&mut d[2], buf_phys + (i * DESC_DATA_LEN) as u32);
++                std::ptr::write_volatile(&mut d[3], next);
++                std::ptr::write_volatile(&mut d[0], flags);
++            }
++        }
++        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
++        n - 1
++    }
++}
+ 
+ const ID_CLOCK_HZ: u32 = 400_000;
+ const DS_CLOCK_HZ: u32 = 25_000_000;
+@@ -135,6 +233,8 @@ enum DataDir<'a> {
+ }
+ 
+ pub struct Options {
++    /// Use PIO even if the controller has an IDMAC.
++    pub pio: bool,
+     pub high_speed: bool,
+     pub max_hz: Option<u32>,
+     pub bus_width: u32,
+@@ -151,6 +251,7 @@ pub struct DwMmc {
+     high_capacity: bool,
+     blocks: u64,
+     name: String,
++    idmac: Option<Idmac>,
+ }
+ 
+ impl DwMmc {
+@@ -230,13 +331,84 @@ impl DwMmc {
+             rca: 0,
+             high_capacity: false,
+             blocks: 0,
++            idmac: None,
+             name,
+         };
++        if opts.pio {
++            info!("{}: PIO requested", host.name);
++        } else if hcon_trans_mode(hcon) != 0 || hcon & HCON_ADDR_64BIT != 0 {
++            info!(
++                "{}: no 32-bit internal DMA controller (HCON {hcon:#010x}); using PIO",
++                host.name
++            );
++        } else {
++            match Idmac::new() {
++                Ok(idmac) => host.idmac = Some(idmac),
++                Err(err) => warn!("{}: {err}; using PIO", host.name),
++            }
++        }
+         host.init_controller()?;
++        // Bring the card up with PIO; DMA is only used once it has passed
++        // the self-test.
++        let idmac = host.idmac.take();
+         host.init_card(opts)?;
++        host.idmac = idmac;
++        if host.idmac.is_some() {
++            host.dma_self_test();
++        }
+         Ok(host)
+     }
+ 
++    /// Check the IDMAC against PIO on the last blocks of the card before
++    /// trusting it with the file system: DMA must read what PIO reads, and
++    /// writing the same data back by DMA must leave it unchanged. Falls back
++    /// to PIO (restoring the original data) on any mismatch.
++    fn dma_self_test(&mut self) {
++        let lba = self.blocks.saturating_sub(MAX_BLOCKS_PER_CMD as u64);
++        let mut orig = vec![0u8; BOUNCE_LEN];
++        let mut check = vec![0u8; BOUNCE_LEN];
++        let idmac = self.idmac.take();
++        if let Err(e) = self.read_blocks(lba, &mut orig) {
++            warn!(
++                "{}: DMA self-test: PIO read failed ({e:?}); using PIO",
++                self.name
++            );
++            return;
++        }
++        self.idmac = idmac;
++        let start = std::time::Instant::now();
++        let read = self.read_blocks(lba, &mut check);
++        let read_time = start.elapsed();
++        if read.is_err() || check != orig {
++            error!(
++                "{}: DMA self-test: DMA read differs from PIO ({read:?}); using PIO",
++                self.name
++            );
++            self.idmac = None;
++            return;
++        }
++        let write = self.write_blocks(lba, &orig);
++        let idmac = self.idmac.take();
++        check.fill(0);
++        let reread = self.read_blocks(lba, &mut check);
++        if write.is_err() || reread.is_err() || check != orig {
++            error!(
++                "{}: DMA self-test: DMA write did not round-trip ({write:?}, {reread:?}); restoring with PIO and using PIO",
++                self.name
++            );
++            if let Err(e) = self.write_blocks(lba, &orig) {
++                error!("{}: restoring block {lba} failed: {e:?}", self.name);
++            }
++            return;
++        }
++        self.idmac = idmac;
++        info!(
++            "{}: DMA self-test passed at block {lba} ({} KiB DMA read in {read_time:?})",
++            self.name,
++            BOUNCE_LEN / 1024
++        );
++    }
++
+     fn init_controller(&mut self) -> std::result::Result<(), String> {
+         let name = self.name.clone();
+         if self.regs.r32(PWREN) & 1 == 0 {
+@@ -558,10 +730,121 @@ impl DwMmc {
+         Ok(r[0])
+     }
+ 
++    /// Stop and reset the IDMAC and return the FIFO to the CPU (Linux
++    /// dw_mci_idmac_stop_dma).
++    fn idmac_stop(&self) {
++        let ctrl = self.regs.r32(CTRL) & !(CTRL_USE_IDMAC | CTRL_DMA_ENABLE);
++        self.regs.w32(CTRL, ctrl | CTRL_DMA_RESET);
++        let bmod = self.regs.r32(BMOD) & !(BMOD_DE | BMOD_FB);
++        self.regs.w32(BMOD, bmod | BMOD_SWRESET);
++        self.regs.w32(IDSTS, 0xffff_ffff);
++    }
++
++    /// Block data command through the IDMAC, on the first `blocks` blocks
++    /// of the bounce buffer. Returns the R1 response.
++    fn data_cmd_dma(&mut self, idx: u32, arg: u32, blocks: usize, write: bool) -> CmdResult<u32> {
++        let bytes = blocks * BLOCK_SIZE;
++        if !self.wait_not_busy(Duration::from_millis(500)) {
++            warn!(
++                "{}: card still busy before CMD{idx}, trying anyway",
++                self.name
++            );
++        }
++        self.regs.w32(RINTSTS, 0xffff_ffff);
++        self.regs.w32(IDSTS, 0xffff_ffff);
++        self.regs.w32(BLKSIZ, BLOCK_SIZE as u32);
++        self.regs.w32(BYTCNT, bytes as u32);
++        if !self.reset_ctrl(CTRL_FIFO_RESET | CTRL_DMA_RESET) {
++            return Err(CmdError::Hw("FIFO/DMA reset timed out"));
++        }
++        let idmac = self.idmac.as_mut().ok_or(CmdError::Hw("no IDMAC"))?;
++        let last = idmac.prepare(bytes);
++        let desc = idmac.desc.physical() as u32;
++        // Start the IDMAC (Linux dw_mci_idmac_start_dma).
++        self.regs.w32(BMOD, self.regs.r32(BMOD) | BMOD_SWRESET);
++        self.regs.w32(DBADDR, desc);
++        // The completion status bits only latch when enabled here (as
++        // Linux does); the controller's interrupt output stays off.
++        self.regs.w32(
++            IDINTEN,
++            IDSTS_TI | IDSTS_RI | IDSTS_NI | IDSTS_AI | IDSTS_ERR,
++        );
++        self.regs
++            .w32(CTRL, self.regs.r32(CTRL) | CTRL_USE_IDMAC | CTRL_DMA_ENABLE);
++        self.regs.w32(BMOD, BMOD_DE | BMOD_FB);
++        self.regs.w32(PLDMND, 1);
++
++        let mut flags = Self::cmd_flags(idx, Resp::R1) | CMD_DAT_EXP | CMD_PRV_DAT_WAIT;
++        if write {
++            flags |= CMD_DAT_WR;
++        }
++        let r = match self.start_and_wait_cmd(arg, flags, Resp::R1) {
++            Ok(r) => r,
++            Err(e) => {
++                self.idmac_stop();
++                return Err(e);
++            }
++        };
++
++        // Done when the card side reports data over and the IDMAC has
++        // finished with the last descriptor (status bit, or the descriptor
++        // handed back).
++        let dma_done = if write { IDSTS_TI } else { IDSTS_RI };
++        let mut ints = 0;
++        let mut ists = 0;
++        let idmac = self.idmac.as_ref().expect("IDMAC");
++        let ok = poll_until(
++            Duration::from_millis(2000 + 4 * (bytes / 1024) as u64),
++            || {
++                ints = self.regs.r32(RINTSTS);
++                ists = self.regs.r32(IDSTS);
++                ints & INT_DATA_ERR != 0
++                    || ists & IDSTS_ERR != 0
++                    || (ints & INT_DTO != 0 && (ists & dma_done != 0 || idmac.released(last)))
++            },
++        );
++        if !ok {
++            let idmac = self.idmac.as_ref().expect("IDMAC");
++            let des0 = unsafe { std::ptr::read_volatile(&idmac.desc[0][0]) };
++            error!(
++                "{}: DMA state: CTRL {:#010x} BMOD {:#010x} DBADDR {:#010x} DSCADDR {:#010x} BUFADDR {:#010x} STATUS {:#010x}; ring at {:#x} des0 {des0:#010x}, buffer at {:#x}",
++                self.name,
++                self.regs.r32(CTRL),
++                self.regs.r32(BMOD),
++                self.regs.r32(DBADDR),
++                self.regs.r32(0x094),
++                self.regs.r32(0x098),
++                self.regs.r32(STATUS),
++                idmac.desc.physical(),
++                idmac.buf.physical()
++            );
++        }
++        self.idmac_stop();
++        self.regs.w32(RINTSTS, 0xffff_ffff);
++        if ints & INT_DATA_ERR != 0 {
++            return Err(CmdError::Data(ints));
++        }
++        if ists & IDSTS_ERR != 0 {
++            error!("{}: IDMAC error, IDSTS {ists:#010x}", self.name);
++            return Err(CmdError::Hw("IDMAC error"));
++        }
++        if !ok {
++            error!(
++                "{}: DMA transfer timeout, RINTSTS {ints:#010x} IDSTS {ists:#010x}",
++                self.name
++            );
++            return Err(CmdError::Hw("DMA transfer timeout"));
++        }
++        Ok(r[0])
++    }
++
+     /// Reset controller state machines and try to bring the card back to
+     /// the transfer state after a failed transfer.
+     fn recover(&mut self) {
+         warn!("{}: recovering after error", self.name);
++        if self.idmac.is_some() {
++            self.idmac_stop();
++        }
+         if !self.reset_ctrl(CTRL_ALL_RESET) {
+             error!("{}: controller reset during recovery timed out", self.name);
+         }
+@@ -773,7 +1056,18 @@ impl DwMmc {
+     fn read_blocks(&mut self, block: u64, buf: &mut [u8]) -> CmdResult<()> {
+         let count = buf.len() / BLOCK_SIZE;
+         let arg = self.block_arg(block);
+-        let res = if count == 1 {
++        let res = if self.idmac.is_some() && buf.len() <= BOUNCE_LEN {
++            let idx = if count == 1 { 17 } else { 18 };
++            let mut r = self.data_cmd_dma(idx, arg, count, false);
++            if r.is_ok() && count > 1 {
++                r = self.cmd(12, 0, Resp::R1b).map(|_| 0).and(r);
++            }
++            if r.is_ok() {
++                let src = &self.idmac.as_ref().expect("IDMAC").buf[..buf.len()];
++                buf.copy_from_slice(src);
++            }
++            r
++        } else if count == 1 {
+             self.data_cmd(17, arg, BLOCK_SIZE, 1, DataDir::Read(buf))
+         } else {
+             let r = self.data_cmd(18, arg, BLOCK_SIZE, count, DataDir::Read(buf));
+@@ -804,7 +1098,16 @@ impl DwMmc {
+     fn write_blocks(&mut self, block: u64, buf: &[u8]) -> CmdResult<()> {
+         let count = buf.len() / BLOCK_SIZE;
+         let arg = self.block_arg(block);
+-        let res = if count == 1 {
++        let res = if self.idmac.is_some() && buf.len() <= BOUNCE_LEN {
++            self.idmac.as_mut().expect("IDMAC").buf[..buf.len()].copy_from_slice(buf);
++            let idx = if count == 1 { 24 } else { 25 };
++            let r = self.data_cmd_dma(idx, arg, count, true);
++            if r.is_ok() && count > 1 {
++                self.cmd(12, 0, Resp::R1b).map(|_| 0).and(r)
++            } else {
++                r
++            }
++        } else if count == 1 {
+             self.data_cmd(24, arg, BLOCK_SIZE, 1, DataDir::Write(buf))
+         } else {
+             let r = self.data_cmd(25, arg, BLOCK_SIZE, count, DataDir::Write(buf));
+diff --git a/drivers/storage/rk3399-mmcd/src/main.rs b/drivers/storage/rk3399-mmcd/src/main.rs
+index acffe43ee790052098087e3aa8c5f99f10706afc..049bbf2e06ecf43ed4922df172f35c4ce826fd80 100644
+--- a/drivers/storage/rk3399-mmcd/src/main.rs
++++ b/drivers/storage/rk3399-mmcd/src/main.rs
+@@ -1,6 +1,6 @@
+ //! Rockchip RK3399 block storage driver.
+ //!
+-//! `rk3399-mmcd sd [--no-high-speed] [--max-khz N] [--bus-width 1|4]`
++//! `rk3399-mmcd sd [--no-high-speed] [--pio] [--max-khz N] [--bus-width 1|4]`
+ //!     (`--max-khz` replaces the device tree's `max-frequency`)
+ //!     Drives the SD card slot (Synopsys DesignWare MSHC, compatible
+ //!     "rockchip,rk3399-dw-mshc"/"rockchip,rk3288-dw-mshc"), read/write,
+@@ -43,6 +43,7 @@ enum Mode {
+ struct Args {
+     mode: Mode,
+     high_speed: bool,
++    pio: bool,
+     max_hz: Option<u32>,
+     bus_width: Option<u32>,
+     no_phy: bool,
+@@ -58,6 +59,7 @@ fn parse_args() -> Result<Args, String> {
+     let mut args = Args {
+         mode,
+         high_speed: true,
++        pio: false,
+         max_hz: None,
+         bus_width: None,
+         no_phy: false,
+@@ -66,6 +68,7 @@ fn parse_args() -> Result<Args, String> {
+         match arg.as_str() {
+             "--high-speed" => args.high_speed = true,
+             "--no-high-speed" => args.high_speed = false,
++            "--pio" => args.pio = true,
+             "--no-phy" => args.no_phy = true,
+             "--max-khz" => {
+                 let v: u32 = it
+@@ -205,6 +208,7 @@ fn daemon_main(daemon: daemon::Daemon) -> ! {
+                     args.max_hz.map(|hz| hz / 1000)
+                 );
+                 let opts = dwmmc::Options {
++                    pio: args.pio,
+                     high_speed: args.high_speed,
+                     // An explicit --max-khz overrides the device tree: U-Boot's
+                     // tree for the Pinebook Pro caps the slot at 20 MHz, below

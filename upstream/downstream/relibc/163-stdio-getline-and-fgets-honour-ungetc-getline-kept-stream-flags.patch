@@ -1,0 +1,122 @@
+diff --git a/src/header/stdio/getdelim.rs b/src/header/stdio/getdelim.rs
+index 22138d4c236740d569ac5d913cfcb11f6cde694e..646b8766c90b904e11d3bd4e934b83b078a06f89 100644
+--- a/src/header/stdio/getdelim.rs
++++ b/src/header/stdio/getdelim.rs
+@@ -14,7 +14,7 @@ use crate::{
+ };
+ 
+ use crate::{
+-    header::stdio::{F_EOF, F_ERR, feof, ferror},
++    header::stdio::{F_ERR, feof, ferror},
+     platform::ERRNO,
+ };
+ 
+@@ -83,11 +83,26 @@ pub unsafe extern "C" fn getdelim(
+     let mut buf = Vec::new();
+     let count = {
+         let mut stream = (*stream).lock();
+-        match stream.read_until(delim, &mut buf) {
+-            Ok(ok) => ok,
+-            Err(_) => {
+-                stream.flags &= F_ERR;
+-                return -1;
++        // Pushed-back characters (ungetc) first: read_until reads only the
++        // buffer and the file.
++        let mut found = false;
++        while let Some(ch) = stream.unget.pop() {
++            buf.push(ch);
++            if ch == delim {
++                found = true;
++                break;
++            }
++        }
++        let ungot = buf.len();
++        if found {
++            ungot
++        } else {
++            match stream.read_until(delim, &mut buf) {
++                Ok(ok) => ungot + ok,
++                Err(_) => {
++                    stream.flags |= F_ERR;
++                    return -1;
++                }
+             }
+         }
+     };
+@@ -103,23 +118,11 @@ pub unsafe extern "C" fn getdelim(
+         return -1;
+     }
+ 
+-    // we reached EOF if either
+-    // - we have no last elem (because vec is empty), or
+-    // - the last elem doesn't match the delimiter
+-    let eof_reached = if let Some(last) = buf.last() {
+-        *last == delim
+-    } else {
+-        true
+-    };
+-
+     // "If the end-of-file indicator for the stream is set, or if no characters were read and the
+     // stream is at end-of-file, the end-of-file indicator for the stream shall be set and the
+-    // function shall return -1."
+-    if eof_reached {
+-        stream.flags &= F_EOF;
+-        if count == 0 {
+-            return -1;
+-        }
++    // function shall return -1." (Reading the end of the file set it.)
++    if count == 0 {
++        return -1;
+     }
+ 
+     //TODO: Check errors and improve safety
+diff --git a/src/header/stdio/mod.rs b/src/header/stdio/mod.rs
+index 639385dccb0507d29a047e38eb04332e8ab5d291..d2811de529b89a308006d57a17575399e6be1bc1 100644
+--- a/src/header/stdio/mod.rs
++++ b/src/header/stdio/mod.rs
+@@ -623,17 +623,21 @@ pub unsafe extern "C" fn fgets(
+     let max = usize::try_from(max).expect("max should be positive");
+     let mut left = max.saturating_sub(1); // Make space for the terminating NUL-byte
+     let mut wrote = false;
++    let mut done = false;
+ 
+-    if left >= 1 {
+-        let unget_read_size = cmp::min(left, stream.unget.len());
+-        for _ in 0..unget_read_size {
+-            unsafe { *out = stream.unget.pop().unwrap() as c_char };
+-            out = unsafe { out.add(1) };
+-        }
+-        left -= unget_read_size;
++    // Pushed-back characters come first, and can end the line.
++    while left >= 1 && !done {
++        let Some(ch) = stream.unget.pop() else {
++            break;
++        };
++        unsafe { *out.cast::<u8>() = ch };
++        out = unsafe { out.add(1) };
++        left -= 1;
++        wrote = true;
++        done = ch == b'\n';
+     }
+ 
+-    loop {
++    while !done {
+         if left == 0 {
+             break;
+         }
+@@ -642,7 +646,14 @@ pub unsafe extern "C" fn fgets(
+         let (read, exit) = if stream.is_unbuffered() {
+             let mut ch = [0u8];
+             match stream.file.read(&mut ch) {
+-                Ok(0) | Err(_) => return ptr::null_mut(),
++                Ok(0) => {
++                    stream.flags |= F_EOF;
++                    break;
++                }
++                Err(_) => {
++                    stream.flags |= F_ERR;
++                    return ptr::null_mut();
++                }
+                 _ => (),
+             }
+             let ch = ch[0];

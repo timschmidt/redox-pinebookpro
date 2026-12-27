@@ -1,0 +1,26 @@
+diff --git a/netstack/src/scheme/socket.rs b/netstack/src/scheme/socket.rs
+index 1f732ad466a92077b62c79ae194e1dec0b24ccb6..c4555ecb98c5898e0714e30d4be29df492749c9e 100644
+--- a/netstack/src/scheme/socket.rs
++++ b/netstack/src/scheme/socket.rs
+@@ -1076,6 +1076,21 @@ where
+         }
+     }
+ 
++    fn fstat(&mut self, fd: usize, stat: &mut syscall::data::Stat, _ctx: &CallerCtx) -> SyscallResult<()> {
++        // A socket, connected or not, is S_IFSOCK (Python's set_wakeup_fd and
++        // isatty-like checks fstat it). Settings handles are not sockets.
++        match self.handles.get(fd)? {
++            Handle::Null(_) | Handle::File(SchemeFile::Socket(_)) => {
++                *stat = syscall::data::Stat {
++                    st_mode: syscall::flag::MODE_SOCK | 0o777,
++                    ..Default::default()
++                };
++                Ok(())
++            }
++            _ => Err(SyscallError::new(syscall::EBADF)),
++        }
++    }
++
+     fn fcntl(
+         &mut self,
+         fd: usize,

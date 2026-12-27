@@ -1,0 +1,21 @@
+diff --git a/init.d/10_ohcid.service b/init.d/10_ohcid.service
+index 57ff9dd6665188a524b14d439881ecd312f2def6..a19986ff5864b833bd1cb5ba9c54f4eec1d69080 100644
+--- a/init.d/10_ohcid.service
++++ b/init.d/10_ohcid.service
+@@ -1,11 +1,12 @@
+ [unit]
+-description = "OHCI USB host controller driver (device tree generic-ohci)"
++description = "OHCI/EHCI USB host controller driver (device tree generic-ohci/generic-ehci)"
+ condition_architecture = ["aarch64"]
+ requires_weak = ["00_devoverlay.service"]
+ 
+ [service]
+-# Without arguments ohcid drives every enabled generic-ohci node of the device tree (one
+-# process per controller) and exits quietly if there is none. It lives in the rootfs because
+-# the USB class drivers it spawns (usbhidd, usbhubd, usbscsid) are in /usr/lib/drivers.
++# Without arguments ohcid drives every enabled generic-ohci and generic-ehci node of the
++# device tree (one process per controller, EHCI first) and exits quietly if there is none.
++# It lives in the rootfs because the USB class drivers it spawns (usbhidd, usbhubd,
++# usbscsid) are in /usr/lib/drivers.
+ cmd = "/usr/lib/drivers/ohcid"
+ type = "notify"

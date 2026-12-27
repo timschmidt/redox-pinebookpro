@@ -1,0 +1,104 @@
+diff --git a/bootstrap/src/procmgr.rs b/bootstrap/src/procmgr.rs
+index ba3b8d220aceddc51d352ac5eced138faa891357..df324f18ccf7ea954f084b6904f0341f6298b997 100644
+--- a/bootstrap/src/procmgr.rs
++++ b/bootstrap/src/procmgr.rs
+@@ -2335,9 +2335,25 @@ impl<'a> ProcScheme<'a> {
+                                 .chain(Some((pgid, self.pgrp_is_orphaned(pgid))))
+                                 .collect::<HashMap<ProcessId, Option<bool>>>();
+ 
++                            // Children the exiting process was still forking: only the parent
++                            // starts them, so they never would (they waited forever, and
++                            // without signal state, synced partway through fork, refused every
++                            // signal).
++                            let mut unstarted = Vec::new();
+                             // Transfer children to init
+                             for child_rc in children_iter() {
+                                 let mut child = child_rc.borrow_mut();
++                                let never_started = child.sig_pctl.is_none()
++                                    || (!child.threads.is_empty()
++                                        && child.threads.iter().all(|thread| {
++                                            let mut sts = CtxtStsBuf::default();
++                                            thread.borrow().status_hndl.read(&mut sts).is_ok()
++                                                && sts.status
++                                                    == ContextStatus::NotYetStarted as usize
++                                        }));
++                                if never_started {
++                                    unstarted.push(child.pid);
++                                }
+                                 log::trace!(
+                                     "Reparenting {:?} (ppid {:?}) => {:?}",
+                                     child.pid,
+@@ -2360,6 +2376,21 @@ impl<'a> ProcScheme<'a> {
+                                 let mut pending = core::mem::take(&mut exiting_rc.borrow_mut().waitpid);
+                                 init_rc.borrow_mut().waitpid.append(&mut pending);
+                             }
++                            for child_pid in unstarted {
++                                log::debug!("Killing {child_pid:?}, forked by exiting {current_pid:?} but never started");
++                                if let Err(err) = self.send_sig_inner(
++                                    INIT_PID,
++                                    KillTarget::Proc(child_pid),
++                                    SIGKILL as u8,
++                                    &mut false,
++                                    KillMode::Idempotent,
++                                    false, // stop_or_continue
++                                    true,  // privileged
++                                    awoken,
++                                ) {
++                                    log::warn!("Failed to kill unstarted child {child_pid:?}: {err}");
++                                }
++                            }
+                             // Check if any process group ID would become orphaned as a result of
+                             // this exit.
+                             for (affected_pgid, was_orphaned) in affected_pgids {
+@@ -2719,6 +2750,30 @@ impl<'a> ProcScheme<'a> {
+                 return SendResult::Succeeded;
+             }
+ 
++            // SIGKILL needs no signal state in the process: a child whose parent died while
++            // forking it never got any, never started, and refused every signal with ESRCH.
++            if sig == SIGKILL {
++                for thread in &target_proc.threads {
++                    let thread = thread.borrow();
++                    match thread
++                        .status_hndl
++                        .write(&(ContextVerb::ForceKill as usize).to_ne_bytes())
++                    {
++                        // A thread that is already dead (its event not yet handled).
++                        Ok(_) | Err(Error { errno: EOWNERDEAD }) => (),
++                        Err(other) => log::error!(
++                            "Unexpected error when killing context: {other}, pid {target_pid:?} thread fd {}",
++                            thread.status_hndl.as_raw_fd()
++                        ),
++                    }
++                }
++
++                *killed_self |= is_self;
++
++                // exit() will signal the parent, rather than immediately in kill()
++                return SendResult::Succeeded;
++            }
++
+             let Some(mut sig_pctl) = target_proc.sig_pctl.as_ref() else {
+                 log::trace!("No pctl {caller_pid:?} => {target_pid:?}");
+                 return SendResult::Invalid;
+@@ -2831,20 +2886,6 @@ impl<'a> ProcScheme<'a> {
+                     pgid: target_proc.pgid,
+                 };
+             }
+-            if sig == SIGKILL {
+-                for thread in &target_proc.threads {
+-                    let thread = thread.borrow();
+-                    thread
+-                        .status_hndl
+-                        .write(&(ContextVerb::ForceKill as usize).to_ne_bytes())
+-                        .expect("TODO");
+-                }
+-
+-                *killed_self |= is_self;
+-
+-                // exit() will signal the parent, rather than immediately in kill()
+-                return SendResult::Succeeded;
+-            }
+             if !sig_pctl.signal_will_ign(sig, stop_or_continue) {
+                 match target {
+                     KillTarget::Thread(ref thread_rc) => {

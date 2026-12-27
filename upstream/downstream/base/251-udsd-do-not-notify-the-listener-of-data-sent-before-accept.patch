@@ -1,0 +1,90 @@
+diff --git a/udsd/src/stream.rs b/udsd/src/stream.rs
+index 87e7274ae3a911584ac19140c71ce3e9d0757440..f5d37212c3fd171cc3a75fe6b653dcb075e08956 100644
+--- a/udsd/src/stream.rs
++++ b/udsd/src/stream.rs
+@@ -728,6 +728,9 @@ impl super::scheme::Socket for Socket {
+             return Err(Error::new(EPIPE));
+         }
+         let nonblocking = socket.borrow().flags & O_NONBLOCK == O_NONBLOCK || msg_flags.nonblock();
++        // Data sent before accept() is parked with the connection: the
++        // listener's readiness does not change, so it is not notified.
++        let parked;
+         let pushed = {
+             let name = socket.borrow().path.clone();
+             let (remote_id, remote_rc) = Socket::get_connected_peer(scheme, socket)?;
+@@ -736,7 +739,8 @@ impl super::scheme::Socket for Socket {
+             // takes it, as write does. sendmsg answered ENOTCONN, which broke
+             // multiprocessing's forkserver (it sends the fds right after
+             // connect, before the server got round to accept()).
+-            let connection = if remote.is_listening() {
++            parked = remote.is_listening();
++            let connection = if parked {
+                 remote = socket.borrow_mut();
+                 remote.require_connection()?
+             } else {
+@@ -782,7 +786,9 @@ impl super::scheme::Socket for Socket {
+             socket.borrow_mut().peer_full = true;
+         }
+ 
+-        scheme.post_fevent(remote_id, EVENT_READ)?;
++        if !parked {
++            scheme.post_fevent(remote_id, EVENT_READ)?;
++        }
+         Ok(bytes_written)
+     }
+ 
+@@ -989,11 +995,13 @@ impl super::scheme::Socket for Socket {
+             return Err(Error::new(EPIPE));
+         }
+         let (receiver_id, receiver_rc) = Self::get_connected_peer(scheme, sender)?;
++        let parked;
+         let written = {
+             let mut receiver = receiver_rc.borrow_mut();
+             let name = receiver.path.clone();
+ 
+-            let connection = if receiver.is_listening() {
++            parked = receiver.is_listening();
++            let connection = if parked {
+                 // not accepted yet, park the data to client until accept() handle it
+                 receiver = sender.borrow_mut();
+                 receiver.require_connection()?
+@@ -1026,7 +1034,13 @@ impl super::scheme::Socket for Socket {
+             buf.len()
+         };
+ 
+-        scheme.post_fevent(receiver_id, EVENT_READ)?;
++        // Parked before accept(): a second listener event for the same
++        // connection was left queued after accept() took it, and a blocking
++        // accept() on that stale event hung (CPython's forkserver, whose
++        // clients write right after connect, then stopped reaping workers).
++        if !parked {
++            scheme.post_fevent(receiver_id, EVENT_READ)?;
++        }
+ 
+         Ok(written)
+     }
+@@ -1038,10 +1052,12 @@ impl super::scheme::Socket for Socket {
+     ) -> Result<()> {
+         let (receiver_id, receiver_rc) = Self::get_connected_peer(scheme, socket)?;
+ 
++        let parked;
+         {
+             let mut receiver = receiver_rc.borrow_mut();
+             // Not accepted yet: park the fds with the client (see sendmsg).
+-            let connection = if receiver.is_listening() {
++            parked = receiver.is_listening();
++            let connection = if parked {
+                 receiver = socket.borrow_mut();
+                 receiver.require_connection()?
+             } else {
+@@ -1052,7 +1068,9 @@ impl super::scheme::Socket for Socket {
+             }
+         }
+ 
+-        scheme.post_fevent(receiver_id, EVENT_READ)?;
++        if !parked {
++            scheme.post_fevent(receiver_id, EVENT_READ)?;
++        }
+ 
+         Ok(())
+     }

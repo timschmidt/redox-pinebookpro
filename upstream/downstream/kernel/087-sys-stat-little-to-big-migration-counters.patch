@@ -1,0 +1,97 @@
+diff --git a/src/context/switch.rs b/src/context/switch.rs
+index 5d8b957a2ecad144a4ded93a836cf227b7654c32..440f8a958c11a106ec98dc88a0aecf96be417aad 100644
+--- a/src/context/switch.rs
++++ b/src/context/switch.rs
+@@ -168,6 +168,20 @@ pub unsafe extern "C" fn switch_finish_hook() {
+     }
+ }
+ 
++// Little-to-big migration counters (shown in /scheme/sys/stat).
++pub const MIG_CONSIDERED: usize = 0;
++pub const MIG_WAS_IDLE: usize = 1;
++pub const MIG_SHORT: usize = 2;
++pub const MIG_NOT_CURRENT: usize = 3;
++pub const MIG_NO_TARGET: usize = 4;
++pub const MIG_MIGRATED: usize = 5;
++pub const MIG_HANDED_OVER: usize = 6;
++pub const MIG_STOLEN: usize = 7;
++pub static MIGRATE_STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
++fn migrate_stat(i: usize) {
++    MIGRATE_STATS[i].fetch_add(1, Ordering::Relaxed);
++}
++
+ /// Queues the context select_next_context took off this CPU on its new one,
+ /// now that it no longer runs here.
+ fn hand_over_migrating() {
+@@ -179,6 +193,7 @@ fn hand_over_migrating() {
+         percpu.switch_internals.local_wakeup_list.borrow_mut().push(context_ref);
+         return;
+     };
++    migrate_stat(MIG_HANDED_OVER);
+     let mut token = unsafe { CleanLockToken::new() };
+     target_percpu
+         .switch_internals
+@@ -690,6 +705,21 @@ fn select_next_context(
+     // there (handed over in switch_finish_hook, once it is off this CPU).
+     // Stealing takes only queued contexts and wakeups go to where a context
+     // blocked, so a busy loop otherwise stayed on the core it started on.
++    let little = context::cpu_capacity(percpu) < 1024;
++    if little && prev_runnable && prev_context_guard.userspace {
++        migrate_stat(MIG_CONSIDERED);
++        if was_idle {
++            migrate_stat(MIG_WAS_IDLE);
++        }
++        if schedule_time.saturating_sub(prev_context_guard.schedule_time)
++            < TICK_INTERVAL as u128 * NANOS_PER_TICK
++        {
++            migrate_stat(MIG_SHORT);
++        }
++        if !context::is_current(&prev_context_lock) {
++            migrate_stat(MIG_NOT_CURRENT);
++        }
++    }
+     if prev_runnable
+         && !was_idle
+         && prev_context_guard.userspace
+@@ -701,7 +731,11 @@ fn select_next_context(
+         && context::is_current(&prev_context_lock)
+     {
+         let target = context::wake_cpu(cpu_id, &prev_context_guard.sched_affinity);
++        if little && target == cpu_id {
++            migrate_stat(MIG_NO_TARGET);
++        }
+         if target != cpu_id {
++            migrate_stat(MIG_MIGRATED);
+             if prev_context_guard.is_active {
+                 prev_context_guard.is_active = false;
+                 let weight = SCHED_PRIO_TO_WEIGHT[prev_context_guard.prio] as u64;
+@@ -1036,6 +1070,7 @@ fn select_next_context(
+                 {
+                     target_queue.queue.remove(&key);
+                     target_queue.total_weight = target_queue.total_weight.saturating_sub(weight);
++                    migrate_stat(MIG_STOLEN);
+                     guard.queue_key = None;
+ 
+                     let offset = guard.vtime as i128 - target_queue.v as i128;
+diff --git a/src/scheme/sys/stat.rs b/src/scheme/sys/stat.rs
+index 48a88875a86fe0e2c63d041791dc0ca856ddb0f1..f1137302070f6fcdda7000ebf6bae611144912e2 100644
+--- a/src/scheme/sys/stat.rs
++++ b/src/scheme/sys/stat.rs
+@@ -36,10 +36,16 @@ pub fn resource(token: &mut CleanLockToken) -> Result<Vec<u8>> {
+         futex_subcribers: {futex_subs}\n\
+         idling_cpu_count: {idling_cpu}\n\
+         pipe_subcribers: {pipe_subs}\n\
+-        timeout_subscribers: {timeout_subs}\n",
++        timeout_subscribers: {timeout_subs}\n\
++        migrate: {}\n",
+         get_cpu_stats(),
+         get_irq_stats(),
+         get_contexts_count(),
++        crate::context::switch::MIGRATE_STATS
++            .iter()
++            .map(|c| alloc::format!("{}", c.load(core::sync::atomic::Ordering::Relaxed)))
++            .collect::<Vec<_>>()
++            .join(" "),
+     );
+ 
+     Ok(res.into_bytes())

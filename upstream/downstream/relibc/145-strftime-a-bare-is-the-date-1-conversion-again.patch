@@ -1,0 +1,35 @@
+diff --git a/src/header/time/strftime.rs b/src/header/time/strftime.rs
+index fc0f6437cb31208f4b1ae160d93561b6c10ccf62..95c84d10d406523cfe08af84ff19527bc614977d 100644
+--- a/src/header/time/strftime.rs
++++ b/src/header/time/strftime.rs
+@@ -102,12 +102,17 @@ pub unsafe fn strftime<W: WriteByte>(w: &mut W, format: *const c_char, t: *const
+             // GNU '_', '-' and '^'), as in "%4Y" or "%+6Y": the conversion
+             // is formatted on its own and then padded. They were rejected
+             // (strftime returned 0).
++            // A '+' with no width or conversion letter after it is the
++            // date(1) conversion %+ (as on BSD and musl), not a flag.
+             let mut flag = 0;
+             if let c @ (b'_' | b'-' | b'0' | b'+' | b'^' | b'#') =
+                 unsafe { CCharPtrToU8::from_const(format) }
+             {
+-                flag = c;
+-                format = unsafe { format.add(1) };
++                let next = unsafe { CCharPtrToU8::from_const(format.add(1)) };
++                if c != b'+' || next.is_ascii_alphanumeric() {
++                    flag = c;
++                    format = unsafe { format.add(1) };
++                }
+             }
+             let mut width = None;
+             while let c @ b'0'..=b'9' = unsafe { CCharPtrToU8::from_const(format) } {
+diff --git a/tests/expected/time/strftime.stdout b/tests/expected/time/strftime.stdout
+index a21e9b9724b7fd709c2540b60042d7726abd83d7..08135855ca7aeedb97bda49dc64cefab42050ff9 100644
+--- a/tests/expected/time/strftime.stdout
++++ b/tests/expected/time/strftime.stdout
+@@ -1,5 +1,5 @@
+ 20: Tue Tuesday Jul July
+-16: The 21st century
++16: The 20st century
+ 11: 06:25:42 AM
+ 11: 03:00:00 PM
+ 5: 15:00

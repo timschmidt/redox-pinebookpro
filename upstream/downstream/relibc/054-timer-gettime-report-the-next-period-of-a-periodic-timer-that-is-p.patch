@@ -1,0 +1,88 @@
+diff --git a/src/platform/redox/mod.rs b/src/platform/redox/mod.rs
+index 3078ab73b08564150446976fa6776fefc62ac13f..127a3ee09ac0972ac811d05f5f751100f79986b4 100644
+--- a/src/platform/redox/mod.rs
++++ b/src/platform/redox/mod.rs
+@@ -69,7 +69,7 @@ use crate::{
+         ERRNO,
+         sys::{
+             path::{CwdPath, to_cwd_path},
+-            timer::{RlctTimer, TIMERS, timer_routine, timer_update_wake_time},
++            timer::{RlctTimer, TIMERS, timer_routine},
+         },
+     },
+     pthread,
+@@ -1797,20 +1797,31 @@ impl Pal for Sys {
+         };
+         let mut now = timespec::default();
+         Self::clock_gettime(timer_st.clockid, Out::from_mut(&mut now))?;
+-        if timer_st.evp.sigev_notify == SIGEV_NONE
+-            && timespec::subtract(&timer_st.next_wake_time.it_value, &now).is_none()
+-        {
+-            // error here means the timer is disarmed
+-            let _ = timer_update_wake_time(timer_st);
+-        }
+-        let remaining = &timer_st.next_wake_time.it_value;
+-        if remaining.is_zero() {
++        let due = timer::ns(&timer_st.next_wake_time.it_value);
++        if due == 0 {
+             // disarmed
+             return Ok(itimerspec::default());
+         }
++        let interval = timer::ns(&timer_st.next_wake_time.it_interval);
++        let now = timer::ns(&now);
++        // Past due, the stored time is that of an expiry the timer thread
++        // has not handled yet (or, for SIGEV_NONE, never will): a periodic
++        // timer is then already into a later period. Reporting 0 there made
++        // getitimer() of a running 20 ms ITIMER_REAL read 0 ("disarmed")
++        // in about a third of the calls.
++        let remaining = if due > now {
++            due - now
++        } else if interval > 0 {
++            interval - (now - due) % interval
++        } else {
++            0
++        };
+         Ok(itimerspec {
+             it_interval: timer_st.next_wake_time.it_interval.clone(),
+-            it_value: timespec::subtract(remaining, &now).unwrap_or_default(),
++            it_value: timespec {
++                tv_sec: (remaining / 1_000_000_000) as _,
++                tv_nsec: (remaining % 1_000_000_000) as _,
++            },
+         })
+     }
+ 
+diff --git a/src/platform/redox/timer.rs b/src/platform/redox/timer.rs
+index 6e6b1b748d12dc03716632627d0298519539b360..d30dbfe33fe62bf717c798837fc103baffb568a2 100644
+--- a/src/platform/redox/timer.rs
++++ b/src/platform/redox/timer.rs
+@@ -112,7 +112,7 @@ pub extern "C" fn timer_routine(arg: *mut c_void) -> *mut c_void {
+     ptr::null_mut()
+ }
+ 
+-fn ns(t: &timespec) -> i128 {
++pub(crate) fn ns(t: &timespec) -> i128 {
+     i128::from(t.tv_sec) * 1_000_000_000 + i128::from(t.tv_nsec)
+ }
+ 
+@@ -174,20 +174,3 @@ fn timer_request_wakeup(timer_st: &mut RlctTimer) -> Result<()> {
+     }
+     Ok(())
+ }
+-
+-/// Update next_wake_time.it_value from next_wake_time.it_interval
+-pub(crate) fn timer_update_wake_time(timer_st: &mut RlctTimer) -> Result<()> {
+-    let interval = &timer_st.next_wake_time.it_interval;
+-    timer_st.next_wake_time.it_value = if interval.is_zero() {
+-        timespec::default()
+-    } else {
+-        let mut now = timespec::default();
+-        Sys::clock_gettime(timer_st.clockid, Out::from_mut(&mut now))?;
+-        timespec::add(&now, interval).unwrap_or_default()
+-    };
+-    if timer_st.next_wake_time.it_value.is_zero() {
+-        return Err(Errno(0));
+-    }
+-    timer_st.next_wake_version += 1;
+-    Ok(())
+-}

@@ -1,0 +1,219 @@
+diff --git a/ipcd/src/shm.rs b/ipcd/src/shm.rs
+index ec5f7116ade6d6ce048b87bb855f0dbad5e442dd..b0eca7e66043c8cd03145a5176cef343ce0bf9c0 100644
+--- a/ipcd/src/shm.rs
++++ b/ipcd/src/shm.rs
+@@ -14,14 +14,16 @@ use syscall::{
+ };
+ 
+ enum Handle {
+-    Shm(Rc<str>),
++    /// An open object (its number in ShmScheme::objects) and the name it
++    /// was opened by.
++    Shm(usize, Rc<str>),
+     Directory(Rc<str>),
+     SchemeRoot,
+ }
+ impl Handle {
+-    fn as_shm(&self) -> Result<&Rc<str>, Error> {
++    fn as_shm(&self) -> Result<usize, Error> {
+         match self {
+-            Self::Shm(path) => Ok(path),
++            Self::Shm(object, _) => Ok(*object),
+             Self::SchemeRoot | Self::Directory(_) => Err(Error::new(EBADF)),
+         }
+     }
+@@ -35,17 +37,33 @@ pub struct ShmHandle {
+     refs: usize,
+     unlinked: bool,
+ }
++/// Objects are kept by number, names map to them: an unlinked object lives
++/// on for its open handles while its name is free again (a new open of
++/// the name failed with ENOENT, or with O_CREAT made a new object; it
++/// used to reopen the unlinked one).
+ pub struct ShmScheme {
+-    maps: BTreeMap<Rc<str>, ShmHandle>,
++    names: BTreeMap<Rc<str>, usize>,
++    objects: BTreeMap<usize, ShmHandle>,
++    next_object: usize,
+     handles: HandleMap<Handle>,
+ }
+ impl ShmScheme {
+     pub fn new() -> Self {
+         Self {
+-            maps: BTreeMap::new(),
++            names: BTreeMap::new(),
++            objects: BTreeMap::new(),
++            next_object: 0,
+             handles: HandleMap::new(),
+         }
+     }
++
++    fn object(&mut self, id: usize) -> Result<&mut ShmHandle> {
++        let object = self.handles.get(id).and_then(Handle::as_shm)?;
++        Ok(self
++            .objects
++            .get_mut(&object)
++            .expect("handle pointing to nothing"))
++    }
+ }
+ 
+ impl SchemeSync for ShmScheme {
+@@ -77,26 +95,39 @@ impl SchemeSync for ShmScheme {
+             });
+         }
+ 
+-        let entry = match self.maps.entry(Rc::clone(&path)) {
++        let object = match self.names.entry(Rc::clone(&path)) {
+             Entry::Occupied(e) => {
+                 if flags & syscall::O_EXCL != 0 && flags & syscall::O_CREAT != 0 {
+                     return Err(Error::new(EEXIST));
+                 }
+-                e.into_mut()
++                *e.get()
+             }
+             Entry::Vacant(e) => {
+                 if flags & syscall::O_CREAT == 0 {
+                     return Err(Error::new(ENOENT));
+                 }
+-                e.insert(ShmHandle {
+-                    buffer: MmapGuard::new(),
+-                    refs: 0,
+-                    unlinked: false,
+-                })
++                let object = self.next_object;
++                self.next_object += 1;
++                self.objects.insert(
++                    object,
++                    ShmHandle {
++                        buffer: MmapGuard::new(),
++                        refs: 0,
++                        unlinked: false,
++                    },
++                );
++                *e.insert(object)
+             }
+         };
++        let entry = self
++            .objects
++            .get_mut(&object)
++            .expect("name pointing to nothing");
++        if flags & syscall::O_TRUNC != 0 {
++            entry.buffer.grow_to(0)?;
++        }
+         entry.refs += 1;
+-        let id = self.handles.insert(Handle::Shm(path));
++        let id = self.handles.insert(Handle::Shm(object, path));
+ 
+         Ok(OpenResult::ThisScheme {
+             number: id,
+@@ -105,15 +136,18 @@ impl SchemeSync for ShmScheme {
+     }
+     fn fpath(&mut self, id: usize, buf: &mut [u8], _ctx: &CallerCtx) -> Result<usize> {
+         FpathWriter::with(buf, "shm", |w| {
+-            w.push_str(self.handles.get(id).and_then(Handle::as_shm)?);
++            match self.handles.get(id)? {
++                Handle::Shm(_, path) => w.push_str(path),
++                _ => return Err(Error::new(EBADF)),
++            }
+             Ok(())
+         })
+     }
+     fn on_close(&mut self, id: usize) {
+-        let Handle::Shm(path) = self.handles.remove(id).unwrap() else {
++        let Some(Handle::Shm(object, _)) = self.handles.remove(id) else {
+             return;
+         };
+-        let mut entry = match self.maps.entry(path) {
++        let mut entry = match self.objects.entry(object) {
+             Entry::Occupied(entry) => entry,
+             Entry::Vacant(_) => panic!("handle pointing to nothing"),
+         };
+@@ -131,10 +165,10 @@ impl SchemeSync for ShmScheme {
+         if flags & AT_REMOVEDIR == AT_REMOVEDIR {
+             return Err(Error::new(ENOTDIR));
+         }
+-        let path = Rc::from(path);
+-        let mut entry = match self.maps.entry(Rc::clone(&path)) {
++        let object = self.names.remove(path).ok_or(Error::new(ENOENT))?;
++        let mut entry = match self.objects.entry(object) {
+             Entry::Occupied(e) => e,
+-            Entry::Vacant(_) => return Err(Error::new(ENOENT)),
++            Entry::Vacant(_) => panic!("name pointing to nothing"),
+         };
+ 
+         entry.get_mut().unlinked = true;
+@@ -145,13 +179,7 @@ impl SchemeSync for ShmScheme {
+         Ok(())
+     }
+     fn fstat(&mut self, id: usize, stat: &mut Stat, _ctx: &CallerCtx) -> Result<()> {
+-        let path = self.handles.get(id).and_then(Handle::as_shm)?;
+-        let size = self
+-            .maps
+-            .get(path)
+-            .expect("handle pointing to nothing")
+-            .buffer
+-            .len();
++        let size = self.object(id)?.buffer.len();
+ 
+         //TODO: fill in more items?
+         *stat = Stat {
+@@ -163,21 +191,12 @@ impl SchemeSync for ShmScheme {
+         Ok(())
+     }
+     fn fsize(&mut self, id: usize, _ctx: &CallerCtx) -> Result<u64> {
+-        let path = self.handles.get(id).and_then(Handle::as_shm)?;
+-        let size = self
+-            .maps
+-            .get(path)
+-            .expect("handle pointing to nothing")
+-            .buffer
+-            .len();
++        let size = self.object(id)?.buffer.len();
+ 
+         Ok(size as u64)
+     }
+     fn ftruncate(&mut self, id: usize, len: u64, _ctx: &CallerCtx) -> Result<()> {
+-        let path = self.handles.get(id).and_then(Handle::as_shm)?;
+-        self.maps
+-            .get_mut(path)
+-            .expect("handle pointing to nothing")
++        self.object(id)?
+             .buffer
+             .grow_to(len as usize)
+     }
+@@ -189,10 +208,7 @@ impl SchemeSync for ShmScheme {
+         _flags: MapFlags,
+         _ctx: &CallerCtx,
+     ) -> Result<usize> {
+-        let path = self.handles.get(id).and_then(Handle::as_shm)?;
+-        self.maps
+-            .get_mut(path)
+-            .expect("handle pointing to nothing")
++        self.object(id)?
+             .buffer
+             .mmap(offset as usize, size)
+     }
+@@ -204,10 +220,7 @@ impl SchemeSync for ShmScheme {
+         _fcntl_flags: u32,
+         _ctx: &CallerCtx,
+     ) -> Result<usize> {
+-        let path = self.handles.get(id).and_then(Handle::as_shm)?;
+-        self.maps
+-            .get_mut(path)
+-            .expect("handle pointing to nothing")
++        self.object(id)?
+             .buffer
+             .read(offset as usize, buf)
+     }
+@@ -219,10 +232,7 @@ impl SchemeSync for ShmScheme {
+         _fcntl_flags: u32,
+         _ctx: &CallerCtx,
+     ) -> Result<usize> {
+-        let path = self.handles.get(id).and_then(Handle::as_shm)?;
+-        self.maps
+-            .get_mut(path)
+-            .expect("handle pointing to nothing")
++        self.object(id)?
+             .buffer
+             .write(offset as usize, buf)
+     }

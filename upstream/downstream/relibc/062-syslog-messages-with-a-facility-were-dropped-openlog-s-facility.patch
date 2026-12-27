@@ -1,0 +1,209 @@
+diff --git a/src/header/sys_syslog/logger.rs b/src/header/sys_syslog/logger.rs
+index bb511127f5393e2aa504af133629b61ab11e115c..6a7ba8e255e6837aac2859ebfb45dc686a9d8772 100644
+--- a/src/header/sys_syslog/logger.rs
++++ b/src/header/sys_syslog/logger.rs
+@@ -21,11 +21,8 @@ use bitflags::bitflags;
+ use chrono::{DateTime, Utc};
+ 
+ use super::{
+-    LOG_ALERT, LOG_AUTH, LOG_AUTHPRIV, LOG_CONS, LOG_CRIT, LOG_CRON, LOG_DAEMON, LOG_DEBUG,
+-    LOG_EMERG, LOG_ERR, LOG_FTP, LOG_INFO, LOG_KERN, LOG_LOCAL0, LOG_LOCAL1, LOG_LOCAL2,
+-    LOG_LOCAL3, LOG_LOCAL4, LOG_LOCAL5, LOG_LOCAL6, LOG_LOCAL7, LOG_LPR, LOG_MAIL, LOG_MASK,
+-    LOG_NDELAY, LOG_NEWS, LOG_NOTICE, LOG_NOWAIT, LOG_ODELAY, LOG_PERROR, LOG_PID, LOG_SYSLOG,
+-    LOG_UPTO, LOG_USER, LOG_UUCP, LOG_WARNING, sys::LogFile,
++    LOG_CONS, LOG_DEBUG, LOG_NDELAY, LOG_NOWAIT, LOG_ODELAY, LOG_PERROR, LOG_PID, LOG_UPTO,
++    LOG_USER, sys::LogFile,
+ };
+ 
+ pub(super) static LOGGER: Mutex<LogParams<LogFile>> = Mutex::new(LogParams::new(None));
+@@ -35,7 +32,10 @@ pub(super) struct LogParams<L: LogSink> {
+     /// but the program name is a common default.
+     ident: String,
+     pub opt: Config,
+-    pub mask: Priority,
++    /// The levels logged (setlogmask): LOG_MASK bits.
++    pub mask: c_int,
++    /// The facility of messages that name none (openlog).
++    pub facility: c_int,
+     writer: Option<L>,
+ }
+ 
+@@ -44,12 +44,24 @@ impl<L: LogSink> LogParams<L> {
+         LogParams {
+             ident: String::new(),
+             opt: Config::DelayOpen,
+-            mask: Priority::from_bits_truncate(Priority::User.bits() | Priority::UpToDebug.bits()),
++            mask: LOG_UPTO(LOG_DEBUG),
++            facility: LOG_USER,
+             writer,
+         }
+     }
+ 
+-    pub fn write_log(&mut self, priority: Priority, message: CStr<'_>, ap: VaList) {
++    /// Logs a message of `priority` (level, and facility if not the
++    /// default) if its level is in the mask.
++    pub fn write_log(&mut self, priority: c_int, message: CStr<'_>, ap: VaList) {
++        // As musl: bits besides the level and facility make it invalid.
++        if priority & !0x3ff != 0 || self.mask & (1 << (priority & 7)) == 0 {
++            return;
++        }
++        let priority = if priority & 0x3f8 == 0 {
++            priority | self.facility
++        } else {
++            priority
++        };
+         if message.is_empty() {
+             return;
+         }
+@@ -67,9 +79,9 @@ impl<L: LogSink> LogParams<L> {
+         // journald from systemd rewrites log messages from syslog into its own style. We'll
+         // still use the same style as other libc even though it's implementation specific.
+         let mut buffer = if let Some(pid) = pid {
+-            format!("<{}>{} {}[{}]: ", priority.bits(), currtime_s, ident, pid).into_bytes()
++            format!("<{}>{} {}[{}]: ", priority, currtime_s, ident, pid).into_bytes()
+         } else {
+-            format!("<{}>{} {}: ", priority.bits(), currtime_s, ident).into_bytes()
++            format!("<{}>{} {}: ", priority, currtime_s, ident).into_bytes()
+         };
+         let prefix = buffer.len();
+ 
+@@ -192,75 +204,3 @@ bitflags! {
+     }
+ }
+ 
+-bitflags! {
+-    /// Packed Facility-Priority bit field.
+-    #[derive(Clone, Copy)]
+-    pub struct Priority: c_int {
+-        const Emerg = LOG_EMERG;
+-        const Alert = LOG_ALERT;
+-        const Crit = LOG_CRIT;
+-        const Err = LOG_ERR;
+-        const Warn = LOG_WARNING;
+-        const Notice = LOG_NOTICE;
+-        const Info = LOG_INFO;
+-        const Debug = LOG_DEBUG;
+-
+-        const UpToEmerg = LOG_UPTO(LOG_EMERG);
+-        const UpToAlert = LOG_UPTO(LOG_ALERT);
+-        const UpToCrit = LOG_UPTO(LOG_CRIT);
+-        const UpToErr = LOG_UPTO(LOG_ERR);
+-        const UpToWarn = LOG_UPTO(LOG_WARNING);
+-        const UpToNotice = LOG_UPTO(LOG_NOTICE);
+-        const UpToInfo = LOG_UPTO(LOG_INFO);
+-        const UpToDebug = LOG_UPTO(LOG_DEBUG);
+-
+-        const Kern = LOG_KERN;
+-        const User = LOG_USER;
+-        const Mail = LOG_MAIL;
+-        const Daemon = LOG_DAEMON;
+-        const Auth = LOG_AUTH;
+-        const Syslog = LOG_SYSLOG;
+-        const Printer = LOG_LPR;
+-        const News = LOG_NEWS;
+-        const UUCP = LOG_UUCP;
+-        const CRON = LOG_CRON;
+-        const AuthPriv = LOG_AUTHPRIV;
+-        const FTP = LOG_FTP;
+-        const Local0 = LOG_LOCAL0;
+-        const Local1 = LOG_LOCAL1;
+-        const Local2 = LOG_LOCAL2;
+-        const Local3 = LOG_LOCAL3;
+-        const Local4 = LOG_LOCAL4;
+-        const Local5 = LOG_LOCAL5;
+-        const Local6 = LOG_LOCAL6;
+-        const Local7 = LOG_LOCAL7;
+-
+-        // Internal constants for extracting facility or priority from a packed bitfield.
+-        const FacilityMask = 0x3ff;
+-        const PriorityMask = !Self::FacilityMask.bits();
+-    }
+-}
+-
+-impl Priority {
+-    /// Keep facility but replace severity mask.
+-    pub fn with_mask(self, mask: c_int) -> Option<Self> {
+-        // Fail on invalid bits and drop invalid facility bits.
+-        let mask = Self::from_bits(mask)? & Self::FacilityMask;
+-        let facility = self & Self::PriorityMask;
+-        Some(mask | facility)
+-    }
+-
+-    /// Keep mask but replace facility.
+-    pub fn with_facility(self, facility: c_int) -> Option<Self> {
+-        // Fail on invalid bits and drop invalid priority bits.
+-        let facility = Self::from_bits(facility)? & Self::PriorityMask;
+-        let mask = self & Self::FacilityMask;
+-        Some(mask | facility)
+-    }
+-
+-    /// Returns if a message of `priority` should be retained by this mask.
+-    pub fn should_log(self, priority: Self) -> bool {
+-        (self & Self::FacilityMask)
+-            .contains(Priority::from_bits_truncate(LOG_MASK(priority.bits())))
+-    }
+-}
+diff --git a/src/header/sys_syslog/mod.rs b/src/header/sys_syslog/mod.rs
+index daed58f23cc22991e9cc58829734af3444f94012..6098c6b7eb2f1d67c32b0f3b5eb89fd51e5cfb7b 100644
+--- a/src/header/sys_syslog/mod.rs
++++ b/src/header/sys_syslog/mod.rs
+@@ -20,7 +20,7 @@ use crate::{
+     c_str::CStr,
+     platform::types::{c_char, c_int},
+ };
+-use logger::{LOGGER, Priority};
++use logger::LOGGER;
+ 
+ /// Record the caller's PID in log messages.
+ pub const LOG_PID: c_int = 0x01;
+@@ -84,11 +84,9 @@ pub const extern "C" fn LOG_MASK(p: c_int) -> c_int {
+ #[unsafe(no_mangle)]
+ pub extern "C" fn setlogmask(mask: c_int) -> c_int {
+     let mut params = LOGGER.lock();
+-    let old = params.mask.bits();
+-    if mask != 0
+-        && let Some(mask) = params.mask.with_mask(mask)
+-    {
+-        params.mask = mask;
++    let old = params.mask;
++    if mask != 0 {
++        params.mask = mask & 0xff;
+     }
+     old
+ }
+@@ -102,12 +100,13 @@ pub unsafe extern "C" fn openlog(ident: *const c_char, opt: c_int, facility: c_i
+     let mut params = LOGGER.lock();
+     params.set_identity_cstr(ident);
+     params.opt = conf;
+-    params.mask = params.mask.with_facility(facility).unwrap_or(
+-        params
+-            .mask
+-            .with_facility(Priority::User.bits())
+-            .expect("`User` is a valid syslog facility"),
+-    );
++    // The facility of messages that name none; 0 (LOG_KERN) or an
++    // invalid one leaves LOG_USER, as musl.
++    params.facility = if facility != 0 && facility & !0x3f8 == 0 {
++        facility
++    } else {
++        LOG_USER
++    };
+ 
+     // Ensure log is ready to write now instead of checking on the first message.
+     if conf.contains(logger::Config::NoDelay)
+@@ -123,14 +122,7 @@ pub unsafe extern "C" fn vsyslog(priority: c_int, message: *const c_char, ap: Va
+     let Some(message) = (unsafe { CStr::from_nullable_ptr(message) }) else {
+         return;
+     };
+-    let Some(priority) = Priority::from_bits(priority) else {
+-        return;
+-    };
+-
+-    let mut logger = LOGGER.lock();
+-    if logger.mask.should_log(priority) {
+-        logger.write_log(priority, message, ap);
+-    }
++    LOGGER.lock().write_log(priority, message, ap);
+ }
+ 
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/closelog.html>.

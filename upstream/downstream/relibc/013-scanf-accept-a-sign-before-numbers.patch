@@ -1,0 +1,95 @@
+diff --git a/src/header/stdio/scanf.rs b/src/header/stdio/scanf.rs
+index 9e45a2aa8356b3413c5d215c4412fd1d23939c88..e00c8828578cc6cad8c8599e25d5d6828f7b0d3c 100644
+--- a/src/header/stdio/scanf.rs
++++ b/src/header/stdio/scanf.rs
+@@ -185,6 +185,20 @@ pub unsafe fn inner_scanf<T: Kind>(
+                         }
+                     }
+ 
++                    // An optional sign, as for strtol/strtod. For the unsigned
++                    // conversions a minus negates the value (wrapping), as strtoul
++                    // does.
++                    let mut negative = false;
++                    if (character == '-' || character == '+')
++                        && width.map(|w| w > 0).unwrap_or(true)
++                    {
++                        negative = character == '-';
++                        width = width.map(|w| w - 1);
++                        if !read!() {
++                            return Ok(matched);
++                        }
++                    }
++
+                     let pointer = c == 'p';
+                     // Pointers aren't automatic, but we do want to parse "0x"
+                     let auto = c == 'i' || pointer;
+@@ -247,6 +261,10 @@ pub unsafe fn inner_scanf<T: Kind>(
+                         }
+                     }
+ 
++                    if float && negative && !n.is_empty() {
++                        n.insert(0, '-');
++                    }
++
+                     macro_rules! parse_type {
+                         (noformat $type:ident) => {{
+                             let n = if n.is_empty() {
+@@ -274,7 +292,15 @@ pub unsafe fn inner_scanf<T: Kind>(
+                                 if prefixed { 0 as $type }
+                                 else { return Ok(matched); }
+                             } else {
+-                                $type::from_str_radix(&n, radix).map_err(|_| 0)?
++                                // Parse the magnitude, then apply the sign with C's
++                                // modular conversion to the target type.
++                                let magnitude = u128::from_str_radix(&n, radix).map_err(|_| 0)?;
++                                let value = if negative {
++                                    magnitude.wrapping_neg()
++                                } else {
++                                    magnitude
++                                };
++                                value as $type
+                             };
+                             if !ignore {
+                                 unsafe { *ap.next_arg::<*mut $final>() = n as $final };
+diff --git a/tests/expected/stdio/scanf.stdout b/tests/expected/stdio/scanf.stdout
+index 7762d40fc00271ea17bd06c8e8259fbfff84b7a2..e5a3d872c7f43ca4e9048b285277318a58a728c9 100644
+--- a/tests/expected/stdio/scanf.stdout
++++ b/tests/expected/stdio/scanf.stdout
+@@ -15,3 +15,8 @@
+ 1, { sa: 12, ia: 84, ib: 8, ic: 8, fa: 0.100000, da: 0.200000, ptr: 0xabcdef, char: h, string1: testbbbb, string2: e, string3: f, string4: dddddd }
+ 0, { sa: 12, ia: 84, ib: 8, ic: 8, fa: 0.100000, da: 0.200000, ptr: 0xabcdef, char: h, string1: testbbbb, string2: e, string3: f, string4: dddddd }
+ 3 "https" "//" "redox-os.org" ""
++7 -1 7 -31 3 -12345678901 -1.500000 2.250000
++1 4294967295
++0 5
++0 5
++2 -1 2
+diff --git a/tests/stdio/scanf.c b/tests/stdio/scanf.c
+index 2b597e8e28003bbab9d80aaa81fb62e10be779ef..9e47f68b49824b664754b8edc4c40892f36706de 100644
+--- a/tests/stdio/scanf.c
++++ b/tests/stdio/scanf.c
+@@ -81,4 +81,24 @@ int main(void) {
+     }
+ 
+     printf("%d \"%s\" \"%s\" \"%s\" \"%s\"\n", ret, &protobuf, &slashbuf, &hostbuf, &pathbuf);
++
++    // Signs
++    {
++        int a = 0, b = 0, c = 0;
++        unsigned u = 0;
++        long l = 0;
++        float f = 0;
++        double d = 0;
++        ret = sscanf("-1 +7 -0x1f 3 -12345678901 -1.5 +2.25", "%d %d %i %u %ld %f %lf", &a, &b, &c, &u, &l, &f, &d);
++        printf("%d %d %d %d %u %ld %f %f\n", ret, a, b, c, u, l, f, d);
++        ret = sscanf("-1", "%u", &u);
++        printf("%d %u\n", ret, u);
++        a = 5;
++        ret = sscanf("- 1", "%d", &a);
++        printf("%d %d\n", ret, a);
++        ret = sscanf("--1", "%d", &a);
++        printf("%d %d\n", ret, a);
++        ret = sscanf("-12", "%2d%d", &a, &b);
++        printf("%d %d %d\n", ret, a, b);
++    }
+ }

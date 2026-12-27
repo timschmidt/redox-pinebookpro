@@ -1,0 +1,26 @@
+diff --git a/src/platform/redox/socket.rs b/src/platform/redox/socket.rs
+index 281063f3f2aa0d9e46d05a00194243821d8db206..60531dd6cf2445b4bb1ccbc1748cbdd8f501423a 100644
+--- a/src/platform/redox/socket.rs
++++ b/src/platform/redox/socket.rs
+@@ -872,6 +872,21 @@ impl PalSocket for Sys {
+                 SO_ERROR => {
+                     let option = option_c_int(option_value)?;
+                     *option = pending_connect_error(socket);
++                    // Else an error netstack holds for the socket (a UDP
++                    // datagram refused by this host), reported once.
++                    if *option == 0 && socket_domain_type(socket)?.0 == AF_INET {
++                        let mut value = [0u8; size_of::<c_int>()];
++                        let metadata = [SocketCall::GetSockOpt as u64, SO_ERROR as u64];
++                        if redox_rt::sys::sys_call_ro(
++                            socket as usize,
++                            &mut value,
++                            CallFlags::empty(),
++                            &metadata,
++                        ) == Ok(value.len())
++                        {
++                            *option = c_int::from_ne_bytes(value);
++                        }
++                    }
+                     return Ok(size_of::<c_int>() as socklen_t);
+                 }
+                 SO_TYPE => {

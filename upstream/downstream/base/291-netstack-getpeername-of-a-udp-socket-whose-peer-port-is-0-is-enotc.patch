@@ -1,0 +1,24 @@
+diff --git a/netstack/src/scheme/udp.rs b/netstack/src/scheme/udp.rs
+index 853a97d943c3927933116d7921b09351ee2d6aa3..594afed0f1ff4da539cfa73c2d37d2da7d4607d6 100644
+--- a/netstack/src/scheme/udp.rs
++++ b/netstack/src/scheme/udp.rs
+@@ -424,7 +424,7 @@ impl<'a> SchemeSocket for UdpSocket<'a> {
+             // remote
+             match file {
+                 SchemeFile::Socket(SocketFile { data: endpoint, .. }) => {
+-                    // Connected to port 0 too (getpeername: 127.0.0.1:0).
++                    // The address of a peer on port 0 too.
+                     if let Some(addr) = endpoint.addr {
+                         write!(w, "{}:{}", addr, endpoint.port).unwrap()
+                     } else {
+@@ -545,7 +545,9 @@ impl<'a> SchemeSocket for UdpSocket<'a> {
+             SchemeFile::Socket(SocketFile { data, .. }) => data,
+             _ => return Err(SyscallError::new(syscall::EBADF)),
+         };
+-        if peer.addr.is_some() || peer.port != 0 {
++        // As on Linux: a peer on port 0 is no peer (connect() to
++        // 0.0.0.0:0 or 127.0.0.1:0 leaves the socket without one).
++        if peer.port != 0 {
+             self.fpath(file, buf)
+         } else {
+             Err(SyscallError::new(syscall::ENOTCONN))

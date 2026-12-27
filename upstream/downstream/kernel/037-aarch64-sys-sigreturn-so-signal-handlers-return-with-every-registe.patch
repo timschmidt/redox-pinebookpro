@@ -1,0 +1,147 @@
+diff --git a/src/arch/aarch64/interrupt/exception.rs b/src/arch/aarch64/interrupt/exception.rs
+index 46868d0d51ab9a0015dbed8de26e7b57ffcce0ee..2eade87ac2f1839131d676f8616b787ec00887c9 100644
+--- a/src/arch/aarch64/interrupt/exception.rs
++++ b/src/arch/aarch64/interrupt/exception.rs
+@@ -165,6 +165,81 @@ exception_stack!(synchronous_exception_at_el1_with_spx, |stack| {
+         }
+     }
+ });
++/// Return from a userspace signal (or exception) handler: `svc` with this
++/// number in x8 and, in x0, the address of the frame the trampoline saved
++/// (relibc's `ArchIntRegs`: x30 down to x1, then sp, nzcv, pc and x0).
++///
++/// AArch64 has no memory-indirect branch, so a trampoline returning by
++/// itself has to give up one register to hold the target address. Compilers
++/// use every general purpose register here (x18 too; it is only reserved on
++/// some platforms), so the kernel restores the interrupted state instead.
++/// The FP/SIMD registers are restored by the trampoline before the call.
++pub const SYS_SIGRETURN: usize = 139;
++
++/// The frame `SYS_SIGRETURN` reads, laid out like relibc's `ArchIntRegs`.
++#[repr(C)]
++struct SigreturnFrame {
++    /// x30, x29, ..., x1
++    x30_to_x1: [usize; 30],
++    sp: usize,
++    nzcv: usize,
++    pc: usize,
++    x0: usize,
++}
++
++unsafe fn sigreturn(stack: &mut InterruptStack) -> ::syscall::Result<()> {
++    let frame = unsafe {
++        crate::syscall::usercopy::UserSlice::ro(
++            stack.scratch.x0,
++            core::mem::size_of::<SigreturnFrame>(),
++        )?
++        .read_exact::<SigreturnFrame>()?
++    };
++    let x = |n: usize| frame.x30_to_x1[30 - n];
++
++    let s = &mut stack.scratch;
++    s.x0 = frame.x0;
++    s.x1 = x(1);
++    s.x2 = x(2);
++    s.x3 = x(3);
++    s.x4 = x(4);
++    s.x5 = x(5);
++    s.x6 = x(6);
++    s.x7 = x(7);
++    s.x8 = x(8);
++    s.x9 = x(9);
++    s.x10 = x(10);
++    s.x11 = x(11);
++    s.x12 = x(12);
++    s.x13 = x(13);
++    s.x14 = x(14);
++    s.x15 = x(15);
++    s.x16 = x(16);
++    s.x17 = x(17);
++    s.x18 = x(18);
++    let p = &mut stack.preserved;
++    p.x19 = x(19);
++    p.x20 = x(20);
++    p.x21 = x(21);
++    p.x22 = x(22);
++    p.x23 = x(23);
++    p.x24 = x(24);
++    p.x25 = x(25);
++    p.x26 = x(26);
++    p.x27 = x(27);
++    p.x28 = x(28);
++    p.x29 = x(29);
++    p.x30 = x(30);
++
++    // Only the condition flags are the user's to set; a pc or sp outside
++    // user memory faults in user mode like any bad jump would.
++    const NZCV: usize = 0xF000_0000;
++    stack.iret.spsr_el1 = (stack.iret.spsr_el1 & !NZCV) | (frame.nzcv & NZCV);
++    stack.iret.elr_el1 = frame.pc;
++    stack.iret.sp_el0 = frame.sp;
++    Ok(())
++}
++
+ unsafe fn pf_inner(stack: &mut InterruptStack, ty: u8, from: &str) -> bool {
+     unsafe {
+         match ty {
+@@ -188,6 +263,15 @@ exception_stack!(synchronous_exception_at_el0, |stack| {
+     unsafe {
+         let code = exception_code(stack.iret.esr_el1);
+         match code {
++            0b010101 if stack.scratch.x8 == SYS_SIGRETURN => {
++                let mut token = CleanLockToken::new();
++                match sigreturn(stack) {
++                    // All registers are the interrupted code's again; deliver
++                    // any signal that became pending meanwhile.
++                    Ok(()) => crate::context::signal::signal_handler(&mut token),
++                    Err(err) => stack.scratch.x0 = ::syscall::Error::mux(Err(err)),
++                }
++            }
+             0b010101 => {
+                 let scratch = &stack.scratch;
+                 let mut token = CleanLockToken::new();
+@@ -232,7 +316,10 @@ exception_stack!(synchronous_exception_at_el0, |stack| {
+ // system: the abort itself does not leave the kernel in a bad state.
+ exception_stack!(serror_at_el0, |stack| {
+     let esr = stack.iret.esr_el1;
+-    println!("SError while running user code (ESR {:#x}): ending the process", esr);
++    println!(
++        "SError while running user code (ESR {:#x}): ending the process",
++        esr
++    );
+     stack.trace();
+     excp_handler(Exception {
+         address: 0,
+@@ -291,10 +378,8 @@ fn report_undefined_instruction(elr: usize) {
+         let index = (elr >> (39 - 9 * level)) & 0x1ff;
+         let entry = unsafe {
+             core::ptr::read_volatile(
+-                (<crate::memory::RmmA as rmm::Arch>::phys_to_virt(rmm::PhysicalAddress::new(
+-                    table,
+-                ))
+-                .data() as *const u64)
++                (<crate::memory::RmmA as rmm::Arch>::phys_to_virt(rmm::PhysicalAddress::new(table))
++                    .data() as *const u64)
+                     .add(index),
+             )
+         };
+@@ -315,16 +400,14 @@ fn report_undefined_instruction(elr: usize) {
+     let word = unsafe { core::ptr::read_volatile(virt.data() as *const u32) };
+     let mut page_nonzero = 0;
+     for i in 0..1024 {
+-        let w = unsafe {
+-            core::ptr::read_volatile(((virt.data() & !0xfff) as *const u32).add(i))
+-        };
++        let w = unsafe { core::ptr::read_volatile(((virt.data() & !0xfff) as *const u32).add(i)) };
+         if w != 0 {
+             page_nonzero += 1;
+         }
+     }
+     let frame = rmm::PhysicalAddress::new(phys & !0xfff);
+-    let info = crate::memory::get_page_info(crate::memory::Frame::containing(frame))
+-        .map(|i| i.refcount());
++    let info =
++        crate::memory::get_page_info(crate::memory::Frame::containing(frame)).map(|i| i.refcount());
+     println!(
+         "ELR {:#x} -> phys {:#x}: data side reads {:#010x}; {} of 1024 words nonzero; frame refcount {:?}",
+         elr, phys, word, page_nonzero, info

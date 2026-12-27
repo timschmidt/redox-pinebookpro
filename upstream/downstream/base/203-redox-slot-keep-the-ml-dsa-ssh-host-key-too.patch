@@ -1,0 +1,13 @@
+diff --git a/redox-slot/src/main.rs b/redox-slot/src/main.rs
+index 76c923e3d308f646322773ffcbf2c6935aa40927..7afbc0e330d4ccf01513b6d95407d0435ee319ef 100644
+--- a/redox-slot/src/main.rs
++++ b/redox-slot/src/main.rs
+@@ -84,6 +84,8 @@ const KEEP: &[&str] = &[
+     "/etc/ssh/ssh_host_ecdsa_key.pub",
+     "/etc/ssh/ssh_host_rsa_key",
+     "/etc/ssh/ssh_host_rsa_key.pub",
++    "/etc/ssh/ssh_host_mldsa44_ed25519_key",
++    "/etc/ssh/ssh_host_mldsa44_ed25519_key.pub",
+     "/etc/ssh/sshd_enabled",
+ ];
+ 

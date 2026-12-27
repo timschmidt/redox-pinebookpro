@@ -1,0 +1,111 @@
+diff --git a/bootstrap/src/initnsmgr.rs b/bootstrap/src/initnsmgr.rs
+index 707b896dfce585928da6b1d2ba34ceb864dc0144..96b9a85bd07cae41e728b22383b1315401b07f69 100644
+--- a/bootstrap/src/initnsmgr.rs
++++ b/bootstrap/src/initnsmgr.rs
+@@ -23,11 +23,23 @@ use syscall::{CallFlags, FobtainFdFlags, Stat};
+ #[derive(Debug, Clone)]
+ struct Namespace {
+     schemes: HashMap<String, Arc<FdGuard>>,
++    /// Wildcard entries ("display*", "media*", "*") of a forked namespace:
++    /// names with the prefix are looked up in the parent namespace when they
++    /// are used, so that schemes registered there later (a volume mounted
++    /// after login) are seen, and removed ones are gone.
++    live: Vec<(String, Rc<RefCell<Namespace>>)>,
+ }
+ 
+ impl Namespace {
+-    fn fork(&self, buf: &[u8]) -> Result<Self> {
++    fn new(schemes: HashMap<String, Arc<FdGuard>>) -> Self {
++        Self {
++            schemes,
++            live: Vec::new(),
++        }
++    }
++    fn fork(parent: &Rc<RefCell<Self>>, buf: &[u8]) -> Result<Self> {
+         let mut schemes = HashMap::new();
++        let mut live = Vec::new();
+         let mut cursor = 0;
+         while cursor < buf.len() {
+             let len = read_num::<usize>(&buf[cursor..])?;
+@@ -35,25 +47,38 @@ impl Namespace {
+             let name = String::from_utf8(Vec::from(&buf[cursor..cursor + len]))
+                 .map_err(|_| Error::new(EINVAL))?;
+             cursor += len;
+-            if name.ends_with('*') {
+-                let prefix = &name[..name.len() - 1];
+-                for (registered_name, fd) in &self.schemes {
+-                    if registered_name.starts_with(prefix) {
+-                        schemes.insert(registered_name.clone(), fd.clone());
+-                    }
+-                }
++            if let Some(prefix) = name.strip_suffix('*') {
++                live.push((prefix.to_string(), parent.clone()));
+             } else {
+-                let Some(fd) = self.schemes.get(&name) else {
++                let Some(fd) = parent.borrow().get_scheme_fd(&name) else {
+                     warn!("Scheme {} not found in namespace", name);
+                     continue;
+                 };
+-                schemes.insert(name, fd.clone());
++                schemes.insert(name, fd);
+             }
+         }
+-        Ok(Self { schemes })
++        Ok(Self { schemes, live })
+     }
+-    fn get_scheme_fd(&self, scheme: &str) -> Option<&Arc<FdGuard>> {
+-        self.schemes.get(scheme)
++    fn get_scheme_fd(&self, scheme: &str) -> Option<Arc<FdGuard>> {
++        if let Some(fd) = self.schemes.get(scheme) {
++            return Some(fd.clone());
++        }
++        self.live
++            .iter()
++            .filter(|(prefix, _)| scheme.starts_with(prefix.as_str()))
++            .find_map(|(_, parent)| parent.borrow().get_scheme_fd(scheme))
++    }
++    /// All names visible in this namespace, its own and live ones.
++    fn names(&self) -> Vec<String> {
++        let mut names: Vec<String> = self.schemes.keys().cloned().collect();
++        for (prefix, parent) in &self.live {
++            for name in parent.borrow().names() {
++                if name.starts_with(prefix.as_str()) && !names.contains(&name) {
++                    names.push(name);
++                }
++            }
++        }
++        names
+     }
+     fn remove_scheme(&mut self, scheme: &str) -> Option<()> {
+         self.schemes.remove(scheme).map(|_| ())
+@@ -116,7 +141,7 @@ impl<'sock> NamespaceScheme<'sock> {
+         Self {
+             socket,
+             handles: HashMap::new(),
+-            root_namespace: Namespace { schemes },
++            root_namespace: Namespace::new(schemes),
+             next_id: 0,
+             scheme_creation_cap: Rc::new(scheme_creation_cap),
+         }
+@@ -214,7 +239,7 @@ impl<'sock> NamespaceScheme<'sock> {
+ 
+     fn fork_namespace(&mut self, namespace: Rc<RefCell<Namespace>>, names: &[u8]) -> Result<usize> {
+         let new_id = self.next_id;
+-        let new_namespace = namespace.borrow().fork(names).inspect_err(|&e| {
++        let new_namespace = Namespace::fork(&namespace, names).inspect_err(|&e| {
+             error!("Failed to fork namespace {}: {}", new_id, e);
+         })?;
+         self.add_namespace(
+@@ -459,10 +484,10 @@ impl<'sock> SchemeSync for NamespaceScheme<'sock> {
+             return Err(Error::new(EACCES));
+         }
+ 
+-        let ns = ns_access.namespace.borrow();
++        let names = ns_access.namespace.borrow().names();
+ 
+         let opaque_offset = opaque_offset as usize;
+-        for (i, (name, _)) in ns.schemes.iter().enumerate().skip(opaque_offset) {
++        for (i, name) in names.iter().enumerate().skip(opaque_offset) {
+             if name.is_empty() {
+                 continue;
+             }

@@ -1,0 +1,17 @@
+diff --git a/src/platform/redox/path.rs b/src/platform/redox/path.rs
+index 4338070c534d175d954ebae9c69c23ecef34bcfa..39cba5640ae89abaa9218e15dee26d36af028db3 100644
+--- a/src/platform/redox/path.rs
++++ b/src/platform/redox/path.rs
+@@ -288,9 +288,10 @@ pub fn openat(dirfd: c_int, path: RedoxStr<'_>, flags: usize) -> Result<usize> {
+         // resolve a path relative to a directory handle without knowing
+         // "." or "..": `cd /scheme/sys; ls .` was ENOENT (and so was
+         // globbing there). Resolve such paths against the working
+-        // directory's path and open that instead.
++        // directory's path and open that instead. (The kernel's irq scheme
++        // answers EACCES to any open relative to a directory of it.)
+         Err(e)
+-            if e == Error::new(ENOENT)
++            if (e == Error::new(ENOENT) || e == Error::new(EACCES))
+                 && dirfd == fcntl::AT_FDCWD
+                 && path.split('/').any(|c| c == "." || c == "..") =>
+         {

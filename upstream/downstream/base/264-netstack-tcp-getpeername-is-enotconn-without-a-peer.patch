@@ -1,0 +1,19 @@
+diff --git a/netstack/src/scheme/tcp.rs b/netstack/src/scheme/tcp.rs
+index 2e7298ae7dc755e0fec89543c66125010400d92c..670476533a20bb6f3d5ba41a1ac8456126935164 100644
+--- a/netstack/src/scheme/tcp.rs
++++ b/netstack/src/scheme/tcp.rs
+@@ -723,6 +723,14 @@ impl<'a> SchemeSocket for TcpSocket<'a> {
+         file: &SchemeFile<Self>,
+         buf: &mut [u8],
+     ) -> SyscallResult<usize> {
++        // No peer while listening, closed or still connecting: ENOTCONN, as
++        // Linux has it. "0.0.0.0:0" made a bound socket look connected, so
++        // ssl's wrap_socket() of a server socket started a handshake and
++        // hung (CPython test_ssl test_server_accept); it is also how a
++        // program tells whether a non-blocking connect completed.
++        if self.remote_endpoint().is_none() || self.state() == TcpState::SynSent {
++            return Err(SyscallError::new(syscall::ENOTCONN));
++        }
+         self.fpath(file, buf)
+     }
+ 

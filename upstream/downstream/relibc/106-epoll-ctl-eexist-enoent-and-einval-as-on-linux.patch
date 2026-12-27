@@ -1,0 +1,111 @@
+diff --git a/src/platform/redox/epoll.rs b/src/platform/redox/epoll.rs
+index 5740fab4eeaa25e6c613208914d1caca0c3303e3..6fd50e737a258ce124b6296623b1ed34032737e7 100644
+--- a/src/platform/redox/epoll.rs
++++ b/src/platform/redox/epoll.rs
+@@ -18,7 +18,7 @@ use core::{
+ };
+ use syscall::{data::Event, flag::EVENT_READ};
+ 
+-/// Level-triggered registrations: (epoll fd, fd) -> registration.
++/// Registrations: (epoll fd, fd) -> registration.
+ ///
+ /// The event queue reports a file's readiness when it is registered and
+ /// then only on changes (edge-triggered). epoll is level-triggered unless
+@@ -51,6 +51,10 @@ pub(crate) fn forget_fd(fd: c_int) {
+ }
+ 
+ struct Level {
++    /// Level-triggered (neither EPOLLET nor EPOLLONESHOT). The table holds
++    /// every registration, so that ADD of a registered fd fails with
++    /// EEXIST and MOD or DEL of an unregistered one with ENOENT.
++    level: bool,
+     events: c_uint,
+     data: usize,
+     /// Reported by the last wait: check its readiness again.
+@@ -119,6 +123,16 @@ impl Sys {
+                 let Some(event) = event else {
+                     return Err(Errno(EINVAL));
+                 };
++                if usize::try_from(fd) == Ok(epfd) {
++                    return Err(Errno(EINVAL));
++                }
++                let registered = LEVEL.lock().contains_key(&(epfd, fd));
++                if op == EPOLL_CTL_ADD && registered {
++                    return Err(Errno(EEXIST));
++                }
++                if op == EPOLL_CTL_MOD && !registered {
++                    return Err(Errno(ENOENT));
++                }
+                 redox_rt::sys::posix_write(
+                     epfd,
+                     &Event {
+@@ -127,23 +141,19 @@ impl Sys {
+                         data: event.data.into(),
+                     },
+                 )?;
+-                let mut level = LEVEL.lock();
+-                if event.events & (EPOLLET | EPOLLONESHOT) == 0 {
+-                    LEVEL_USED.store(true, Ordering::Relaxed);
+-                    level.insert(
+-                        (epfd, fd),
+-                        Level {
+-                            events: event.events,
+-                            data: event.data.into(),
+-                            rearm: false,
+-                        },
+-                    );
+-                } else {
+-                    level.remove(&(epfd, fd));
+-                }
++                LEVEL_USED.store(true, Ordering::Relaxed);
++                LEVEL.lock().insert(
++                    (epfd, fd),
++                    Level {
++                        level: event.events & (EPOLLET | EPOLLONESHOT) == 0,
++                        events: event.events,
++                        data: event.data.into(),
++                        rearm: false,
++                    },
++                );
+             }
+             EPOLL_CTL_DEL => {
+-                LEVEL.lock().remove(&(epfd, fd));
++                let registered = LEVEL.lock().remove(&(epfd, fd)).is_some();
+                 redox_rt::sys::posix_write(
+                     epfd,
+                     &Event {
+@@ -153,6 +163,9 @@ impl Sys {
+                         data: 0,
+                     },
+                 )?;
++                if !registered {
++                    return Err(Errno(ENOENT));
++                }
+             }
+             _ => return Err(Errno(EINVAL)),
+         }
+@@ -241,7 +254,9 @@ impl Sys {
+             let Ok(fd) = c_int::try_from(id) else {
+                 continue;
+             };
+-            if let Some(registration) = level.get_mut(&(epfd, fd)) {
++            if let Some(registration) = level.get_mut(&(epfd, fd))
++                && registration.level
++            {
+                 registration.rearm = true;
+             }
+         }
+diff --git a/src/platform/redox/libredox.rs b/src/platform/redox/libredox.rs
+index 776379d96e281b48c61cb6cf9379d79683d05bda..438ca0916fdca325f4c8ce957fb7dce8ccc8c1e8 100644
+--- a/src/platform/redox/libredox.rs
++++ b/src/platform/redox/libredox.rs
+@@ -439,6 +439,9 @@ pub unsafe extern "C" fn redox_fpath_v1(fd: usize, dst_base: *mut u8, dst_len: u
+ }
+ #[unsafe(no_mangle)]
+ pub unsafe extern "C" fn redox_close_v1(fd: usize) -> RawResult {
++    if let Ok(fd) = c_int::try_from(fd) {
++        super::epoll::forget_fd(fd);
++    }
+     Error::mux(redox_rt::sys::close(fd))
+ }
+ 

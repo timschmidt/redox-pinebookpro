@@ -1,0 +1,27 @@
+diff --git a/src/scheme/pipe.rs b/src/scheme/pipe.rs
+index 0085f00b1434d4c287cbef0970408ed3df8fbde9..b1fd6cda4c24644c9f7ef0c87c1d32e4143378e4 100644
+--- a/src/scheme/pipe.rs
++++ b/src/scheme/pipe.rs
+@@ -570,9 +570,19 @@ impl KernelScheme for PipeScheme {
+             }
+         }
+     }
+-    fn kfpath(&self, _id: usize, buf: UserSliceWo, _token: &mut CleanLockToken) -> Result<usize> {
+-        //TODO: construct useful path?
+-        buf.copy_common_bytes_from_slice("/scheme/pipe/".as_bytes())
++    fn kfpath(&self, id: usize, buf: UserSliceWo, token: &mut CleanLockToken) -> Result<usize> {
++        let (_, _, key) = from_raw_id(id);
++        match PIPES.read(token.token()).get(&key) {
++            Some(Handle::SchemeRoot) => buf.copy_common_bytes_from_slice("/scheme/pipe/".as_bytes()),
++            // A pipe or FIFO end has no path that opens it again. It used to
++            // report the scheme root, so realpath("/dev/fd/0") of a pipe
++            // "succeeded" with "/scheme/pipe/", and opening that creates a
++            // new, empty pipe: uutils tail (which reopens stdin by its
++            // canonical path) then waited forever on `seq 3 | tail -1`.
++            // Linux fails realpath() of a pipe's /dev/fd link with ENOENT.
++            Some(Handle::Pipe(_)) => Err(Error::new(ENOENT)),
++            None => Err(Error::new(EBADF)),
++        }
+     }
+     fn kfstat(&self, id: usize, buf: UserSliceWo, _token: &mut CleanLockToken) -> Result<()> {
+         // Each pipe its own inode number, the same for both ends (as Linux):

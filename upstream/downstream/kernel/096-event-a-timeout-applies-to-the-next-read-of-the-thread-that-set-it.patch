@@ -1,0 +1,65 @@
+diff --git a/src/event.rs b/src/event.rs
+index 589615466c81b74a472078a30ed4ae82d6dd53ec..93b2d8434698d4d2ef007b4842ca9c728c0fb860 100644
+--- a/src/event.rs
++++ b/src/event.rs
+@@ -1,4 +1,4 @@
+-use alloc::sync::Arc;
++use alloc::{sync::Arc, vec::Vec};
+ use core::{
+     hash::{Hash, Hasher},
+     sync::atomic::{AtomicUsize, Ordering},
+@@ -27,7 +27,12 @@ int_like!(EventQueueId, AtomicEventQueueId, usize, AtomicUsize);
+ pub struct EventQueue {
+     id: EventQueueId,
+     queue: WaitQueue<Event>,
+-    timeout_opt: Mutex<L1, Option<usize>>,
++    /// Timeouts set by writing an `EVENT_TIMEOUT_ID` event, by the debug id
++    /// of the context that set each: it applies to that context's next
++    /// blocking read. (A single slot for the queue let threads waiting on
++    /// one epoll file take each other's timeouts; one was then left blocked
++    /// with none, for good. Go's runtime has several threads poll at once.)
++    timeouts: Mutex<L1, Vec<(u32, usize)>>,
+ }
+ 
+ impl EventQueue {
+@@ -35,7 +40,7 @@ impl EventQueue {
+         EventQueue {
+             id,
+             queue: WaitQueue::new(),
+-            timeout_opt: Mutex::new(None),
++            timeouts: Mutex::new(Vec::new()),
+         }
+     }
+ 
+@@ -46,7 +51,14 @@ impl EventQueue {
+     pub fn read(&self, buf: UserSliceWo, block: bool, token: &mut CleanLockToken) -> Result<usize> {
+         if block {
+             // timeout is one-time hit
+-            let timeout = self.timeout_opt.lock(token.token()).take();
++            let me = context::current().read(token.token()).debug_id;
++            let timeout = {
++                let mut timeouts = self.timeouts.lock(token.token());
++                timeouts
++                    .iter()
++                    .position(|&(id, _)| id == me)
++                    .map(|i| timeouts.swap_remove(i).1)
++            };
+             if let Some(timeout) = timeout {
+                 return self.read_with_timeout(buf, timeout, token);
+             }
+@@ -115,10 +127,11 @@ impl EventQueue {
+     pub fn write(&self, events: &[Event], token: &mut CleanLockToken) -> Result<usize> {
+         for event in events {
+             if event.id == syscall::EVENT_TIMEOUT_ID {
+-                if event.flags.is_empty() {
+-                    self.timeout_opt.lock(token.token()).take();
+-                } else {
+-                    *self.timeout_opt.lock(token.token()) = Some(event.data);
++                let me = context::current().read(token.token()).debug_id;
++                let mut timeouts = self.timeouts.lock(token.token());
++                timeouts.retain(|&(id, _)| id != me);
++                if !event.flags.is_empty() {
++                    timeouts.push((me, event.data));
+                 }
+ 
+                 continue;

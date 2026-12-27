@@ -1,0 +1,322 @@
+diff --git a/src/header/mod.rs b/src/header/mod.rs
+index 972e6b02d9aef80ac9e0e9682c516b0a96396061..0562902782dd02ceea441ee90c2d2355c3790ba5 100644
+--- a/src/header/mod.rs
++++ b/src/header/mod.rs
+@@ -195,7 +195,7 @@ pub mod termios;
+ // TODO: tgmath.h (likely C implementation currenly through openlibm)
+ pub mod threads;
+ pub mod time;
+-// TODO: uchar.h
++pub mod uchar;
+ // TODO: ucontext.h (deprecated)
+ // TODO: ulimit.h (deprecated)
+ // TODO: unctrl.h (deprecated)
+diff --git a/src/header/stdlib/mod.rs b/src/header/stdlib/mod.rs
+index f545acd0629c42409931c2fd29889586fc777b46..29b0ebfcfb1fa1580ea960443f2660f976b613ae 100644
+--- a/src/header/stdlib/mod.rs
++++ b/src/header/stdlib/mod.rs
+@@ -823,7 +823,7 @@ pub unsafe extern "C" fn memalign(alignment: size_t, size: size_t) -> *mut c_voi
+ #[unsafe(no_mangle)]
+ pub unsafe extern "C" fn mblen(s: *const c_char, n: size_t) -> c_int {
+     let mut wc: wchar_t = 0;
+-    let mut state: mbstate_t = mbstate_t {};
++    let mut state: mbstate_t = mbstate_t::ZERO;
+     let result: usize = unsafe { mbrtowc(&raw mut wc, s, n, &raw mut state) };
+ 
+     if result == (-1isize).cast_unsigned() {
+@@ -839,14 +839,14 @@ pub unsafe extern "C" fn mblen(s: *const c_char, n: size_t) -> c_int {
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/mbstowcs.html>.
+ #[unsafe(no_mangle)]
+ pub unsafe extern "C" fn mbstowcs(pwcs: *mut wchar_t, mut s: *const c_char, n: size_t) -> size_t {
+-    let mut state: mbstate_t = mbstate_t {};
++    let mut state: mbstate_t = mbstate_t::ZERO;
+     unsafe { mbsrtowcs(pwcs, &raw mut s, n, &raw mut state) }
+ }
+ 
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/mbtowc.html>.
+ #[unsafe(no_mangle)]
+ pub unsafe extern "C" fn mbtowc(pwc: *mut wchar_t, s: *const c_char, n: size_t) -> c_int {
+-    let mut state: mbstate_t = mbstate_t {};
++    let mut state: mbstate_t = mbstate_t::ZERO;
+     (unsafe { mbrtowc(pwc, s, n, &raw mut state) }) as c_int
+ }
+ 
+@@ -1897,14 +1897,14 @@ pub unsafe extern "C" fn valloc(size: size_t) -> *mut c_void {
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/wcstombs.html>.
+ #[unsafe(no_mangle)]
+ pub unsafe extern "C" fn wcstombs(s: *mut c_char, mut pwcs: *const wchar_t, n: size_t) -> size_t {
+-    let mut state: mbstate_t = mbstate_t {};
++    let mut state: mbstate_t = mbstate_t::ZERO;
+     unsafe { wcsrtombs(s, &raw mut pwcs, n, &raw mut state) }
+ }
+ 
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/wctomb.html>.
+ #[unsafe(no_mangle)]
+ pub unsafe extern "C" fn wctomb(s: *mut c_char, wc: wchar_t) -> c_int {
+-    let mut state: mbstate_t = mbstate_t {};
++    let mut state: mbstate_t = mbstate_t::ZERO;
+     let result: usize = unsafe { wcrtomb(s, wc, &raw mut state) };
+ 
+     if result == (-1isize).cast_unsigned() {
+diff --git a/src/header/uchar/cbindgen.toml b/src/header/uchar/cbindgen.toml
+new file mode 100644
+index 0000000000000000000000000000000000000000..914f65bba9e167871507cc6b2c4cabfa4d19aa08
+--- /dev/null
++++ b/src/header/uchar/cbindgen.toml
+@@ -0,0 +1,25 @@
++# C header spec: ISO C11 7.28 Unicode utilities <uchar.h>
++#
++# - "The header <uchar.h> declares types and functions for manipulating
++#   Unicode characters." It defines mbstate_t and size_t as <wchar.h> does.
++sys_includes = ["stddef.h", "stdint.h", "wchar.h"]
++include_guard = "_RELIBC_UCHAR_H"
++after_includes = """
++#ifndef __cplusplus
++typedef uint_least16_t char16_t;
++typedef uint_least32_t char32_t;
++#endif
++
++#define __STDC_UTF_16__ 1
++#define __STDC_UTF_32__ 1
++"""
++language = "C"
++style = "Tag"
++no_includes = true
++cpp_compat = true
++
++[export]
++exclude = ["char16_t", "char32_t"]
++
++[enum]
++prefix_with_name = true
+diff --git a/src/header/uchar/mod.rs b/src/header/uchar/mod.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..01e8cf02775d95caa0efbf6729054aa5877d2f62
+--- /dev/null
++++ b/src/header/uchar/mod.rs
+@@ -0,0 +1,137 @@
++//! `uchar.h` implementation.
++//!
++//! See ISO C11 7.28. Multibyte characters are UTF-8, as for `wchar.h`.
++
++use crate::{
++    header::{
++        errno::EILSEQ,
++        wchar::{mbrtowc, mbstate_t, wcrtomb},
++    },
++    platform::{
++        ERRNO,
++        types::{c_char, c_uint, size_t, wchar_t},
++    },
++};
++use core::ptr;
++
++#[allow(non_camel_case_types)]
++pub type char16_t = u16;
++#[allow(non_camel_case_types)]
++pub type char32_t = u32;
++
++const ILSEQ: size_t = usize::MAX;
++/// mbrtoc16: the second half of a surrogate pair, from the state.
++const FROM_STATE: size_t = usize::MAX - 2;
++
++/// The state a NULL `ps` stands for, one per function as C11 asks.
++fn state(ps: *mut mbstate_t, internal: *mut mbstate_t) -> *mut c_uint {
++    let ps = if ps.is_null() { internal } else { ps };
++    ps.cast::<c_uint>()
++}
++
++/// See ISO C11 7.28.1.3.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn mbrtoc32(
++    pc32: *mut char32_t,
++    s: *const c_char,
++    n: size_t,
++    ps: *mut mbstate_t,
++) -> size_t {
++    static mut INTERNAL: mbstate_t = mbstate_t::ZERO;
++    let ps = if ps.is_null() { &raw mut INTERNAL } else { ps };
++    let mut wc: wchar_t = 0;
++    let r = unsafe { mbrtowc(&raw mut wc, s, n, ps) };
++    if r <= n && !s.is_null() && !pc32.is_null() {
++        unsafe { *pc32 = wc as char32_t };
++    }
++    r
++}
++
++/// See ISO C11 7.28.1.4.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn c32rtomb(s: *mut c_char, c32: char32_t, ps: *mut mbstate_t) -> size_t {
++    static mut INTERNAL: mbstate_t = mbstate_t::ZERO;
++    let ps = if ps.is_null() { &raw mut INTERNAL } else { ps };
++    if c32 > 0x10FFFF || (0xD800..0xE000).contains(&c32) {
++        ERRNO.set(EILSEQ);
++        return ILSEQ;
++    }
++    unsafe { wcrtomb(s, c32 as wchar_t, ps) }
++}
++
++/// See ISO C11 7.28.1.1. A character outside the BMP gives its high
++/// surrogate, and the next call its low one (returning (size_t)-3).
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn mbrtoc16(
++    pc16: *mut char16_t,
++    s: *const c_char,
++    n: size_t,
++    ps: *mut mbstate_t,
++) -> size_t {
++    static mut INTERNAL: mbstate_t = mbstate_t::ZERO;
++    let pending = state(ps, &raw mut INTERNAL);
++    let (s, n) = if s.is_null() {
++        (c"".as_ptr(), 1)
++    } else {
++        (s, n)
++    };
++
++    let low = unsafe { *pending };
++    if low != 0 {
++        unsafe { *pending = 0 };
++        if !pc16.is_null() {
++            unsafe { *pc16 = low as char16_t };
++        }
++        return FROM_STATE;
++    }
++
++    let mut c: char32_t = 0;
++    let r = unsafe { mbrtoc32(&raw mut c, s, n, ptr::null_mut()) };
++    if r > n {
++        return r;
++    }
++    let unit = if c >= 0x10000 {
++        let c = c - 0x10000;
++        unsafe { *pending = 0xDC00 + (c & 0x3FF) };
++        0xD800 + (c >> 10)
++    } else {
++        c
++    };
++    if !pc16.is_null() {
++        unsafe { *pc16 = unit as char16_t };
++    }
++    r
++}
++
++/// See ISO C11 7.28.1.2. A high surrogate is kept in the state (0 bytes
++/// written) until its low surrogate comes.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn c16rtomb(s: *mut c_char, c16: char16_t, ps: *mut mbstate_t) -> size_t {
++    static mut INTERNAL: mbstate_t = mbstate_t::ZERO;
++    let pending = state(ps, &raw mut INTERNAL);
++    if s.is_null() {
++        // As c16rtomb(buf, 0, ps): back to the initial state.
++        unsafe { *pending = 0 };
++        return 1;
++    }
++
++    let high = unsafe { *pending };
++    let c16 = c_uint::from(c16);
++    let c32 = match (high, c16) {
++        (0, 0xD800..=0xDBFF) => {
++            unsafe { *pending = c16 };
++            return 0;
++        }
++        (0xD800..=0xDBFF, 0xDC00..=0xDFFF) => {
++            unsafe { *pending = 0 };
++            0x10000 + ((high - 0xD800) << 10) + (c16 - 0xDC00)
++        }
++        (0, c) if !(0xDC00..=0xDFFF).contains(&c) => c,
++        _ => {
++            unsafe { *pending = 0 };
++            ERRNO.set(EILSEQ);
++            return ILSEQ;
++        }
++    };
++    unsafe { c32rtomb(s, c32, ptr::null_mut()) }
++}
+diff --git a/src/header/wchar/mod.rs b/src/header/wchar/mod.rs
+index 8bb95a17c7280589e61019450ecc2d5459133abb..0a5c56afb390a4db4ddfea6040c09529ff0038f4 100644
+--- a/src/header/wchar/mod.rs
++++ b/src/header/wchar/mod.rs
+@@ -21,7 +21,7 @@ use crate::{
+     platform::{
+         self, ERRNO,
+         types::{
+-            c_char, c_double, c_int, c_long, c_longlong, c_ulong, c_ulonglong, c_void,
++            c_char, c_double, c_int, c_long, c_longlong, c_uint, c_ulong, c_ulonglong, c_void,
+             size_t, wchar_t, wint_t,
+         },
+     },
+@@ -39,9 +39,19 @@ pub use utf8::get_char_encoded_length;
+ /// A complete object type other than an array type that can hold the
+ /// conversion state necessary to convert between sequences of (possibly
+ /// multi-byte) characters and wide characters.
++///
++/// Multibyte conversions take whole characters and keep no state; the
++/// storage is for uchar.h's UTF-16 conversions (a pending surrogate).
+ #[repr(C)]
+ #[derive(Clone, Copy)]
+-pub struct mbstate_t;
++pub struct mbstate_t {
++    __opaque: [c_uint; 2],
++}
++
++impl mbstate_t {
++    /// The initial state.
++    pub const ZERO: Self = Self { __opaque: [0; 2] };
++}
+ 
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/btowc.html>.
+ #[unsafe(no_mangle)]
+@@ -53,7 +63,7 @@ pub unsafe extern "C" fn btowc(c: c_int) -> wint_t {
+ 
+     let uc = c as u8;
+     let c = uc as c_char;
+-    let mut ps: mbstate_t = mbstate_t;
++    let mut ps: mbstate_t = mbstate_t::ZERO;
+     let mut wc: wchar_t = 0;
+     let saved_errno = platform::ERRNO.get();
+     let status = unsafe { mbrtowc(&raw mut wc, ptr::from_ref::<c_char>(&c), 1, &raw mut ps) };
+@@ -221,7 +231,7 @@ pub unsafe extern "C" fn mbsinit(ps: *const mbstate_t) -> c_int {
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/mbrlen.html>.
+ #[unsafe(no_mangle)]
+ pub unsafe extern "C" fn mbrlen(s: *const c_char, n: size_t, ps: *mut mbstate_t) -> size_t {
+-    static mut INTERNAL: mbstate_t = mbstate_t;
++    static mut INTERNAL: mbstate_t = mbstate_t::ZERO;
+     let ps = if ps.is_null() { &raw mut INTERNAL } else { ps };
+     unsafe { mbrtowc(ptr::null_mut(), s, n, ps) }
+ }
+@@ -237,7 +247,7 @@ pub unsafe extern "C" fn mbrtowc(
+     n: size_t,
+     ps: *mut mbstate_t,
+ ) -> size_t {
+-    static mut INTERNAL: mbstate_t = mbstate_t;
++    static mut INTERNAL: mbstate_t = mbstate_t::ZERO;
+ 
+     let ps = if ps.is_null() { &raw mut INTERNAL } else { ps };
+     if s.is_null() {
+@@ -259,7 +269,7 @@ pub unsafe extern "C" fn mbsnrtowcs(
+     dst_len: size_t,
+     ps: *mut mbstate_t,
+ ) -> size_t {
+-    static mut INTERNAL: mbstate_t = mbstate_t;
++    static mut INTERNAL: mbstate_t = mbstate_t::ZERO;
+ 
+     let ps = if ps.is_null() { &raw mut INTERNAL } else { ps };
+ 
+@@ -519,7 +529,7 @@ pub unsafe extern "C" fn wcsrtombs(
+     n: size_t,
+     mut st: *mut mbstate_t,
+ ) -> size_t {
+-    let mut mbs = mbstate_t {};
++    let mut mbs = mbstate_t::ZERO;
+     if st.is_null() {
+         st = &raw mut mbs;
+     }
+@@ -736,7 +746,7 @@ pub unsafe extern "C" fn wcsnrtombs(
+     let mut written = 0;
+     let mut read = 0;
+     let mut buf: [c_char; MB_LEN_MAX as usize] = [0; MB_LEN_MAX as usize];
+-    let mut mbs = mbstate_t {};
++    let mut mbs = mbstate_t::ZERO;
+ 
+     if ps.is_null() {
+         ps = &raw mut mbs;

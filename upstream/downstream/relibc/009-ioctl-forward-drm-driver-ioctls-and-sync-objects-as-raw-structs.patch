@@ -1,0 +1,55 @@
+diff --git a/src/header/sys_ioctl/redox/drm.rs b/src/header/sys_ioctl/redox/drm.rs
+index 3701be27befc26c68d15eb6a0930c335f661b4d2..f86c3eb6516f4f98170d0de62eba88c75e24cb57 100644
+--- a/src/header/sys_ioctl/redox/drm.rs
++++ b/src/header/sys_ioctl/redox/drm.rs
+@@ -1,3 +1,4 @@
++use alloc::vec::Vec;
+ use core::slice;
+ 
+ use redox_ioctl::{IoctlData, drm::*};
+@@ -76,6 +77,35 @@ impl Dev {
+         Ok(res as c_int)
+     }
+ 
++    /// Forwards the ioctl struct as raw bytes, for driver ioctls whose
++    /// schemes take the C layout directly (e.g. Panfrost on rk3399-gpud).
++    /// Pointer fields inside the struct are passed through unchanged; the
++    /// scheme cannot dereference them.
++    unsafe fn raw_ioctl(&self, buf: IoctlBuffer, func: u64) -> Result<c_int> {
++        let res = match buf {
++            IoctlBuffer::None => {
++                redox_rt::sys::sys_call_rw(self.fd as usize, &mut [], syscall::CallFlags::empty(), &[func])?
++            }
++            IoctlBuffer::Write(ptr, size) => {
++                let wire = unsafe { slice::from_raw_parts(ptr.cast::<u8>(), size) };
++                redox_rt::sys::sys_call_wo(self.fd as usize, wire, syscall::CallFlags::empty(), &[func])?
++            }
++            IoctlBuffer::Read(ptr, size) | IoctlBuffer::ReadWrite(ptr, size) => {
++                // A copy, so a failing call leaves the caller's struct alone.
++                let mut wire = Vec::from(unsafe { slice::from_raw_parts(ptr.cast::<u8>(), size) });
++                let res = redox_rt::sys::sys_call_rw(
++                    self.fd as usize,
++                    &mut wire,
++                    syscall::CallFlags::empty(),
++                    &[func],
++                )?;
++                unsafe { slice::from_raw_parts_mut(ptr.cast::<u8>(), size) }.copy_from_slice(&wire);
++                res
++            }
++        };
++        Ok(res as c_int)
++    }
++
+     unsafe fn write_ioctl<T: IoctlData>(&self, buf: IoctlBuffer, func: u64) -> Result<c_int> {
+         let data = unsafe { buf.read::<T>() }?;
+         let wire = unsafe { data.write() };
+@@ -163,6 +193,9 @@ pub(super) unsafe fn ioctl(fd: c_int, func: u8, buf: IoctlBuffer) -> Result<c_in
+         0xCE => unsafe { dev.read_write_ioctl::<drm_mode_fb_cmd2>(buf, MODE_GET_FB2) },
+         0xD0 => unsafe { dev.read_write_ioctl::<drm_mode_closefb>(buf, MODE_CLOSE_FB) },
+         0xD1 => unsafe { dev.write_ioctl::<drm_set_client_name>(buf, SET_CLIENT_NAME) },
++        // GEM_CLOSE, driver-specific ioctls (DRM_COMMAND_BASE..DRM_COMMAND_END)
++        // and sync objects: raw structs.
++        0x09 | 0x40..=0x9F | 0xBF..=0xC5 | 0xCA..=0xCD => unsafe { dev.raw_ioctl(buf, u64::from(func)) },
+         _ => {
+             todo_skip!(
+                 0,

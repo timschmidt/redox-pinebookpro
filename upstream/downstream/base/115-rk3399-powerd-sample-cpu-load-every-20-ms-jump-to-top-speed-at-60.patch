@@ -1,0 +1,79 @@
+diff --git a/drivers/power/rk3399-powerd/src/cpufreq.rs b/drivers/power/rk3399-powerd/src/cpufreq.rs
+index ec49c2f87f8a3dcb9b1ca39e6eb7ce3a1522d1da..1ecf13c62b046b64c7788a1dda708c3ac8104165 100644
+--- a/drivers/power/rk3399-powerd/src/cpufreq.rs
++++ b/drivers/power/rk3399-powerd/src/cpufreq.rs
+@@ -146,8 +146,12 @@ fn cluster_of(cpu: usize) -> Cluster {
+     if cpu < 4 { Cluster::Little } else { Cluster::Big }
+ }
+ 
+-/// Samples a cluster must want a lower speed before it slows down.
+-const SLOWDOWN_SAMPLES: u32 = 3;
++/// Samples (20 ms ticks) a cluster must want a lower speed before it
++/// slows down.
++const SLOWDOWN_SAMPLES: u32 = 15;
++/// Load at which a cluster goes straight to its top OPP (Linux ondemand's
++/// up_threshold): short interactive bursts should not run slowly.
++const UP_THRESHOLD: f32 = 0.6;
+ 
+ pub struct CpuFreq {
+     cru: Mmio,
+@@ -158,6 +162,8 @@ pub struct CpuFreq {
+     cur: [Option<usize>; 2],
+     slow_votes: [u32; 2],
+     load: Option<LoadSampler>,
++    /// OPP changes since start.
++    transitions: u64,
+     /// Supply voltages found at boot; never go below them.
+     boot_uv: [u32; 2],
+     failed: bool,
+@@ -183,6 +189,7 @@ impl CpuFreq {
+             cur: [None, None],
+             slow_votes: [0, 0],
+             load,
++            transitions: 0,
+             boot_uv: [sel_to_uv(little), sel_to_uv(big)],
+             failed: false,
+         })
+@@ -214,6 +221,7 @@ impl CpuFreq {
+             s.push_str("cpufreq=disabled\n");
+         } else {
+             s.push_str(if self.load.is_some() { "governor=ondemand\n" } else { "governor=performance\n" });
++            s.push_str(&format!("cpufreq_transitions={}\n", self.transitions));
+         }
+         s
+     }
+@@ -281,7 +289,11 @@ impl CpuFreq {
+             let opps = Self::opps(c);
+             let target = 1.25 * busiest * opps[0].mhz as f32;
+             // OPPs are fastest first: the last one still at or above target.
+-            let want = opps.iter().rposition(|o| o.mhz as f32 >= target).unwrap_or(0);
++            let want = if busiest >= UP_THRESHOLD {
++                0
++            } else {
++                opps.iter().rposition(|o| o.mhz as f32 >= target).unwrap_or(0)
++            };
+             let want = want.max(self.thermal_level).min(opps.len() - 1);
+             match self.cur[i] {
+                 Some(cur) if want > cur => {
+@@ -317,6 +329,7 @@ impl CpuFreq {
+         }
+         debug!("cpufreq: {c:?} at {} MHz", opp.mhz);
+         self.cur[i] = Some(level);
++        self.transitions += 1;
+     }
+ 
+     fn set(&self, i2c: &I2c, c: Cluster, opp: Opp, boot_uv: u32) -> Result<(), String> {
+diff --git a/drivers/power/rk3399-powerd/src/main.rs b/drivers/power/rk3399-powerd/src/main.rs
+index 2133bf6393cb2565ed55c7e1408bf8a5801a8ca4..80b731d6bfc9369c12107a7ffa3fc50f23d09dde 100644
+--- a/drivers/power/rk3399-powerd/src/main.rs
++++ b/drivers/power/rk3399-powerd/src/main.rs
+@@ -545,7 +545,8 @@ fn clock_ns(clock: libc::clockid_t) -> Option<u128> {
+ /// (nanoseconds since the epoch at monotonic time zero).
+ const THERMAL_POLL_SECS: i64 = 2;
+ /// Timer period (key polling).
+-const TICK_MS: i64 = 100;
++/// Timer tick: CPU frequency governor sample, key and lid poll.
++const TICK_MS: i64 = 20;
+ 
+ static TIME_OFFSET: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
+ 

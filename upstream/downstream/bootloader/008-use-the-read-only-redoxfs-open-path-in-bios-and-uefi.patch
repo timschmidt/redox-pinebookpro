@@ -1,0 +1,53 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 765a0a7e4987c9f70c9708bc01ae8186bedf0a1f..2d14c1498ff38cf226507e217ea5418b55999892 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -266,8 +266,6 @@ dependencies = [
+ [[package]]
+ name = "redoxfs"
+ version = "0.8.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "063eedabd74ddf71810e72aae1c73f3485ffc7b1e757d9466b9099046c05d7be"
+ dependencies = [
+  "aes",
+  "argon2",
+diff --git a/Cargo.toml b/Cargo.toml
+index a23d52f7946497c23442c99e5c4aa32fe9e24a47..78d7b42ae1558f998dbc3c10fe29514c75eb8878 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -50,3 +50,9 @@ default = []
+ live = []
+ serial_debug = []
+ 
++
++# redoxfs 0.8 with FileSystem::open_read_only (vendor/redoxfs/src/filesystem.rs):
++# the bootloader only reads, and replaying the allocation log took 1.35 s on
++# the Pinebook Pro.
++[patch.crates-io]
++redoxfs = { path = "vendor/redoxfs" }
+diff --git a/src/os/bios/mod.rs b/src/os/bios/mod.rs
+index a9873d769dcb68dc116eaa95275fe01f62d306a9..c354084f243445bb82efcf2801a2073352851d78 100644
+--- a/src/os/bios/mod.rs
++++ b/src/os/bios/mod.rs
+@@ -129,7 +129,7 @@ impl Os for OsBios {
+ 
+         //TODO: get block from partition table
+         let block = 2 * crate::MIBI as u64 / redoxfs::BLOCK_SIZE;
+-        redoxfs::FileSystem::open(disk, password_opt, Some(block), false)
++        redoxfs::FileSystem::open_read_only(disk, password_opt, Some(block))
+     }
+ 
+     fn hwdesc(&self) -> OsHwDesc {
+diff --git a/src/os/uefi/mod.rs b/src/os/uefi/mod.rs
+index 65afa95d4675259fac8b246f0964f791e815d1b8..9d00d11130f3d8faca5e931e5f3412d2a297f5b5 100644
+--- a/src/os/uefi/mod.rs
++++ b/src/os/uefi/mod.rs
+@@ -237,7 +237,7 @@ impl Os for OsEfi {
+ 
+             let block = device.partition_offset / redoxfs::BLOCK_SIZE;
+ 
+-            match redoxfs::FileSystem::open(device.disk, password_opt, Some(block), false) {
++            match redoxfs::FileSystem::open_read_only(device.disk, password_opt, Some(block)) {
+                 Ok(ok) => {
+                     unsafe { crate::FS_MARKS[1] = crate::ms_since_reset() };
+                     if let Some(wanted) = wanted {

@@ -1,0 +1,122 @@
+diff --git a/src/header/unistd/mod.rs b/src/header/unistd/mod.rs
+index 17ca9bb319cd8f0fdc28bb3a79afca7c46ead1ca..c7f53110c94a1d3fc24db05b8c56a8a2f0161c22 100644
+--- a/src/header/unistd/mod.rs
++++ b/src/header/unistd/mod.rs
+@@ -598,22 +598,27 @@ pub unsafe extern "C" fn getcwd(mut buf: *mut c_char, mut size: size_t) -> *mut
+ #[deprecated]
+ #[unsafe(no_mangle)]
+ pub extern "C" fn getdtablesize() -> c_int {
+-    // TODO: Have getrlimit working in Redox
+-    #[cfg(not(target_os = "redox"))]
+-    {
+-        let mut lim = mem::MaybeUninit::<sys_resource::rlimit>::uninit();
+-        let r = unsafe {
+-            sys_resource::getrlimit(
+-                sys_resource::RLIMIT_NOFILE as c_int,
+-                lim.as_mut_ptr().cast::<sys_resource::rlimit>(),
+-            )
+-        };
+-        if r == 0 {
+-            let cur = unsafe { lim.assume_init() }.rlim_cur;
+-            return i32::try_from(cur).unwrap_or(i32::MAX);
++    open_max()
++}
++
++/// The soft `RLIMIT_NOFILE`, for `getdtablesize` and `sysconf(_SC_OPEN_MAX)`.
++/// Programs loop up to it to close every file descriptor, so an unlimited or
++/// unknown limit gives 1024 rather than a number they would never get through.
++pub(crate) fn open_max() -> c_int {
++    let mut lim = mem::MaybeUninit::<sys_resource::rlimit>::uninit();
++    let r = unsafe {
++        sys_resource::getrlimit(
++            sys_resource::RLIMIT_NOFILE as c_int,
++            lim.as_mut_ptr().cast::<sys_resource::rlimit>(),
++        )
++    };
++    if r == 0 {
++        let cur = unsafe { lim.assume_init() }.rlim_cur;
++        if cur != sys_resource::RLIM_INFINITY {
++            return c_int::try_from(cur).unwrap_or(c_int::MAX);
+         }
+     }
+-    -1
++    1024
+ }
+ 
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/getegid.html>.
+diff --git a/src/header/unistd/sysconf/redox.rs b/src/header/unistd/sysconf/redox.rs
+index 81140291f339d5e2ca04330377d45599c8e76b2e..e7623ce30986a27be4ea278b2e926e5f54d318a6 100644
+--- a/src/header/unistd/sysconf/redox.rs
++++ b/src/header/unistd/sysconf/redox.rs
+@@ -128,7 +128,7 @@ pub(super) fn sysconf_impl(name: c_int) -> c_long {
+         _SC_CHILD_MAX => 65536,
+         _SC_CLK_TCK => 100,
+         _SC_NGROUPS_MAX => limits::NGROUPS_MAX as c_long,
+-        _SC_OPEN_MAX => 1024,
++        _SC_OPEN_MAX => crate::header::unistd::open_max().into(),
+         _SC_STREAM_MAX => 16,
+         _SC_TZNAME_MAX => -1,
+         _SC_VERSION => 200809,
+diff --git a/tests/Makefile.tests.mk b/tests/Makefile.tests.mk
+index e55c8bfb6cc9c7a991f310a7a3fea2a285d266a6..b30ef367d113bca5df5414089130e0079cc6c9bf 100644
+--- a/tests/Makefile.tests.mk
++++ b/tests/Makefile.tests.mk
+@@ -315,6 +315,7 @@ VARIED_NAMES=\
+ 	sys_mman/mmap \
+ 	sys_mman/posix_madvise \
+ 	sys_resource/constants \
++	sys_resource/nofile \
+ 	sys_socket/getpeername \
+ 	sys_socket/msg_nosignal \
+ 	sys_socket/unixrecvmsg-preaccept \
+diff --git a/tests/sys_resource/nofile.c b/tests/sys_resource/nofile.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..966ca840ec3087422ea917f2c597e13cf667aa59
+--- /dev/null
++++ b/tests/sys_resource/nofile.c
+@@ -0,0 +1,45 @@
++// RLIMIT_NOFILE is finite, and getdtablesize() and sysconf(_SC_OPEN_MAX)
++// report its soft limit: programs close every possible descriptor up to it.
++#include <stdio.h>
++#include <stdlib.h>
++#include <sys/resource.h>
++#include <unistd.h>
++
++int main(void) {
++    struct rlimit lim;
++    if (getrlimit(RLIMIT_NOFILE, &lim) != 0) {
++        perror("getrlimit");
++        return EXIT_FAILURE;
++    }
++    int fails = 0;
++    if (lim.rlim_cur == RLIM_INFINITY) {
++        puts("soft RLIMIT_NOFILE is unlimited");
++        fails++;
++    }
++    if (lim.rlim_cur > lim.rlim_max) {
++        puts("soft RLIMIT_NOFILE above the hard limit");
++        fails++;
++    }
++    if ((rlim_t)getdtablesize() != lim.rlim_cur) {
++        printf("getdtablesize %d, soft limit %llu\n", getdtablesize(), (unsigned long long)lim.rlim_cur);
++        fails++;
++    }
++    if ((rlim_t)sysconf(_SC_OPEN_MAX) != lim.rlim_cur) {
++        printf("_SC_OPEN_MAX %ld, soft limit %llu\n", sysconf(_SC_OPEN_MAX), (unsigned long long)lim.rlim_cur);
++        fails++;
++    }
++    // Lowering the soft limit is seen by both.
++    struct rlimit lower = { 64, lim.rlim_max };
++    if (setrlimit(RLIMIT_NOFILE, &lower) != 0) {
++        perror("setrlimit");
++        fails++;
++    } else if (getdtablesize() != 64 || sysconf(_SC_OPEN_MAX) != 64) {
++        printf("after setrlimit 64: getdtablesize %d, _SC_OPEN_MAX %ld\n", getdtablesize(), sysconf(_SC_OPEN_MAX));
++        fails++;
++    }
++    if (fails) {
++        return EXIT_FAILURE;
++    }
++    puts("ok");
++    return EXIT_SUCCESS;
++}

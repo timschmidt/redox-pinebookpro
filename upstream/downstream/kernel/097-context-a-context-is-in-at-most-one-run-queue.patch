@@ -1,0 +1,284 @@
+diff --git a/src/context/mod.rs b/src/context/mod.rs
+index 6d06b04b9c98d33639316b659e22ac8f752034ee..b59265e51431b13ed56c7dce532545290ad3cfe6 100644
+--- a/src/context/mod.rs
++++ b/src/context/mod.rs
+@@ -84,6 +84,13 @@ pub struct ContextQueueKey {
+     vd: u64,
+     rem_slice: Reverse<u64>,
+     ctxt_id: u32,
++    /// The CPU whose run queue holds the entry.
++    cpu: u32,
++}
++
++impl ContextQueueKey {
++    /// `cpu` of a context that is in no run queue yet.
++    const NO_CPU: u32 = u32::MAX;
+ }
+ 
+ #[derive(Debug)]
+@@ -421,6 +428,7 @@ pub fn spawn(
+         vd: context.vd,
+         rem_slice: Reverse(context.rem_slice),
+         ctxt_id: context.debug_id,
++        cpu: ContextQueueKey::NO_CPU,
+     });
+ 
+     let context_lock = Arc::new(ContextLock::new(context));
+diff --git a/src/context/switch.rs b/src/context/switch.rs
+index 04f0e5921ab40bf31076c0e0af33fb64a54e385d..da8b90835ec78d8c71b92a3ae919bef704b1b6ff 100644
+--- a/src/context/switch.rs
++++ b/src/context/switch.rs
+@@ -212,6 +212,48 @@ fn queue_on(context_ref: WeakContextRef, target: LogicalCpuId) {
+     crate::arch::ipi::ipi_single(crate::arch::ipi::IpiKind::Wakeup, target_percpu);
+ }
+ 
++/// Takes a context's entry out of the run queue that holds it: `local` (this CPU's) or, as a
++/// blocked context stays queued until its CPU's scheduler walks past it, another CPU's.
++/// Returns false, leaving the entry and `queue_key` as they are, if that queue is busy.
++///
++/// Removing only from the local queue left the entry in the other one for as long as the
++/// context lived: under load the queues grew to thousands of entries for a hundred contexts,
++/// which every scheduling decision walked through (and which the load average counted).
++fn dequeue(guard: &mut Context, percpu: &PercpuBlock, local: &mut RunContextData) -> bool {
++    let Some(key) = guard.queue_key else {
++        return true;
++    };
++    if key.cpu == percpu.cpu_id.get() {
++        local.queue.remove(&key);
++        percpu
++            .switch_internals
++            .queue_len
++            .store(local.queue.len(), Ordering::Relaxed);
++    } else if let Some(other) = get_percpu_block(LogicalCpuId::new(key.cpu)) {
++        let Some(mut queue) = other.switch_internals.run_queue.try_lock() else {
++            return false;
++        };
++        queue.queue.remove(&key);
++        other
++            .switch_internals
++            .queue_len
++            .store(queue.queue.len(), Ordering::Relaxed);
++        // Its weight was counted there; the caller counts it here.
++        if guard.is_active {
++            guard.is_active = false;
++            queue.total_weight = queue
++                .total_weight
++                .saturating_sub(SCHED_PRIO_TO_WEIGHT[guard.prio] as u64);
++            other
++                .switch_internals
++                .total_weight
++                .store(queue.total_weight, Ordering::Relaxed);
++        }
++    }
++    guard.queue_key = None;
++    true
++}
++
+ /// Drains the cross_cpu_wakeup_list into local_wakeup_list.
+ /// This is called from the ipi handler.
+ pub fn drain_ipi_context_wakeups(token: &mut CleanLockToken) {
+@@ -559,6 +601,11 @@ fn schedule(
+                     continue;
+                 }
+ 
++                // Still queued on a CPU that is scheduling right now: it runs there.
++                if !dequeue(&mut guard, percpu, &mut run_queue) {
++                    continue;
++                }
++
+                 let new_vtime = guard.vtime.max(run_queue.v);
+                 guard.vtime = new_vtime;
+ 
+@@ -574,20 +621,13 @@ fn schedule(
+                         .store(run_queue.total_weight, Ordering::Relaxed);
+                 }
+ 
+-                if let Some(old_key) = guard.queue_key.take() {
+-                    run_queue.queue.remove(&old_key);
+-                    percpu
+-                        .switch_internals
+-                        .queue_len
+-                        .store(run_queue.queue.len(), Ordering::Relaxed);
+-                }
+-
+                 guard.vd = new_vtime + scaled_slice as u64;
+                 guard.rem_slice = BASE_SLICE_TICKS * SCALE as u64;
+                 let key = ContextQueueKey {
+                     vd: guard.vd,
+                     rem_slice: Reverse(guard.rem_slice),
+                     ctxt_id: guard.debug_id,
++                    cpu: percpu.cpu_id.get(),
+                 };
+                 guard.queue_key = Some(key);
+                 drop(guard);
+@@ -803,11 +843,7 @@ fn select_next_context(
+     let mut weight_change: u64 = 0;
+     let mut contexts_to_remove: SmallVec<[ContextQueueKey; 16]> = SmallVec::new();
+     for (
+-        ContextQueueKey {
+-            vd,
+-            rem_slice,
+-            ctxt_id,
+-        },
++        &key @ ContextQueueKey { vd, .. },
+         ContextQueueValue {
+             vtime,
+             weight: context_weight,
+@@ -821,11 +857,7 @@ fn select_next_context(
+ 
+         let Some(context_lock) = context_ref.upgrade() else {
+             weight_change += *context_weight;
+-            contexts_to_remove.push(ContextQueueKey {
+-                vd: *vd,
+-                rem_slice: *rem_slice,
+-                ctxt_id: *ctxt_id,
+-            });
++            contexts_to_remove.push(key);
+             continue;
+         };
+ 
+@@ -840,6 +872,13 @@ fn select_next_context(
+             continue;
+         };
+ 
++        // Not its entry any more (it was queued again since, here or elsewhere).
++        if guard.queue_key != Some(key) {
++            contexts_to_remove.push(key);
++            drop(guard);
++            continue;
++        }
++
+         // next_is_current_sched is false by the above check
+         let sw = update_runnable(
+             &mut guard,
+@@ -857,11 +896,7 @@ fn select_next_context(
+             guard.rem_slice = 0;
+             guard.queue_key = None;
+ 
+-            contexts_to_remove.push(ContextQueueKey {
+-                vd: *vd,
+-                rem_slice: *rem_slice,
+-                ctxt_id: *ctxt_id,
+-            });
++            contexts_to_remove.push(key);
+             drop(guard);
+             continue;
+         }
+@@ -888,7 +923,7 @@ fn select_next_context(
+             // Ineligible
+             if *vtime < ineligible_min_vtime {
+                 ineligible_min_vtime = *vtime;
+-                ineligible_vd = *vd;
++                ineligible_vd = vd;
+                 if let Some((old_guard, old_addr_space)) = ineligible_best {
+                     drop(old_guard);
+                     drop(old_addr_space);
+@@ -1064,7 +1099,8 @@ fn select_next_context(
+                         continue;
+                     };
+ 
+-                    if !guard.sched_affinity.contains(cpu_id)
++                    if guard.queue_key != Some(*key)
++                        || !guard.sched_affinity.contains(cpu_id)
+                         || !guard.status.is_runnable()
+                         || guard.running
+                         || guard.currently_scheduled
+@@ -1128,6 +1164,7 @@ fn select_next_context(
+                             vd: guard.vd,
+                             rem_slice: Reverse(guard.rem_slice),
+                             ctxt_id: guard.debug_id,
++                            cpu: cpu_id.get(),
+                         };
+                         guard.queue_key = Some(new_key);
+                         contexts_data.queue_insert(
+@@ -1184,37 +1221,40 @@ fn select_next_context(
+                     prev_context_guard.vtime,
+                 );
+ 
+-                if let Some(old_key) = prev_context_guard.queue_key.take() {
+-                    contexts_data.queue.remove(&old_key);
++                // Queued on a CPU that is scheduling right now: it runs there.
++                let was_active = prev_context_guard.is_active;
++                if dequeue(prev_context_guard, percpu, &mut contexts_data) {
++                    let weight = SCHED_PRIO_TO_WEIGHT[prev_context_guard.prio] as u64;
++                    // Its weight moved here from the queue it was taken out of.
++                    if was_active && !prev_context_guard.is_active {
++                        prev_context_guard.is_active = true;
++                        contexts_data.total_weight += weight;
++                        percpu
++                            .switch_internals
++                            .total_weight
++                            .store(contexts_data.total_weight, Ordering::Relaxed);
++                    }
++                    let key = ContextQueueKey {
++                        vd,
++                        rem_slice: Reverse(rem_slice),
++                        ctxt_id,
++                        cpu: cpu_id.get(),
++                    };
++                    prev_context_guard.queue_key = Some(key);
++
++                    contexts_data.queue_insert(
++                        key,
++                        ContextQueueValue {
++                            vtime,
++                            weight,
++                            context_ref: WeakContextRef(Arc::downgrade(&prev_context_lock)),
++                        },
++                    );
+                     percpu
+                         .switch_internals
+                         .queue_len
+                         .store(contexts_data.queue.len(), Ordering::Relaxed);
+                 }
+-
+-                prev_context_guard.queue_key = Some(ContextQueueKey {
+-                    vd,
+-                    rem_slice: Reverse(rem_slice),
+-                    ctxt_id,
+-                });
+-
+-                let weight = SCHED_PRIO_TO_WEIGHT[prev_context_guard.prio] as u64;
+-                contexts_data.queue_insert(
+-                    ContextQueueKey {
+-                        vd,
+-                        rem_slice: Reverse(rem_slice),
+-                        ctxt_id,
+-                    },
+-                    ContextQueueValue {
+-                        vtime,
+-                        weight,
+-                        context_ref: WeakContextRef(Arc::downgrade(&prev_context_lock)),
+-                    },
+-                );
+-                percpu
+-                    .switch_internals
+-                    .queue_len
+-                    .store(contexts_data.queue.len(), Ordering::Relaxed);
+             }
+ 
+             percpu
+@@ -1750,12 +1790,18 @@ mod tests {
+             vtime: u64,
+             queue: &mut spin::mutex::SpinMutexGuard<'_, RunContextData>,
+         ) {
++            // Every push in this test is to CPU 1's queue.
++            let key = ContextQueueKey {
++                vd: vtime,
++                rem_slice: Reverse(vtime),
++                ctxt_id: id,
++                cpu: 1,
++            };
++            unsafe {
++                task.write_arc().queue_key = Some(key);
++            }
+             queue.queue_insert(
+-                ContextQueueKey {
+-                    vd: vtime,
+-                    rem_slice: Reverse(vtime),
+-                    ctxt_id: id,
+-                },
++                key,
+                 ContextQueueValue {
+                     vtime,
+                     weight: 1024,

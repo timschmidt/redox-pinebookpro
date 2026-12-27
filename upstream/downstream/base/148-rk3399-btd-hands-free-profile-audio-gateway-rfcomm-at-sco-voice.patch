@@ -1,0 +1,1068 @@
+diff --git a/drivers/bluetooth/rk3399-btd/src/a2dp.rs b/drivers/bluetooth/rk3399-btd/src/a2dp.rs
+index dcd814c8ab89f5620b0e35e80891081973e10d98..a7f4d7812a071dd76ed18206ef33f89b9f6d186b 100644
+--- a/drivers/bluetooth/rk3399-btd/src/a2dp.rs
++++ b/drivers/bluetooth/rk3399-btd/src/a2dp.rs
+@@ -513,6 +513,12 @@ impl Controller {
+         if !a.streaming {
+             return;
+         }
++        // A hands-free voice link takes the air time: hold the music back
++        // (audiod's blocks are dropped) until it closes.
++        if self.sco_streaming() {
++            AUDIO_IN.lock().unwrap_or_else(|e| e.into_inner()).samples.clear();
++            return;
++        }
+         let (handle, Some(transport), Some(params)) = (a.handle, a.transport, a.params) else {
+             return;
+         };
+diff --git a/drivers/bluetooth/rk3399-btd/src/bredr.rs b/drivers/bluetooth/rk3399-btd/src/bredr.rs
+index 7814dade2f4bd2f981918ff875860f952da6305b..1e2d429c791db8d7358528babb7b6154efd25639 100644
+--- a/drivers/bluetooth/rk3399-btd/src/bredr.rs
++++ b/drivers/bluetooth/rk3399-btd/src/bredr.rs
+@@ -246,6 +246,8 @@ impl BrLink {
+ pub struct BrState {
+     pub acl_len: usize,
+     pub acl_slots: usize,
++    /// SCO data packet length the controller takes.
++    pub sco_len: usize,
+     pub inflight: usize,
+     /// Status, handle and address of the last Connection Complete.
+     conn_complete: Option<(u8, u16, [u8; 6])>,
+@@ -284,9 +286,15 @@ impl Controller {
+         if r.len() >= 6 {
+             self.br.acl_len = usize::from(u16le(&r[1..3]));
+             self.br.acl_slots = usize::from(u16le(&r[4..6]));
++            self.br.sco_len = usize::from(r[3]);
+         }
+         self.br.acl_len = self.br.acl_len.max(27);
+         self.br.acl_slots = self.br.acl_slots.max(1);
++        // Hands-free voice over HCI rather than the PCM pins: routing 1
++        // (transport), other fields unused for it.
++        if let Err(err) = self.hci.command(crate::hfp::OP_WRITE_SCO_PCM_INT_PARAM, &[0x01, 0x00, 0x00, 0x00, 0x00]) {
++            warn!("SCO routing to HCI: {err}; no hands-free audio");
++        }
+         info!("BR/EDR ACL buffers: {} x {} bytes", self.br.acl_slots, self.br.acl_len);
+         Ok(())
+     }
+@@ -320,6 +328,16 @@ impl Controller {
+                     debug!("incoming connection from {} failed: {status:#04x}", fmt_addr(&addr));
+                 }
+             }
++            crate::hfp::EVT_SYNC_CONN_COMPLETE => self.hfp_sync_complete(p),
++            EVT_CONNECTION_REQUEST if p.len() >= 10 && p[9] != 1 => {
++                // A voice link (SCO or eSCO) from a hands-free headset.
++                let addr: [u8; 6] = p[0..6].try_into().unwrap();
++                if !self.hfp_sync_request(addr) {
++                    let mut cmd = addr.to_vec();
++                    cmd.push(0x0f);
++                    let _ = self.hci.send_command(OP_REJECT_CONNECTION, &cmd);
++                }
++            }
+             EVT_CONNECTION_REQUEST if p.len() >= 10 => {
+                 let addr: [u8; 6] = p[0..6].try_into().unwrap();
+                 let bond = load_bonds().into_iter().find(|b| b.addr == addr);
+@@ -460,7 +478,10 @@ impl Controller {
+                 return;
+             }
+         }
+-        if self.a2dp_frame(handle, cid, &payload) || self.avrcp_frame(handle, cid, &payload) {
++        if self.a2dp_frame(handle, cid, &payload)
++            || self.avrcp_frame(handle, cid, &payload)
++            || self.hfp_frame(handle, cid, &payload)
++        {
+             return;
+         }
+         let Some(c) = self.conn_mut(handle) else { return };
+@@ -506,7 +527,8 @@ impl Controller {
+                 let is_interrupt = bond.as_ref().is_some_and(|b| psm == PSM_HID_INTERRUPT || psm == b.interrupt_psm);
+                 let is_avdtp = psm == crate::a2dp::PSM_AVDTP && bond.is_some();
+                 let is_avctp = psm == crate::avrcp::PSM_AVCTP && bond.is_some();
+-                let allowed = psm == PSM_SDP || is_control || is_interrupt || is_avdtp || is_avctp;
++                let is_rfcomm = psm == crate::rfcomm::PSM_RFCOMM && bond.is_some();
++                let allowed = psm == PSM_SDP || is_control || is_interrupt || is_avdtp || is_avctp || is_rfcomm;
+                 let Some(c) = self.conn_mut(handle) else { return };
+                 if !allowed {
+                     debug!("refusing L2CAP PSM {psm:#06x} from {}", fmt_addr(&addr));
+@@ -542,6 +564,8 @@ impl Controller {
+                     self.a2dp_incoming_channel(handle, local);
+                 } else if is_avctp {
+                     self.avrcp_incoming_channel(handle, local);
++                } else if is_rfcomm {
++                    self.hfp_incoming_channel(handle, local);
+                 }
+             }
+             // Connection Response
+@@ -677,6 +701,7 @@ impl Controller {
+     fn br_drop_chan(&mut self, handle: u16, local: u16) {
+         self.a2dp_chan_closed(handle, local);
+         self.avrcp_chan_closed(handle, local);
++        self.hfp_chan_closed(handle, local);
+         let Some(c) = self.conn_mut(handle) else { return };
+         c.br.chans.retain(|ch| ch.local != local);
+         if c.br.interrupt_cid == Some(local) {
+diff --git a/drivers/bluetooth/rk3399-btd/src/hci.rs b/drivers/bluetooth/rk3399-btd/src/hci.rs
+index ba3ced607350a82c199610e591eb6ae1801b1a7a..f1394d920d2367c0fbf0e21983b5cfd5e9bccb6e 100644
+--- a/drivers/bluetooth/rk3399-btd/src/hci.rs
++++ b/drivers/bluetooth/rk3399-btd/src/hci.rs
+@@ -154,6 +154,7 @@ pub struct Hci {
+     /// Packets received while waiting for something else.
+     pub backlog: VecDeque<Packet>,
+     resyncs: u32,
++    last_header: Vec<u8>,
+ }
+ 
+ impl Hci {
+@@ -164,6 +165,7 @@ impl Hci {
+             rx: Vec::new(),
+             backlog: VecDeque::new(),
+             resyncs: 0,
++            last_header: Vec::new(),
+         };
+         hci.uart.set_rx_irq(hci.irq.is_some());
+         hci
+@@ -236,9 +238,14 @@ impl Hci {
+                 }
+                 H4_EVENT | H4_ACL | H4_SCO | H4_ISO => return None,
+                 other => {
+-                    // Not a packet start: skip the byte.
+-                    if self.resyncs < 16 {
+-                        warn!("HCI: skipping unexpected byte {other:#04x}");
++                    // Not a packet start: skip the byte. Logging is slow and
++                    // the controller drops voice data meanwhile: once only
++                    // (the count is in /scheme/bluetooth/info).
++                    if self.resyncs == 0 {
++                        warn!(
++                            "HCI: skipping unexpected byte {other:#04x} after packet {:02x?}",
++                            self.last_header
++                        );
+                     }
+                     self.resyncs += 1;
+                     self.rx.remove(0);
+@@ -249,6 +256,7 @@ impl Hci {
+                 return None;
+             }
+             let pkt: Vec<u8> = self.rx.drain(..header + len).collect();
++            self.last_header = pkt[..header.min(pkt.len())].to_vec();
+             return Some(match ty {
+                 H4_EVENT => Packet::Event {
+                     code: pkt[1],
+@@ -619,7 +627,7 @@ pub fn describe_version(v: &LocalVersion) -> String {
+ 
+ /// Logs the UART line error counters if any are set.
+ pub fn log_line_errors(hci: &Hci) {
+-    let e = hci.uart.errors;
++    let e = hci.uart.errors();
+     if e.overrun + e.parity + e.framing + e.breaks > 0 || hci.resyncs() > 0 {
+         info!(
+             "UART errors: overrun {} parity {} framing {} break {}, HCI resyncs {}",
+diff --git a/drivers/bluetooth/rk3399-btd/src/hfp_at.rs b/drivers/bluetooth/rk3399-btd/src/hfp_at.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..5a3e7877976415fe28bb2367e8693bba6edde2e0
+--- /dev/null
++++ b/drivers/bluetooth/rk3399-btd/src/hfp_at.rs
+@@ -0,0 +1,157 @@
++//! The audio gateway's side of the hands-free AT dialogue (HFP 1.8, CVSD
++//! only, no telephony): the service level connection (BRSF, CIND, CMER),
++//! volume reports, and polite answers to the call-related commands a
++//! headset sends.
++
++/// AG feature bits for +BRSF: none (no three-way calling, no codec
++/// negotiation, no voice recognition, no in-band ring).
++pub const AG_FEATURES: u32 = 0;
++
++const CIND_TEST: &str = "+CIND: (\"service\",(0,1)),(\"call\",(0,1)),(\"callsetup\",(0-3)),(\"callheld\",(0-2)),(\"signal\",(0-5)),(\"roam\",(0,1)),(\"battchg\",(0-5))";
++
++#[derive(Default)]
++pub struct Ag {
++    /// HF feature bits from AT+BRSF.
++    pub hf_features: u32,
++    /// The service level connection is up (after AT+CMER).
++    pub slc: bool,
++    /// Speaker and microphone gain the headset reported (0-15).
++    pub speaker_gain: Option<u8>,
++    pub mic_gain: Option<u8>,
++    /// Battery charge for the battchg indicator (0-5).
++    pub battery: u8,
++    line: Vec<u8>,
++}
++
++fn ok() -> String {
++    "\r\nOK\r\n".into()
++}
++
++fn error() -> String {
++    "\r\nERROR\r\n".into()
++}
++
++fn result(text: &str) -> String {
++    format!("\r\n{text}\r\n\r\nOK\r\n")
++}
++
++impl Ag {
++    pub fn new(battery: u8) -> Self {
++        Self { battery, ..Self::default() }
++    }
++
++    /// Data from the headset: returns our replies and the commands seen.
++    pub fn feed(&mut self, data: &[u8]) -> (Vec<u8>, Vec<String>) {
++        let mut out = String::new();
++        let mut seen = Vec::new();
++        for &b in data {
++            match b {
++                b'\r' | b'\n' => {
++                    if !self.line.is_empty() {
++                        let cmd = String::from_utf8_lossy(&self.line).trim().to_string();
++                        self.line.clear();
++                        out.push_str(&self.command(&cmd));
++                        seen.push(cmd);
++                    }
++                }
++                _ if self.line.len() < 256 => self.line.push(b),
++                _ => {}
++            }
++        }
++        (out.into_bytes(), seen)
++    }
++
++    fn command(&mut self, cmd: &str) -> String {
++        let upper = cmd.to_ascii_uppercase();
++        let arg = |prefix: &str| upper.strip_prefix(prefix).map(str::to_string);
++        if let Some(v) = arg("AT+BRSF=") {
++            self.hf_features = v.parse().unwrap_or(0);
++            return result(&format!("+BRSF: {AG_FEATURES}"));
++        }
++        if upper == "AT+CIND=?" {
++            return result(CIND_TEST);
++        }
++        if upper == "AT+CIND?" {
++            // No phone network, no call; battery from the fuel gauge.
++            return result(&format!("+CIND: 0,0,0,0,0,0,{}", self.battery.min(5)));
++        }
++        if upper.starts_with("AT+CMER=") {
++            self.slc = true;
++            return ok();
++        }
++        if upper == "AT+CHLD=?" {
++            return result("+CHLD: (0)");
++        }
++        if let Some(v) = arg("AT+VGS=") {
++            self.speaker_gain = v.parse().ok().filter(|g| *g <= 15);
++            return ok();
++        }
++        if let Some(v) = arg("AT+VGM=") {
++            self.mic_gain = v.parse().ok().filter(|g| *g <= 15);
++            return ok();
++        }
++        if upper == "AT+COPS?" {
++            return result("+COPS: 0");
++        }
++        const ACCEPTED: [&str; 13] = [
++            "AT+BAC=", "AT+CLIP=", "AT+CCWA=", "AT+CMEE=", "AT+NREC=", "AT+BIA=", "AT+COPS=", "AT+BCS=", "AT+CKPD=",
++            "AT+XAPL=", "AT+IPHONEACCEV=", "AT+XEVENT=", "AT+BIEV=",
++        ];
++        if ACCEPTED.iter().any(|p| upper.starts_with(p)) || matches!(upper.as_str(), "AT+CLCC" | "AT+CNUM" | "AT+BTRH?") {
++            return ok();
++        }
++        // Calls, voice recognition, redial: there is no phone.
++        error()
++    }
++
++    /// Unsolicited volume change for the headset (+VGS).
++    pub fn set_speaker_gain(&mut self, gain: u8) -> Vec<u8> {
++        let gain = gain.min(15);
++        self.speaker_gain = Some(gain);
++        format!("\r\n+VGS: {gain}\r\n").into_bytes()
++    }
++}
++
++/// battchg (0-5) from a charge in percent.
++pub fn battchg(percent: u8) -> u8 {
++    (u16::from(percent.min(100)) * 5 / 100) as u8
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn say(ag: &mut Ag, cmd: &str) -> String {
++        String::from_utf8(ag.feed(format!("{cmd}\r").as_bytes()).0).unwrap()
++    }
++
++    #[test]
++    fn service_level_connection() {
++        let mut ag = Ag::new(4);
++        assert_eq!(say(&mut ag, "AT+BRSF=959"), "\r\n+BRSF: 0\r\n\r\nOK\r\n");
++        assert_eq!(ag.hf_features, 959);
++        assert!(say(&mut ag, "AT+CIND=?").contains("\"battchg\",(0-5)"));
++        assert_eq!(say(&mut ag, "AT+CIND?"), "\r\n+CIND: 0,0,0,0,0,0,4\r\n\r\nOK\r\n");
++        assert!(!ag.slc);
++        assert_eq!(say(&mut ag, "AT+CMER=3,0,0,1"), "\r\nOK\r\n");
++        assert!(ag.slc);
++    }
++
++    #[test]
++    fn volume_and_calls() {
++        let mut ag = Ag::default();
++        assert_eq!(say(&mut ag, "AT+VGS=9"), "\r\nOK\r\n");
++        assert_eq!(ag.speaker_gain, Some(9));
++        assert_eq!(say(&mut ag, "at+vgm=12"), "\r\nOK\r\n");
++        assert_eq!(ag.mic_gain, Some(12));
++        assert_eq!(say(&mut ag, "ATD123;"), "\r\nERROR\r\n");
++        assert_eq!(say(&mut ag, "AT+NREC=0"), "\r\nOK\r\n");
++        // Two commands in one packet, split anywhere.
++        let (out, seen) = ag.feed(b"AT+CLIP=1\rAT+CC");
++        assert_eq!((out, seen.len()), (b"\r\nOK\r\n".to_vec(), 1));
++        let (out, seen) = ag.feed(b"WA=1\r");
++        assert_eq!((out, seen), (b"\r\nOK\r\n".to_vec(), vec!["AT+CCWA=1".to_string()]));
++        assert_eq!(ag.set_speaker_gain(20), b"\r\n+VGS: 15\r\n");
++        assert_eq!((battchg(100), battchg(50), battchg(0)), (5, 2, 0));
++    }
++}
+diff --git a/drivers/bluetooth/rk3399-btd/src/le.rs b/drivers/bluetooth/rk3399-btd/src/le.rs
+index 59d3a09b294e870821c4b25bb321c52e7536bc93..9126d88eb728c38b3863f6b4280e4cdfc2e4cc53 100644
+--- a/drivers/bluetooth/rk3399-btd/src/le.rs
++++ b/drivers/bluetooth/rk3399-btd/src/le.rs
+@@ -180,6 +180,7 @@ impl Controller {
+                 self.event(code, &params)
+             }
+             Packet::Acl(data) => self.acl(&data),
++            Packet::Sco(data) => self.hfp_sco_rx(&data),
+             _ => {}
+         }
+         true
+@@ -194,6 +195,9 @@ impl Controller {
+                 for c in p[1..].chunks_exact(4).take(usize::from(p[0])) {
+                     let handle = u16le(&c[0..2]) & 0xfff;
+                     let done = usize::from(u16le(&c[2..4]));
++                    if self.hfp.as_ref().is_some_and(|h| h.sco == Some(handle)) {
++                        continue;
++                    }
+                     if self.conn(handle).is_some_and(|c| c.classic) {
+                         self.br.inflight = self.br.inflight.saturating_sub(done);
+                     } else {
+@@ -205,6 +209,7 @@ impl Controller {
+                 let handle = u16le(&p[1..3]) & 0xfff;
+                 self.a2dp_disconnected(handle);
+                 self.avrcp_disconnected(handle);
++                self.hfp_disconnected(handle);
+                 if let Some(i) = self.le.conns.iter().position(|c| c.handle == handle) {
+                     // Dropping the connection closes its HID streams.
+                     let c = self.le.conns.remove(i);
+diff --git a/drivers/bluetooth/rk3399-btd/src/main.rs b/drivers/bluetooth/rk3399-btd/src/main.rs
+index 468911cce6a9045b8d00a99de8d348f1e4c105f5..e8c5702b46386639e42e01de359400911875fc92 100644
+--- a/drivers/bluetooth/rk3399-btd/src/main.rs
++++ b/drivers/bluetooth/rk3399-btd/src/main.rs
+@@ -21,9 +21,12 @@ mod board;
+ mod bredr;
+ mod gatt;
+ mod hci;
++mod hfp;
++mod hfp_at;
+ mod hw;
+ mod irq;
+ mod le;
++mod rfcomm;
+ mod scheme;
+ mod sdpd;
+ mod smp;
+@@ -55,6 +58,7 @@ pub struct Controller {
+     pub br: bredr::BrState,
+     pub a2dp: Option<a2dp::A2dp>,
+     pub avrcp: Option<avrcp::Avrcp>,
++    pub hfp: Option<hfp::Hfp>,
+ }
+ 
+ pub type Shared = Arc<Mutex<Option<Controller>>>;
+@@ -93,10 +97,18 @@ fn pump_thread(ctl: Shared) {
+                     // Drain what is there, then wait briefly for more.
+                     while c.pump(Duration::ZERO) {}
+                     c.a2dp_tick();
++                    c.hfp_tick();
+                     // Shorter waits while audio streams.
+-                    let wait = if c.a2dp.as_ref().is_some_and(|a| a.streaming) { 5 } else { 20 };
++                    let wait = if c.sco_streaming() {
++                        2
++                    } else if c.a2dp.as_ref().is_some_and(|a| a.streaming) {
++                        5
++                    } else {
++                        20
++                    };
+                     c.pump(Duration::from_millis(wait));
+                     c.a2dp_tick();
++                    c.hfp_tick();
+                     true
+                 }
+                 None => false,
+@@ -244,6 +256,7 @@ pub fn bring_up(bt: &BtNode, use_irq: bool) -> Result<Controller, String> {
+         br: bredr::BrState::default(),
+         a2dp: None,
+         avrcp: None,
++        hfp: None,
+     };
+     if let Err(err) = ctl.le_init() {
+         warn!("LE setup failed: {err}; no LE connections");
+diff --git a/drivers/bluetooth/rk3399-btd/src/rfcomm.rs b/drivers/bluetooth/rk3399-btd/src/rfcomm.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..2f9fbca247c1666e03b49b912748344cef314fdf
+--- /dev/null
++++ b/drivers/bluetooth/rk3399-btd/src/rfcomm.rs
+@@ -0,0 +1,203 @@
++//! RFCOMM (TS 07.10 multiplexer over L2CAP PSM 3), responder side, with
++//! credit-based flow control: enough for the hands-free profile, whose
++//! headset opens the session and one data channel to our server channel.
++//!
++//! References: Bluetooth RFCOMM 1.2, ETSI TS 07.10 (frames, FCS, the
++//! multiplexer control commands PN, MSC, RPN, RLS, Test, NSC).
++
++pub const PSM_RFCOMM: u16 = 0x0003;
++
++pub const SABM: u8 = 0x2f;
++pub const UA: u8 = 0x63;
++pub const DM: u8 = 0x0f;
++pub const DISC: u8 = 0x43;
++pub const UIH: u8 = 0xef;
++const PF: u8 = 0x10;
++
++/// Multiplexer control types as they sit in the type octet (shifted past
++/// the EA and C/R bits).
++pub const MCC_PN: u8 = 0x20 << 2;
++pub const MCC_MSC: u8 = 0x38 << 2;
++pub const MCC_RPN: u8 = 0x24 << 2;
++pub const MCC_RLS: u8 = 0x14 << 2;
++pub const MCC_TEST: u8 = 0x08 << 2;
++pub const MCC_FCON: u8 = 0x28 << 2;
++pub const MCC_FCOFF: u8 = 0x18 << 2;
++pub const MCC_NSC: u8 = 0x04 << 2;
++
++/// Credits we hand the peer at a time.
++pub const RX_CREDITS: u8 = 7;
++/// Largest information field we accept.
++pub const MAX_FRAME: u16 = 127;
++
++const fn crc_table() -> [u8; 256] {
++    let mut t = [0u8; 256];
++    let mut i = 0;
++    while i < 256 {
++        let mut c = i as u8;
++        let mut b = 0;
++        while b < 8 {
++            c = if c & 1 != 0 { (c >> 1) ^ 0xe0 } else { c >> 1 };
++            b += 1;
++        }
++        t[i] = c;
++        i += 1;
++    }
++    t
++}
++const CRC: [u8; 256] = crc_table();
++
++/// The frame check sequence over `data`.
++pub fn fcs(data: &[u8]) -> u8 {
++    0xff - data.iter().fold(0xffu8, |f, &b| CRC[usize::from(f ^ b)])
++}
++
++/// One received frame.
++#[derive(Debug, PartialEq, Eq)]
++pub struct Frame<'a> {
++    pub dlci: u8,
++    pub cr: bool,
++    /// Frame type without the P/F bit.
++    pub kind: u8,
++    pub pf: bool,
++    /// The information field (for UIH with P/F on a data channel, the
++    /// credit byte comes first).
++    pub info: &'a [u8],
++}
++
++pub fn parse(p: &[u8]) -> Option<Frame<'_>> {
++    let (addr, ctrl) = (*p.first()?, *p.get(1)?);
++    let l0 = *p.get(2)?;
++    let (len, hdr) = if l0 & 1 != 0 {
++        (usize::from(l0 >> 1), 3)
++    } else {
++        (usize::from(l0 >> 1) | (usize::from(*p.get(3)?) << 7), 4)
++    };
++    let kind = ctrl & !PF;
++    let pf = ctrl & PF != 0;
++    // For UIH with P/F on a data channel a credit byte precedes the data,
++    // not counted in the length.
++    let extra = usize::from(kind == UIH && pf && addr >> 2 != 0);
++    let info = p.get(hdr..hdr + extra + len)?;
++    let fcs_byte = *p.get(hdr + extra + len)?;
++    // UIH: the FCS covers address and control only; others the length too.
++    let covered = if kind == UIH { &p[..2] } else { &p[..hdr] };
++    if fcs(covered) != fcs_byte {
++        return None;
++    }
++    Some(Frame { dlci: addr >> 2, cr: addr & 2 != 0, kind, pf, info })
++}
++
++/// Encodes a frame. `credits`, if given, makes it a UIH with P/F carrying
++/// that credit byte.
++pub fn build(dlci: u8, cr: bool, kind: u8, pf: bool, credits: Option<u8>, info: &[u8]) -> Vec<u8> {
++    let addr = 1 | (u8::from(cr) << 1) | (dlci << 2);
++    let ctrl = kind | if pf || credits.is_some() { PF } else { 0 };
++    let mut f = vec![addr, ctrl];
++    if info.len() < 128 {
++        f.push(((info.len() as u8) << 1) | 1);
++    } else {
++        f.extend_from_slice(&((info.len() as u16) << 1).to_le_bytes());
++    }
++    let covered = if kind == UIH { 2 } else { f.len() };
++    let check = fcs(&f[..covered]);
++    if let Some(c) = credits {
++        f.push(c);
++    }
++    f.extend_from_slice(info);
++    f.push(check);
++    f
++}
++
++/// A multiplexer control message: type (without EA and C/R), command or
++/// response, values.
++pub fn parse_mcc(info: &[u8]) -> Option<(u8, bool, &[u8])> {
++    let t = *info.first()?;
++    let l = *info.get(1)?;
++    if l & 1 == 0 {
++        return None; // multi-byte lengths: never this long here
++    }
++    let len = usize::from(l >> 1);
++    Some((t & 0xfc, t & 2 != 0, info.get(2..2 + len)?))
++}
++
++pub fn build_mcc(kind: u8, command: bool, values: &[u8]) -> Vec<u8> {
++    let mut m = vec![kind | (u8::from(command) << 1) | 1, ((values.len() as u8) << 1) | 1];
++    m.extend_from_slice(values);
++    m
++}
++
++/// Our answer to a PN (parameter negotiation) command: credit-based flow
++/// control if asked for, the smaller frame size, `RX_CREDITS` initial
++/// credits. Also returns the peer's frame size and initial credits.
++pub fn pn_response(v: &[u8]) -> Option<(Vec<u8>, u16, u8, bool)> {
++    if v.len() < 8 {
++        return None;
++    }
++    let cfc = v[1] >> 4 == 0xf;
++    let n1 = u16::from_le_bytes([v[4], v[5]]).clamp(23, MAX_FRAME);
++    let mut r = v[..8].to_vec();
++    r[1] = if cfc { 0xe0 } else { 0x00 };
++    r[3] = 0;
++    r[4..6].copy_from_slice(&n1.to_le_bytes());
++    r[6] = 0;
++    r[7] = if cfc { RX_CREDITS } else { 0 };
++    Some((r, n1, v[7] & 7, cfc))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn fcs_of_sabm_on_dlci_0() {
++        // The initiator's SABM on the control channel: 03 3f 01 1c.
++        assert_eq!(fcs(&[0x03, 0x3f, 0x01]), 0x1c);
++        assert_eq!(build(0, true, SABM, true, None, &[]), [0x03, 0x3f, 0x01, 0x1c]);
++        // Our UA (responder, response: C/R set): 03 73 01 d7.
++        assert_eq!(build(0, true, UA, true, None, &[]), [0x03, 0x73, 0x01, 0xd7]);
++    }
++
++    #[test]
++    fn uih_round_trip_with_credits() {
++        let f = build(6, false, UIH, false, Some(5), b"OK");
++        let p = parse(&f).unwrap();
++        assert_eq!((p.dlci, p.cr, p.kind, p.pf), (6, false, UIH, true));
++        assert_eq!(p.info, [5, b'O', b'K']);
++        let f = build(6, false, UIH, false, None, b"AT+BRSF=0\r");
++        assert_eq!(parse(&f).unwrap().info, b"AT+BRSF=0\r");
++        let long = vec![b'x'; 200];
++        let f = build(6, false, UIH, false, None, &long);
++        assert_eq!(parse(&f).unwrap().info, &long[..]);
++    }
++
++    #[test]
++    fn bad_fcs_is_rejected() {
++        let mut f = build(0, true, SABM, true, None, &[]);
++        f[3] ^= 1;
++        assert!(parse(&f).is_none());
++    }
++
++    #[test]
++    fn linux_pn_command() {
++        // Captured from the Linux kernel's RFCOMM: PN for DLCI 6, CFC, N1 1016, k 7.
++        let f = parse(&[0x03, 0xef, 0x15, 0x83, 0x11, 0x06, 0xf0, 0x07, 0x00, 0xf8, 0x03, 0x00, 0x07, 0x70]).unwrap();
++        let (kind, command, values) = parse_mcc(f.info).unwrap();
++        assert_eq!((kind, command), (MCC_PN, true));
++        assert_eq!(values, [0x06, 0xf0, 0x07, 0x00, 0xf8, 0x03, 0x00, 0x07]);
++        // Its MSC command.
++        let f = parse(&[0x03, 0xef, 0x09, 0xe3, 0x05, 0x1b, 0x8d, 0x70]).unwrap();
++        assert_eq!(parse_mcc(f.info).unwrap(), (MCC_MSC, true, &[0x1b, 0x8d][..]));
++    }
++
++    #[test]
++    fn pn_negotiation() {
++        // DLCI 6, CFC request, priority 7, N1 = 1013, k = 7.
++        let cmd = [0x06, 0xf0, 0x07, 0x00, 0xf5, 0x03, 0x00, 0x07];
++        let (r, n1, k, cfc) = pn_response(&cmd).unwrap();
++        assert_eq!(r, [0x06, 0xe0, 0x07, 0x00, 127, 0x00, 0x00, RX_CREDITS]);
++        assert_eq!((n1, k, cfc), (127, 7, true));
++        let m = build_mcc(MCC_PN, false, &r);
++        assert_eq!(parse_mcc(&m).unwrap(), (MCC_PN, false, &r[..]));
++    }
++}
+diff --git a/drivers/bluetooth/rk3399-btd/src/scheme.rs b/drivers/bluetooth/rk3399-btd/src/scheme.rs
+index 49d69f75265a2fb7b534b884ec0eec1403caccbe..28c2020dd6f7981afb32b2b36e3b82c612603bfd 100644
+--- a/drivers/bluetooth/rk3399-btd/src/scheme.rs
++++ b/drivers/bluetooth/rk3399-btd/src/scheme.rs
+@@ -22,6 +22,10 @@
+ //!   seconds (`on`: 120, `0`/`off`: stop)
+ //! - `/scheme/bluetooth/audio`    16-bit stereo 44.1 kHz PCM for the A2DP
+ //!   stream; opening it fails with ENODEV unless headphones are streaming
++//! - `/scheme/bluetooth/voice`    hands-free voice, 16-bit mono 8 kHz PCM in
++//!   both directions (reads: headset microphone, writes: its speaker);
++//!   opening it brings up the SCO link to a connected hands-free headset
++//!   (ENODEV if there is none), closing the last handle takes it down
+ 
+ use log::{error, info, warn};
+ use redox_scheme::scheme::SchemeSync;
+@@ -55,6 +59,7 @@ enum Kind {
+     Pairing,
+     Audio,
+     Discoverable,
++    Voice,
+ }
+ 
+ const FILES: &[(&str, Kind)] = &[
+@@ -70,11 +75,12 @@ const FILES: &[(&str, Kind)] = &[
+     ("pairing", Kind::Pairing),
+     ("audio", Kind::Audio),
+     ("discoverable", Kind::Discoverable),
++    ("voice", Kind::Voice),
+ ];
+ 
+ impl Kind {
+     fn writable(self) -> bool {
+-        matches!(self, Kind::Power | Kind::Connect | Kind::Disconnect | Kind::Unpair | Kind::Audio | Kind::Discoverable)
++        matches!(self, Kind::Power | Kind::Connect | Kind::Disconnect | Kind::Unpair | Kind::Audio | Kind::Discoverable | Kind::Voice)
+     }
+ }
+ 
+@@ -93,6 +99,8 @@ pub struct BtScheme {
+     found: Vec<Found>,
+     handles: HandleMap<Handle>,
+     root_id: Option<usize>,
++    /// Open `voice` handles: the SCO link stays up while there are any.
++    voice_handles: usize,
+ }
+ 
+ impl BtScheme {
+@@ -106,6 +114,7 @@ impl BtScheme {
+             found: Vec::new(),
+             handles: HandleMap::new(),
+             root_id: None,
++            voice_handles: 0,
+         }
+     }
+ 
+@@ -129,7 +138,7 @@ impl BtScheme {
+                 ));
+                 s.push_str(&format!("version={}\n", describe_version(&c.version)));
+                 s.push_str(&format!("baud={}\n", c.hci.uart.baud()));
+-                let e = &c.hci.uart.errors;
++                let e = &c.hci.uart.errors();
+                 s.push_str(&format!(
+                     "line_errors={} overrun, {} parity, {} framing, {} resyncs\n",
+                     e.overrun,
+@@ -235,6 +244,9 @@ impl BtScheme {
+             if let Some(a) = ctl.a2dp.as_ref().filter(|a| a.handle == c.handle) {
+                 s.push_str(&format!("  a2dp: {} packets={}\n", a.describe(), a.packets));
+             }
++            if let Some(h) = ctl.hfp.as_ref().filter(|h| h.handle == c.handle) {
++                s.push_str(&format!("  hfp: {}\n", h.describe()));
++            }
+             if let Some(a) = ctl.avrcp.as_ref().filter(|a| a.handle == c.handle) {
+                 s.push_str(&format!("  avrcp: commands={} last={}\n", a.commands, a.last.unwrap_or("-")));
+             }
+@@ -360,7 +372,7 @@ impl BtScheme {
+ 
+     fn generate(&mut self, kind: Kind) -> Result<Vec<u8>> {
+         Ok(match kind {
+-            Kind::Root | Kind::Connect | Kind::Disconnect | Kind::Unpair | Kind::Audio => Vec::new(),
++            Kind::Root | Kind::Connect | Kind::Disconnect | Kind::Unpair | Kind::Audio | Kind::Voice => Vec::new(),
+             Kind::Info => self.info_text().into_bytes(),
+             Kind::Scan => self.scan()?.into_bytes(),
+             Kind::Devices => self.devices.clone().into_bytes(),
+@@ -423,9 +435,20 @@ impl SchemeSync for BtScheme {
+             if !is_dir && flags & O_DIRECTORY == O_DIRECTORY {
+                 return Err(Error::new(ENOTDIR));
+             }
+-            if flags & O_ACCMODE != O_RDONLY && (!kind.writable() || ctx.uid != 0) {
++            // Voice is for any user, like /scheme/audio.
++            if flags & O_ACCMODE != O_RDONLY && (!kind.writable() || (ctx.uid != 0 && kind != Kind::Voice)) {
+                 return Err(Error::new(EACCES));
+             }
++            if kind == Kind::Voice {
++                let mut guard = self.lock();
++                let ctl = guard.as_mut().ok_or(Error::new(ENODEV))?;
++                if let Err(err) = ctl.hfp_open_audio() {
++                    warn!("voice: {err}");
++                    return Err(Error::new(ENODEV));
++                }
++                drop(guard);
++                self.voice_handles += 1;
++            }
+             // Audio output switches to Bluetooth only while a stream runs.
+             if kind == Kind::Audio && !crate::a2dp::AUDIO_IN.lock().unwrap_or_else(|e| e.into_inner()).active {
+                 return Err(Error::new(ENODEV));
+@@ -461,6 +484,10 @@ impl SchemeSync for BtScheme {
+         if kind == Kind::Root {
+             return Err(Error::new(EISDIR));
+         }
++        if kind == Kind::Voice {
++            // The headset's microphone; end of file once the link is down.
++            return Ok(crate::hfp::pull_voice(buf, std::time::Duration::from_millis(200)).unwrap_or(0));
++        }
+         if offset == 0 {
+             let data = self.generate(kind)?;
+             self.handles.get_mut(id)?.data = data;
+@@ -485,6 +512,9 @@ impl SchemeSync for BtScheme {
+         if h.stat || !kind.writable() {
+             return Err(Error::new(EBADF));
+         }
++        if kind == Kind::Voice {
++            return if crate::hfp::push_voice(buf) { Ok(buf.len()) } else { Err(Error::new(ENODEV)) };
++        }
+         if ctx.uid != 0 {
+             return Err(Error::new(EACCES));
+         }
+@@ -532,6 +562,7 @@ impl SchemeSync for BtScheme {
+         stat.st_mode = match h.kind {
+             Kind::Root => MODE_DIR | 0o555,
+             Kind::Power | Kind::Discoverable => MODE_FILE | 0o644,
++            Kind::Voice => MODE_FILE | 0o666,
+             Kind::Connect | Kind::Disconnect | Kind::Unpair | Kind::Audio => MODE_FILE | 0o200,
+             _ => MODE_FILE | 0o444,
+         };
+@@ -571,8 +602,18 @@ impl SchemeSync for BtScheme {
+     }
+ 
+     fn on_close(&mut self, id: usize) {
+-        if Some(id) != self.root_id {
+-            let _ = self.handles.remove(id);
++        if Some(id) == self.root_id {
++            return;
++        }
++        if let Some(h) = self.handles.remove(id) {
++            if h.kind == Kind::Voice && !h.stat {
++                self.voice_handles = self.voice_handles.saturating_sub(1);
++                if self.voice_handles == 0 {
++                    if let Some(ctl) = self.lock().as_mut() {
++                        ctl.hfp_close_audio();
++                    }
++                }
++            }
+         }
+     }
+ }
+diff --git a/drivers/bluetooth/rk3399-btd/src/sdpd.rs b/drivers/bluetooth/rk3399-btd/src/sdpd.rs
+index 3bd6a2633d81eb2ba7170b324fa09969cb922c81..1bf42ef695d07a8f082d6478a57d77bd0edd513f 100644
+--- a/drivers/bluetooth/rk3399-btd/src/sdpd.rs
++++ b/drivers/bluetooth/rk3399-btd/src/sdpd.rs
+@@ -1,5 +1,5 @@
+-//! Our SDP server: two records, the A2DP audio source and the AVRCP
+-//! target.
++//! Our SDP server: three records, the A2DP audio source, the AVRCP
++//! target and the hands-free audio gateway.
+ //!
+ //! Peers (BlueZ in particular) look for it before they keep an AVDTP
+ //! session with us. Handles ServiceSearch, ServiceAttribute and
+@@ -14,9 +14,10 @@ struct Record {
+     attributes: fn() -> Vec<(u16, Vec<u8>)>,
+ }
+ 
+-const RECORDS: [Record; 2] = [
++const RECORDS: [Record; 3] = [
+     Record { handle: 0x0001_0000, uuids: &[0x110a, 0x0100, 0x0019, 0x1002, 0x110d], attributes: a2dp_source },
+     Record { handle: 0x0001_0001, uuids: &[0x110c, 0x0100, 0x0017, 0x1002, 0x110e], attributes: avrcp_target },
++    Record { handle: 0x0001_0002, uuids: &[0x111f, 0x1203, 0x0100, 0x0003, 0x1002, 0x111e], attributes: hfp_gateway },
+ ];
+ 
+ fn text(s: &[u8]) -> Vec<u8> {
+@@ -51,6 +52,25 @@ fn a2dp_source() -> Vec<(u16, Vec<u8>)> {
+     ]
+ }
+ 
++fn hfp_gateway() -> Vec<(u16, Vec<u8>)> {
++    vec![
++        (0x0000, handle_elem(RECORDS[2].handle)),
++        // Service classes: Handsfree Audio Gateway, Generic Audio.
++        (0x0001, vec![0x35, 0x06, 0x19, 0x11, 0x1f, 0x19, 0x12, 0x03]),
++        // L2CAP, RFCOMM on our server channel.
++        (0x0004, vec![0x35, 0x0c, 0x35, 0x03, 0x19, 0x01, 0x00, 0x35, 0x05, 0x19, 0x00, 0x03, 0x08, crate::hfp::AG_CHANNEL]),
++        (0x0005, vec![0x35, 0x03, 0x19, 0x10, 0x02]),
++        (0x0006, vec![0x35, 0x09, 0x09, 0x65, 0x6e, 0x09, 0x00, 0x6a, 0x09, 0x01, 0x00]),
++        // Hands-Free 1.8.
++        (0x0009, vec![0x35, 0x08, 0x35, 0x06, 0x19, 0x11, 0x1e, 0x09, 0x01, 0x08]),
++        (0x0100, text(b"Hands-Free Audio Gateway")),
++        // Network: no ability to reject calls.
++        (0x0301, vec![0x08, 0x00]),
++        // Supported features: none.
++        (0x0311, vec![0x09, 0x00, 0x00]),
++    ]
++}
++
+ fn avrcp_target() -> Vec<(u16, Vec<u8>)> {
+     vec![
+         (0x0000, handle_elem(RECORDS[1].handle)),
+@@ -262,14 +282,24 @@ mod tests {
+         // ServiceSearch for A/V Remote Control Target: the second record.
+         let r = respond(&[0x02, 0, 2, 0, 0, 0x35, 0x03, 0x19, 0x11, 0x0c, 0x00, 0x05, 0]);
+         assert_eq!(r[5..], [0, 1, 0, 1, 0, 1, 0, 1, 0]);
+-        // The browse group lists both.
++        // The browse group lists all three.
+         let r = respond(&[0x02, 0, 2, 0, 0, 0x35, 0x03, 0x19, 0x10, 0x02, 0x00, 0x05, 0]);
+-        assert_eq!(r[5..9], [0, 2, 0, 2]);
++        assert_eq!(r[5..9], [0, 3, 0, 3]);
+         // Its profile descriptor by handle.
+         let r = respond(&[0x04, 0, 3, 0, 0, 0, 1, 0, 1, 0xff, 0xff, 0x35, 0x03, 0x09, 0x00, 0x09, 0]);
+         assert_eq!(r[7..r.len() - 1], [0x35, 13, 0x09, 0, 9, 0x35, 0x08, 0x35, 0x06, 0x19, 0x11, 0x0e, 0x09, 0x01, 0x00]);
+     }
+ 
++    #[test]
++    fn hfp_gateway_record() {
++        // ServiceSearchAttribute for the Handsfree AG class: its protocol list.
++        let req = [0x06, 0, 4, 0, 0, 0x35, 0x03, 0x19, 0x11, 0x1f, 0xff, 0xff, 0x35, 0x03, 0x09, 0x00, 0x04, 0];
++        let r = respond(&req);
++        let body = &r[7..r.len() - 1];
++        assert_eq!(body[..4], [0x35, 0x13, 0x35, 0x11]);
++        assert_eq!(body[body.len() - 2..], [0x08, 3]);
++    }
++
+     #[test]
+     fn continuation_reassembles() {
+         let mut whole = Vec::new();
+diff --git a/drivers/bluetooth/rk3399-btd/src/uart.rs b/drivers/bluetooth/rk3399-btd/src/uart.rs
+index 5cdf456f81bf4dd17f37b89fa8d1ec8e585e0083..b7c7396ee51efedbcb6e430197d0951304eb2557 100644
+--- a/drivers/bluetooth/rk3399-btd/src/uart.rs
++++ b/drivers/bluetooth/rk3399-btd/src/uart.rs
+@@ -8,6 +8,8 @@
+ //! Reference: DesignWare DW_apb_uart databook register map, Linux
+ //! drivers/tty/serial/8250/8250_dw.c.
+ 
++use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::{Arc, Mutex, MutexGuard, Weak};
+ use std::time::{Duration, Instant};
+ 
+ use crate::hw::Mmio;
+@@ -32,7 +34,10 @@ const IER_ELSI: u32 = 1 << 2; // receiver line status
+ const FCR_FIFOE: u32 = 1 << 0;
+ const FCR_RFIFOR: u32 = 1 << 1;
+ const FCR_XFIFOR: u32 = 1 << 2;
+-const FCR_RT_HALF: u32 = 2 << 6;
++// Receive trigger two bytes short of full: auto flow control drops RTS
++// there, so the controller is held off as rarely as possible (it loses
++// SCO voice data while held off).
++const FCR_RT_FULL2: u32 = 3 << 6;
+ 
+ const LCR_8N1: u32 = 0x03;
+ const LCR_DLAB: u32 = 1 << 7;
+@@ -67,16 +72,95 @@ pub struct Uart {
+     regs: Mmio,
+     clock: u32,
+     baud: u32,
+-    pub errors: LineErrors,
++    rx: Arc<Mutex<Rx>>,
++    /// Whether the reader thread polls (while a voice link is up).
++    fast: Arc<AtomicBool>,
++}
++
++/// The receive side: whoever holds the lock may drain the FIFO.
++struct Rx {
++    regs: Mmio,
++    /// Received bytes not yet handed out.
++    buf: Vec<u8>,
++    errors: LineErrors,
++}
++
++impl Rx {
++    /// Reads the line status, counting the error bits: reading clears
++    /// them, so every LSR read goes through here.
++    fn lsr(&mut self) -> u32 {
++        let lsr = self.regs.r32(LSR);
++        if lsr & LSR_OE != 0 {
++            self.errors.overrun += 1;
++        }
++        if lsr & LSR_PE != 0 {
++            self.errors.parity += 1;
++        }
++        if lsr & LSR_FE != 0 {
++            self.errors.framing += 1;
++        }
++        if lsr & LSR_BI != 0 {
++            self.errors.breaks += 1;
++        }
++        lsr
++    }
++
++    /// Moves what the FIFO holds into `buf`.
++    fn drain(&mut self) {
++        loop {
++            let lsr = self.lsr();
++            if lsr & LSR_DR == 0 {
++                break;
++            }
++            // Drain what the FIFO level says without re-reading LSR per byte.
++            let level = self.regs.r32(RFL).max(1);
++            for _ in 0..level {
++                let b = self.regs.r32(RBR) as u8;
++                self.buf.push(b);
++            }
++        }
++    }
++}
++
++/// Synchronous voice is isochronous: the controller discards SCO data it
++/// cannot send while RTS is off, and the pump thread can be away from the
++/// UART for milliseconds. While voice runs this thread empties the FIFO
++/// every millisecond. It ends when the UART is dropped.
++fn reader(rx: Weak<Mutex<Rx>>, fast: Arc<AtomicBool>) {
++    loop {
++        if !fast.load(Ordering::Relaxed) {
++            std::thread::sleep(Duration::from_millis(20));
++            if rx.strong_count() == 0 {
++                return;
++            }
++            continue;
++        }
++        let Some(rx) = rx.upgrade() else { return };
++        rx.lock().unwrap_or_else(|e| e.into_inner()).drain();
++        drop(rx);
++        std::thread::sleep(Duration::from_millis(1));
++    }
+ }
+ 
+ impl Uart {
+     pub fn new(base: usize, size: usize, clock: u32) -> Result<Self, String> {
++        let rx = Arc::new(Mutex::new(Rx {
++            regs: Mmio::map(base, size.max(0x100), true)?,
++            buf: Vec::new(),
++            errors: LineErrors::default(),
++        }));
++        let fast = Arc::new(AtomicBool::new(false));
++        let (weak, flag) = (Arc::downgrade(&rx), fast.clone());
++        std::thread::Builder::new()
++            .name("uart-rx".into())
++            .spawn(move || reader(weak, flag))
++            .map_err(|e| format!("UART reader thread: {e}"))?;
+         Ok(Self {
+             regs: Mmio::map(base, size.max(0x100), true)?,
+             clock,
+             baud: 0,
+-            errors: LineErrors::default(),
++            rx,
++            fast,
+         })
+     }
+ 
+@@ -92,7 +176,7 @@ impl Uart {
+         self.regs.w32(IER, 0);
+         self.set_divisor(baud)?;
+         self.regs
+-            .w32(FCR, FCR_FIFOE | FCR_RFIFOR | FCR_XFIFOR | FCR_RT_HALF);
++            .w32(FCR, FCR_FIFOE | FCR_RFIFOR | FCR_XFIFOR | FCR_RT_FULL2);
+         self.regs.w32(MCR, MCR_AFCE | MCR_RTS);
+         // Drop anything latched before the reset.
+         let _ = self.regs.r32(LSR);
+@@ -139,9 +223,9 @@ impl Uart {
+         result
+     }
+ 
+-    pub fn wait_tx_empty(&self, timeout: Duration) -> Result<(), String> {
++    pub fn wait_tx_empty(&mut self, timeout: Duration) -> Result<(), String> {
+         let start = Instant::now();
+-        while self.regs.r32(LSR) & LSR_TEMT == 0 {
++        while self.rx().lsr() & LSR_TEMT == 0 {
+             if start.elapsed() > timeout {
+                 return Err("UART transmitter did not drain (CTS held off?)".into());
+             }
+@@ -151,51 +235,50 @@ impl Uart {
+     }
+ 
+     /// Queue `data` for transmission; blocks while the transmit FIFO is full
+-    /// (for example while the controller holds CTS off).
++    /// (for example while the controller holds CTS off). Keeps draining the
++    /// receive FIFO meanwhile so RTS stays asserted.
+     pub fn write_all(&mut self, data: &[u8]) -> Result<(), String> {
+         let timeout = Duration::from_secs(1);
+         for &b in data {
+             let start = Instant::now();
+             while self.regs.r32(USR) & USR_TFNF == 0 {
+-                if start.elapsed() > timeout {
++                self.rx().drain();
++                let waited = start.elapsed();
++                if waited > timeout {
+                     return Err("UART transmit FIFO stuck full (CTS held off?)".into());
+                 }
+-                std::thread::yield_now();
++                // A FIFO's worth takes well under a millisecond; give up the
++                // CPU only when CTS holds us off for longer.
++                if waited > Duration::from_millis(2) {
++                    std::thread::yield_now();
++                } else {
++                    std::hint::spin_loop();
++                }
+             }
+             self.regs.w32(THR, u32::from(b));
+         }
+         Ok(())
+     }
+ 
++    fn rx(&self) -> MutexGuard<'_, Rx> {
++        self.rx.lock().unwrap_or_else(|e| e.into_inner())
++    }
++
++    pub fn errors(&self) -> LineErrors {
++        self.rx().errors
++    }
++
++    /// Poll the receive FIFO from a thread of its own (voice links).
++    pub fn set_fast(&self, fast: bool) {
++        self.fast.store(fast, Ordering::Relaxed);
++    }
++
+     /// Move all received bytes into `out`; returns how many.
+     pub fn read_available(&mut self, out: &mut Vec<u8>) -> usize {
+-        let mut n = 0;
+-        loop {
+-            let lsr = self.regs.r32(LSR);
+-            if lsr & (LSR_OE | LSR_PE | LSR_FE | LSR_BI) != 0 {
+-                if lsr & LSR_OE != 0 {
+-                    self.errors.overrun += 1;
+-                }
+-                if lsr & LSR_PE != 0 {
+-                    self.errors.parity += 1;
+-                }
+-                if lsr & LSR_FE != 0 {
+-                    self.errors.framing += 1;
+-                }
+-                if lsr & LSR_BI != 0 {
+-                    self.errors.breaks += 1;
+-                }
+-            }
+-            if lsr & LSR_DR == 0 {
+-                break;
+-            }
+-            // Drain what the FIFO level says without re-reading LSR per byte.
+-            let level = self.regs.r32(RFL).max(1);
+-            for _ in 0..level {
+-                out.push(self.regs.r32(RBR) as u8);
+-                n += 1;
+-            }
+-        }
++        let mut rx = self.rx();
++        rx.drain();
++        let n = rx.buf.len();
++        out.append(&mut rx.buf);
+         n
+     }
+ 

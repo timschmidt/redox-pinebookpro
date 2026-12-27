@@ -1,0 +1,356 @@
+diff --git a/src/header/unistd/alarm.rs b/src/header/unistd/alarm.rs
+index 2342f523b4e5dea3194f4ca49e3e768ef68b8564..97455f3c0839b2e700c26fe06e148f4cb5db10f6 100644
+--- a/src/header/unistd/alarm.rs
++++ b/src/header/unistd/alarm.rs
+@@ -22,6 +22,31 @@ unsafe impl Send for AlarmTimer {}
+ /// ensure only one alarm is active at a time (POSIX requirement).
+ static ALARM_TIMER: Mutex<Option<AlarmTimer>> = Mutex::new(None);
+ 
++/// The process-wide real-time interval timer, created on first use. alarm()
++/// and setitimer(ITIMER_REAL) share it, as on Linux (POSIX leaves their
++/// interaction unspecified). Returns `None` if `create` is false and there is
++/// no timer yet, or if creating it failed.
++pub fn real_timer(create: bool) -> Option<timer_t> {
++    let mut guard = ALARM_TIMER.lock();
++    match &*guard {
++        Some(timer) => Some(timer.0),
++        None if create => real_timer_locked(&mut guard),
++        None => None,
++    }
++}
++
++fn real_timer_locked(guard: &mut Option<AlarmTimer>) -> Option<timer_t> {
++    if let Some(timer) = guard {
++        return Some(timer.0);
++    }
++    let mut evp = unsafe { core::mem::zeroed::<sigevent>() };
++    evp.sigev_notify = SIGEV_SIGNAL;
++    evp.sigev_signo = c_int::try_from(SIGALRM).expect("constant within c_int::MAX");
++    let timer_id = Sys::timer_create(crate::header::time::CLOCK_REALTIME, &evp).ok()?;
++    *guard = Some(AlarmTimer(timer_id));
++    Some(timer_id)
++}
++
+ /// Internal helper that arms/disarms the process-global alarm timer.
+ /// Accepts a full timespec so sub-second timers (ualarm) can reuse this later.
+ /// Returns the number of seconds remaining on the previous alarm (rounded up),
+@@ -62,18 +87,8 @@ pub fn alarm_timespec(duration: timespec) -> c_uint {
+     }
+ 
+     // Lazily create the singleton timer if it doesn't exist yet
+-    let timer_id = if let Some(timer) = &*guard {
+-        timer.0
+-    } else {
+-        let mut evp = unsafe { core::mem::zeroed::<sigevent>() };
+-        evp.sigev_notify = SIGEV_SIGNAL;
+-        evp.sigev_signo = c_int::try_from(SIGALRM).expect("constant within c_int::MAX");
+-        let Ok(timer_id) = Sys::timer_create(crate::header::time::CLOCK_REALTIME, &evp) else {
+-            return remaining;
+-        };
+-
+-        *guard = Some(AlarmTimer(timer_id));
+-        timer_id
++    let Some(timer_id) = real_timer_locked(&mut guard) else {
++        return remaining;
+     };
+     drop(guard);
+ 
+diff --git a/src/header/unistd/mod.rs b/src/header/unistd/mod.rs
+index 6ff2af9bb59e27b0b76a798cc7c70a91652d15a2..23140c629918c1772c29d39e2c64726bde376911 100644
+--- a/src/header/unistd/mod.rs
++++ b/src/header/unistd/mod.rs
+@@ -52,7 +52,7 @@ use super::{
+     stdio::snprintf,
+ };
+ 
+-mod alarm;
++pub(crate) mod alarm;
+ mod brk;
+ mod getopt;
+ mod getpass;
+diff --git a/src/platform/redox/mod.rs b/src/platform/redox/mod.rs
+index 7e44fef37f40199a7fb765263292ea8b3a302407..3078ab73b08564150446976fa6776fefc62ac13f 100644
+--- a/src/platform/redox/mod.rs
++++ b/src/platform/redox/mod.rs
+@@ -40,7 +40,7 @@ use crate::{
+         },
+         limits::{self},
+         poll::pollfd,
+-        signal::{NSIG, SIGEV_NONE, SIGEV_SIGNAL, SIGEV_THREAD, SIGPIPE, SIGRTMIN, sigevent},
++        signal::{NSIG, SIGEV_NONE, SIGEV_SIGNAL, SIGEV_THREAD, SIGPIPE, SIGRTMAX, SIGRTMIN, sigevent},
+         stdio::RENAME_NOREPLACE,
+         sys_file,
+         sys_mman::{MAP_ANONYMOUS, PROT_READ, PROT_WRITE},
+@@ -1756,7 +1756,7 @@ impl Pal for Sys {
+         } else if evp.sigev_notify == SIGEV_SIGNAL {
+             const N_SIG: i32 = NSIG as i32;
+             const RT_MIN: i32 = SIGRTMIN as i32;
+-            const RT_MAX: i32 = SIGRTMIN as i32;
++            const RT_MAX: i32 = SIGRTMAX as i32;
+             match evp.sigev_signo {
+                 0..N_SIG => {}
+                 RT_MIN..=RT_MAX => {}
+@@ -1831,6 +1831,8 @@ impl Pal for Sys {
+         };
+ 
+         if value.it_value.is_zero() {
++            // Disarm. The thread ignores the wake-up already requested.
++            timer_st.next_wake_time = itimerspec::default();
+             timer_st.next_wake_version += 1;
+             return Ok(());
+         }
+diff --git a/src/platform/redox/signal.rs b/src/platform/redox/signal.rs
+index 7892ac134f8e4dd7cdf8869eb1cd7b80a0c81e71..ac36550be96827221fba6a3ff76428faab52462e 100644
+--- a/src/platform/redox/signal.rs
++++ b/src/platform/redox/signal.rs
+@@ -3,17 +3,18 @@ use super::{
+     Sys,
+ };
+ #[allow(deprecated)]
+-use crate::header::sys_time::{ITIMER_REAL, itimerval};
++use crate::header::sys_time::{ITIMER_PROF, ITIMER_REAL, ITIMER_VIRTUAL, itimerval};
+ use crate::{
+     error::{Errno, Result},
+     header::{
+         bits_sigset_t::sigset_t,
+-        errno::{EINVAL, ENOSYS},
++        errno::{EAGAIN, EINVAL, ENOSYS},
+         signal::{
+             SIG_BLOCK, SIG_DFL, SIG_IGN, SIG_SETMASK, SIG_UNBLOCK, SS_DISABLE, SS_ONSTACK,
+             sigaction, siginfo_t, sigval, stack_t, ucontext_t,
+         },
+-        time::timespec,
++        time::{itimerspec, timespec},
++        unistd::alarm::real_timer,
+     },
+ };
+ use core::mem::offset_of;
+@@ -46,22 +47,12 @@ const _: () = {
+ 
+ impl PalSignal for Sys {
+     #[allow(deprecated)]
+-    #[expect(unused_variables, reason = "setitimer not implemented")]
+     fn getitimer(which: c_int, out: &mut itimerval) -> Result<()> {
+-        let path = match which {
+-            ITIMER_REAL => "/scheme/itimer/1",
+-            _ => return Err(Errno(EINVAL)),
++        check_itimer(which)?;
++        *out = match real_timer(false) {
++            Some(timer) => to_itimerval(&Sys::timer_gettime(timer)?),
++            None => itimerval::default(),
+         };
+-        // TODO: implement setitimer
+-        // let fd = FdGuard::new(redox_rt::sys::open(path, syscall::O_RDONLY | syscall::O_CLOEXEC)?);
+-        // let count = syscall::read(*fd, &mut spec)?;
+-
+-        let spec = syscall::ITimerSpec::default();
+-        out.it_interval.tv_sec = spec.it_interval.tv_sec as time_t;
+-        out.it_interval.tv_usec = spec.it_interval.tv_nsec / 1000;
+-        out.it_value.tv_sec = spec.it_value.tv_sec as time_t;
+-        out.it_value.tv_usec = spec.it_value.tv_nsec / 1000;
+-
+         Ok(())
+     }
+ 
+@@ -90,12 +81,36 @@ impl PalSignal for Sys {
+     }
+ 
+     #[allow(deprecated)]
+-    fn setitimer(_which: c_int, _new: &itimerval, _old: Option<&mut itimerval>) -> Result<()> {
+-        // TODO: setitimer is no longer part of POSIX and should not be implemented in Redox
+-        // Change the platform-independent implementation to use POSIX timers.
+-        // For Redox, the timer should probably use "/scheme/time"
+-        todo_skip!(0, "setitimer not implemented");
+-        Err(Errno(ENOSYS))
++    fn setitimer(which: c_int, new: &itimerval, old: Option<&mut itimerval>) -> Result<()> {
++        check_itimer(which)?;
++        let valid = |t: &crate::header::sys_select::timeval| {
++            t.tv_sec >= 0 && (0..1_000_000).contains(&t.tv_usec)
++        };
++        if !valid(&new.it_value) || !valid(&new.it_interval) {
++            return Err(Errno(EINVAL));
++        }
++        let usec = |t: &crate::header::sys_select::timeval| timespec {
++            tv_sec: t.tv_sec,
++            tv_nsec: (t.tv_usec * 1000) as _,
++        };
++        let spec = itimerspec {
++            it_interval: usec(&new.it_interval),
++            it_value: usec(&new.it_value),
++        };
++        // Disarming needs no timer: only create one to arm it.
++        let disarm = spec.it_value.tv_sec == 0 && spec.it_value.tv_nsec == 0;
++        let timer = real_timer(!disarm);
++        if let Some(old) = old {
++            *old = match timer {
++                Some(timer) => to_itimerval(&Sys::timer_gettime(timer)?),
++                None => itimerval::default(),
++            };
++        }
++        match timer {
++            Some(timer) => Sys::timer_settime(timer, 0, &spec, None),
++            None if disarm => Ok(()),
++            None => Err(Errno(EAGAIN)),
++        }
+     }
+ 
+     fn sigaction(
+@@ -271,3 +286,34 @@ impl PalSignal for Sys {
+         Ok(info.si_signo)
+     }
+ }
++
++/// Only `ITIMER_REAL` exists here: there are no CPU-time timer clocks.
++#[allow(deprecated)]
++fn check_itimer(which: c_int) -> Result<()> {
++    match which {
++        ITIMER_REAL => Ok(()),
++        ITIMER_VIRTUAL | ITIMER_PROF => Err(Errno(ENOSYS)),
++        _ => Err(Errno(EINVAL)),
++    }
++}
++
++/// An interval timer's state as `itimerval`, rounding the time left up to a
++/// whole microsecond: an armed timer never reads as zero (disarmed).
++#[allow(deprecated)]
++fn to_itimerval(spec: &itimerspec) -> itimerval {
++    let tv = |t: &timespec| {
++        let (mut sec, mut usec) = (t.tv_sec, (t.tv_nsec as i64 + 999) / 1000);
++        if usec >= 1_000_000 {
++            sec += 1;
++            usec -= 1_000_000;
++        }
++        crate::header::sys_select::timeval {
++            tv_sec: sec,
++            tv_usec: usec as _,
++        }
++    };
++    itimerval {
++        it_interval: tv(&spec.it_interval),
++        it_value: tv(&spec.it_value),
++    }
++}
+diff --git a/src/platform/redox/timer.rs b/src/platform/redox/timer.rs
+index 2eaad11d3b03463b37c29006bba69f20ce26969c..6e6b1b748d12dc03716632627d0298519539b360 100644
+--- a/src/platform/redox/timer.rs
++++ b/src/platform/redox/timer.rs
+@@ -81,12 +81,12 @@ pub extern "C" fn timer_routine(arg: *mut c_void) -> *mut c_void {
+         signal::sigfillset(&raw mut set);
+         signal::pthread_sigmask(signal::SIG_SETMASK, &raw mut set, ptr::null_mut());
+     }
+-    let (mut timer_version, eventfd) = {
++    let eventfd = {
+         let timers = TIMERS.lock();
+         let Some(timer_st) = timers.get(&arg.addr()) else {
+             return ptr::null_mut();
+         };
+-        (timer_st.next_wake_version, timer_st.eventfd.as_raw_fd())
++        timer_st.eventfd.as_raw_fd()
+     };
+     loop {
+         let mut buf = MaybeUninit::uninit();
+@@ -101,47 +101,73 @@ pub extern "C" fn timer_routine(arg: *mut c_void) -> *mut c_void {
+         let Some(timer_st) = timers.get_mut(&arg.addr()) else {
+             return ptr::null_mut();
+         };
+-        if timer_version == timer_st.next_wake_version {
+-            if timer_st.evp.sigev_notify == signal::SIGEV_THREAD {
+-                if let Some(fun) = timer_st.evp.sigev_notify_function {
+-                    fun(timer_st.evp.sigev_value);
+-                }
+-            } else if timer_st.evp.sigev_notify == signal::SIGEV_SIGNAL
+-                && Sys::sigqueue(
+-                    timer_st.process_pid,
+-                    timer_st.evp.sigev_signo as _,
+-                    timer_st.evp.sigev_value,
+-                )
+-                .is_err()
+-            {
+-                break;
+-            }
+-        }
+-
+-        if timer_next_event(timer_st).is_err() {
++        // Whether this wake-up is the timer's expiry is decided from its state
++        // now: timer_settime may have disarmed or re-armed it since the kernel
++        // timeout was requested, and every request leaves its own wake-up.
++        if timer_expired(timer_st).is_err() {
++            timer_st.thread = ptr::null_mut();
+             break;
+         }
+-        timer_version = timer_st.next_wake_version;
+     }
+     ptr::null_mut()
+ }
+ 
+-// Internal function only valid for inside timer_routine
+-fn timer_next_event(timer_st: &mut RlctTimer) -> Result<()> {
+-    if let Err(e) = timer_update_wake_time(timer_st) {
+-        timer_st.thread = ptr::null_mut();
+-        return Err(e);
++fn ns(t: &timespec) -> i128 {
++    i128::from(t.tv_sec) * 1_000_000_000 + i128::from(t.tv_nsec)
++}
++
++/// Handle a wake-up of the timer thread (see timer_routine).
++fn timer_expired(timer_st: &mut RlctTimer) -> Result<()> {
++    let value = timer_st.next_wake_time.it_value.clone();
++    if value.is_zero() {
++        // Disarmed: the wake-up of an earlier arming.
++        return Ok(());
++    }
++    let mut now = timespec::default();
++    Sys::clock_gettime(timer_st.clockid, Out::from_mut(&mut now))?;
++    if ns(&value) > ns(&now) {
++        // Not due: the wake-up of an earlier arming. Ask for this one again,
++        // in case the kernel keeps only the latest request.
++        return timer_request_wakeup(timer_st);
+     }
+-    let buf_to_write = {
+-        event::queue_ctl(
+-            timer_st.eventfd.as_raw_fd(),
+-            timer_st.timerfd.as_raw_fd(),
+-            1,
+-            0,
++
++    if timer_st.evp.sigev_notify == signal::SIGEV_THREAD {
++        if let Some(fun) = timer_st.evp.sigev_notify_function {
++            fun(timer_st.evp.sigev_value);
++        }
++    } else if timer_st.evp.sigev_notify == signal::SIGEV_SIGNAL {
++        Sys::sigqueue(
++            timer_st.process_pid,
++            timer_st.evp.sigev_signo as _,
++            timer_st.evp.sigev_value,
+         )?;
++    }
+ 
+-        syscall::TimeSpec::from(&timer_st.next_wake_time.it_value)
++    let interval = ns(&timer_st.next_wake_time.it_interval);
++    if interval == 0 {
++        timer_st.next_wake_time.it_value = timespec::default();
++        return Ok(());
++    }
++    // The next period starts where this one was due, not when the thread
++    // woke up (no drift); periods already over are skipped (overruns).
++    let periods = (ns(&now) - ns(&value)) / interval + 1;
++    let next = ns(&value) + periods * interval;
++    timer_st.next_wake_time.it_value = timespec {
++        tv_sec: (next / 1_000_000_000) as _,
++        tv_nsec: (next % 1_000_000_000) as _,
+     };
++    timer_request_wakeup(timer_st)
++}
++
++/// Ask the kernel to wake the timer thread at next_wake_time.it_value.
++fn timer_request_wakeup(timer_st: &mut RlctTimer) -> Result<()> {
++    event::queue_ctl(
++        timer_st.eventfd.as_raw_fd(),
++        timer_st.timerfd.as_raw_fd(),
++        1,
++        0,
++    )?;
++    let buf_to_write = syscall::TimeSpec::from(&timer_st.next_wake_time.it_value);
+     let bytes_written = timer_st.timerfd.write(&buf_to_write)?;
+     if bytes_written < size_of::<timespec>() {
+         return Err(Errno(EIO));

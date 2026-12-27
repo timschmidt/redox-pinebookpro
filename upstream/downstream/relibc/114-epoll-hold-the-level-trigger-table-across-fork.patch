@@ -1,0 +1,36 @@
+diff --git a/src/platform/redox/epoll.rs b/src/platform/redox/epoll.rs
+index 6fd50e737a258ce124b6296623b1ed34032737e7..c558402908ced0ba3839a0b94cbd28b1d83ccb70 100644
+--- a/src/platform/redox/epoll.rs
++++ b/src/platform/redox/epoll.rs
+@@ -32,6 +32,20 @@ static LEVEL: Mutex<BTreeMap<(usize, c_int), Level>> = Mutex::new(BTreeMap::new(
+ /// not take the lock.
+ static LEVEL_USED: AtomicBool = AtomicBool::new(false);
+ 
++/// A child forked while another thread held LEVEL (a wait re-arming its
++/// files) would find it locked for good: its next close() hung, as
++/// CPython's subprocess children close fds before exec. fork() now takes
++/// the lock first and both sides release it.
++fn protect_level_across_fork() {
++    extern "C" fn prepare() {
++        unsafe { LEVEL.manual_lock() };
++    }
++    extern "C" fn release() {
++        unsafe { LEVEL.manual_unlock() };
++    }
++    crate::header::pthread::pthread_atfork(Some(prepare), Some(release), Some(release));
++}
++
+ /// Forgets the level-triggered registrations of `fd`, as an epoll file or
+ /// as a watched file, when it is closed (or replaced by dup2). They stayed:
+ /// a new epoll file and files that got the same numbers inherited them, so
+@@ -141,7 +155,9 @@ impl Sys {
+                         data: event.data.into(),
+                     },
+                 )?;
+-                LEVEL_USED.store(true, Ordering::Relaxed);
++                if !LEVEL_USED.swap(true, Ordering::Relaxed) {
++                    protect_level_across_fork();
++                }
+                 LEVEL.lock().insert(
+                     (epfd, fd),
+                     Level {

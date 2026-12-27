@@ -1,0 +1,20 @@
+diff --git a/init/src/main.rs b/init/src/main.rs
+index 4c173160548aa84fdacca98eb72ac058065a8b83..fa4d2249ff3a7d451dd2d3793f6eb1f5a86bfd7d 100644
+--- a/init/src/main.rs
++++ b/init/src/main.rs
+@@ -192,8 +192,14 @@ fn main() {
+ 
+     libredox::call::setrens(0, 0).expect("init: failed to enter null namespace");
+ 
++    // Reap every child: pid -1, not 0, which only waits for init's own
++    // process group, so orphans that called setsid() (daemons, detached
++    // sessions) stayed zombies forever.
+     loop {
+         let mut status = 0;
+-        libredox::call::waitpid(0, &mut status, 0).unwrap();
++        if libredox::call::waitpid(usize::MAX, &mut status, 0).is_err() {
++            // No children right now (ECHILD): wait for some to appear.
++            std::thread::sleep(std::time::Duration::from_secs(1));
++        }
+     }
+ }

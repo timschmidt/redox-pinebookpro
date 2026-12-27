@@ -1,0 +1,232 @@
+diff --git a/dhcpd/src/main.rs b/dhcpd/src/main.rs
+index 377c2a422b1758db65ac57a3b74954f22d20c9c5..ceb9b1dd87bbbaec68ebbd5be4558fc793c470bb 100644
+--- a/dhcpd/src/main.rs
++++ b/dhcpd/src/main.rs
+@@ -2,7 +2,7 @@ use std::fs::{File, OpenOptions};
+ use std::io::{Read, Write};
+ use std::net::{SocketAddr, UdpSocket};
+ use std::time::Duration;
+-use std::{env, process, time};
++use std::{env, mem, process, thread, time};
+ 
+ use dhcp::Dhcp;
+ 
+@@ -98,7 +98,26 @@ impl MacAddr {
+     }
+ }
+ 
++/// Tells netstack that DHCP for `iface` is under way, so that DHCP traffic
++/// goes out of and is accepted from that adapter only, until dropped.
++/// Older netstacks have no such node: then nothing happens.
++struct DhcpClaim<'a>(&'a str);
++
++impl<'a> DhcpClaim<'a> {
++    fn new(iface: &'a str) -> Self {
++        let _ = set_iface_cfg_value(iface, "dhcp", "1");
++        DhcpClaim(iface)
++    }
++}
++
++impl Drop for DhcpClaim<'_> {
++    fn drop(&mut self) {
++        let _ = set_iface_cfg_value(self.0, "dhcp", "0");
++    }
++}
++
+ fn dhcp(iface: &str, verbose: bool) -> Result<(), String> {
++    let _claim = DhcpClaim::new(iface);
+     let current_mac = MacAddr::from_str(get_iface_cfg_value(iface, "mac")?.trim());
+ 
+     let current_ip = get_iface_cfg_value(iface, "addr/list")?
+@@ -135,7 +154,7 @@ fn dhcp(iface: &str, verbose: bool) -> Result<(), String> {
+         "failed to set write timeout"
+     );
+ 
+-    {
++    let discover = {
+         let mut discover = Dhcp {
+             op: 1,
+             htype: 1,
+@@ -183,19 +202,64 @@ fn dhcp(iface: &str, verbose: bool) -> Result<(), String> {
+             *d = *s;
+         }
+ 
+-        let discover_data = unsafe {
+-            std::slice::from_raw_parts((&discover as *const Dhcp) as *const u8, size_of::<Dhcp>())
+-        };
+-
+-        let _sent = try_fmt!(socket.send(discover_data), "failed to send discover");
++        discover
++    };
++    let discover_data = unsafe {
++        std::slice::from_raw_parts((&discover as *const Dhcp) as *const u8, size_of::<Dhcp>())
++    };
+ 
++    let mut offer_data = [0; 65536];
++    // Only an answer to this request: with several adapters, or several
++    // clients on the network, other DHCP traffic can reach the socket.
++    let mut stray = 0;
++    // A Discover sent while the link is still coming up (a USB adapter
++    // appears seconds before it negotiates) is lost: send it again after
++    // growing waits, as other DHCP clients do, rather than waiting long
++    // for an answer to the first.
++    let waits = [2, 4, 8, 16];
++    'offer: for (attempt, wait) in waits.iter().enumerate() {
++        try_fmt!(socket.send(discover_data), "failed to send discover");
+         if verbose {
+             println!("DHCP: Sent Discover");
+         }
++        try_fmt!(
++            socket.set_read_timeout(Some(Duration::from_secs(*wait))),
++            "failed to set read timeout"
++        );
++        loop {
++            let len = match socket.recv(&mut offer_data) {
++                Ok(len) => len,
++                Err(err)
++                    if matches!(
++                        err.kind(),
++                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
++                    ) =>
++                {
++                    if attempt + 1 == waits.len() {
++                        return Err(format!("no offer: {err}"));
++                    }
++                    continue 'offer;
++                }
++                Err(err) => return Err(format!("failed to receive offer: {err}")),
++            };
++            let reply = unsafe { &*(offer_data.as_ptr() as *const Dhcp) };
++            if len >= mem::size_of::<Dhcp>() - reply.options.len()
++                && reply.op == 2
++                && reply.tid == tid
++                && reply.chaddr[..6] == current_mac.bytes
++            {
++                break 'offer;
++            }
++            stray += 1;
++            if stray >= 16 {
++                return Err("no offer for this request".to_string());
++            }
++        }
+     }
+-
+-    let mut offer_data = [0; 65536];
+-    try_fmt!(socket.recv(&mut offer_data), "failed to receive offer");
++    try_fmt!(
++        socket.set_read_timeout(Some(Duration::new(10, 0))),
++        "failed to set read timeout"
++    );
+     let offer = unsafe { &*(offer_data.as_ptr() as *const Dhcp) };
+     if verbose {
+         println!(
+@@ -444,36 +508,93 @@ fn dhcp(iface: &str, verbose: bool) -> Result<(), String> {
+     Ok(())
+ }
+ 
+-fn main() {
+-    let mut verbose = false;
+-    let iface = "eth0";
+-
+-    //TODO: parse iface from the args
+-    for arg in env::args().skip(1) {
+-        match arg.as_ref() {
+-            "-v" => verbose = true,
+-            _ => (),
+-        }
+-    }
++/// Interfaces netstack can have (see its netcfg `ifaces`).
++const IFACES: [&str; 4] = ["eth0", "eth1", "eth2", "eth3"];
++
++/// Whether netstack has an adapter for the interface, and whether it has
++/// an address.
++fn iface_state(iface: &str) -> (bool, bool) {
++    let present = get_iface_cfg_value(iface, "mac")
++        .is_ok_and(|mac| !mac.starts_with("Device not found"));
++    let configured = get_iface_cfg_value(iface, "addr/list")
++        .is_ok_and(|addr| !addr.starts_with("Not configured") && !addr.starts_with("Device not found"));
++    (present, configured)
++}
+ 
++/// Configures one interface, retrying for about ten minutes.
++fn configure_once(iface: &str, verbose: bool) {
+     // The link may come up after dhcpd starts (Wi-Fi joins a network a
+-    // few seconds into boot): keep trying like other DHCP clients, for
+-    // about ten minutes.
++    // few seconds into boot): keep trying like other DHCP clients.
+     const ATTEMPTS: u32 = 20;
+     for attempt in 1..=ATTEMPTS {
+         match dhcp(iface, verbose) {
+             Ok(()) => return,
+             Err(err) if attempt == ATTEMPTS => {
+-                eprintln!("dhcpd: {err}; giving up");
++                eprintln!("dhcpd: {iface}: {err}; giving up");
+                 process::exit(1);
+             }
+             Err(err) => {
+                 if attempt == 1 || verbose {
+-                    eprintln!("dhcpd: {err}; retrying");
++                    eprintln!("dhcpd: {iface}: {err}; retrying");
++                }
++                thread::sleep(Duration::from_secs(2));
++            }
++        }
++    }
++}
++
++/// Configures every interface that has an adapter but no address, as
++/// adapters come and go (a USB Ethernet adapter plugged in later). One at a
++/// time: DHCP uses one port. An interface without an answer (no cable) is
++/// retried quickly at first, then every 30 seconds.
++fn watch(verbose: bool) -> ! {
++    let mut failures = [0u32; IFACES.len()];
++    let mut next_try = [time::Instant::now(); IFACES.len()];
++    loop {
++        for (i, iface) in IFACES.iter().enumerate() {
++            let (present, configured) = iface_state(iface);
++            if !present || configured {
++                // A new adapter gets a fresh start.
++                failures[i] = 0;
++                continue;
++            }
++            if time::Instant::now() < next_try[i] {
++                continue;
++            }
++            match dhcp(iface, verbose) {
++                Ok(()) => {
++                    eprintln!("dhcpd: {iface} configured");
++                    failures[i] = 0;
++                }
++                Err(err) => {
++                    failures[i] += 1;
++                    if failures[i] == 1 || verbose {
++                        eprintln!("dhcpd: {iface}: {err}; will retry");
++                    }
++                    let wait = if failures[i] < 5 { 2 } else { 30 };
++                    next_try[i] = time::Instant::now() + Duration::from_secs(wait);
+                 }
+-                std::thread::sleep(Duration::from_secs(2));
+             }
+         }
++        thread::sleep(Duration::from_secs(2));
++    }
++}
++
++fn main() {
++    let mut verbose = false;
++    let mut iface = None;
++
++    for arg in env::args().skip(1) {
++        match arg.as_ref() {
++            "-v" => verbose = true,
++            name => iface = Some(name.to_string()),
++        }
++    }
++
++    match iface {
++        // One interface, then exit (the old behaviour).
++        Some(iface) => configure_once(&iface, verbose),
++        None => watch(verbose),
+     }
+ }
+ 

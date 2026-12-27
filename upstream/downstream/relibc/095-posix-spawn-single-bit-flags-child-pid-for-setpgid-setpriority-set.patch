@@ -1,0 +1,107 @@
+diff --git a/src/header/spawn/spawn_attr.rs b/src/header/spawn/spawn_attr.rs
+index 409c3498cb1cc52db597ca27e50d028382045ff1..10db4c14bd4a0f86465099c37e71d6a0b398fafd 100644
+--- a/src/header/spawn/spawn_attr.rs
++++ b/src/header/spawn/spawn_attr.rs
+@@ -14,26 +14,28 @@ use crate::{
+     platform::types::pid_t,
+ };
+ 
++// Single bits, as posix_spawnattr_setflags takes them ORed together (the
++// values are Linux's).
+ bitflags::bitflags! {
+     pub struct Flags: c_short
+     {
+-        const POSIX_SPAWN_RESETIDS = 1;
+-        const POSIX_SPAWN_SETPGROUP = 2;
+-        const POSIX_SPAWN_SETSIGDEF = 3;
+-        const POSIX_SPAWN_SETSIGMASK = 4;
+-        const POSIX_SPAWN_SETSCHEDPARAM = 5;
+-        const POSIX_SPAWN_SETSCHEDULER = 6;
+-        const POSIX_SPAWN_SETSID = 7;
++        const POSIX_SPAWN_RESETIDS = 0x01;
++        const POSIX_SPAWN_SETPGROUP = 0x02;
++        const POSIX_SPAWN_SETSIGDEF = 0x04;
++        const POSIX_SPAWN_SETSIGMASK = 0x08;
++        const POSIX_SPAWN_SETSCHEDPARAM = 0x10;
++        const POSIX_SPAWN_SETSCHEDULER = 0x20;
++        const POSIX_SPAWN_SETSID = 0x80;
+     }
+ }
+ 
+-pub const POSIX_SPAWN_RESETIDS: c_short = 1;
+-pub const POSIX_SPAWN_SETPGROUP: c_short = 2;
+-pub const POSIX_SPAWN_SETSIGDEF: c_short = 3;
+-pub const POSIX_SPAWN_SETSIGMASK: c_short = 4;
+-pub const POSIX_SPAWN_SETSCHEDPARAM: c_short = 5;
+-pub const POSIX_SPAWN_SETSCHEDULER: c_short = 6;
+-pub const POSIX_SPAWN_SETSID: c_short = 7;
++pub const POSIX_SPAWN_RESETIDS: c_short = 0x01;
++pub const POSIX_SPAWN_SETPGROUP: c_short = 0x02;
++pub const POSIX_SPAWN_SETSIGDEF: c_short = 0x04;
++pub const POSIX_SPAWN_SETSIGMASK: c_short = 0x08;
++pub const POSIX_SPAWN_SETSCHEDPARAM: c_short = 0x10;
++pub const POSIX_SPAWN_SETSCHEDULER: c_short = 0x20;
++pub const POSIX_SPAWN_SETSID: c_short = 0x80;
+ 
+ /// A spawn attributes object.
+ #[repr(C)]
+diff --git a/src/platform/redox/mod.rs b/src/platform/redox/mod.rs
+index be67361c14a32d78073468a6059c09641c383ca1..a87fcddc40c735ad4372486cbdc1f709d131e57d 100644
+--- a/src/platform/redox/mod.rs
++++ b/src/platform/redox/mod.rs
+@@ -1679,8 +1679,17 @@ impl Pal for Sys {
+         let extra_info = redox_rt::proc::ExtraInfo {
+             cwd: Some(cwd.as_bytes()),
+             // Signals set to be ignored by the calling process
+-            // must also be ignored by the child process
+-            sigignmask: redox_rt::signal::get_sigignmask_to_inherit(),
++            // must also be ignored by the child process, except those that
++            // POSIX_SPAWN_SETSIGDEF sets back to the default action.
++            sigignmask: match fat {
++                Some(attr)
++                    if Flags::from_bits_truncate(attr.flags)
++                        .contains(Flags::POSIX_SPAWN_SETSIGDEF) =>
++                {
++                    redox_rt::signal::get_sigignmask_to_inherit() & !attr.sigdefault
++                }
++                _ => redox_rt::signal::get_sigignmask_to_inherit(),
++            },
+             sigprocmask: if let Some(fat) = fat
+                 && Flags::from_bits(fat.flags)
+                     .unwrap()
+@@ -1702,17 +1711,19 @@ impl Pal for Sys {
+         if let Some(attr) = fat {
+             let flags = Flags::from_bits(attr.flags).ok_or(Errno(EINVAL))?;
+ 
+-            if flags.contains(Flags::POSIX_SPAWN_SETPGROUP) && attr.pgroup != 0 {
+-                redox_rt::sys::posix_setpgid(
+-                    proc_fd.as_raw_fd(),
+-                    usize::try_from(attr.pgroup).map_err(|_| Errno(EINVAL))?,
+-                )?;
++            // pgroup 0 puts the child in a new group of its own.
++            if flags.contains(Flags::POSIX_SPAWN_SETPGROUP) {
++                let pgroup = match attr.pgroup {
++                    0 => child.pid,
++                    pgroup => usize::try_from(pgroup).map_err(|_| Errno(EINVAL))?,
++                };
++                redox_rt::sys::posix_setpgid(child.pid, pgroup)?;
+             }
+ 
+             let set_schedparam = || -> Result<()> {
+                 if setpriority(
+                     PRIO_PROCESS,
+-                    proc_fd.as_raw_fd() as id_t,
++                    child.pid as id_t,
+                     attr.param.sched_priority,
+                 ) as usize
+                     != 0
+@@ -1765,9 +1776,6 @@ impl Pal for Sys {
+                 },
+                 Some(proc_fd.as_raw_fd()),
+             )?;
+-
+-            // if POSIX_SPAWN_SETSIGDEF flag is set, the signals specified in
+-            // sigdefault must have default actions
+         }
+ 
+         let program = program.to_bytes();

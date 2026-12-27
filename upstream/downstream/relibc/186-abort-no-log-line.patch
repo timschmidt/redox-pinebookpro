@@ -1,0 +1,12 @@
+diff --git a/src/header/stdlib/mod.rs b/src/header/stdlib/mod.rs
+index f0893e84a7ef5dc902091e9c1c253e2df80c038d..f545acd0629c42409931c2fd29889586fc777b46 100644
+--- a/src/header/stdlib/mod.rs
++++ b/src/header/stdlib/mod.rs
+@@ -121,7 +121,6 @@ pub unsafe extern "C" fn abort() -> ! {
+         signal::{SIG_UNBLOCK, SIGABRT, raise, sigaddset, sigemptyset, sigprocmask, signal},
+     };
+ 
+-    log::error!("Abort");
+     // POSIX: abnormal termination by SIGABRT (so a parent sees
+     // WTERMSIG == SIGABRT), even if SIGABRT is blocked or ignored; only a
+     // handler that does not return prevents it.

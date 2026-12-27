@@ -1,0 +1,144 @@
+diff --git a/src/arch/aarch64/device/watchdog.rs b/src/arch/aarch64/device/watchdog.rs
+index f90a88298352e3d27abeb9748c7ed23fb4c3d40e..e55d95bfc2e723493eb5b2df9e0aac5226f4ffd0 100644
+--- a/src/arch/aarch64/device/watchdog.rs
++++ b/src/arch/aarch64/device/watchdog.rs
+@@ -21,7 +21,9 @@ use crate::dtb::{get_mmio_address, Fdt};
+ 
+ const WDT_CR: usize = 0x00;
+ const WDT_TORR: usize = 0x04;
++const WDT_CCVR: usize = 0x08;
+ const WDT_CRR: usize = 0x0c;
++const WDT_STAT: usize = 0x10;
+ const WDT_CRR_RESTART: u32 = 0x76;
+ 
+ static BASE: AtomicUsize = AtomicUsize::new(0);
+@@ -76,15 +78,28 @@ pub unsafe fn init(fdt: &Fdt<'_>) {
+ 
+ /// Resets the board through the watchdog: shortest timeout, reset on the
+ /// first one, no more restarts. Unlike PSCI SYSTEM_RESET this needs no
+-/// firmware, which has been seen to stop partway (board still running, no
+-/// reset). Returns after about a second if no reset happened, or at once
+-/// without a watchdog, so the caller can try another way.
++/// firmware. Returns after about a second if no reset happened, or at once
++/// without a watchdog, so the caller can try another way. Writes what it
++/// sees to the persistent log without taking locks: it runs from the
++/// serial receive interrupt with the console locked.
+ pub fn reset_now() {
++    use core::fmt::Write;
+     let base = BASE.load(Ordering::Acquire);
++    let mut w = super::hangdiag::Raw;
+     if base == 0 {
++        let _ = writeln!(w, "reset: no watchdog");
+         return;
+     }
+     FORCED.store(1, Ordering::Release);
++    let reg = |off: usize| unsafe { read_volatile((base + off) as *const u32) };
++    let _ = writeln!(
++        w,
++        "reset: watchdog before cr {:#x} torr {:#x} ccvr {:#x} stat {:#x}",
++        reg(WDT_CR),
++        reg(WDT_TORR),
++        reg(WDT_CCVR),
++        reg(WDT_STAT)
++    );
+     unsafe {
+         // TOP = 0: 2^16 watchdog clock cycles.
+         write_volatile((base + WDT_TORR) as *mut u32, 0);
+@@ -93,9 +108,29 @@ pub fn reset_now() {
+         write_volatile((base + WDT_CRR) as *mut u32, WDT_CRR_RESTART);
+     }
+     let (start, freq) = counter();
++    let mut reported = false;
+     while counter().0.wrapping_sub(start) < freq {
++        if !reported && counter().0.wrapping_sub(start) > freq / 100 {
++            reported = true;
++            let _ = writeln!(
++                w,
++                "reset: watchdog after 10 ms cr {:#x} torr {:#x} ccvr {:#x} stat {:#x}",
++                reg(WDT_CR),
++                reg(WDT_TORR),
++                reg(WDT_CCVR),
++                reg(WDT_STAT)
++            );
++        }
+         core::hint::spin_loop();
+     }
++    let _ = writeln!(w, "reset: watchdog did not reset the board");
++}
++
++/// Undoes `reset_now` after a reset that did not happen: normal timeout
++/// and response mode again, restarted from the timer tick.
++pub fn cancel_reset() {
++    FORCED.store(0, Ordering::Release);
++    resume();
+ }
+ 
+ /// How long a trial boot may take to confirm itself.
+diff --git a/src/arch/aarch64/stop.rs b/src/arch/aarch64/stop.rs
+index c71bd74f30a9eaa1c01616b1fdb0321eab71dba9..391cf578aae08f6821db36a6cede7f137aeeb006 100644
+--- a/src/arch/aarch64/stop.rs
++++ b/src/arch/aarch64/stop.rs
+@@ -1,7 +1,14 @@
+ use crate::{arch::device::psci, sync::CleanLockToken};
+ 
+ fn halt_after_failed_psci(operation: &str, error: psci::CallError) -> ! {
+-    error!("PSCI {} failed: {:?}", operation, error);
++    use core::fmt::Write;
++    // No logger: the caller may hold the console lock (serial magic key).
++    let _ = writeln!(
++        crate::arch::device::hangdiag::Raw,
++        "PSCI {} failed: {:?}",
++        operation,
++        error
++    );
+     loop {
+         unsafe {
+             crate::arch::interrupt::disable();
+@@ -10,6 +17,23 @@ fn halt_after_failed_psci(operation: &str, error: psci::CallError) -> ! {
+     }
+ }
+ 
++/// Serial magic key reset. Like `emergency_reset`, but if neither the
++/// watchdog nor PSCI resets the board it says so and returns, so that the
++/// console and the rest of the system keep working.
++pub unsafe fn magic_reset() {
++    use core::fmt::Write;
++    crate::arch::device::watchdog::reset_now();
++    let _ = writeln!(crate::arch::device::hangdiag::Raw, "reset: trying PSCI");
++    if let Err(error) = psci::system_reset() {
++        let _ = writeln!(
++            crate::arch::device::hangdiag::Raw,
++            "reset: PSCI SYSTEM_RESET failed: {:?}; carrying on",
++            error
++        );
++    }
++    crate::arch::device::watchdog::cancel_reset();
++}
++
+ pub unsafe fn kreset() -> ! {
+     println!("kreset");
+     match psci::system_reset() {
+@@ -20,6 +44,10 @@ pub unsafe fn kreset() -> ! {
+ 
+ pub unsafe fn emergency_reset() -> ! {
+     crate::arch::device::watchdog::reset_now();
++    {
++        use core::fmt::Write;
++        let _ = writeln!(crate::arch::device::hangdiag::Raw, "reset: trying PSCI");
++    }
+     match psci::system_reset() {
+         Ok(()) => unreachable!(),
+         Err(error) => halt_after_failed_psci("SYSTEM_RESET", error),
+diff --git a/src/devices/serial.rs b/src/devices/serial.rs
+index 0b390e5d992b737731ab928bcd6671055057c01e..a288060409525ae1878d2b30539220e5c745a14e 100644
+--- a/src/devices/serial.rs
++++ b/src/devices/serial.rs
+@@ -171,7 +171,7 @@ fn magic_key(c: u8) -> bool {
+             COUNT.store(0, Ordering::Relaxed);
+             #[cfg(target_arch = "aarch64")]
+             unsafe {
+-                crate::arch::stop::emergency_reset();
++                crate::arch::stop::magic_reset();
+             }
+         }
+         0x1d => {

@@ -1,0 +1,862 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 05d604c115512425a383b14ec3cca59a81a7a333..f1852022df48e2b1bd7327f84a7a5d0bdeb9f725 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -2134,6 +2134,21 @@ dependencies = [
+  "redox_syscall 0.9.5",
+ ]
+ 
++[[package]]
++name = "rk3399-powerd"
++version = "0.1.0"
++dependencies = [
++ "common",
++ "daemon",
++ "fdt",
++ "libc",
++ "libredox 0.2.0",
++ "log",
++ "redox-scheme",
++ "redox_syscall 0.9.5",
++ "scheme-utils",
++]
++
+ [[package]]
+ name = "ron"
+ version = "0.12.3"
+diff --git a/Cargo.toml b/Cargo.toml
+index 8d942887b4c12faf0d6b223dd9df8e003ff5c457..4c40bd28034da61cdd294f30c7608b8c5e7b9bef 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -55,6 +55,8 @@ members = [
+     "drivers/net/rtl8168d",
+     "drivers/net/virtio-netd",
+ 
++    "drivers/power/rk3399-powerd",
++
+     "drivers/redoxerd",
+ 
+     "drivers/storage/ahcid",
+diff --git a/Makefile b/Makefile
+index 3ff0ed43d901f3b24a85daa724355aed2cd785fe..488a3baaa99b9d57d930dfa139c1ba99cc82019f 100644
+--- a/Makefile
++++ b/Makefile
+@@ -44,6 +44,8 @@ ifeq ($(TARGET),aarch64-unknown-redox)
+ # it spawns the class drivers (usbhidd etc.) from /usr/lib/drivers; started by
+ # init.d/10_ohcid.service.
+ 	DRIVERS_BINS += ohcid
++# Pinebook Pro power daemon (RTC, fuel gauge, DC-in); init.d/05_rk3399-powerd.service.
++	DRIVERS_BINS += rk3399-powerd
+ endif
+ 
+ # For testing/benchmarking only
+diff --git a/drivers/power/rk3399-powerd/Cargo.toml b/drivers/power/rk3399-powerd/Cargo.toml
+new file mode 100644
+index 0000000000000000000000000000000000000000..810cf0b817f90fd18f8e23bc8b9aad74fa08e90b
+--- /dev/null
++++ b/drivers/power/rk3399-powerd/Cargo.toml
+@@ -0,0 +1,20 @@
++[package]
++name = "rk3399-powerd"
++description = "Pinebook Pro (RK3399) power daemon: RK808 RTC, CW2015 fuel gauge, DC-in detect"
++version = "0.1.0"
++edition = "2021"
++
++[dependencies]
++fdt.workspace = true
++libc.workspace = true
++log.workspace = true
++common = { path = "../../common" }
++daemon = { path = "../../../daemon" }
++scheme-utils = { path = "../../../scheme-utils" }
++
++libredox.workspace = true
++redox_syscall = { workspace = true, features = ["std"] }
++redox-scheme.workspace = true
++
++[lints]
++workspace = true
+diff --git a/drivers/power/rk3399-powerd/src/charger.rs b/drivers/power/rk3399-powerd/src/charger.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..11e81b11ef3655572bd3d8303b16008c6a8695bf
+--- /dev/null
++++ b/drivers/power/rk3399-powerd/src/charger.rs
+@@ -0,0 +1,43 @@
++//! DC-in ("gpio-charger") detection via the RK3399 GPIO data register.
++//! Strictly read-only.
++
++use log::{info, warn};
++
++use crate::dt::GpioLine;
++use crate::mmio::Mmio;
++
++const GPIO_SWPORTA_DDR: usize = 0x04;
++const GPIO_EXT_PORTA: usize = 0x50;
++
++pub struct DcCharger {
++    line: GpioLine,
++    regs: Mmio,
++}
++
++impl DcCharger {
++    pub fn new(line: GpioLine) -> Result<Self, String> {
++        let regs = Mmio::map(line.base, 0x100, false)?;
++        let ddr = regs.r32(GPIO_SWPORTA_DDR);
++        if ddr & (1 << line.pin) != 0 {
++            warn!(
++                "DC-in GPIO{}[{}] is configured as an output (DDR {ddr:#010x}); reading anyway",
++                line.bank, line.pin
++            );
++        }
++        let this = Self { line, regs };
++        info!(
++            "DC-in detect: GPIO{} pin {} (active {}), EXT_PORTA {:#010x} => online={}",
++            line.bank,
++            line.pin,
++            if line.active_low { "low" } else { "high" },
++            this.regs.r32(GPIO_EXT_PORTA),
++            u8::from(this.online())
++        );
++        Ok(this)
++    }
++
++    pub fn online(&self) -> bool {
++        let level = self.regs.r32(GPIO_EXT_PORTA) & (1 << self.line.pin) != 0;
++        level != self.line.active_low
++    }
++}
+diff --git a/drivers/power/rk3399-powerd/src/cw2015.rs b/drivers/power/rk3399-powerd/src/cw2015.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..3aed5c6394801de8a932be72c2e74021ae039291
+--- /dev/null
++++ b/drivers/power/rk3399-powerd/src/cw2015.rs
+@@ -0,0 +1,104 @@
++//! CellWise CW2015 fuel gauge (read-only apart from waking it up).
++//!
++//! Reference: Linux drivers/power/supply/cw2015_battery.c.
++//! The battery profile (0x10..0x4f) and CONFIG are never written: if the
++//! firmware or a previous OS left no profile, the gauge's defaults are used.
++
++use log::{info, warn};
++
++use crate::i2c::{I2c, I2cError};
++
++const REG_VERSION: u8 = 0x00;
++const REG_VCELL: u8 = 0x02;
++const REG_SOC: u8 = 0x04;
++const REG_RRT_ALERT: u8 = 0x06;
++const REG_CONFIG: u8 = 0x08;
++const REG_MODE: u8 = 0x0a;
++
++const MODE_SLEEP_MASK: u8 = 0b11 << 6;
++const MODE_SLEEP: u8 = 0b11 << 6;
++const MODE_NORMAL: u8 = 0x00;
++const CONFIG_UPDATE_FLG: u8 = 1 << 1;
++const RRT_MASK: u16 = 0x1fff;
++const RRT_ALERT: u16 = 1 << 15;
++const VCELL_MASK: u16 = 0x3fff;
++const VCELL_UV_PER_LSB: u32 = 305;
++
++pub struct Cw2015 {
++    addr: u8,
++}
++
++#[derive(Clone, Copy, Debug)]
++pub struct Reading {
++    pub voltage_uv: u32,
++    /// State of charge in percent (0..=100 normally).
++    pub soc: u8,
++    /// Remaining run time in minutes as estimated by the gauge.
++    pub rrt_min: u16,
++    pub alert: bool,
++}
++
++impl Cw2015 {
++    pub fn new(addr: u8) -> Self {
++        Self { addr }
++    }
++
++    /// Probe the gauge and wake it from sleep mode if necessary.
++    pub fn init(&self, i2c: &I2c) -> Result<(), I2cError> {
++        let version = i2c.read_reg(self.addr, REG_VERSION)?;
++        let config = i2c.read_reg(self.addr, REG_CONFIG)?;
++        let mode = i2c.read_reg(self.addr, REG_MODE)?;
++        info!(
++            "CW2015 at {:#04x}: VERSION {version:#04x} CONFIG {config:#04x} MODE {mode:#04x}",
++            self.addr
++        );
++        if config & CONFIG_UPDATE_FLG == 0 {
++            warn!("CW2015: no battery profile loaded (CONFIG.UPDATE_FLG clear); readings use the gauge defaults");
++        }
++        if mode & MODE_SLEEP_MASK == MODE_SLEEP {
++            info!("CW2015: in sleep mode, waking (MODE {mode:#04x} -> {MODE_NORMAL:#04x})");
++            i2c.write_reg(self.addr, REG_MODE, MODE_NORMAL)?;
++            let after = i2c.read_reg(self.addr, REG_MODE)?;
++            info!("CW2015: MODE now {after:#04x}");
++        }
++        Ok(())
++    }
++
++    /// Is the gauge in sleep mode? Woken again if so (another agent, e.g. a
++    /// reset of the gauge, might have put it back to sleep).
++    fn ensure_awake(&self, i2c: &I2c) -> Result<(), I2cError> {
++        let mode = i2c.read_reg(self.addr, REG_MODE)?;
++        if mode & MODE_SLEEP_MASK == MODE_SLEEP {
++            warn!("CW2015: found in sleep mode (MODE {mode:#04x}), waking");
++            i2c.write_reg(self.addr, REG_MODE, MODE_NORMAL)?;
++        }
++        Ok(())
++    }
++
++    fn read_word(&self, i2c: &I2c, reg: u8) -> Result<u16, I2cError> {
++        let mut b = [0u8; 2];
++        i2c.read_regs(self.addr, reg, &mut b)?;
++        Ok(u16::from_be_bytes(b))
++    }
++
++    pub fn read(&self, i2c: &I2c) -> Result<Reading, I2cError> {
++        self.ensure_awake(i2c)?;
++        // Word registers are big endian and read with one 2-byte transfer
++        // each, as Linux does (cw_read_word). VCELL is averaged over three
++        // samples like Linux.
++        let mut vsum: u32 = 0;
++        for _ in 0..3 {
++            vsum += u32::from(self.read_word(i2c, REG_VCELL)? & VCELL_MASK);
++        }
++        let vcell = vsum / 3;
++        let mut soc = [0u8; 2];
++        i2c.read_regs(self.addr, REG_SOC, &mut soc)?;
++        let rrt = self.read_word(i2c, REG_RRT_ALERT)?;
++        Ok(Reading {
++            voltage_uv: vcell * VCELL_UV_PER_LSB,
++            soc: soc[0],
++            rrt_min: rrt & RRT_MASK,
++            alert: rrt & RRT_ALERT != 0,
++        })
++    }
++}
+diff --git a/drivers/power/rk3399-powerd/src/dt.rs b/drivers/power/rk3399-powerd/src/dt.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..92f2f88d9b141a85248a5ede61cc7fde99e01f74
+--- /dev/null
++++ b/drivers/power/rk3399-powerd/src/dt.rs
+@@ -0,0 +1,253 @@
++//! Device tree lookups.
++//!
++//! Only raw property accessors are used: the fdt crate's `Node::reg()` and
++//! `Node::parent()` can panic on some nodes of the RK3399 device trees, and
++//! the children of I2C buses have `#size-cells = 0`, which `reg()` would have
++//! to interpret through the parent node.
++
++use log::warn;
++
++type DtParser<'a> = (
++    fdt::parsing::unaligned::UnalignedParser<'a>,
++    fdt::parsing::Panic,
++);
++pub type Fdt<'a> = fdt::Fdt<'a, DtParser<'a>>;
++pub type DtNode<'a> = fdt::nodes::Node<'a, DtParser<'a>>;
++
++/// RK3399 GPIO bank base addresses (rk3399.dtsi), indexed by bank number.
++pub const RK3399_GPIO_BASES: [usize; 5] = [
++    0xff72_0000,
++    0xff73_0000,
++    0xff78_0000,
++    0xff78_8000,
++    0xff79_0000,
++];
++
++pub fn read_dtb() -> Option<Vec<u8>> {
++    match std::fs::read("/scheme/kernel.dtb") {
++        Ok(data) if !data.is_empty() => Some(data),
++        Ok(_) => None,
++        Err(err) => {
++            warn!("cannot read /scheme/kernel.dtb: {err}");
++            None
++        }
++    }
++}
++
++fn prop_bytes<'a>(node: &DtNode<'a>, name: &str) -> Option<&'a [u8]> {
++    node.raw_property(name).map(|p| p.value)
++}
++
++pub fn prop_u32s(node: &DtNode<'_>, name: &str) -> Vec<u32> {
++    prop_bytes(node, name)
++        .map(|v| {
++            v.chunks_exact(4)
++                .map(|c| u32::from_be_bytes([c[0], c[1], c[2], c[3]]))
++                .collect()
++        })
++        .unwrap_or_default()
++}
++
++pub fn prop_u32(node: &DtNode<'_>, name: &str) -> Option<u32> {
++    prop_u32s(node, name).first().copied()
++}
++
++pub fn has_compatible(node: &DtNode<'_>, compatible: &[&str]) -> bool {
++    prop_bytes(node, "compatible").is_some_and(|v| {
++        v.split(|&b| b == 0)
++            .filter(|s| !s.is_empty())
++            .any(|s| compatible.iter().any(|c| c.as_bytes() == s))
++    })
++}
++
++/// `status` absent or "okay"/"ok" means enabled.
++pub fn is_okay(node: &DtNode<'_>) -> bool {
++    match prop_bytes(node, "status") {
++        None => true,
++        Some(v) => {
++            let s = v.split(|&b| b == 0).next().unwrap_or(&[]);
++            s == b"okay" || s == b"ok"
++        }
++    }
++}
++
++pub fn node_name(node: &DtNode<'_>) -> String {
++    format!("{}", node.name())
++}
++
++/// First address of a top-level RK3399 node (`#address-cells` is 2 at the
++/// root, 1 in some trees); parsed from the raw `reg` bytes.
++fn top_level_reg_addr(node: &DtNode<'_>) -> Option<usize> {
++    let cells = prop_u32s(node, "reg");
++    match cells.len() {
++        // <addr-hi addr-lo size-hi size-lo>
++        4 => Some(((u64::from(cells[0]) << 32) | u64::from(cells[1])) as usize),
++        // <addr size>
++        2 => Some(cells[0] as usize),
++        n if n >= 4 && n.is_multiple_of(4) => {
++            Some(((u64::from(cells[0]) << 32) | u64::from(cells[1])) as usize)
++        }
++        _ => None,
++    }
++}
++
++pub fn find_by_phandle<'a>(fdt: &Fdt<'a>, phandle: u32) -> Option<DtNode<'a>> {
++    fdt.all_nodes().map(|(_depth, n)| n).find(|n| {
++        prop_u32(n, "phandle") == Some(phandle) || prop_u32(n, "linux,phandle") == Some(phandle)
++    })
++}
++
++/// One `rockchip,pins` entry.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct PinMux {
++    pub bank: u32,
++    pub pin: u32,
++    pub func: u32,
++}
++
++/// An enabled-or-not rk3x I2C controller node.
++#[derive(Clone, Debug)]
++pub struct I2cBus {
++    pub name: String,
++    pub base: usize,
++    pub okay: bool,
++    pub bus_hz: Option<u32>,
++    pub rise_ns: Option<u32>,
++    pub fall_ns: Option<u32>,
++    /// Pin muxing from `pinctrl-0`; `None` if it could not be resolved.
++    pub pins: Option<Vec<PinMux>>,
++}
++
++/// A device on an I2C bus.
++#[derive(Clone, Debug)]
++pub struct I2cDevice {
++    pub bus: I2cBus,
++    pub addr: u8,
++    pub okay: bool,
++}
++
++fn resolve_pinctrl(fdt: &Fdt<'_>, node: &DtNode<'_>) -> Option<Vec<PinMux>> {
++    let phandles = prop_u32s(node, "pinctrl-0");
++    if phandles.is_empty() {
++        return None;
++    }
++    let mut pins = Vec::new();
++    for ph in phandles {
++        let cfg = find_by_phandle(fdt, ph)?;
++        let quads = prop_u32s(&cfg, "rockchip,pins");
++        if quads.is_empty() || !quads.len().is_multiple_of(4) {
++            return None;
++        }
++        for q in quads.chunks_exact(4) {
++            pins.push(PinMux {
++                bank: q[0],
++                pin: q[1],
++                func: q[2],
++            });
++        }
++    }
++    Some(pins)
++}
++
++fn i2c_bus(fdt: &Fdt<'_>, node: &DtNode<'_>) -> Option<I2cBus> {
++    Some(I2cBus {
++        name: node_name(node),
++        base: top_level_reg_addr(node)?,
++        okay: is_okay(node),
++        bus_hz: prop_u32(node, "clock-frequency"),
++        rise_ns: prop_u32(node, "i2c-scl-rising-time-ns"),
++        fall_ns: prop_u32(node, "i2c-scl-falling-time-ns"),
++        pins: resolve_pinctrl(fdt, node),
++    })
++}
++
++/// Look up an rk3x I2C controller node by its register base.
++pub fn find_i2c_bus(fdt: &Fdt<'_>, base: usize) -> Option<I2cBus> {
++    fdt.all_compatible(&["rockchip,rk3399-i2c"])
++        .filter_map(|n| i2c_bus(fdt, &n))
++        .find(|b| b.base == base)
++}
++
++/// Find the first device with one of the given compatibles that is a child
++/// of an rk3x I2C controller.
++pub fn find_i2c_device(fdt: &Fdt<'_>, compatible: &[&str]) -> Option<I2cDevice> {
++    for bus_node in fdt.all_compatible(&["rockchip,rk3399-i2c"]) {
++        for child in bus_node.children().iter() {
++            if !has_compatible(&child, compatible) {
++                continue;
++            }
++            let Some(addr) = prop_u32(&child, "reg") else {
++                warn!("I2C device {} has no reg", node_name(&child));
++                continue;
++            };
++            let Some(bus) = i2c_bus(fdt, &bus_node) else {
++                warn!("I2C bus {} has no usable reg", node_name(&bus_node));
++                continue;
++            };
++            if addr > 0x7f {
++                warn!(
++                    "I2C device {} has a 10-bit address {addr:#x}",
++                    node_name(&child)
++                );
++                continue;
++            }
++            return Some(I2cDevice {
++                bus,
++                addr: addr as u8,
++                okay: is_okay(&child),
++            });
++        }
++    }
++    None
++}
++
++/// A GPIO line.
++#[derive(Clone, Copy, Debug)]
++pub struct GpioLine {
++    pub bank: usize,
++    pub base: usize,
++    pub pin: u32,
++    pub active_low: bool,
++}
++
++/// The `gpio-charger` (DC-in detect) line, if described.
++pub fn find_dc_charger(fdt: &Fdt<'_>) -> Option<GpioLine> {
++    let node = fdt.all_compatible(&["gpio-charger"]).find(is_okay)?;
++    let mut spec = prop_u32s(&node, "gpios");
++    if spec.is_empty() {
++        spec = prop_u32s(&node, "charger-detect-gpios");
++    }
++    if spec.len() < 3 {
++        warn!(
++            "gpio-charger {}: unsupported gpios property {spec:?}",
++            node_name(&node)
++        );
++        return None;
++    }
++    let ctrl = find_by_phandle(fdt, spec[0])?;
++    let base = top_level_reg_addr(&ctrl)?;
++    let bank = RK3399_GPIO_BASES.iter().position(|&b| b == base)?;
++    if spec[1] >= 32 {
++        return None;
++    }
++    Some(GpioLine {
++        bank,
++        base,
++        pin: spec[1],
++        // GPIO_ACTIVE_LOW = 1
++        active_low: spec[2] & 1 != 0,
++    })
++}
++
++/// Register base of the first enabled top-level node with the compatible.
++pub fn find_reg_by_compatible(fdt: &Fdt<'_>, compatible: &str) -> Option<usize> {
++    fdt.all_compatible(&[compatible])
++        .filter(is_okay)
++        .find_map(|n| top_level_reg_addr(&n))
++}
++
++/// Does the root node carry one of the given compatibles?
++pub fn machine_is(fdt: &Fdt<'_>, compatible: &[&str]) -> bool {
++    fdt.find_node("/")
++        .is_some_and(|root| has_compatible(&root, compatible))
++}
+diff --git a/drivers/power/rk3399-powerd/src/mmio.rs b/drivers/power/rk3399-powerd/src/mmio.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..871fdb7901bbc7b905bd9337870f998412ac8b09
+--- /dev/null
++++ b/drivers/power/rk3399-powerd/src/mmio.rs
+@@ -0,0 +1,63 @@
++//! Physically mapped register windows.
++
++use std::ptr;
++
++const PAGE_SIZE: usize = 4096;
++
++/// A physically mapped register window (device memory, 32-bit accesses).
++pub struct Mmio {
++    base: *mut u8,
++    len: usize,
++    phys: usize,
++}
++
++impl Mmio {
++    /// Map `len` bytes of physical address space starting at `phys`.
++    /// `phys` does not need to be page aligned.
++    pub fn map(phys: usize, len: usize, writable: bool) -> Result<Self, String> {
++        let page_base = phys & !(PAGE_SIZE - 1);
++        let offset = phys - page_base;
++        let map_len = (offset + len).next_multiple_of(PAGE_SIZE);
++        let prot = if writable {
++            common::Prot::RW
++        } else {
++            common::Prot::RO
++        };
++        let virt =
++            unsafe { common::physmap(page_base, map_len, prot, common::MemoryType::DeviceMemory) }
++                .map_err(|err| format!("failed to map {phys:#x}+{len:#x}: {err}"))?;
++        Ok(Self {
++            base: unsafe { (virt as *mut u8).add(offset) },
++            len,
++            phys,
++        })
++    }
++
++    #[inline]
++    fn check(&self, off: usize) {
++        assert!(
++            off.is_multiple_of(4) && off + 4 <= self.len,
++            "MMIO access out of range: {off:#x} in window {:#x}+{:#x}",
++            self.phys,
++            self.len
++        );
++    }
++
++    #[inline]
++    pub fn r32(&self, off: usize) -> u32 {
++        self.check(off);
++        unsafe { ptr::read_volatile(self.base.add(off) as *const u32) }
++    }
++
++    #[inline]
++    pub fn w32(&self, off: usize, val: u32) {
++        self.check(off);
++        unsafe { ptr::write_volatile(self.base.add(off) as *mut u32, val) }
++    }
++}
++
++/// Rockchip GRF/CRU "hiword mask" write value: the upper 16 bits select
++/// which of the lower 16 bits are written.
++pub const fn hiword_update(val: u32, mask: u32, shift: u32) -> u32 {
++    ((val & mask) << shift) | ((mask << shift) << 16)
++}
+diff --git a/drivers/power/rk3399-powerd/src/rk808.rs b/drivers/power/rk3399-powerd/src/rk808.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..68bea0f213b4dc0d6fffd608d4b4f13b83d968aa
+--- /dev/null
++++ b/drivers/power/rk3399-powerd/src/rk808.rs
+@@ -0,0 +1,185 @@
++//! RK808 PMIC: RTC readout and (explicitly requested) power off.
++//!
++//! SAFETY POLICY: the RK808 also drives every power rail of the board. This
++//! module only ever writes
++//! - RTC_CTRL (0x10): the GET_TIME bit (to latch the shadow time registers)
++//!   and the READSEL bit (cleared, to read the latched copy, as Linux does
++//!   at probe); all other bits are written back unchanged;
++//! - DEVCTRL (0x4b): DEV_OFF_RST, only from [`Rk808::power_off`].
++//!
++//! Reference: Linux drivers/rtc/rtc-rk808.c, drivers/mfd/rk8xx-core.c,
++//! include/linux/mfd/rk808.h.
++
++use log::{info, warn};
++
++use crate::i2c::{I2c, I2cError};
++use crate::time::{civil_to_epoch, DateTime};
++
++const REG_SECONDS: u8 = 0x00;
++const REG_RTC_CTRL: u8 = 0x10;
++const REG_RTC_STATUS: u8 = 0x11;
++const REG_DEVCTRL: u8 = 0x4b;
++
++const RTC_CTRL_STOP: u8 = 1 << 0;
++const RTC_CTRL_AMPM_MODE: u8 = 1 << 3;
++const RTC_CTRL_GET_TIME: u8 = 1 << 6;
++const RTC_CTRL_READSEL: u8 = 1 << 7;
++
++/// Linux uses DEV_OFF_RST (bit 3) rather than DEV_OFF (bit 0) to power off
++/// the RK808 (rk8xx-core.c, rk808_power_off).
++const DEVCTRL_DEV_OFF_RST: u8 = 1 << 3;
++
++/// Years before this are treated as "RTC never set".
++const MIN_PLAUSIBLE_YEAR: i64 = 2020;
++
++pub struct Rk808 {
++    addr: u8,
++}
++
++#[derive(Debug)]
++pub enum RtcError {
++    I2c(I2cError),
++    Stopped,
++    Invalid(String),
++}
++
++impl std::fmt::Display for RtcError {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        match self {
++            RtcError::I2c(e) => write!(f, "I2C error: {e}"),
++            RtcError::Stopped => write!(f, "RTC is stopped (RTC_CTRL.STOP_RTC set)"),
++            RtcError::Invalid(s) => write!(f, "invalid time: {s}"),
++        }
++    }
++}
++
++impl From<I2cError> for RtcError {
++    fn from(e: I2cError) -> Self {
++        RtcError::I2c(e)
++    }
++}
++
++fn bcd(v: u8, mask: u8, what: &str) -> Result<u8, RtcError> {
++    let v = v & mask;
++    let (hi, lo) = (v >> 4, v & 0xf);
++    if hi > 9 || lo > 9 {
++        return Err(RtcError::Invalid(format!(
++            "{what} register {v:#04x} is not BCD"
++        )));
++    }
++    Ok(hi * 10 + lo)
++}
++
++/// The RK808 calendar wrongly has a November 31st. Linux counts the
++/// number of such days since 2016 (when the driver started compensating)
++/// and adds them back (rtc-rk808.c, rockchip_to_gregorian).
++fn nov2dec_transitions(year: i64, month: u32) -> i64 {
++    year - 2016 + i64::from(month > 11)
++}
++
++impl Rk808 {
++    pub fn new(addr: u8) -> Self {
++        Self { addr }
++    }
++
++    /// Read the raw time registers after latching the shadow copy.
++    fn read_raw(&self, i2c: &I2c) -> Result<([u8; 7], u8, u8), RtcError> {
++        let ctrl = i2c.read_reg(self.addr, REG_RTC_CTRL)?;
++        let status = i2c.read_reg(self.addr, REG_RTC_STATUS)?;
++        if ctrl & RTC_CTRL_STOP != 0 {
++            warn!("RK808 RTC_CTRL {ctrl:#04x}: RTC is stopped, not latching");
++            return Err(RtcError::Stopped);
++        }
++        let base = ctrl & !(RTC_CTRL_GET_TIME | RTC_CTRL_READSEL);
++        // Latch the current time into the shadow registers (rising edge of
++        // GET_TIME), then clear GET_TIME again. The second I2C write takes
++        // far longer than the required 31.25 us (one 32 kHz cycle).
++        i2c.write_reg(self.addr, REG_RTC_CTRL, base | RTC_CTRL_GET_TIME)?;
++        i2c.write_reg(self.addr, REG_RTC_CTRL, base)?;
++        let mut regs = [0u8; 7];
++        i2c.read_regs(self.addr, REG_SECONDS, &mut regs)?;
++        Ok((regs, ctrl, status))
++    }
++
++    /// Read the RTC and convert it to Unix time (UTC). Returns an error if
++    /// the RTC is stopped or reports an invalid/implausible time.
++    pub fn read_time(&self, i2c: &I2c) -> Result<(DateTime, i64), RtcError> {
++        let (r, ctrl, status) = self.read_raw(i2c)?;
++        log::debug!(
++            "RK808 RTC raw {:02x?} RTC_CTRL {ctrl:#04x} RTC_STATUS {status:#04x}",
++            r
++        );
++        if ctrl & RTC_CTRL_AMPM_MODE != 0 {
++            warn!("RK808 RTC_CTRL {ctrl:#04x} has AMPM_MODE set; hours are interpreted as 24h like Linux does");
++        }
++        let sec = bcd(r[0], 0x7f, "seconds")?;
++        let min = bcd(r[1], 0x7f, "minutes")?;
++        let hour = bcd(r[2], 0x3f, "hours")?;
++        let day = bcd(r[3], 0x3f, "days")?;
++        let month = bcd(r[4], 0x1f, "months")?;
++        let year = 2000 + i64::from(bcd(r[5], 0xff, "years")?);
++        if sec > 59
++            || min > 59
++            || hour > 23
++            || !(1..=31).contains(&day)
++            || !(1..=12).contains(&month)
++        {
++            return Err(RtcError::Invalid(format!(
++                "{year:04}-{month:02}-{day:02} {hour:02}:{min:02}:{sec:02}"
++            )));
++        }
++        if year < MIN_PLAUSIBLE_YEAR {
++            return Err(RtcError::Invalid(format!(
++                "{year:04}-{month:02}-{day:02} {hour:02}:{min:02}:{sec:02} (RTC not set?)"
++            )));
++        }
++        // Day numbers are counted linearly, so "Nov 31" lands on Dec 1 and
++        // the accumulated missing days are added back afterwards.
++        let naive = civil_to_epoch(year, u32::from(month), u32::from(day))
++            + i64::from(hour) * 3600
++            + i64::from(min) * 60
++            + i64::from(sec);
++        let epoch = naive + nov2dec_transitions(year, u32::from(month)) * 86400;
++        Ok((DateTime::from_epoch(epoch), epoch))
++    }
++
++    /// Log the RTC control/status registers (read-only).
++    pub fn log_state(&self, i2c: &I2c) {
++        match (
++            i2c.read_reg(self.addr, REG_RTC_CTRL),
++            i2c.read_reg(self.addr, REG_RTC_STATUS),
++        ) {
++            (Ok(ctrl), Ok(status)) => {
++                info!(
++                    "RK808 at {:#04x}: RTC_CTRL {ctrl:#04x} RTC_STATUS {status:#04x}",
++                    self.addr
++                )
++            }
++            (Err(e), _) | (_, Err(e)) => warn!("RK808 at {:#04x}: not responding: {e}", self.addr),
++        }
++    }
++
++    /// Turn the board off. Only called on an explicit request.
++    pub fn power_off(&self, i2c: &I2c) -> Result<(), I2cError> {
++        let devctrl = i2c.read_reg(self.addr, REG_DEVCTRL)?;
++        warn!(
++            "RK808: powering off: DEVCTRL {devctrl:#04x} -> {:#04x}",
++            devctrl | DEVCTRL_DEV_OFF_RST
++        );
++        i2c.write_reg(self.addr, REG_DEVCTRL, devctrl | DEVCTRL_DEV_OFF_RST)
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn nov31_quirk() {
++        // 2016: no compensation yet.
++        assert_eq!(nov2dec_transitions(2016, 1), 0);
++        // Dec 2016 is after the first bogus Nov 31.
++        assert_eq!(nov2dec_transitions(2016, 12), 1);
++        assert_eq!(nov2dec_transitions(2026, 6), 10);
++    }
++}
+diff --git a/drivers/power/rk3399-powerd/src/time.rs b/drivers/power/rk3399-powerd/src/time.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..173b6e6489a41745e63213f40878699d097f4f06
+--- /dev/null
++++ b/drivers/power/rk3399-powerd/src/time.rs
+@@ -0,0 +1,83 @@
++//! Minimal proleptic Gregorian calendar conversions (UTC).
++
++use std::fmt;
++
++/// Days since 1970-01-01 of a civil date (Howard Hinnant's algorithm).
++fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
++    let y = if m <= 2 { y - 1 } else { y };
++    let era = y.div_euclid(400);
++    let yoe = y - era * 400;
++    let m = i64::from(m);
++    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + i64::from(d) - 1;
++    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
++    era * 146_097 + doe - 719_468
++}
++
++/// Unix time of 00:00:00 UTC on the given date. Days past the end of a
++/// month simply carry into the next month.
++pub fn civil_to_epoch(y: i64, m: u32, d: u32) -> i64 {
++    days_from_civil(y, m, d) * 86400
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct DateTime {
++    pub year: i64,
++    pub month: u32,
++    pub day: u32,
++    pub hour: u32,
++    pub min: u32,
++    pub sec: u32,
++}
++
++impl DateTime {
++    pub fn from_epoch(t: i64) -> Self {
++        let days = t.div_euclid(86400);
++        let secs = t.rem_euclid(86400);
++        let z = days + 719_468;
++        let era = z.div_euclid(146_097);
++        let doe = z - era * 146_097;
++        let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
++        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
++        let mp = (5 * doy + 2) / 153;
++        let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
++        let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
++        let year = yoe + era * 400 + i64::from(month <= 2);
++        Self {
++            year,
++            month,
++            day,
++            hour: (secs / 3600) as u32,
++            min: ((secs % 3600) / 60) as u32,
++            sec: (secs % 60) as u32,
++        }
++    }
++}
++
++impl fmt::Display for DateTime {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        write!(
++            f,
++            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
++            self.year, self.month, self.day, self.hour, self.min, self.sec
++        )
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn roundtrip() {
++        assert_eq!(civil_to_epoch(1970, 1, 1), 0);
++        assert_eq!(civil_to_epoch(2000, 3, 1), 951_868_800);
++        // Nov 31 carries into Dec 1.
++        assert_eq!(civil_to_epoch(2026, 11, 31), civil_to_epoch(2026, 12, 1));
++        let t = civil_to_epoch(2026, 12, 9) + 12 * 3600 + 34 * 60 + 56;
++        assert_eq!(DateTime::from_epoch(t).to_string(), "2026-12-09T12:34:56Z");
++        assert_eq!(
++            DateTime::from_epoch(951_782_400).to_string(),
++            "2000-02-29T00:00:00Z"
++        );
++    }
++}
+diff --git a/init.d/05_rk3399-powerd.service b/init.d/05_rk3399-powerd.service
+new file mode 100644
+index 0000000000000000000000000000000000000000..196ec9c3e225b181f28cd00ab9556c34cb730fcd
+--- /dev/null
++++ b/init.d/05_rk3399-powerd.service
+@@ -0,0 +1,11 @@
++# Pinebook Pro power daemon: sets the system clock from the RK808 RTC and
++# serves /scheme/power/{battery,ac,rtc,poweroff} (CW2015 fuel gauge, DC-in
++# detect GPIO). Exits quietly on machines that are not RK3399 based and never
++# blocks boot when hardware is missing.
++[unit]
++description = "RK3399 power daemon (RK808 RTC, CW2015 fuel gauge, DC-in)"
++condition_architecture = ["aarch64"]
++
++[service]
++cmd = "/usr/lib/drivers/rk3399-powerd"
++type = "notify"

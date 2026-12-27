@@ -1,0 +1,67 @@
+diff --git a/src/header/pthread/attr.rs b/src/header/pthread/attr.rs
+index 875cffa7dd08cedc8307c80f7f361180c610e10b..d5f031f37d7adb8459a875ba7c667f11380085b2 100644
+--- a/src/header/pthread/attr.rs
++++ b/src/header/pthread/attr.rs
+@@ -26,9 +26,8 @@ impl Default for RlctAttr {
+             // Default according to POSIX.
+             inheritsched: c_uchar::try_from(PTHREAD_INHERIT_SCHED)
+                 .expect("constant value within bounds"),
+-            // TODO: Linux
+-            // Redox uses a round-robin scheduler
+-            schedpolicy: c_uchar::try_from(SCHED_RR).expect("constant value within bounds"),
++            // What every thread gets (see sched.h).
++            schedpolicy: c_uchar::try_from(SCHED_OTHER).expect("constant value within bounds"),
+             // TODO: Linux uses this one.
+             scope: c_uchar::try_from(PTHREAD_SCOPE_SYSTEM).expect("constant value within bounds"),
+             guardsize: Sys::getpagesize(),
+diff --git a/src/pthread/mod.rs b/src/pthread/mod.rs
+index ef275377b06f564b99aa57686a7cfaf53fbce522..c355c7aeb6d64a6e3d161f9df18ba9751aabb534 100644
+--- a/src/pthread/mod.rs
++++ b/src/pthread/mod.rs
+@@ -481,17 +481,23 @@ pub unsafe fn cancel(thread: &Pthread) -> Result<(), Errno> {
+     Ok(())
+ }
+ 
++// Every thread runs with the time-sharing policy at priority 0, as the
++// process-wide sched_* functions describe; real-time policies fail with
++// EPERM, as for an unprivileged Linux process.
+ pub fn set_sched_param(
+     _thread: &Pthread,
+-    _policy: c_int,
+-    _param: &sched_param,
++    policy: c_int,
++    param: &sched_param,
+ ) -> Result<(), Errno> {
+-    // TODO
+-    Ok(())
++    use crate::header::sched::{SCHED_FIFO, SCHED_OTHER, SCHED_RR};
++    match (policy, param.sched_priority) {
++        (SCHED_OTHER, 0) => Ok(()),
++        (SCHED_FIFO | SCHED_RR, 1..=99) => Err(Errno(EPERM)),
++        _ => Err(Errno(EINVAL)),
++    }
+ }
+-pub fn set_sched_priority(_thread: &Pthread, _prio: c_int) -> Result<(), Errno> {
+-    // TODO
+-    Ok(())
++pub fn set_sched_priority(_thread: &Pthread, prio: c_int) -> Result<(), Errno> {
++    if prio == 0 { Ok(()) } else { Err(Errno(EINVAL)) }
+ }
+ pub fn set_cancel_state(state: c_int) -> Result<c_int, Errno> {
+     let this_thread = current_thread().expect("current thread not present");
+@@ -564,10 +570,11 @@ pub fn get_cpu_clkid(thread: &Pthread) -> Result<clockid_t, Errno> {
+         _ => Err(Errno(ENOENT)),
+     }
+ }
+-#[expect(unused_variables, reason = "function not yet fully implemented")]
+-pub fn get_sched_param(thread: &Pthread) -> Result<(clockid_t, sched_param), Errno> {
+-    // TODO should be possible to return sched_param
+-    Err(Errno(ENOSYS))
++pub fn get_sched_param(_thread: &Pthread) -> Result<(clockid_t, sched_param), Errno> {
++    Ok((
++        crate::header::sched::SCHED_OTHER,
++        sched_param { sched_priority: 0 },
++    ))
+ }
+ 
+ // TODO: Hash map?

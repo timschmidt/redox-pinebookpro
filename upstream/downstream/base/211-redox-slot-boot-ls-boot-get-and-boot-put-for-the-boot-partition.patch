@@ -1,0 +1,119 @@
+diff --git a/redox-slot/src/esp.rs b/redox-slot/src/esp.rs
+index 2f679f2e651ff993a33b619d5b08199094f92895..64997511c494c9ccc7d9819f20405bb593bfb687 100644
+--- a/redox-slot/src/esp.rs
++++ b/redox-slot/src/esp.rs
+@@ -37,6 +37,29 @@ impl Esp {
+         }
+     }
+ 
++    /// Entries of directory `dir` ("" for the root): name, is a directory, size.
++    pub fn list(&self, dir: &str) -> io::Result<Vec<(String, bool, u64)>> {
++        let root = self.fs.root_dir();
++        let d = if dir.is_empty() { root } else { root.open_dir(dir).map_err(fat_err)? };
++        let mut out = Vec::new();
++        for e in d.iter() {
++            let e = e.map_err(fat_err)?;
++            let name = e.file_name();
++            if name != "." && name != ".." {
++                out.push((name, e.is_dir(), e.len()));
++            }
++        }
++        Ok(out)
++    }
++
++    /// Replace (or create) the file at `path`; its directory must exist.
++    pub fn write(&self, path: &str, data: &[u8]) -> io::Result<()> {
++        let mut f = self.fs.root_dir().create_file(path).map_err(fat_err)?;
++        f.truncate().map_err(fat_err)?;
++        f.write_all(data).map_err(fat_err)?;
++        f.flush().map_err(fat_err)
++    }
++
+     pub fn slot_state(&self) -> io::Result<Option<SlotState>> {
+         Ok(self.read(SLOT_PATH)?.and_then(|d| SlotState::parse(&d)))
+     }
+diff --git a/redox-slot/src/main.rs b/redox-slot/src/main.rs
+index 1daa0fbb81465abbf56705d2c7d91a68774afb1a..cd9260a207ead72b988522c25f7d446b212b37de 100644
+--- a/redox-slot/src/main.rs
++++ b/redox-slot/src/main.rs
+@@ -57,6 +57,11 @@ commands:
+                               which must not be the running slot (to test a
+                               kernel: put b kernel /usr/lib/boot/kernel, then
+                               try b --tries 1)
++  boot-ls [DIR]               list DIR on the boot partition (default: its root)
++  boot-get PATH FILE          copy PATH on the boot partition to FILE
++  boot-put FILE PATH          write FILE to PATH on the boot partition (shared
++                              by both slots: keep a copy of what it replaces),
++                              then read it back and compare
+   migrate [--dry-run] [--if-requested] [--uuid UUID]
+                               convert a disk with one RedoxFS system (boot
+                               partition + root) into A/B slots: shrink the
+@@ -145,6 +150,9 @@ fn run() {
+         "install" => install(disk, rest),
+         "migrate" => migrate(disk, rest),
+         "put" => put(disk, rest),
++        "boot-ls" => boot_ls(disk, rest),
++        "boot-get" => boot_get(disk, rest),
++        "boot-put" => boot_put(disk, rest),
+         "-h" | "--help" | "help" => {
+             say!("{USAGE}");
+             Ok(())
+@@ -562,6 +570,58 @@ fn put(disk: Option<PathBuf>, args: &[String]) -> Result<()> {
+     Ok(())
+ }
+ 
++fn boot_ls(disk: Option<PathBuf>, args: &[String]) -> Result<()> {
++    let dir = match args {
++        [] => "",
++        [dir] => dir.trim_matches('/'),
++        _ => return Err("boot-ls takes at most one DIR".into()),
++    };
++    let esp = slot_disk(disk)?.esp(false)?;
++    for (name, is_dir, len) in esp.list(dir).map_err(|e| format!("{dir}: {e}"))? {
++        if is_dir {
++            println!("{name}/");
++        } else {
++            println!("{name} {len}");
++        }
++    }
++    Ok(())
++}
++
++fn boot_get(disk: Option<PathBuf>, args: &[String]) -> Result<()> {
++    let [path, file] = args else {
++        return Err("boot-get needs PATH FILE".into());
++    };
++    let esp = slot_disk(disk)?.esp(false)?;
++    let data = esp
++        .read(path.trim_start_matches('/'))
++        .map_err(|e| format!("{path}: {e}"))?
++        .ok_or_else(|| format!("{path}: not on the boot partition"))?;
++    fs::write(file, &data).map_err(|e| format!("{file}: {e}"))?;
++    say!("redox-slot: copied {} bytes from {path}", data.len());
++    Ok(())
++}
++
++fn boot_put(disk: Option<PathBuf>, args: &[String]) -> Result<()> {
++    let [file, path] = args else {
++        return Err("boot-put needs FILE PATH".into());
++    };
++    let path = path.trim_start_matches('/');
++    let data = fs::read(file).map_err(|e| format!("{file}: {e}"))?;
++    let esp = slot_disk(disk.clone())?.esp(true)?;
++    esp.write(path, &data).map_err(|e| format!("{path}: {e}"))?;
++    esp.unmount().map_err(|e| format!("{path}: {e}"))?;
++    // Read it back through a fresh mount: what the firmware will see.
++    let back = slot_disk(disk)?
++        .esp(false)?
++        .read(path)
++        .map_err(|e| format!("{path}: reading back: {e}"))?;
++    if back.as_deref() != Some(&data[..]) {
++        return Err(format!("{path}: read back differs from {file}"));
++    }
++    say!("redox-slot: wrote {} bytes to {path} (read back ok)", data.len());
++    Ok(())
++}
++
+ /// Smallest size (in blocks) the file system can shrink to: the start of
+ /// the free run that reaches its end.
+ fn min_blocks<D: redoxfs::Disk>(fs: &FileSystem<D>) -> u64 {

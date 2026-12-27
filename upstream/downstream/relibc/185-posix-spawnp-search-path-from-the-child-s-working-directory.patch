@@ -1,0 +1,42 @@
+diff --git a/src/header/spawn/mod.rs b/src/header/spawn/mod.rs
+index b559825bf907fb2edd0a4c28764900ade1e9e0c5..e639acad43ac2251fa44e06d70ff7e70ebd2ceb8 100644
+--- a/src/header/spawn/mod.rs
++++ b/src/header/spawn/mod.rs
+@@ -116,13 +116,22 @@ pub unsafe extern "C" fn posix_spawnp(
+     let Some(path_env) = stdlib::getenv_cstr(c"PATH") else {
+         return errno::ENOENT;
+     };
++    // With a chdir among the file actions, relative PATH entries name
++    // directories of the child's working directory, which only spawning
++    // tells: each candidate is tried in turn.
++    let child_cwd = unsafe { file_actions.as_ref() }.is_some_and(|actions| {
++        actions
++            .into_iter()
++            .any(|action| matches!(action, Action::Chdir(_) | Action::FChdir(_)))
++    });
++    let mut error = errno::ENOENT;
+     for program_buf in PathSearchIter::new(program.to_bytes(), &path_env) {
+         // SAFETY: CStr::from_ptr().to_bytes() always stop at null, no need to check again
+         let program_c = unsafe { CStr::from_bytes_with_nul_unchecked(program_buf.as_slice()) };
+-        if Sys::access(program_c, F_OK).is_err() {
++        if !child_cwd && Sys::access(program_c, F_OK).is_err() {
+             continue;
+         }
+-        return unsafe {
++        let ret = unsafe {
+             posix_spawn(
+                 pid,
+                 U8PtrToCCharPtr::cast_mut(program_buf.as_ptr()),
+@@ -132,6 +141,11 @@ pub unsafe extern "C" fn posix_spawnp(
+                 envp,
+             )
+         };
++        match ret {
++            errno::ENOENT | errno::ENOTDIR if child_cwd => continue,
++            errno::EACCES if child_cwd => error = errno::EACCES,
++            _ => return ret,
++        }
+     }
+-    errno::ENOENT
++    error
+ }

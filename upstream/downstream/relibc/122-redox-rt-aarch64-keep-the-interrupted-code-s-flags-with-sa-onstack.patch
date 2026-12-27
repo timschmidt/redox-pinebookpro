@@ -1,0 +1,35 @@
+diff --git a/redox-rt/src/arch/aarch64.rs b/redox-rt/src/arch/aarch64.rs
+index f69e5cc51aca9f2589a2052de7057d76880138c5..a6d583cfc5f1e3778c0f9cd8f7716ec0270a7f4b 100644
+--- a/redox-rt/src/arch/aarch64.rs
++++ b/redox-rt/src/arch/aarch64.rs
+@@ -320,10 +320,16 @@ asmfunction!(__relibc_internal_sigentry: ["
+     tbz x2, #{SA_ONSTACK_BIT}, 4f
+     ldr x5, [x0, #{tcb_sa_off} + {sa_altstack_top}]
+     ldr x6, [x0, #{tcb_sa_off} + {sa_altstack_bottom}]
++    // The interrupted code's flags are saved below: keep them across the
++    // comparisons. (They were clobbered, so a signal with SA_ONSTACK, as
++    // all of CPython's have, could take a branch the wrong way: a memcpy
++    // of 9 bytes ran its 32-byte loop off the end of the heap.)
++    mrs x7, nzcv
+     cmp x4, x5
+     csel x4, x5, x4, hi // above the alternate stack: go to its top
+     cmp x4, x6
+     csel x4, x5, x4, ls // below it: go to its top
++    msr nzcv, x7
+ 4:
+ 9:
+     // Calculate new sp wrt redzone and alignment
+@@ -530,10 +536,13 @@ asmfunction!(__relibc_internal_excpentry: ["
+     cbz w2, 1f
+     ldr x3, [x0, #{tcb_sa_off} + {sa_altstack_top}]
+     ldr x4, [x0, #{tcb_sa_off} + {sa_altstack_bottom}]
++    // Keep the faulting code's flags, saved below (see sigentry).
++    mrs x5, nzcv
+     cmp x1, x3
+     csel x1, x3, x1, hi
+     cmp x1, x4
+     csel x1, x3, x1, ls
++    msr nzcv, x5
+ 1:
+     sub x1, x1, {REDZONE_SIZE}
+     and x1, x1, -{STACK_ALIGN}

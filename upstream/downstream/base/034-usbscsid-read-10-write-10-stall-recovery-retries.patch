@@ -1,0 +1,320 @@
+diff --git a/drivers/storage/usbscsid/src/main.rs b/drivers/storage/usbscsid/src/main.rs
+index 60c6e3e6976787105c468c08a6cd68eacbc766b5..c3640876607b2bcc7eae137cc1eab9bdc100fb1c 100644
+--- a/drivers/storage/usbscsid/src/main.rs
++++ b/drivers/storage/usbscsid/src/main.rs
+@@ -83,9 +83,19 @@ fn main() {
+     // track of all the drivers.
+     let mut scsi = Scsi::new(&mut *protocol).expect("usbscsid: failed to setup SCSI");
+     println!("SCSI initialized");
++    // The first command after a reset often fails with a Unit Attention;
++    // reading the sense data clears it.
+     let mut buffer = [0u8; 512];
+-    scsi.read(&mut *protocol, 0, &mut buffer).unwrap();
+-    println!("DISK CONTENT: {}", base64::encode(&buffer[..]));
++    for attempt in 0..5 {
++        match scsi.read(&mut *protocol, 0, &mut buffer) {
++            Ok(_) => break,
++            Err(err) => {
++                eprintln!("usbscsid: reading block 0 (attempt {}): {err}", attempt + 1);
++                let _ = scsi.get_ff_sense(&mut *protocol, 18);
++                std::thread::sleep(std::time::Duration::from_millis(100));
++            }
++        }
++    }
+ 
+     let event_queue = event::EventQueue::new().unwrap();
+ 
+@@ -140,6 +150,26 @@ struct UsbDisk<'a> {
+ const MAX_TRANSFER_BYTES: usize = 240 * 512;
+ 
+ impl UsbDisk<'_> {
++    /// Run a command, retrying a few times after reading the sense data
++    /// (which clears conditions such as Unit Attention).
++    fn retry<T>(
++        &mut self,
++        mut f: impl FnMut(&mut Scsi, &mut dyn Protocol) -> scsi::Result<T>,
++    ) -> scsi::Result<T> {
++        let mut attempt = 0;
++        loop {
++            match f(self.scsi, self.protocol) {
++                Ok(v) => return Ok(v),
++                Err(err) if attempt < 3 => {
++                    eprintln!("usbscsid: {err}; retrying");
++                    let _ = self.scsi.get_ff_sense(self.protocol, 18);
++                    attempt += 1;
++                }
++                Err(err) => return Err(err),
++            }
++        }
++    }
++
+     /// Whole blocks per command, at least one.
+     fn max_transfer_bytes(&self) -> usize {
+         let block_size = (self.scsi.block_size as usize).max(1);
+@@ -162,7 +192,7 @@ impl Disk for UsbDisk<'_> {
+         let mut done = 0;
+         for part in buffer.chunks_mut(chunk) {
+             let lba = block + (done / block_size as usize) as u64;
+-            match self.scsi.read(self.protocol, lba, part) {
++            match self.retry(|scsi, protocol| scsi.read(protocol, lba, part)) {
+                 Ok(bytes_read) => {
+                     done += bytes_read as usize;
+                     if (bytes_read as usize) < part.len() {
+@@ -184,7 +214,7 @@ impl Disk for UsbDisk<'_> {
+         let mut done = 0;
+         for part in buffer.chunks(chunk) {
+             let lba = block + (done / block_size as usize) as u64;
+-            match self.scsi.write(self.protocol, lba, part) {
++            match self.retry(|scsi, protocol| scsi.write(protocol, lba, part)) {
+                 Ok(bytes_written) => {
+                     done += bytes_written as usize;
+                     if (bytes_written as usize) < part.len() {
+diff --git a/drivers/storage/usbscsid/src/protocol/bot.rs b/drivers/storage/usbscsid/src/protocol/bot.rs
+index bd62ef7fde0f6d1a139f89b49fede13634d2c8fe..61ec2861514d489a5c8a7c21c3aa6377eac784bb 100644
+--- a/drivers/storage/usbscsid/src/protocol/bot.rs
++++ b/drivers/storage/usbscsid/src/protocol/bot.rs
+@@ -129,7 +129,9 @@ impl<'a> BulkOnlyTransport<'a> {
+         })
+     }
+     fn clear_stall_in(&mut self) -> Result<(), XhciClientHandleError> {
+-        if self.bulk_in.status()? == EndpointStatus::Halted {
++        let status = self.bulk_in.status()?;
++        println!("usbscsid: bulk in stalled, endpoint status {:?}", status);
++        if status == EndpointStatus::Halted {
+             self.bulk_in.reset(false)?;
+             self.handle.clear_feature(
+                 PortReqRecipient::Endpoint,
+@@ -216,10 +218,10 @@ impl<'a> Protocol for BulkOnlyTransport<'a> {
+                 kind: PortTransferStatusKind::Stalled,
+                 ..
+             } => {
+-                // TODO: Error handling
+-                panic!("bulk out endpoint stalled when sending CBW {:?}", cbw);
+-                //self.clear_stall_out()?;
+-                //dbg!(self.bulk_in.status()?, self.bulk_out.status()?);
++                // BOT 5.3.1: the device rejected the CBW; reset recovery.
++                println!("usbscsid: bulk out endpoint stalled when sending CBW {:?}", cbw);
++                self.reset_recovery()?;
++                return Err(ProtocolError::ProtocolError("CBW stalled"));
+             }
+             PortTransferStatus {
+                 bytes_transferred, ..
+@@ -247,8 +249,9 @@ impl<'a> Protocol for BulkOnlyTransport<'a> {
+                         NonZeroU32::new(bytes_transferred)
+                     }
+                     PortTransferStatusKind::Stalled => {
+-                        panic!("bulk in endpoint stalled when reading data");
+-                        //self.clear_stall_in()?;
++                        // BOT 6.7.2: clear the halt, then read the CSW.
++                        self.clear_stall_in()?;
++                        None
+                     }
+                     PortTransferStatusKind::Unknown => {
+                         return Err(ProtocolError::XhciError(
+@@ -273,8 +276,9 @@ impl<'a> Protocol for BulkOnlyTransport<'a> {
+                         NonZeroU32::new(bytes_transferred)
+                     }
+                     PortTransferStatusKind::Stalled => {
+-                        panic!("bulk out endpoint stalled when reading data");
+-                        //self.clear_stall_out()?;
++                        // BOT 6.7.3: clear the halt, then read the CSW.
++                        self.clear_stall_out()?;
++                        None
+                     }
+                     PortTransferStatusKind::Unknown => {
+                         return Err(ProtocolError::XhciError(
+diff --git a/drivers/storage/usbscsid/src/scsi/cmds.rs b/drivers/storage/usbscsid/src/scsi/cmds.rs
+index d9e4409fd7f1b2316328962e6a61ea6fa16923be..e2797b12219fdddbe899f310a9384768ea200b46 100644
+--- a/drivers/storage/usbscsid/src/scsi/cmds.rs
++++ b/drivers/storage/usbscsid/src/scsi/cmds.rs
+@@ -190,6 +190,39 @@ impl Read16 {
+     }
+ }
+ 
++/// READ(10) and WRITE(10): what USB flash drives reliably support (many
++/// reject the 16-byte forms, which only disks over 2 TiB need).
++#[repr(C, packed)]
++#[derive(Clone, Copy, Debug)]
++pub struct Rw10 {
++    pub opcode: u8,
++    pub a: u8,
++    pub lba: u32, // big endian
++    pub group: u8,
++    pub transfer_len: u16, // big endian
++    pub control: u8,
++}
++unsafe impl plain::Plain for Rw10 {}
++
++impl Rw10 {
++    pub const fn read(lba: u32, transfer_len: u16) -> Self {
++        Self::new(Opcode::Read10, lba, transfer_len)
++    }
++    pub const fn write(lba: u32, transfer_len: u16) -> Self {
++        Self::new(Opcode::Write10, lba, transfer_len)
++    }
++    const fn new(opcode: Opcode, lba: u32, transfer_len: u16) -> Self {
++        Self {
++            opcode: opcode as u8,
++            a: 0,
++            lba: u32::to_be(lba),
++            group: 0,
++            transfer_len: u16::to_be(transfer_len),
++            control: 0,
++        }
++    }
++}
++
+ #[repr(C, packed)]
+ #[derive(Clone, Copy, Debug)]
+ pub struct Write16 {
+@@ -208,8 +241,8 @@ impl Write16 {
+             // TODO
+             opcode: Opcode::Write16 as u8,
+             a: 0,
+-            lba,
+-            transfer_len,
++            lba: u64::to_be(lba),
++            transfer_len: u32::to_be(transfer_len),
+             b: 0,
+             control,
+         }
+@@ -446,8 +479,9 @@ pub struct ReadCapacity10ParamData {
+ unsafe impl plain::Plain for ReadCapacity10ParamData {}
+ 
+ impl ReadCapacity10ParamData {
+-    pub const fn block_count(&self) -> u32 {
+-        u32::from_be(self.max_lba)
++    /// The number of blocks: the returned value is the last LBA.
++    pub const fn block_count(&self) -> u64 {
++        u32::from_be(self.max_lba) as u64 + 1
+     }
+     pub const fn logical_block_len(&self) -> u32 {
+         u32::from_be(self.block_len)
+diff --git a/drivers/storage/usbscsid/src/scsi/mod.rs b/drivers/storage/usbscsid/src/scsi/mod.rs
+index 1095e4993b66863f38edf1d29795e90bbcf3d0dd..63923146b6dabba3223f2babad8c325fd315a9ac 100644
+--- a/drivers/storage/usbscsid/src/scsi/mod.rs
++++ b/drivers/storage/usbscsid/src/scsi/mod.rs
+@@ -23,7 +23,7 @@ const REQUEST_SENSE_CMD_LEN: u8 = 6;
+ const MIN_INQUIRY_ALLOC_LEN: u16 = 5;
+ const MIN_REPORT_SUPP_OPCODES_ALLOC_LEN: u32 = 4;
+ 
+-type Result<T, E = ScsiError> = std::result::Result<T, E>;
++pub type Result<T, E = ScsiError> = std::result::Result<T, E>;
+ 
+ #[derive(Debug, Error)]
+ pub enum ScsiError {
+@@ -34,6 +34,9 @@ pub enum ScsiError {
+ 
+     #[error("overflow")]
+     Overflow(&'static str),
++
++    #[error("command failed (CHECK CONDITION)")]
++    CommandFailed,
+ }
+ 
+ impl Scsi {
+@@ -72,8 +75,12 @@ impl Scsi {
+             } else {
+                 println!("read_capacity10");
+                 let r = this.read_capacity(protocol)?;
+-                println!("read_capacity10 result: {:?}", r);
+-                (r.logical_block_len(), r.block_count().into())
++                println!(
++                    "read_capacity10: {} blocks of {} bytes",
++                    r.block_count(),
++                    r.logical_block_len()
++                );
++                (r.logical_block_len(), r.block_count())
+             }
+         };
+ 
+@@ -109,6 +116,14 @@ impl Scsi {
+             &self.command_buffer[..REQUEST_SENSE_CMD_LEN as usize],
+             DeviceReqData::In(&mut self.data_buffer[..alloc_len as usize]),
+         )?;
++        if self.data_buffer.len() >= 14 {
++            println!(
++                "usbscsid: sense key {:#x} ASC {:#04x} ASCQ {:#04x}",
++                self.data_buffer[2] & 0xf,
++                self.data_buffer[12],
++                self.data_buffer[13]
++            );
++        }
+         Ok(())
+     }
+     pub fn read_capacity(
+@@ -183,6 +198,9 @@ impl Scsi {
+     pub fn cmd_read16(&mut self) -> &mut cmds::Read16 {
+         plain::from_mut_bytes(&mut self.command_buffer).unwrap()
+     }
++    pub fn cmd_rw10(&mut self) -> &mut cmds::Rw10 {
++        plain::from_mut_bytes(&mut self.command_buffer).unwrap()
++    }
+     pub fn cmd_write16(&mut self) -> &mut cmds::Write16 {
+         plain::from_mut_bytes(&mut self.command_buffer).unwrap()
+     }
+@@ -262,17 +280,26 @@ impl Scsi {
+         let transfer_len = u32::try_from(blocks_to_read).or(Err(ScsiError::Overflow(
+             "number of blocks to read couldn't fit inside a u32",
+         )))?;
+-        {
+-            let read = self.cmd_read16();
+-            *read = cmds::Read16::new(lba, transfer_len, 0);
+-        }
++        let cmd_len = match (u32::try_from(lba), u16::try_from(transfer_len)) {
++            (Ok(lba10), Ok(len10)) if u64::from(lba10) + u64::from(len10) <= 1 << 32 => {
++                *self.cmd_rw10() = cmds::Rw10::read(lba10, len10);
++                10
++            }
++            _ => {
++                *self.cmd_read16() = cmds::Read16::new(lba, transfer_len, 0);
++                16
++            }
++        };
+         // TODO: Use the to-be-written TransferReadStream instead of relying on everything being
+         // able to fit within a single buffer.
+         self.data_buffer.resize(bytes_to_read, 0u8);
+         let status = protocol.send_command(
+-            &self.command_buffer[..16],
++            &self.command_buffer[..cmd_len],
+             DeviceReqData::In(&mut self.data_buffer[..bytes_to_read]),
+         )?;
++        if status.kind == SendCommandStatusKind::Failed {
++            return Err(ScsiError::CommandFailed);
++        }
+         buffer[..bytes_to_read].copy_from_slice(&self.data_buffer[..bytes_to_read]);
+         Ok(status.bytes_transferred(bytes_to_read as u32))
+     }
+@@ -282,18 +309,27 @@ impl Scsi {
+         let transfer_len = u32::try_from(blocks_to_write).or(Err(ScsiError::Overflow(
+             "number of blocks to write couldn't fit inside a u32",
+         )))?;
+-        {
+-            let read = self.cmd_write16();
+-            *read = cmds::Write16::new(lba, transfer_len, 0);
+-        }
++        let cmd_len = match (u32::try_from(lba), u16::try_from(transfer_len)) {
++            (Ok(lba10), Ok(len10)) if u64::from(lba10) + u64::from(len10) <= 1 << 32 => {
++                *self.cmd_rw10() = cmds::Rw10::write(lba10, len10);
++                10
++            }
++            _ => {
++                *self.cmd_write16() = cmds::Write16::new(lba, transfer_len, 0);
++                16
++            }
++        };
+         // TODO: Use the to-be-written TransferReadStream instead of relying on everything being
+         // able to fit within a single buffer.
+         self.data_buffer.resize(bytes_to_write, 0u8);
+         self.data_buffer[..bytes_to_write].copy_from_slice(&buffer[..bytes_to_write]);
+         let status = protocol.send_command(
+-            &self.command_buffer[..16],
++            &self.command_buffer[..cmd_len],
+             DeviceReqData::Out(&buffer[..bytes_to_write]),
+         )?;
++        if status.kind == SendCommandStatusKind::Failed {
++            return Err(ScsiError::CommandFailed);
++        }
+         Ok(status.bytes_transferred(bytes_to_write as u32))
+     }
+ }

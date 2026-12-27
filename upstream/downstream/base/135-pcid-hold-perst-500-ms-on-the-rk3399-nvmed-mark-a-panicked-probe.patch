@@ -1,0 +1,34 @@
+diff --git a/drivers/pcid/src/cfg_access/rockchip.rs b/drivers/pcid/src/cfg_access/rockchip.rs
+index c3d5cb1f153d9de3d3ebf270e970763436e0bbbe..9d556597e1be537555461c870d98d4028028ea9e 100644
+--- a/drivers/pcid/src/cfg_access/rockchip.rs
++++ b/drivers/pcid/src/cfg_access/rockchip.rs
+@@ -385,6 +385,9 @@ impl Rk3399Pcie {
+         let perst = 1u32 << cfg.perst_pin;
+         gpio.modify(0x00, |v| v & !perst);
+         gpio.modify(0x04, |v| v | perst);
++        // Hold the device in reset for a while: it may have been running
++        // when the SoC reset (PERST# then floats with the reset GPIO).
++        sleep(Duration::from_millis(500));
+ 
+         let assert = |bits: u32| cru.write(SOFTRST_CON8, hiword(bits, bits));
+         let deassert = |bits: u32| cru.write(SOFTRST_CON8, hiword(bits, 0));
+diff --git a/drivers/storage/nvmed/src/main.rs b/drivers/storage/nvmed/src/main.rs
+index ce0f9ddb666afca47b0fde737249c8fb5e8093fc..bd54d74fbbef5d9bd672685d137850ec97344214 100644
+--- a/drivers/storage/nvmed/src/main.rs
++++ b/drivers/storage/nvmed/src/main.rs
+@@ -128,6 +128,15 @@ fn daemon(daemon: daemon::Daemon, mut pcid_handle: PciFunctionHandle) -> ! {
+         std::process::exit(0);
+     }
+     let guarded = fs::create_dir_all("/var/lib/pcid").and_then(|()| write_synced("probing")).is_ok();
++    if guarded {
++        // A panic is a clean failure, not a stall: the next boot may try.
++        let path = guard.clone();
++        let default_hook = std::panic::take_hook();
++        std::panic::set_hook(Box::new(move |info| {
++            let _ = File::create(&path).and_then(|mut f| f.write_all(b"failed").and_then(|()| f.sync_all()));
++            default_hook(info);
++        }));
++    }
+ 
+     let address = unsafe { pcid_handle.map_bar(0, MemoryType::Uncacheable).ptr };
+ 

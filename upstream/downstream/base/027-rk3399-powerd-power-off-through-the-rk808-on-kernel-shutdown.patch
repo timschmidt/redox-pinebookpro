@@ -1,0 +1,172 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 1e0d31b946bdd8c0252e0078e7f87d0dce48298b..098318309feb8a3eb7ba7276d24fcebe62ea8a05 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -2152,6 +2152,7 @@ dependencies = [
+  "libredox 0.2.0",
+  "log",
+  "redox-scheme",
++ "redox_event",
+  "redox_syscall 0.9.5",
+  "scheme-utils",
+ ]
+diff --git a/drivers/power/rk3399-powerd/Cargo.toml b/drivers/power/rk3399-powerd/Cargo.toml
+index 810cf0b817f90fd18f8e23bc8b9aad74fa08e90b..db2918ff5c717bd50579ee3bb0a457eaadaec9ee 100644
+--- a/drivers/power/rk3399-powerd/Cargo.toml
++++ b/drivers/power/rk3399-powerd/Cargo.toml
+@@ -13,6 +13,7 @@ daemon = { path = "../../../daemon" }
+ scheme-utils = { path = "../../../scheme-utils" }
+ 
+ libredox.workspace = true
++redox_event.workspace = true
+ redox_syscall = { workspace = true, features = ["std"] }
+ redox-scheme.workspace = true
+ 
+diff --git a/drivers/power/rk3399-powerd/src/main.rs b/drivers/power/rk3399-powerd/src/main.rs
+index 4ebaf6b9d0f25404b05f5ccaa4098a066f386970..840bcefac72a3b3577f935a515acc1f3a81a68d6 100644
+--- a/drivers/power/rk3399-powerd/src/main.rs
++++ b/drivers/power/rk3399-powerd/src/main.rs
+@@ -8,13 +8,19 @@
+ //! - Reads the CW2015 fuel gauge (waking it from sleep if needed).
+ //! - Reads the DC-in detect GPIO (`gpio-charger`).
+ //! - Serves `/scheme/power/{battery,ac,rtc,poweroff}`.
++//! - Powers the board off through the RK808 when the kernel stops
++//!   (`shutdown`), via the kernel's kstop handle.
+ //!
+ //! Hardware is located through `/scheme/kernel.dtb`, with hardcoded
+ //! Pinebook Pro fallbacks only when the machine is a Pinebook Pro. Missing
+ //! hardware is logged and never blocks boot: readiness is always signalled.
+ 
++use std::ops::ControlFlow;
+ use std::process;
+ 
++use event::{EventFlags, RawEventQueue};
++use syscall::flag::{AcpiVerb, CallFlags};
++
+ use log::{error, info, warn};
+ use redox_scheme::scheme::register_sync_scheme;
+ use redox_scheme::Socket;
+@@ -196,7 +202,7 @@ fn daemon_main(daemon: daemon::Daemon) -> ! {
+     let mut power = scheme::PowerScheme::new(scheme::Hw::new(pmic, gauge, dc));
+     power.log_summary();
+ 
+-    let socket = match Socket::create() {
++    let socket = match Socket::nonblock() {
+         Ok(s) => s,
+         Err(err) => {
+             error!("rk3399-powerd: failed to create scheme socket: {err}");
+@@ -222,14 +228,72 @@ fn daemon_main(daemon: daemon::Daemon) -> ! {
+         Err(err) => warn!("cannot open /scheme/sys/update_time_offset: {err}"),
+     }
+ 
++    // Power the board off when the kernel stops (`shutdown`): the firmware's
++    // PSCI SYSTEM_OFF only halts the CPUs on the Pinebook Pro. The kernel
++    // waits a second for a registered kstop handle before falling back.
++    let kstop = if power.can_power_off() {
++        libredox::Fd::open("/scheme/kernel.acpi", libredox::flag::O_CLOEXEC, 0)
++            .and_then(|root| root.openat("kstop", libredox::flag::O_CLOEXEC, 0))
++            .inspect_err(|err| warn!("cannot register for kernel shutdown: {err}"))
++            .ok()
++    } else {
++        None
++    };
++
++    let mut event_queue = match RawEventQueue::new() {
++        Ok(q) => q,
++        Err(err) => {
++            error!("rk3399-powerd: failed to create event queue: {err}");
++            process::exit(1);
++        }
++    };
++    let subscribed = event_queue
++        .subscribe(socket.inner().raw(), 0, EventFlags::READ)
++        .and_then(|()| match kstop.as_ref() {
++            Some(fd) => event_queue.subscribe(fd.raw(), 1, EventFlags::READ),
++            None => Ok(()),
++        });
++    if let Err(err) = subscribed {
++        error!("rk3399-powerd: failed to subscribe to events: {err}");
++        process::exit(1);
++    }
++
+     if let Err(err) = libredox::call::setrens(0, 0) {
+         warn!("rk3399-powerd: failed to enter null namespace: {err}");
+     }
+ 
+-    let handler = Blocking::new(&socket, 16);
+-    let Err(err) = handler.process_requests_blocking(power);
+-    error!("rk3399-powerd: scheme error: {err}");
+-    process::exit(0);
++    let mut handler = Blocking::new(&socket, 16);
++    loop {
++        let event = match event_queue.next() {
++            Some(Ok(event)) => event,
++            Some(Err(err)) => {
++                error!("rk3399-powerd: event queue: {err}");
++                process::exit(1);
++            }
++            None => process::exit(0),
++        };
++        if event.user_data == 1 {
++            let Some(fd) = kstop.as_ref() else { continue };
++            let stopping = fd
++                .call_ro(&mut [], CallFlags::empty(), &[AcpiVerb::CheckShutdown as u64])
++                .is_ok_and(|v| v != 0);
++            if stopping {
++                info!("rk3399-powerd: kernel is shutting down");
++                power.power_off_now();
++            }
++            continue;
++        }
++        loop {
++            match handler.process_requests_nonblocking(&mut power) {
++                Ok(ControlFlow::Continue(())) => {}
++                Ok(ControlFlow::Break(())) => break,
++                Err(err) => {
++                    error!("rk3399-powerd: scheme error: {err}");
++                    process::exit(0);
++                }
++            }
++        }
++    }
+ }
+ 
+ /// Find an I2C device in the device tree, or use the fallback location.
+diff --git a/drivers/power/rk3399-powerd/src/scheme.rs b/drivers/power/rk3399-powerd/src/scheme.rs
+index 701a5ac9fa7fb112920842ab7a9265ef452eb7c4..1c6dd30b170b722693dbb4df2dc55a3472fd05d5 100644
+--- a/drivers/power/rk3399-powerd/src/scheme.rs
++++ b/drivers/power/rk3399-powerd/src/scheme.rs
+@@ -175,7 +175,6 @@ impl Hw {
+         let Some(pmic) = self.pmic.as_ref() else {
+             return Err(Error::new(ENODEV));
+         };
+-        warn!("power off requested via /scheme/power/poweroff");
+         std::thread::sleep(Duration::from_millis(100));
+         match pmic.chip.power_off(&pmic.i2c) {
+             Ok(()) => {
+@@ -263,6 +262,17 @@ impl PowerScheme {
+         Ok(text.into_bytes())
+     }
+ 
++    pub fn can_power_off(&self) -> bool {
++        self.hw.pmic.is_some()
++    }
++
++    /// Power off for a kernel shutdown request.
++    pub fn power_off_now(&mut self) {
++        if let Err(err) = self.hw.power_off() {
++            error!("power off failed: {err}");
++        }
++    }
++
+     /// Log a summary of what is available (once at startup).
+     pub fn log_summary(&mut self) {
+         info!(
+@@ -416,6 +426,7 @@ impl SchemeSync for PowerScheme {
+         if buf.trim_ascii() != b"1" {
+             return Err(Error::new(EINVAL));
+         }
++        warn!("power off requested via /scheme/power/poweroff");
+         self.hw.power_off()?;
+         Ok(buf.len())
+     }

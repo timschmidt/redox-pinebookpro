@@ -1,0 +1,734 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index fe3ee4a0af6625ccf90f51b6c111175813c7467f..f6dc2a0966de639267695afcb29e00629a7872c1 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -2228,6 +2228,15 @@ dependencies = [
+  "scheme-utils",
+ ]
+ 
++[[package]]
++name = "rk3399-gpud"
++version = "0.1.0"
++dependencies = [
++ "common",
++ "fdt",
++ "log",
++]
++
+ [[package]]
+ name = "rk3399-mmcd"
+ version = "0.1.0"
+diff --git a/Cargo.toml b/Cargo.toml
+index 7513f59d258f7c75977d790a29717d715430ec1a..44de171cee116000699821b0c0d1c656a3496186 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -64,6 +64,7 @@ members = [
+     "drivers/net/rk3399-wifid",
+     "drivers/bluetooth/rk3399-btd",
+     "drivers/storage/rk3399-spinord",
++    "drivers/graphics/rk3399-gpud",
+ 
+     "drivers/redoxerd",
+ 
+diff --git a/drivers/graphics/rk3399-gpud/Cargo.toml b/drivers/graphics/rk3399-gpud/Cargo.toml
+new file mode 100644
+index 0000000000000000000000000000000000000000..712ea75758a4d7efe8e0c6b8b3780588f569cee7
+--- /dev/null
++++ b/drivers/graphics/rk3399-gpud/Cargo.toml
+@@ -0,0 +1,13 @@
++[package]
++name = "rk3399-gpud"
++description = "RK3399 Mali-T860 GPU bring-up (Pinebook Pro)"
++version = "0.1.0"
++edition = "2021"
++
++[dependencies]
++common = { path = "../../common" }
++fdt.workspace = true
++log.workspace = true
++
++[lints]
++workspace = true
+diff --git a/drivers/graphics/rk3399-gpud/src/hw.rs b/drivers/graphics/rk3399-gpud/src/hw.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..6812f0509369a47649b032f6bf9b005806364a7b
+--- /dev/null
++++ b/drivers/graphics/rk3399-gpud/src/hw.rs
+@@ -0,0 +1,70 @@
++//! MMIO helpers (from rk3399-spinord).
++
++use std::ptr;
++
++const PAGE_SIZE: usize = 4096;
++
++/// A physically mapped register window.
++///
++/// All accesses are volatile and bounds checked. The window is mapped as
++/// device memory (nGnRE on aarch64), so accesses are neither merged nor
++/// reordered with respect to each other.
++pub struct Mmio {
++    base: *mut u8,
++    len: usize,
++}
++
++// SAFETY: the mapping is process-wide device memory; owners serialize
++// access (the controller lives behind a mutex).
++unsafe impl Send for Mmio {}
++
++impl Mmio {
++    /// Map `len` bytes of physical address space starting at `phys`.
++    ///
++    /// `phys` does not need to be page aligned; the mapping is extended to
++    /// page boundaries internally.
++    pub fn map(phys: usize, len: usize, writable: bool) -> Result<Self, String> {
++        let page_base = phys & !(PAGE_SIZE - 1);
++        let offset = phys - page_base;
++        let map_len = (offset + len).next_multiple_of(PAGE_SIZE);
++        let prot = if writable {
++            common::Prot::RW
++        } else {
++            common::Prot::RO
++        };
++        let virt =
++            unsafe { common::physmap(page_base, map_len, prot, common::MemoryType::DeviceMemory) }
++                .map_err(|err| format!("failed to map {phys:#x}+{len:#x}: {err}"))?;
++        Ok(Self {
++            base: unsafe { (virt as *mut u8).add(offset) },
++            len,
++        })
++    }
++
++    #[inline]
++    fn check(&self, off: usize, size: usize) {
++        assert!(
++            off.is_multiple_of(size) && off + size <= self.len,
++            "MMIO access out of range: {off:#x} (size {size}) in window of {:#x}",
++            self.len
++        );
++    }
++
++    #[inline]
++    pub fn r32(&self, off: usize) -> u32 {
++        self.check(off, 4);
++        unsafe { ptr::read_volatile(self.base.add(off) as *const u32) }
++    }
++
++    #[inline]
++    pub fn w32(&self, off: usize, val: u32) {
++        self.check(off, 4);
++        unsafe { ptr::write_volatile(self.base.add(off) as *mut u32, val) }
++    }
++}
++
++/// Write-mask helper for Rockchip GRF/CRU registers: the upper 16 bits select
++/// which of the lower 16 bits are written.
++pub const fn hiword_update(val: u32, mask: u32, shift: u32) -> u32 {
++    ((val & mask) << shift) | ((mask << shift) << 16)
++}
+diff --git a/drivers/graphics/rk3399-gpud/src/main.rs b/drivers/graphics/rk3399-gpud/src/main.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..53257118ab5a8c8c68f1442717b3fa0190054c0c
+--- /dev/null
++++ b/drivers/graphics/rk3399-gpud/src/main.rs
+@@ -0,0 +1,190 @@
++//! `rk3399-gpud`: bring-up of the RK3399's Mali-T860 MP4 GPU (Midgard).
++//!
++//! This is the first step towards GPU acceleration: it finds the GPU in the
++//! device tree, sets its clock, resets it, powers its L2 cache, tiler and
++//! shader cores, programs an address space and runs hardware jobs.
++//!
++//! `rk3399-gpud --selftest` prints the GPU's identity and runs a chain of
++//! two Write Value jobs (one writes zero, one the GPU cycle counter) into a
++//! DMA buffer, which checks clocks, power, the MMU and the job manager end
++//! to end. Afterwards the cores are powered down again.
++//!
++//! References: Linux drivers/gpu/drm/panfrost, drivers/clk/rockchip/
++//! clk-rk3399.c (aclk_gpu_pre: CLKSEL_CON13 [7:5] parent ppll/cpll/gpll/
++//! npll/upll, [4:0] divider; gates CLKGATE_CON13 bit 0, CLKGATE_CON30 bit 8),
++//! drivers/pmdomain/rockchip/pm-domains.c (PD_GPU: PMU power and status bit
++//! 15, bus idle request bit 0), Mesa src/panfrost/genxml/v5.xml.
++
++mod hw;
++mod mali;
++
++use std::process;
++use std::time::Duration;
++
++use crate::hw::{hiword_update, Mmio};
++use crate::mali::Mali;
++
++type DtParser<'a> = (fdt::parsing::unaligned::UnalignedParser<'a>, fdt::parsing::Panic);
++type Fdt<'a> = fdt::Fdt<'a, DtParser<'a>>;
++type DtNode<'a> = fdt::nodes::Node<'a, DtParser<'a>>;
++
++const CRU_BASE: usize = 0xff76_0000;
++const CRU_CPLL_CON0: usize = 0x60;
++const CRU_CLKSEL_CON13: usize = 0x100 + 4 * 13;
++const CRU_CLKGATE_CON13: usize = 0x300 + 4 * 13;
++const CRU_CLKGATE_CON30: usize = 0x300 + 4 * 30;
++const PMU_BASE: usize = 0xff31_0000;
++const PMU_PWRDN_ST: usize = 0x18;
++const PMU_BUS_IDLE_ST: usize = 0x64;
++const PD_GPU_STATUS_BIT: u32 = 15;
++const PD_GPU_IDLE_BIT: u32 = 0;
++/// GPU clock for bring-up: at most this, from CPLL. The lowest operating
++/// point in the device tree is 200 MHz at 0.8 V, so this is safe at any
++/// supply voltage the regulator boots with.
++const GPU_CLOCK_MAX_HZ: u64 = 200_000_000;
++
++fn prop_u32s(node: &DtNode<'_>, name: &str) -> Vec<u32> {
++    node.raw_property(name)
++        .map(|p| p.value.chunks_exact(4).map(|c| u32::from_be_bytes([c[0], c[1], c[2], c[3]])).collect())
++        .unwrap_or_default()
++}
++
++fn compatibles<'a>(node: &DtNode<'a>) -> Vec<&'a str> {
++    node.raw_property("compatible")
++        .map(|p| p.value.split(|&b| b == 0).filter(|s| !s.is_empty()).filter_map(|s| std::str::from_utf8(s).ok()).collect())
++        .unwrap_or_default()
++}
++
++fn is_okay(node: &DtNode<'_>) -> bool {
++    match node.raw_property("status") {
++        None => true,
++        Some(p) => {
++            let s = p.value.split(|&b| b == 0).next().unwrap_or(&[]);
++            s == b"okay" || s == b"ok"
++        }
++    }
++}
++
++/// Base and size of the `arm,mali-t860` node.
++fn find_gpu() -> Result<(usize, usize), String> {
++    let dtb = std::fs::read("/scheme/kernel.dtb").map_err(|err| format!("no device tree: {err}"))?;
++    let fdt = Fdt::new_unaligned(&dtb).map_err(|err| format!("bad device tree: {err:?}"))?;
++    for (_depth, node) in fdt.all_nodes() {
++        if !compatibles(&node).contains(&"arm,mali-t860") || !is_okay(&node) {
++            continue;
++        }
++        let reg = prop_u32s(&node, "reg");
++        if reg.len() >= 4 {
++            let base = ((u64::from(reg[0]) << 32) | u64::from(reg[1])) as usize;
++            let size = ((u64::from(reg[2]) << 32) | u64::from(reg[3])) as usize;
++            return Ok((base, size));
++        }
++    }
++    Err("no Mali-T860 in the device tree".into())
++}
++
++fn pll_hz(cru: &Mmio, con0: usize) -> u64 {
++    let fbdiv = u64::from(cru.r32(con0) & 0xfff);
++    let con1 = cru.r32(con0 + 4);
++    let refdiv = u64::from(con1 & 0x3f).max(1);
++    let post1 = u64::from((con1 >> 8) & 7).max(1);
++    let post2 = u64::from((con1 >> 12) & 7).max(1);
++    24_000_000 * fbdiv / refdiv / post1 / post2
++}
++
++/// Checks the GPU power domain, opens the clock gates and sets aclk_gpu
++/// from CPLL. Returns the GPU clock in Hz.
++fn setup_clock_and_power() -> Result<u64, String> {
++    let pmu = Mmio::map(PMU_BASE, 0x100, false)?;
++    if pmu.r32(PMU_PWRDN_ST) & (1 << PD_GPU_STATUS_BIT) != 0 {
++        return Err("the GPU power domain is off".into());
++    }
++    if pmu.r32(PMU_BUS_IDLE_ST) & (1 << PD_GPU_IDLE_BIT) != 0 {
++        return Err("the GPU bus is idled".into());
++    }
++    let cru = Mmio::map(CRU_BASE, 0x1000, true)?;
++    let cpll = pll_hz(&cru, CRU_CPLL_CON0);
++    let div = cpll.div_ceil(GPU_CLOCK_MAX_HZ).clamp(1, 32);
++    // Parent 1 = CPLL; then open aclk_gpu_pre and aclk_gpu.
++    cru.w32(CRU_CLKSEL_CON13, hiword_update(1, 7, 5) | hiword_update((div - 1) as u32, 0x1f, 0));
++    cru.w32(CRU_CLKGATE_CON13, hiword_update(0, 1, 0));
++    cru.w32(CRU_CLKGATE_CON30, hiword_update(0, 1, 8));
++    Ok(cpll / div)
++}
++
++fn selftest() -> Result<(), String> {
++    let (base, size) = find_gpu()?;
++    let hz = setup_clock_and_power()?;
++    let mut gpu = Mali::new(Mmio::map(base, size.min(0x4000), true)?);
++    println!("GPU at {base:#x}, clock {} MHz", hz / 1_000_000);
++    gpu.reset()?;
++    println!("{}", gpu.features.name());
++    gpu.power_on()?;
++    println!("L2, tiler and {} shader cores powered", gpu.features.shader_present.count_ones());
++    gpu.start_cycle_counter();
++
++    // One page: two 64-byte job descriptors, then the targets.
++    let buf = unsafe { common::dma::Dma::<[u32; 1024]>::zeroed().map_err(|e| format!("DMA buffer: {e}"))?.assume_init() };
++    let phys = buf.physical() as u64;
++    let words = unsafe { &mut *buf.virt() };
++    const T_ZERO: usize = 128; // word index (byte 512)
++    const T_CYCLES: usize = 132; // byte 528
++    words[T_ZERO..T_ZERO + 2].fill(0xdead_beef);
++    words[T_CYCLES..T_CYCLES + 2].fill(0xdead_beef);
++    mali::write_value_job(&mut words[0..16], 1, phys + 64, phys + 4 * T_ZERO as u64, mali::WRITE_VALUE_ZERO);
++    mali::write_value_job(&mut words[16..32], 2, 0, phys + 4 * T_CYCLES as u64, mali::WRITE_VALUE_CYCLE_COUNTER);
++    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
++
++    // Address space 0: a page table mapping the page at GPU address =
++    // physical address. (Identity mode faults on this revision: the MMU
++    // walks a table at address 0.)
++    let tables = unsafe { common::dma::Dma::<[u64; 2048]>::zeroed().map_err(|e| format!("page table: {e}"))?.assume_init() };
++    let mut pt = mali::SmallPageTable { entries: unsafe { &mut *tables.virt() }, phys: tables.physical() as u64, region: None };
++    pt.map(phys, phys)?;
++    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
++    gpu.set_address_space(0, pt.transtab(), mali::MALI_LPAE_MEMATTR)?;
++    let res = gpu.run_chain(1, 0, phys, Duration::from_secs(1));
++    let read = |i: usize| unsafe { std::ptr::read_volatile(&words[i]) };
++    println!(
++        "job statuses {:#x} {:#x}; zero target {:#010x}{:08x}; cycle target {:#010x}{:08x}",
++        read(0),
++        read(16),
++        read(T_ZERO + 1),
++        read(T_ZERO),
++        read(T_CYCLES + 1),
++        read(T_CYCLES)
++    );
++    let outcome = match res {
++        Err(err) => Err(err),
++        Ok(()) => {
++            let zero = u64::from(read(T_ZERO)) | (u64::from(read(T_ZERO + 1)) << 32);
++            let cycles = u64::from(read(T_CYCLES)) | (u64::from(read(T_CYCLES + 1)) << 32);
++            if read(0) != mali::EXCEPTION_DONE || read(16) != mali::EXCEPTION_DONE {
++                Err("a job did not report done".into())
++            } else if zero != 0 || cycles == 0xdead_beef_dead_beef {
++                Err("the jobs ran but the targets are wrong".into())
++            } else {
++                println!("PASS: the GPU ran two Write Value jobs (cycle counter {cycles})");
++                Ok(())
++            }
++        }
++    };
++    gpu.power_off();
++    outcome
++}
++
++fn main() {
++    common::init();
++    match std::env::args().nth(1).as_deref() {
++        Some("--selftest") => {
++            if let Err(err) = selftest() {
++                println!("FAIL: {err}");
++                process::exit(1);
++            }
++        }
++        _ => {
++            eprintln!("usage: rk3399-gpud --selftest");
++            process::exit(2);
++        }
++    }
++}
+diff --git a/drivers/graphics/rk3399-gpud/src/mali.rs b/drivers/graphics/rk3399-gpud/src/mali.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..3e5c56b86e82d1666b8dc45f518da77f69d02303
+--- /dev/null
++++ b/drivers/graphics/rk3399-gpud/src/mali.rs
+@@ -0,0 +1,405 @@
++//! Mali Midgard (T860) register interface: identification, reset, power
++//! and the job manager.
++//!
++//! Register offsets and bits follow Linux drivers/gpu/drm/panfrost
++//! (panfrost_regs.h, panfrost_gpu.c, panfrost_job.c, panfrost_mmu.c); the job
++//! descriptor layout follows Mesa src/panfrost/genxml/v5.xml.
++
++use std::thread;
++use std::time::{Duration, Instant};
++
++use crate::hw::Mmio;
++
++pub const GPU_ID: usize = 0x000;
++const GPU_L2_FEATURES: usize = 0x004;
++const GPU_CORE_FEATURES: usize = 0x008;
++const GPU_TILER_FEATURES: usize = 0x00c;
++const GPU_MEM_FEATURES: usize = 0x010;
++const GPU_MMU_FEATURES: usize = 0x014;
++const GPU_AS_PRESENT: usize = 0x018;
++const GPU_JS_PRESENT: usize = 0x01c;
++const GPU_INT_RAWSTAT: usize = 0x020;
++const GPU_INT_CLEAR: usize = 0x024;
++const GPU_INT_MASK: usize = 0x028;
++const GPU_CMD: usize = 0x030;
++const GPU_FAULT_STATUS: usize = 0x03c;
++const GPU_FAULT_ADDRESS_LO: usize = 0x040;
++const GPU_SHADER_PRESENT_LO: usize = 0x100;
++const GPU_TILER_PRESENT_LO: usize = 0x110;
++const GPU_L2_PRESENT_LO: usize = 0x120;
++const SHADER_READY_LO: usize = 0x140;
++const TILER_READY_LO: usize = 0x150;
++const L2_READY_LO: usize = 0x160;
++const SHADER_PWRON_LO: usize = 0x180;
++const TILER_PWRON_LO: usize = 0x190;
++const L2_PWRON_LO: usize = 0x1a0;
++const SHADER_PWROFF_LO: usize = 0x1c0;
++const TILER_PWROFF_LO: usize = 0x1d0;
++const L2_PWROFF_LO: usize = 0x1e0;
++const SHADER_PWRTRANS_LO: usize = 0x200;
++const TILER_PWRTRANS_LO: usize = 0x210;
++const L2_PWRTRANS_LO: usize = 0x220;
++
++const GPU_IRQ_RESET_COMPLETED: u32 = 1 << 8;
++const GPU_CMD_SOFT_RESET: u32 = 0x01;
++const GPU_CMD_HARD_RESET: u32 = 0x02;
++const GPU_CMD_CYCLE_COUNT_START: u32 = 0x05;
++
++const JOB_INT_RAWSTAT: usize = 0x1000;
++const JOB_INT_CLEAR: usize = 0x1004;
++const JOB_INT_MASK: usize = 0x1008;
++const JS_BASE: usize = 0x1800;
++const JS_STRIDE: usize = 0x80;
++const JS_HEAD_LO: usize = 0x00;
++const JS_STATUS: usize = 0x24;
++const JS_HEAD_NEXT_LO: usize = 0x40;
++const JS_HEAD_NEXT_HI: usize = 0x44;
++const JS_AFFINITY_NEXT_LO: usize = 0x50;
++const JS_AFFINITY_NEXT_HI: usize = 0x54;
++const JS_CONFIG_NEXT: usize = 0x58;
++const JS_COMMAND_NEXT: usize = 0x60;
++const JS_COMMAND_START: u32 = 0x01;
++const JS_CONFIG_START_FLUSH_CLEAN_INVALIDATE: u32 = 3 << 8;
++const JS_CONFIG_START_MMU: u32 = 1 << 10;
++const JS_CONFIG_END_FLUSH_CLEAN_INVALIDATE: u32 = 3 << 12;
++const fn js_config_thread_pri(n: u32) -> u32 {
++    n << 16
++}
++
++const MMU_INT_RAWSTAT: usize = 0x2000;
++const MMU_INT_CLEAR: usize = 0x2004;
++const MMU_INT_MASK: usize = 0x2008;
++const MMU_BASE: usize = 0x2400;
++const AS_STRIDE: usize = 0x40;
++const AS_TRANSTAB_LO: usize = 0x00;
++const AS_TRANSTAB_HI: usize = 0x04;
++const AS_MEMATTR_LO: usize = 0x08;
++const AS_MEMATTR_HI: usize = 0x0c;
++const AS_COMMAND: usize = 0x18;
++const AS_FAULTSTATUS: usize = 0x1c;
++const AS_FAULTADDRESS_LO: usize = 0x20;
++const AS_FAULTADDRESS_HI: usize = 0x24;
++const AS_STATUS: usize = 0x28;
++const AS_COMMAND_UPDATE: u32 = 0x01;
++const AS_STATUS_ACTIVE: u32 = 0x01;
++/// Legacy (LPAE) address modes of `AS_TRANSTAB`.
++#[allow(dead_code)]
++pub const AS_TRANSTAB_LPAE_ADRMODE_IDENTITY: u64 = 0x2;
++pub const AS_TRANSTAB_LPAE_ADRMODE_TABLE: u64 = 0x3;
++pub const AS_TRANSTAB_LPAE_READ_INNER: u64 = 1 << 2;
++/// Memory attributes for the three LPAE attribute indexes Linux uses with
++/// Mali (io-pgtable-arm, ARM_MALI_LPAE): 0 non-cacheable ("implementation
++/// defined" 0x88), 1 write-allocate cacheable (0x8d), 2 device (0x88).
++pub const MALI_LPAE_MEMATTR: u64 = 0x88 | (0x8d << 8) | (0x88 << 16);
++
++/// Job types (Mesa genxml "Job Type").
++pub const JOB_TYPE_WRITE_VALUE: u32 = 2;
++/// "Write Value Type" values.
++pub const WRITE_VALUE_CYCLE_COUNTER: u32 = 1;
++pub const WRITE_VALUE_SYSTEM_TIMESTAMP: u32 = 2;
++pub const WRITE_VALUE_ZERO: u32 = 3;
++/// Job exception status: done.
++pub const EXCEPTION_DONE: u32 = 0x01;
++
++/// Fixed identification read once after reset.
++#[derive(Clone, Debug, Default)]
++pub struct Features {
++    pub id: u32,
++    pub l2: u32,
++    pub core: u32,
++    pub tiler: u32,
++    pub mem: u32,
++    pub mmu: u32,
++    pub as_present: u32,
++    pub js_present: u32,
++    pub shader_present: u64,
++    pub tiler_present: u64,
++    pub l2_present: u64,
++}
++
++impl Features {
++    /// Product name from the GPU ID (Midgard IDs only).
++    pub fn name(&self) -> String {
++        let product = self.id >> 16;
++        let name = match product {
++            0x0750 => "Mali-T760",
++            0x0860 => "Mali-T860",
++            0x0880 => "Mali-T880",
++            0x0720 => "Mali-T720",
++            0x0820 => "Mali-T820",
++            0x0830 => "Mali-T830",
++            _ => "Mali (unknown)",
++        };
++        format!(
++            "{name} r{}p{} (id {:#010x}), {} shader cores, {} L2 slice(s), {} address spaces, job slots {:#x}, VA {} bits, PA {} bits",
++            (self.id >> 12) & 0xf,
++            (self.id >> 4) & 0xff,
++            self.id,
++            self.shader_present.count_ones(),
++            self.l2_present.count_ones(),
++            self.as_present.count_ones(),
++            self.js_present,
++            self.mmu & 0xff,
++            (self.mmu >> 8) & 0xff
++        )
++    }
++}
++
++pub struct Mali {
++    regs: Mmio,
++    pub features: Features,
++}
++
++fn poll(timeout: Duration, mut done: impl FnMut() -> bool) -> bool {
++    let start = Instant::now();
++    loop {
++        if done() {
++            return true;
++        }
++        if start.elapsed() >= timeout {
++            return false;
++        }
++        thread::sleep(Duration::from_micros(50));
++    }
++}
++
++impl Mali {
++    pub fn new(regs: Mmio) -> Self {
++        Self { regs, features: Features::default() }
++    }
++
++    fn r64(&self, lo: usize) -> u64 {
++        u64::from(self.regs.r32(lo)) | (u64::from(self.regs.r32(lo + 4)) << 32)
++    }
++
++    pub fn r32(&self, off: usize) -> u32 {
++        self.regs.r32(off)
++    }
++
++    pub fn read_features(&mut self) {
++        let r = &self.regs;
++        self.features = Features {
++            id: r.r32(GPU_ID),
++            l2: r.r32(GPU_L2_FEATURES),
++            core: r.r32(GPU_CORE_FEATURES),
++            tiler: r.r32(GPU_TILER_FEATURES),
++            mem: r.r32(GPU_MEM_FEATURES),
++            mmu: r.r32(GPU_MMU_FEATURES),
++            as_present: r.r32(GPU_AS_PRESENT),
++            js_present: r.r32(GPU_JS_PRESENT),
++            shader_present: self.r64(GPU_SHADER_PRESENT_LO),
++            tiler_present: self.r64(GPU_TILER_PRESENT_LO),
++            l2_present: self.r64(GPU_L2_PRESENT_LO),
++        };
++    }
++
++    /// Soft reset (hard reset if that times out), all interrupts masked:
++    /// this driver polls.
++    pub fn reset(&mut self) -> Result<(), String> {
++        let r = &self.regs;
++        r.w32(GPU_INT_MASK, 0);
++        r.w32(GPU_INT_CLEAR, GPU_IRQ_RESET_COMPLETED);
++        r.w32(GPU_CMD, GPU_CMD_SOFT_RESET);
++        let done = |r: &Mmio| r.r32(GPU_INT_RAWSTAT) & GPU_IRQ_RESET_COMPLETED != 0;
++        if !poll(Duration::from_millis(10), || done(r)) {
++            r.w32(GPU_CMD, GPU_CMD_HARD_RESET);
++            if !poll(Duration::from_millis(100), || done(r)) {
++                return Err(format!("reset timed out (rawstat {:#x})", r.r32(GPU_INT_RAWSTAT)));
++            }
++        }
++        r.w32(GPU_INT_CLEAR, u32::MAX);
++        r.w32(JOB_INT_MASK, 0);
++        r.w32(JOB_INT_CLEAR, u32::MAX);
++        r.w32(MMU_INT_MASK, 0);
++        r.w32(MMU_INT_CLEAR, u32::MAX);
++        self.read_features();
++        Ok(())
++    }
++
++    fn power(&self, on: usize, ready: usize, mask: u64, what: &str) -> Result<(), String> {
++        let r = &self.regs;
++        r.w32(on, mask as u32);
++        r.w32(on + 4, (mask >> 32) as u32);
++        if !poll(Duration::from_millis(20), || self.r64(ready) & mask == mask) {
++            return Err(format!("{what} did not power up (ready {:#x} of {mask:#x})", self.r64(ready)));
++        }
++        Ok(())
++    }
++
++    /// Powers the L2 cache, then the tiler and all shader cores.
++    pub fn power_on(&self) -> Result<(), String> {
++        let f = &self.features;
++        self.power(L2_PWRON_LO, L2_READY_LO, f.l2_present, "L2 cache")?;
++        self.power(SHADER_PWRON_LO, SHADER_READY_LO, f.shader_present, "shader cores")?;
++        self.power(TILER_PWRON_LO, TILER_READY_LO, f.tiler_present, "tiler")?;
++        Ok(())
++    }
++
++    /// Powers everything down again (shader cores and tiler before L2).
++    pub fn power_off(&self) {
++        let r = &self.regs;
++        let f = &self.features;
++        for (off, trans, mask) in [
++            (SHADER_PWROFF_LO, SHADER_PWRTRANS_LO, f.shader_present),
++            (TILER_PWROFF_LO, TILER_PWRTRANS_LO, f.tiler_present),
++            (L2_PWROFF_LO, L2_PWRTRANS_LO, f.l2_present),
++        ] {
++            r.w32(off, mask as u32);
++            r.w32(off + 4, (mask >> 32) as u32);
++            poll(Duration::from_millis(20), || self.r64(trans) == 0);
++        }
++    }
++
++    pub fn start_cycle_counter(&self) {
++        self.regs.w32(GPU_CMD, GPU_CMD_CYCLE_COUNT_START);
++    }
++
++    /// Programs address space `n` and waits for the update to finish.
++    pub fn set_address_space(&self, n: usize, transtab: u64, memattr: u64) -> Result<(), String> {
++        let r = &self.regs;
++        let base = MMU_BASE + n * AS_STRIDE;
++        let idle = || r.r32(base + AS_STATUS) & AS_STATUS_ACTIVE == 0;
++        if !poll(Duration::from_millis(10), idle) {
++            return Err(format!("address space {n} busy"));
++        }
++        r.w32(base + AS_TRANSTAB_LO, transtab as u32);
++        r.w32(base + AS_TRANSTAB_HI, (transtab >> 32) as u32);
++        r.w32(base + AS_MEMATTR_LO, memattr as u32);
++        r.w32(base + AS_MEMATTR_HI, (memattr >> 32) as u32);
++        r.w32(base + AS_COMMAND, AS_COMMAND_UPDATE);
++        if !poll(Duration::from_millis(10), idle) {
++            return Err(format!("address space {n} update timed out"));
++        }
++        Ok(())
++    }
++
++    /// Runs the job chain at GPU address `head` on job slot `js` with
++    /// address space `as_nr`, polling for completion.
++    pub fn run_chain(&self, js: usize, as_nr: u32, head: u64, timeout: Duration) -> Result<(), String> {
++        let r = &self.regs;
++        let s = JS_BASE + js * JS_STRIDE;
++        let done_bit = 1u32 << js;
++        let err_bit = 1u32 << (js + 16);
++        r.w32(JOB_INT_CLEAR, done_bit | err_bit);
++        r.w32(s + JS_HEAD_NEXT_LO, head as u32);
++        r.w32(s + JS_HEAD_NEXT_HI, (head >> 32) as u32);
++        let aff = self.features.shader_present;
++        r.w32(s + JS_AFFINITY_NEXT_LO, aff as u32);
++        r.w32(s + JS_AFFINITY_NEXT_HI, (aff >> 32) as u32);
++        r.w32(
++            s + JS_CONFIG_NEXT,
++            as_nr
++                | js_config_thread_pri(8)
++                | JS_CONFIG_START_FLUSH_CLEAN_INVALIDATE
++                | JS_CONFIG_END_FLUSH_CLEAN_INVALIDATE
++                | JS_CONFIG_START_MMU,
++        );
++        r.w32(s + JS_COMMAND_NEXT, JS_COMMAND_START);
++        let finished = poll(timeout, || r.r32(JOB_INT_RAWSTAT) & (done_bit | err_bit) != 0);
++        let raw = r.r32(JOB_INT_RAWSTAT);
++        r.w32(JOB_INT_CLEAR, done_bit | err_bit);
++        if finished && raw & err_bit == 0 {
++            return Ok(());
++        }
++        let as_base = MMU_BASE + (as_nr as usize) * AS_STRIDE;
++        Err(format!(
++            "job slot {js}: {} (job rawstat {raw:#x}, JS_STATUS {:#x}, head now {:#x}; MMU rawstat {:#x}, AS fault {:#x} at {:#x}; GPU fault {:#x} at {:#x})",
++            if finished { "error" } else { "timeout" },
++            r.r32(s + JS_STATUS),
++            self.r64(s + JS_HEAD_LO),
++            r.r32(MMU_INT_RAWSTAT),
++            r.r32(as_base + AS_FAULTSTATUS),
++            u64::from(r.r32(as_base + AS_FAULTADDRESS_LO)) | (u64::from(r.r32(as_base + AS_FAULTADDRESS_HI)) << 32),
++            r.r32(GPU_FAULT_STATUS),
++            self.r64(GPU_FAULT_ADDRESS_LO),
++        ))
++    }
++}
++
++/// Mali LPAE descriptor bits (Linux io-pgtable-arm, ARM_MALI_LPAE): a
++/// 4-level, 4 KiB-granule table that always starts at level 0. Tables are
++/// `addr | 3`; leaves at every level are type "block" (1), with stage-2-like
++/// read/write permissions, outer shareability and attribute index 0
++/// (non-cacheable), and no access flag.
++const PTE_TABLE: u64 = 3;
++const PTE_BLOCK: u64 = 1;
++const PTE_HAP_READ: u64 = 1 << 6;
++const PTE_HAP_WRITE: u64 = 2 << 6;
++const PTE_SH_OS: u64 = 2 << 8;
++const PTE_ADDR_MASK: u64 = 0x0000_ffff_ffff_f000;
++
++/// Four page-table pages (levels 0-3) in one physically contiguous buffer:
++/// enough to map pages inside a single 2 MiB-aligned GPU region.
++pub struct SmallPageTable<'a> {
++    /// 4 × 512 descriptors.
++    pub entries: &'a mut [u64],
++    pub phys: u64,
++    /// The 2 MiB region (GPU address >> 21) of the first mapping.
++    pub region: Option<u64>,
++}
++
++impl SmallPageTable<'_> {
++    /// Value for `AS_TRANSTAB`.
++    pub fn transtab(&self) -> u64 {
++        self.phys | AS_TRANSTAB_LPAE_READ_INNER | AS_TRANSTAB_LPAE_ADRMODE_TABLE
++    }
++
++    /// Maps the 4 KiB page at GPU address `va` to physical `pa`, read/write.
++    /// All pages mapped must share the 2 MiB region of the first.
++    pub fn map(&mut self, va: u64, pa: u64) -> Result<(), String> {
++        if *self.region.get_or_insert(va >> 21) != va >> 21 {
++            return Err(format!("{va:#x} is outside the 2 MiB region this table covers"));
++        }
++        let idx = |level: u32| ((va >> (39 - 9 * level)) & 0x1ff) as usize;
++        for level in 0..3u32 {
++            let next = self.phys + 4096 * (u64::from(level) + 1);
++            self.entries[level as usize * 512 + idx(level)] = next | PTE_TABLE;
++        }
++        self.entries[3 * 512 + idx(3)] = (pa & PTE_ADDR_MASK) | PTE_BLOCK | PTE_HAP_READ | PTE_HAP_WRITE | PTE_SH_OS;
++        Ok(())
++    }
++}
++
++/// Fills a 64-byte Write Value job descriptor (job header + payload) in
++/// `words` (16 little-endian u32 words).
++pub fn write_value_job(words: &mut [u32], index: u16, next: u64, target: u64, kind: u32) {
++    words[..16].fill(0);
++    // Header word 4: "Is 64b" (bit 0), type (bits 1-7), index (bits 16-31).
++    words[4] = 1 | (JOB_TYPE_WRITE_VALUE << 1) | (u32::from(index) << 16);
++    words[6] = next as u32;
++    words[7] = (next >> 32) as u32;
++    // Payload at byte 32: address (64 bits), type (32 bits).
++    words[8] = target as u32;
++    words[9] = (target >> 32) as u32;
++    words[10] = kind;
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn page_table_walk() {
++        let mut e = vec![0u64; 2048];
++        let mut t = SmallPageTable { entries: &mut e, phys: 0x4000_0000, region: None };
++        t.map(0x1234_5000, 0x1234_5000).unwrap();
++        // L0 index 0, L1 index 0, L2 index 0x91, L3 index 0x145.
++        assert_eq!(t.entries[0], 0x4000_1003);
++        assert_eq!(t.entries[512], 0x4000_2003);
++        assert_eq!(t.entries[1024 + 0x91], 0x4000_3003);
++        assert_eq!(t.entries[1536 + 0x145], 0x1234_5000 | 0x2c1);
++        assert!(t.map(0x9000_0000, 0).is_err());
++        assert_eq!(t.transtab(), 0x4000_0007);
++    }
++
++    #[test]
++    fn write_value_layout() {
++        let mut w = [0xffff_ffffu32; 16];
++        write_value_job(&mut w, 1, 0x1_2345_6740, 0x8000_0200, WRITE_VALUE_ZERO);
++        assert_eq!(w[0], 0);
++        assert_eq!(w[4], 0x0001_0005);
++        assert_eq!((w[6], w[7]), (0x2345_6740, 1));
++        assert_eq!((w[8], w[9], w[10]), (0x8000_0200, 0, 3));
++        assert_eq!(w[11..], [0; 5]);
++    }
++}

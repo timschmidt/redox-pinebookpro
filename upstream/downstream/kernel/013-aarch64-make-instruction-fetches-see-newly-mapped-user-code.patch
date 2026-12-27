@@ -1,0 +1,85 @@
+diff --git a/rmm/src/arch/aarch64.rs b/rmm/src/arch/aarch64.rs
+index b8f220fd9ff763dd27480dcd196a32fa96aa51ea..7b75624ff0b5fb5946e320b8b1d4f0afe4208e35 100644
+--- a/rmm/src/arch/aarch64.rs
++++ b/rmm/src/arch/aarch64.rs
+@@ -96,6 +96,39 @@ impl Arch for AArch64Arch {
+         }
+     }
+ 
++    /// Instruction caches on AArch64 are not coherent with data writes, and
++    /// stale lines of a reused frame can survive in any CPU's I-cache. Code
++    /// written through the kernel's or userspace's data mappings must be
++    /// cleaned to the point of unification and the I-caches invalidated
++    /// before userspace can execute it (as Linux __sync_icache_dcache does).
++    /// Only user-executable normal memory needs this.
++    #[inline(always)]
++    unsafe fn sync_icache(phys: PhysicalAddress, entry_flags: usize, size: usize) {
++        const UXN: usize = 1 << 54;
++        if entry_flags & Self::ENTRY_FLAG_PAGE_USER == 0
++            || entry_flags & UXN != 0
++            || (entry_flags >> 2) & 0b111 != MEM_ATTR_WB
++        {
++            return;
++        }
++        #[cfg(target_arch = "aarch64")]
++        unsafe {
++            let ctr: usize;
++            asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack));
++            let line = 4usize << ((ctr >> 16) & 0xf);
++            let start = (phys.data() + Self::PHYS_OFFSET) & !(line - 1);
++            let end = phys.data() + Self::PHYS_OFFSET + size;
++            let mut addr = start;
++            while addr < end {
++                asm!("dc cvau, {}", in(reg) addr, options(nostack));
++                addr += line;
++            }
++            asm!("dsb ish", "ic ialluis", "dsb ish", "isb", options(nostack));
++        }
++        #[cfg(not(target_arch = "aarch64"))]
++        let _ = (phys, size);
++    }
++
+     fn virt_is_valid(_address: VirtualAddress) -> bool {
+         //TODO: what makes an address valid on aarch64?
+         true
+diff --git a/rmm/src/arch/mod.rs b/rmm/src/arch/mod.rs
+index 33d912f223c6c6b902947bffa3471fbf04bd24c8..b851eaaaf2723714c3c834fc878cce0fd067e072 100644
+--- a/rmm/src/arch/mod.rs
++++ b/rmm/src/arch/mod.rs
+@@ -55,6 +55,13 @@ pub trait Arch: Clone + Copy {
+ 
+     const PHYS_OFFSET: usize;
+ 
++    /// Make instruction fetches see the current contents of `size` bytes of
++    /// physical memory that is about to be mapped with the leaf entry flags
++    /// `entry_flags`. Only needed where instruction caches are not coherent
++    /// with data writes (AArch64); a no-op elsewhere.
++    #[inline(always)]
++    unsafe fn sync_icache(_phys: PhysicalAddress, _entry_flags: usize, _size: usize) {}
++
+     const PAGE_SIZE: usize = 1 << Self::PAGE_SHIFT;
+     const PAGE_OFFSET_MASK: usize = Self::PAGE_SIZE - 1;
+     const PAGE_ADDRESS_SHIFT: usize = Self::PAGE_LEVELS * Self::PAGE_ENTRY_SHIFT + Self::PAGE_SHIFT;
+diff --git a/rmm/src/page/mapper.rs b/rmm/src/page/mapper.rs
+index 99eb592f01e771aa198dede97199209a3f1157d4..26cd056424dd8ef20345279438da2b9bf9ca9365 100644
+--- a/rmm/src/page/mapper.rs
++++ b/rmm/src/page/mapper.rs
+@@ -95,6 +95,9 @@ impl<A: Arch, F> PageMapper<A, F> {
+                 let old_phys = old_entry.address().ok()?;
+                 let old_flags = old_entry.flags();
+                 let (new_phys, new_flags) = f(old_phys, old_flags)?;
++                if new_phys != old_phys || !old_flags.has_execute() || !old_flags.has_user() {
++                    A::sync_icache(new_phys, new_flags.data(), A::PAGE_SIZE);
++                }
+                 // TODO: Higher-level PageEntry::new interface?
+                 // TODO: check this can't break alignment for large/huge pages
+                 let new_entry = PageEntry::new(new_phys.data(), new_flags.data());
+@@ -189,6 +192,8 @@ impl<A: Arch, F: FrameAllocator> PageMapper<A, F> {
+                 "unaligned physical address"
+             );
+ 
++            A::sync_icache(phys, flags.data(), 1 << required_align);
++
+             let mut entry = PageEntry::new(phys.data(), flags.data());
+             if let Some(level_nz) = NonZeroU8::new(requested_level) {
+                 let flag = A::entry_flag_large(level_nz)

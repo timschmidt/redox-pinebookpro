@@ -1,0 +1,1385 @@
+diff --git a/src/k_catrig.h b/src/k_catrig.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..a5bb56c8cb1f1515229084d0eb609ce05d8b12c6
+--- /dev/null
++++ b/src/k_catrig.h
+@@ -0,0 +1,189 @@
++/*
++ * Inverse complex trigonometric and hyperbolic functions, by Kahan's
++ * formulas ("Branch Cuts for Complex Elementary Functions", 1987), with
++ * the special values of C Annex G and an asymptotic form where 1 is
++ * negligible next to z squared.
++ *
++ * Include with defined:
++ *   CT       the real type
++ *   CX       the complex type
++ *   CF(f)    the name of real function f for CT (f, or f##l)
++ *   CMK(x,y) the complex value x + iy
++ *   CT_BIG   |z| beyond which z*z + 1 == z*z (and z*z still fits)
++ *   CT_TINY  |z| below which z^3 is negligible next to z
++ *
++ * casin(z) = -i casinh(iz) and catan(z) = -i catanh(iz); cacosh is from
++ * cacos.
++ */
++
++#define CT_PI	((CT)3.14159265358979323846264338327950288419716939937510582L)
++#define CT_PI_2	((CT)1.57079632679489661923132169163975144209858469968755291L)
++#define CT_PI_4	((CT)0.78539816339744830961566084581987572104929234984377646L)
++#define CT_3PI_4 ((CT)2.35619449019234492884698253745962716314787704953132936L)
++#define CT_LN2	((CT)0.69314718055994530941723212145817656807550013436025525L)
++
++#define CR_(z)	(((CT *)&(z))[0])
++#define CI_(z)	(((CT *)&(z))[1])
++
++/* log(2|z|) without overflow, for large |z|. */
++static inline CT
++ct_log2abs(CT x, CT y)
++{
++	return CF(log)(CF(hypot)(x * (CT)0.5, y * (CT)0.5)) + 2 * CT_LN2;
++}
++
++static inline CX
++ct_casinh(CX z)
++{
++	CT x = CR_(z), y = CI_(z);
++	CX s1, s2;
++	CT a, b;
++
++	if (isnan(x) || isnan(y)) {
++		if (isinf(x))
++			return (CMK(x, y));		/* +-inf + i NaN */
++		if (isinf(y))
++			return (CMK(CF(fabs)(y), x));	/* +-inf + i NaN */
++		if (y == 0)
++			return (CMK(x, y));		/* NaN +- i0 */
++		return (CMK(x + y, x + y));
++	}
++	if (isinf(x) || isinf(y)) {
++		if (isinf(x) && isinf(y))
++			return (CMK(x, CF(copysign)(CT_PI_4, y)));
++		if (isinf(x))
++			return (CMK(x, CF(copysign)(0, y)));
++		return (CMK(CF(copysign)(CF(fabs)(y), x), CF(copysign)(CT_PI_2, y)));
++	}
++	if (CF(fabs)(x) > CT_BIG || CF(fabs)(y) > CT_BIG)
++		/* log(2z), odd. */
++		return (CMK(CF(copysign)(ct_log2abs(x, y), x),
++		    CF(atan2)(y, CF(fabs)(x))));
++	if (CF(fabs)(x) < CT_TINY && CF(fabs)(y) < CT_TINY)
++		return (z);
++
++	/* -i casin(w), w = iz = -y + ix:
++	 * casin(w) = atan(Re w / Re(s1 s2)) + i asinh(Im(conj(s1) s2)),
++	 * s1 = sqrt(1 - w), s2 = sqrt(1 + w). */
++	s1 = CF(csqrt)(CMK(1 + y, -x));
++	s2 = CF(csqrt)(CMK(1 - y, x));
++	a = CF(atan2)(-y, CR_(s1) * CR_(s2) - CI_(s1) * CI_(s2));
++	b = CF(asinh)(CR_(s1) * CI_(s2) - CI_(s1) * CR_(s2));
++	return (CMK(b, -a));
++}
++
++static inline CX
++ct_cacos(CX z)
++{
++	CT x = CR_(z), y = CI_(z);
++	CX s1, s2;
++
++	if (isnan(x) || isnan(y)) {
++		if (isinf(x))
++			return (CMK(y, -CF(fabs)(x)));	/* NaN -+ i inf */
++		if (isinf(y))
++			return (CMK(x, -y));		/* NaN -+ i inf */
++		if (x == 0)
++			return (CMK(CT_PI_2, y));	/* pi/2 + i NaN */
++		return (CMK(x + y, x + y));
++	}
++	if (isinf(x) || isinf(y)) {
++		if (isinf(x) && isinf(y))
++			return (CMK(x > 0 ? CT_PI_4 : CT_3PI_4, -y));
++		if (isinf(x))
++			return (CMK(x > 0 ? 0 : CT_PI,
++			    -CF(copysign)(CF(fabs)(x), y)));
++		return (CMK(CT_PI_2, -y));
++	}
++	if (CF(fabs)(x) > CT_BIG || CF(fabs)(y) > CT_BIG)
++		/* -i log(2z) (on the principal branch). */
++		return (CMK(CF(atan2)(CF(fabs)(y), x),
++		    -CF(copysign)(ct_log2abs(x, y), y)));
++	if (CF(fabs)(x) < CT_TINY && CF(fabs)(y) < CT_TINY)
++		return (CMK(CT_PI_2 - x, -y));
++
++	/* 2 atan(Re s1 / Re s2) + i asinh(Im(conj(s2) s1)),
++	 * s1 = sqrt(1 - z), s2 = sqrt(1 + z). */
++	s1 = CF(csqrt)(CMK(1 - x, -y));
++	s2 = CF(csqrt)(CMK(1 + x, y));
++	return (CMK(2 * CF(atan2)(CR_(s1), CR_(s2)),
++	    CF(asinh)(CR_(s2) * CI_(s1) - CI_(s2) * CR_(s1))));
++}
++
++/* cacosh(z) = +-i cacos(z), with the real part >= 0. */
++static inline CX
++ct_cacosh(CX z)
++{
++	CT x = CR_(z), y = CI_(z);
++	CX w;
++
++	if (isnan(x) || isnan(y)) {
++		if (isinf(x) || isinf(y))
++			return (CMK(CF(fabs)(isinf(x) ? x : y), x + y));
++		if (x == 0)
++			return (CMK(y, CT_PI_2));		/* NaN + i pi/2 */
++		return (CMK(x + y, x + y));
++	}
++	w = ct_cacos(z);
++	return (CMK(CF(fabs)(CI_(w)), CF(copysign)(CR_(w), y)));
++}
++
++static inline CX
++ct_catanh(CX z)
++{
++	CT x = CR_(z), y = CI_(z);
++	CT h, re, im;
++
++	if (isnan(x) || isnan(y)) {
++		if (isinf(x))
++			return (CMK(CF(copysign)(0, x), y));	/* +-0 + i NaN */
++		if (isinf(y))
++			return (CMK(CF(copysign)(0, x), CF(copysign)(CT_PI_2, y)));
++		if (x == 0)
++			return (CMK(x, y));			/* +-0 + i NaN */
++		return (CMK(x + y, x + y));
++	}
++	if (isinf(x) || isinf(y))
++		return (CMK(CF(copysign)(0, x), CF(copysign)(CT_PI_2, y)));
++	if (CF(fabs)(x) > CT_BIG || CF(fabs)(y) > CT_BIG) {
++		/* 1/z: x / |z|^2, and +-pi/2. */
++		h = CF(hypot)(x, y);
++		return (CMK((x / h) / h, CF(copysign)(CT_PI_2, y)));
++	}
++
++	if (CF(fabs)(x) < CT_TINY && CF(fabs)(y) < CT_TINY)
++		return (z);
++	/* Odd: for x < 0, -catanh(-z) (log1p cancels near x = -1). */
++	if (signbit(x)) {
++		CX w = ct_catanh(CMK(-x, -y));
++		return (CMK(-CR_(w), -CI_(w)));
++	}
++
++	/* Re = log(|1 + z| / |1 - z|) / 2, Im = arg((1 + z)(1 - conj z)) / 2. */
++	h = CF(hypot)(1 - x, y);
++	if (h < (CT)0.5)
++		re = (CF(log)(CF(hypot)(1 + x, y)) - CF(log)(h)) * (CT)0.5;
++	else
++		re = CF(log1p)(4 * x / (h * h)) * (CT)0.25;
++	im = CF(atan2)(2 * y, (1 - x) * (1 + x) - y * y) * (CT)0.5;
++	return (CMK(re, im));
++}
++
++static inline CX
++ct_casin(CX z)
++{
++	CX w;
++
++	if (isinf(CR_(z)) && isnan(CI_(z)))
++		return (CMK(CI_(z), CF(fabs)(CR_(z))));	/* NaN + i inf */
++	w = ct_casinh(CMK(-CI_(z), CR_(z)));
++	return (CMK(CI_(w), -CR_(w)));
++}
++
++static inline CX
++ct_catan(CX z)
++{
++	CX w = ct_catanh(CMK(-CI_(z), CR_(z)));
++
++	return (CMK(CI_(w), -CR_(w)));
++}
+diff --git a/src/s_cacos.c b/src/s_cacos.c
+index e29717b0f5038d5dae99d4f858b124934dad4d26..c1f4bf4975e4667d92fd52caf434fccdbc2e564e 100644
+--- a/src/s_cacos.c
++++ b/src/s_cacos.c
+@@ -1,49 +1,5 @@
+-/*	$OpenBSD: s_cacos.c,v 1.6 2013/07/03 04:46:36 espie Exp $	*/
+ /*
+- * Copyright (c) 2008 Stephen L. Moshier <steve@moshier.net>
+- *
+- * Permission to use, copy, modify, and distribute this software for any
+- * purpose with or without fee is hereby granted, provided that the above
+- * copyright notice and this permission notice appear in all copies.
+- *
+- * THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+- * WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+- * MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+- * ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+- * WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+- * ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+- * OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+- */
+-
+-/*							cacos()
+- *
+- *	Complex circular arc cosine
+- *
+- *
+- *
+- * SYNOPSIS:
+- *
+- * double complex cacos();
+- * double complex z, w;
+- *
+- * w = cacos (z);
+- *
+- *
+- *
+- * DESCRIPTION:
+- *
+- *
+- * w = arccos z  =  PI/2 - arcsin z.
+- *
+- *
+- *
+- *
+- * ACCURACY:
+- *
+- *                      Relative error:
+- * arithmetic   domain     # trials      peak         rms
+- *    DEC       -10,+10      5200      1.6e-15      2.8e-16
+- *    IEEE      -10,+10     30000      1.8e-14      2.2e-15
++ * cacos: Kahan's formula with the special values of C Annex G (k_catrig.h).
+  */
+ 
+ #include <float.h>
+@@ -52,14 +8,18 @@
+ 
+ #include "math_private.h"
+ 
++#define CT double
++#define CX double complex
++#define CF(f) f
++#define CMK(x, y) CMPLX(x, y)
++#define CT_BIG 0x1p500
++#define CT_TINY 0x1p-30
++#include "k_catrig.h"
++
+ double complex
+ cacos(double complex z)
+ {
+-	double complex w;
+-
+-	w = casin (z);
+-	w = (M_PI_2 - creal (w)) - cimag (w) * I;
+-	return (w);
++	return (ct_cacos(z));
+ }
+ 
+ #if	LDBL_MANT_DIG == DBL_MANT_DIG
+diff --git a/src/s_cacosh.c b/src/s_cacosh.c
+index f3fc1641b30a3971cf8e4d1d0a8c1b4c99df343f..6dba21a09f4451adaa304496d436c8eb149dd4d2 100644
+--- a/src/s_cacosh.c
++++ b/src/s_cacosh.c
+@@ -1,45 +1,5 @@
+-/*	$OpenBSD: s_cacosh.c,v 1.6 2013/07/03 04:46:36 espie Exp $	*/
+ /*
+- * Copyright (c) 2008 Stephen L. Moshier <steve@moshier.net>
+- *
+- * Permission to use, copy, modify, and distribute this software for any
+- * purpose with or without fee is hereby granted, provided that the above
+- * copyright notice and this permission notice appear in all copies.
+- *
+- * THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+- * WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+- * MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+- * ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+- * WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+- * ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+- * OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+- */
+-
+-/*							cacosh
+- *
+- *	Complex inverse hyperbolic cosine
+- *
+- *
+- *
+- * SYNOPSIS:
+- *
+- * double complex cacosh();
+- * double complex z, w;
+- *
+- * w = cacosh (z);
+- *
+- *
+- *
+- * DESCRIPTION:
+- *
+- * acosh z = i acos z .
+- *
+- * ACCURACY:
+- *
+- *                      Relative error:
+- * arithmetic   domain     # trials      peak         rms
+- *    IEEE      -10,+10     30000       1.6e-14     2.1e-15
+- *
++ * cacosh: Kahan's formula with the special values of C Annex G (k_catrig.h).
+  */
+ 
+ #include <float.h>
+@@ -48,17 +8,18 @@
+ 
+ #include "math_private.h"
+ 
++#define CT double
++#define CX double complex
++#define CF(f) f
++#define CMK(x, y) CMPLX(x, y)
++#define CT_BIG 0x1p500
++#define CT_TINY 0x1p-30
++#include "k_catrig.h"
++
+ double complex
+ cacosh(double complex z)
+ {
+-	double complex w;
+-
+-	/* i cacos(z) or -i cacos(z), whichever has a real part >= 0 (the
+-	 * principal value); by the sign bit, so conj(z) gives the conjugate. */
+-	w = cacos(z);
+-	if (signbit(cimag(w)))
+-		return (CMPLX(-cimag(w), creal(w)));
+-	return (CMPLX(cimag(w), -creal(w)));
++	return (ct_cacosh(z));
+ }
+ 
+ #if	LDBL_MANT_DIG == DBL_MANT_DIG
+diff --git a/src/s_cacoshl.c b/src/s_cacoshl.c
+index 68fba353fe08db1c52fa5796e2b09c6b418e9970..71a23bac1eeb4d4657dac22147a3e501361e7a6e 100644
+--- a/src/s_cacoshl.c
++++ b/src/s_cacoshl.c
+@@ -1,60 +1,23 @@
+-/*	$OpenBSD: s_cacoshl.c,v 1.1 2011/07/08 19:25:31 martynas Exp $	*/
+-
+ /*
+- * Copyright (c) 2008 Stephen L. Moshier <steve@moshier.net>
+- *
+- * Permission to use, copy, modify, and distribute this software for any
+- * purpose with or without fee is hereby granted, provided that the above
+- * copyright notice and this permission notice appear in all copies.
+- *
+- * THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+- * WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+- * MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+- * ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+- * WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+- * ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+- * OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+- */
+-
+-/*							cacoshl
+- *
+- *	Complex inverse hyperbolic cosine
+- *
+- *
+- *
+- * SYNOPSIS:
+- *
+- * long double complex cacoshl();
+- * long double complex z, w;
+- *
+- * w = cacoshl (z);
+- *
+- *
+- *
+- * DESCRIPTION:
+- *
+- * acosh z = i acos z .
+- *
+- * ACCURACY:
+- *
+- *                      Relative error:
+- * arithmetic   domain     # trials      peak         rms
+- *    IEEE      -10,+10     30000       1.6e-14     2.1e-15
+- *
++ * cacoshl: Kahan's formula with the special values of C Annex G (k_catrig.h).
+  */
+ 
++#include <float.h>
+ #include <openlibm_complex.h>
+ #include <openlibm_math.h>
+ 
++#include "math_private.h"
++
++#define CT long double
++#define CX long double complex
++#define CF(f) f##l
++#define CMK(x, y) CMPLXL(x, y)
++#define CT_BIG 0x1p8000L
++#define CT_TINY 0x1p-60L
++#include "k_catrig.h"
++
+ long double complex
+ cacoshl(long double complex z)
+ {
+-	long double complex w;
+-
+-	/* i cacos(z) or -i cacos(z), whichever has a real part >= 0 (the
+-	 * principal value); by the sign bit, so conj(z) gives the conjugate. */
+-	w = cacosl(z);
+-	if (signbit(cimagl(w)))
+-		return (CMPLXL(-cimagl(w), creall(w)));
+-	return (CMPLXL(cimagl(w), -creall(w)));
++	return (ct_cacosh(z));
+ }
+diff --git a/src/s_cacosl.c b/src/s_cacosl.c
+index 8a7b8a10702f97994e89f1c15bd7734c3136133a..74a9be783744a3a223a0b23ca6439824b3d389e0 100644
+--- a/src/s_cacosl.c
++++ b/src/s_cacosl.c
+@@ -1,63 +1,23 @@
+-/*	$OpenBSD: s_cacosl.c,v 1.3 2011/07/20 21:02:51 martynas Exp $	*/
+-
+ /*
+- * Copyright (c) 2008 Stephen L. Moshier <steve@moshier.net>
+- *
+- * Permission to use, copy, modify, and distribute this software for any
+- * purpose with or without fee is hereby granted, provided that the above
+- * copyright notice and this permission notice appear in all copies.
+- *
+- * THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+- * WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+- * MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+- * ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+- * WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+- * ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+- * OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+- */
+-
+-/*							cacosl()
+- *
+- *	Complex circular arc cosine
+- *
+- *
+- *
+- * SYNOPSIS:
+- *
+- * long double complex cacosl();
+- * long double complex z, w;
+- *
+- * w = cacosl( z );
+- *
+- *
+- *
+- * DESCRIPTION:
+- *
+- *
+- * w = arccos z  =  PI/2 - arcsin z.
+- *
+- *
+- *
+- *
+- * ACCURACY:
+- *
+- *                      Relative error:
+- * arithmetic   domain     # trials      peak         rms
+- *    DEC       -10,+10      5200      1.6e-15      2.8e-16
+- *    IEEE      -10,+10     30000      1.8e-14      2.2e-15
++ * cacosl: Kahan's formula with the special values of C Annex G (k_catrig.h).
+  */
+ 
++#include <float.h>
+ #include <openlibm_complex.h>
+ #include <openlibm_math.h>
+ 
+-static const long double PIO2L = 1.570796326794896619231321691639751442098585L;
++#include "math_private.h"
++
++#define CT long double
++#define CX long double complex
++#define CF(f) f##l
++#define CMK(x, y) CMPLXL(x, y)
++#define CT_BIG 0x1p8000L
++#define CT_TINY 0x1p-60L
++#include "k_catrig.h"
+ 
+ long double complex
+ cacosl(long double complex z)
+ {
+-	long double complex w;
+-
+-	w = casinl(z);
+-	w = (PIO2L - creall(w)) - cimagl(w) * I;
+-	return (w);
++	return (ct_cacos(z));
+ }
+diff --git a/src/s_casin.c b/src/s_casin.c
+index 4e5daaa71155de4b42b6d2212a6793b7e5a6bfd9..ca162c60a884d2b50e1d135bddad77e66d2e8f7d 100644
+--- a/src/s_casin.c
++++ b/src/s_casin.c
+@@ -1,52 +1,5 @@
+-/*	$OpenBSD: s_casin.c,v 1.6 2013/07/03 04:46:36 espie Exp $	*/
+ /*
+- * Copyright (c) 2008 Stephen L. Moshier <steve@moshier.net>
+- *
+- * Permission to use, copy, modify, and distribute this software for any
+- * purpose with or without fee is hereby granted, provided that the above
+- * copyright notice and this permission notice appear in all copies.
+- *
+- * THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+- * WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+- * MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+- * ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+- * WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+- * ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+- * OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+- */
+-
+-/*							casin()
+- *
+- *	Complex circular arc sine
+- *
+- *
+- *
+- * SYNOPSIS:
+- *
+- * double complex casin();
+- * double complex z, w;
+- *
+- * w = casin (z);
+- *
+- *
+- *
+- * DESCRIPTION:
+- *
+- * Inverse complex sine:
+- *
+- *                               2
+- * w = -i clog( iz + csqrt( 1 - z ) ).
+- *
+- * casin(z) = -i casinh(iz)
+- *
+- * ACCURACY:
+- *
+- *                      Relative error:
+- * arithmetic   domain     # trials      peak         rms
+- *    DEC       -10,+10     10100       2.1e-15     3.4e-16
+- *    IEEE      -10,+10     30000       2.2e-14     2.7e-15
+- * Larger relative error can be observed for z near zero.
+- * Also tested by csin(casin(z)) = z.
++ * casin: Kahan's formula with the special values of C Annex G (k_catrig.h).
+  */
+ 
+ #include <float.h>
+@@ -55,80 +8,18 @@
+ 
+ #include "math_private.h"
+ 
++#define CT double
++#define CX double complex
++#define CF(f) f
++#define CMK(x, y) CMPLX(x, y)
++#define CT_BIG 0x1p500
++#define CT_TINY 0x1p-30
++#include "k_catrig.h"
++
+ double complex
+ casin(double complex z)
+ {
+-	double complex w;
+-	static double complex ca, ct, zz, z2;
+-	double x, y;
+-
+-	x = creal (z);
+-	y = cimag (z);
+-
+-	if (y == 0.0) {
+-		if (fabs(x) > 1.0) {
+-			w = M_PI_2 + 0.0 * I;
+-			/*mtherr ("casin", DOMAIN);*/
+-		}
+-		else {
+-			w = asin (x) + 0.0 * I;
+-		}
+-		return (w);
+-	}
+-
+-	/* Power series expansion */
+-	/*
+-	b = cabs(z);
+-	if( b < 0.125 ) {
+-		z2.r = (x - y) * (x + y);
+-		z2.i = 2.0 * x * y;
+-
+-		cn = 1.0;
+-		n = 1.0;
+-		ca.r = x;
+-		ca.i = y;
+-		sum.r = x;
+-		sum.i = y;
+-		do {
+-			ct.r = z2.r * ca.r  -  z2.i * ca.i;
+-			ct.i = z2.r * ca.i  +  z2.i * ca.r;
+-			ca.r = ct.r;
+-			ca.i = ct.i;
+-
+-			cn *= n;
+-			n += 1.0;
+-			cn /= n;
+-			n += 1.0;
+-			b = cn/n;
+-
+-			ct.r *= b;
+-			ct.i *= b;
+-			sum.r += ct.r;
+-			sum.i += ct.i;
+-			b = fabs(ct.r) + fabs(ct.i);
+-		}
+-		while( b > MACHEP );
+-		w->r = sum.r;
+-		w->i = sum.i;
+-		return;
+-	}
+-	*/
+-
+-	ca = x + y * I;
+-	ct = ca * I;
+-	/* sqrt( 1 - z*z) */
+-	/* cmul( &ca, &ca, &zz ) */
+-	/*x * x  -  y * y */
+-	zz = (x - y) * (x + y) + (2.0 * x * y) * I;
+-
+-	zz = 1.0 - creal(zz) - cimag(zz) * I;
+-	z2 = csqrt (zz);
+-
+-	zz = ct + z2;
+-	zz = clog (zz);
+-	/* multiply by 1/i = -i */
+-	w = zz * (-1.0 * I);
+-	return (w);
++	return (ct_casin(z));
+ }
+ 
+ #if	LDBL_MANT_DIG == DBL_MANT_DIG
+diff --git a/src/s_casinh.c b/src/s_casinh.c
+index 4b1154d9a4f3fcc87062a821f5782f80033c0c6b..b3b94d01337b9dcafec545b08caeef8796e250f9 100644
+--- a/src/s_casinh.c
++++ b/src/s_casinh.c
+@@ -1,45 +1,5 @@
+-/*	$OpenBSD: s_casinh.c,v 1.6 2013/07/03 04:46:36 espie Exp $	*/
+ /*
+- * Copyright (c) 2008 Stephen L. Moshier <steve@moshier.net>
+- *
+- * Permission to use, copy, modify, and distribute this software for any
+- * purpose with or without fee is hereby granted, provided that the above
+- * copyright notice and this permission notice appear in all copies.
+- *
+- * THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+- * WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+- * MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+- * ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+- * WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+- * ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+- * OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+- */
+-
+-/*							casinh
+- *
+- *	Complex inverse hyperbolic sine
+- *
+- *
+- *
+- * SYNOPSIS:
+- *
+- * double complex casinh();
+- * double complex z, w;
+- *
+- * w = casinh (z);
+- *
+- *
+- *
+- * DESCRIPTION:
+- *
+- * casinh z = -i casin iz .
+- *
+- * ACCURACY:
+- *
+- *                      Relative error:
+- * arithmetic   domain     # trials      peak         rms
+- *    IEEE      -10,+10     30000       1.8e-14     2.6e-15
+- *
++ * casinh: Kahan's formula with the special values of C Annex G (k_catrig.h).
+  */
+ 
+ #include <float.h>
+@@ -48,13 +8,18 @@
+ 
+ #include "math_private.h"
+ 
++#define CT double
++#define CX double complex
++#define CF(f) f
++#define CMK(x, y) CMPLX(x, y)
++#define CT_BIG 0x1p500
++#define CT_TINY 0x1p-30
++#include "k_catrig.h"
++
+ double complex
+ casinh(double complex z)
+ {
+-	double complex w;
+-
+-	w = -1.0 * I * casin (z * I);
+-	return (w);
++	return (ct_casinh(z));
+ }
+ 
+ #if	LDBL_MANT_DIG == DBL_MANT_DIG
+diff --git a/src/s_casinhl.c b/src/s_casinhl.c
+index 33ae2179faa6279fb31347ff7596bd9a310b4da2..645562bee090857775ec33366622c05090fd6bd5 100644
+--- a/src/s_casinhl.c
++++ b/src/s_casinhl.c
+@@ -1,56 +1,23 @@
+-/*	$OpenBSD: s_casinhl.c,v 1.1 2011/07/08 19:25:31 martynas Exp $	*/
+-
+ /*
+- * Copyright (c) 2008 Stephen L. Moshier <steve@moshier.net>
+- *
+- * Permission to use, copy, modify, and distribute this software for any
+- * purpose with or without fee is hereby granted, provided that the above
+- * copyright notice and this permission notice appear in all copies.
+- *
+- * THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+- * WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+- * MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+- * ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+- * WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+- * ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+- * OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+- */
+-
+-/*							casinhl
+- *
+- *	Complex inverse hyperbolic sine
+- *
+- *
+- *
+- * SYNOPSIS:
+- *
+- * long double complex casinhf();
+- * long double complex z, w;
+- *
+- * w = casinhl (z);
+- *
+- *
+- *
+- * DESCRIPTION:
+- *
+- * casinh z = -i casin iz .
+- *
+- * ACCURACY:
+- *
+- *                      Relative error:
+- * arithmetic   domain     # trials      peak         rms
+- *    IEEE      -10,+10     30000       1.8e-14     2.6e-15
+- *
++ * casinhl: Kahan's formula with the special values of C Annex G (k_catrig.h).
+  */
+ 
++#include <float.h>
+ #include <openlibm_complex.h>
+ #include <openlibm_math.h>
+ 
++#include "math_private.h"
++
++#define CT long double
++#define CX long double complex
++#define CF(f) f##l
++#define CMK(x, y) CMPLXL(x, y)
++#define CT_BIG 0x1p8000L
++#define CT_TINY 0x1p-60L
++#include "k_catrig.h"
++
+ long double complex
+ casinhl(long double complex z)
+ {
+-	long double complex w;
+-
+-	w = -1.0L * I * casinl(z * I);
+-	return (w);
++	return (ct_casinh(z));
+ }
+diff --git a/src/s_casinl.c b/src/s_casinl.c
+index b346272703e1efef0eed8f245d1f0b7ca6921551..12c1769e361832b6b83dcb6051dd4e107f5932d8 100644
+--- a/src/s_casinl.c
++++ b/src/s_casinl.c
+@@ -1,130 +1,23 @@
+-/*	$OpenBSD: s_casinl.c,v 1.3 2011/07/20 21:02:51 martynas Exp $	*/
+-
+ /*
+- * Copyright (c) 2008 Stephen L. Moshier <steve@moshier.net>
+- *
+- * Permission to use, copy, modify, and distribute this software for any
+- * purpose with or without fee is hereby granted, provided that the above
+- * copyright notice and this permission notice appear in all copies.
+- *
+- * THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+- * WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+- * MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+- * ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+- * WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+- * ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+- * OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+- */
+-
+-/*							casinl()
+- *
+- *	Complex circular arc sine
+- *
+- *
+- *
+- * SYNOPSIS:
+- *
+- * long double complex casinl();
+- * long double complex z, w;
+- *
+- * w = casinl( z );
+- *
+- *
+- *
+- * DESCRIPTION:
+- *
+- * Inverse complex sine:
+- *
+- *                               2
+- * w = -i clog( iz + csqrt( 1 - z ) ).
+- *
+- *
+- * ACCURACY:
+- *
+- *                      Relative error:
+- * arithmetic   domain     # trials      peak         rms
+- *    DEC       -10,+10     10100       2.1e-15     3.4e-16
+- *    IEEE      -10,+10     30000       2.2e-14     2.7e-15
+- * Larger relative error can be observed for z near zero.
+- * Also tested by csin(casin(z)) = z.
++ * casinl: Kahan's formula with the special values of C Annex G (k_catrig.h).
+  */
+ 
+ #include <float.h>
+ #include <openlibm_complex.h>
+ #include <openlibm_math.h>
+ 
+-#if	LDBL_MANT_DIG == 64
+-static const long double MACHEPL= 5.42101086242752217003726400434970855712890625E-20L;
+-#elif	LDBL_MANT_DIG == 113
+-static const long double MACHEPL = 9.629649721936179265279889712924636592690508e-35L;
+-#endif
++#include "math_private.h"
+ 
+-static const long double PIO2L = 1.570796326794896619231321691639751442098585L;
++#define CT long double
++#define CX long double complex
++#define CF(f) f##l
++#define CMK(x, y) CMPLXL(x, y)
++#define CT_BIG 0x1p8000L
++#define CT_TINY 0x1p-60L
++#include "k_catrig.h"
+ 
+ long double complex
+ casinl(long double complex z)
+ {
+-	long double complex w;
+-	long double x, y, b;
+-	static long double complex ca, ct, zz, z2;
+-
+-	x = creall(z);
+-	y = cimagl(z);
+-
+-	if (y == 0.0L) {
+-		if (fabsl(x) > 1.0L) {
+-			w = PIO2L + 0.0L * I;
+-			/*mtherr( "casinl", DOMAIN );*/
+-		}
+-		else {
+-			w = asinl(x) + 0.0L * I;
+-		}
+-		return (w);
+-	}
+-
+-	/* Power series expansion */
+-	b = cabsl(z);
+-	if (b < 0.125L) {
+-		long double complex sum;
+-		long double n, cn;
+-
+-		z2 = (x - y) * (x + y) + (2.0L * x * y) * I;
+-		cn = 1.0L;
+-		n = 1.0L;
+-		ca = x + y * I;
+-		sum = x + y * I;
+-		do {
+-			ct = z2 * ca;
+-			ca = ct;
+-
+-			cn *= n;
+-			n += 1.0L;
+-			cn /= n;
+-			n += 1.0L;
+-			b = cn/n;
+-
+-			ct *= b;
+-			sum += ct;
+-			b = cabsl(ct);
+-		}
+-
+-		while (b > MACHEPL);
+-		w = sum;
+-		return w;
+-	}
+-
+-	ca = x + y * I;
+-	ct = ca * I;	/* iz */
+-	/* sqrt(1 - z*z) */
+-	/* cmul(&ca, &ca, &zz) */
+-	/* x * x  -  y * y */
+-	zz = (x - y) * (x + y) + (2.0L * x * y) * I;
+-	zz = 1.0L - creall(zz) - cimagl(zz) * I;
+-	z2 = csqrtl(zz);
+-
+-	zz = ct + z2;
+-	zz = clogl(zz);
+-	/* multiply by 1/i = -i */
+-	w = zz * (-1.0L * I);
+-	return (w);
++	return (ct_casin(z));
+ }
+diff --git a/src/s_catan.c b/src/s_catan.c
+index 9ee3dbb9ec8456d8f72ea5a4cb7408bfc968b7e5..45c0a2b1dcbc999e9e6da110a60590b5c975c69c 100644
+--- a/src/s_catan.c
++++ b/src/s_catan.c
+@@ -1,65 +1,5 @@
+-/*	$OpenBSD: s_catan.c,v 1.6 2013/07/03 04:46:36 espie Exp $	*/
+ /*
+- * Copyright (c) 2008 Stephen L. Moshier <steve@moshier.net>
+- *
+- * Permission to use, copy, modify, and distribute this software for any
+- * purpose with or without fee is hereby granted, provided that the above
+- * copyright notice and this permission notice appear in all copies.
+- *
+- * THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+- * WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+- * MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+- * ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+- * WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+- * ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+- * OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+- */
+-
+-/*							catan()
+- *
+- *	Complex circular arc tangent
+- *
+- *
+- *
+- * SYNOPSIS:
+- *
+- * double complex catan();
+- * double complex z, w;
+- *
+- * w = catan (z);
+- *
+- *
+- *
+- * DESCRIPTION:
+- *
+- * If
+- *     z = x + iy,
+- *
+- * then
+- *          1       (    2x     )
+- * Re w  =  - arctan(-----------)  +  k PI
+- *          2       (     2    2)
+- *                  (1 - x  - y )
+- *
+- *               ( 2         2)
+- *          1    (x  +  (y+1) )
+- * Im w  =  - log(------------)
+- *          4    ( 2         2)
+- *               (x  +  (y-1) )
+- *
+- * Where k is an arbitrary integer.
+- *
+- * catan(z) = -i catanh(iz).
+- *
+- * ACCURACY:
+- *
+- *                      Relative error:
+- * arithmetic   domain     # trials      peak         rms
+- *    DEC       -10,+10      5900       1.3e-16     7.8e-18
+- *    IEEE      -10,+10     30000       2.3e-15     8.5e-17
+- * The check catan( ctan(z) )  =  z, with |x| and |y| < PI/2,
+- * had peak relative error 1.5e-16, rms relative error
+- * 2.9e-17.  See also clog().
++ * catan: Kahan's formula with the special values of C Annex G (k_catrig.h).
+  */
+ 
+ #include <float.h>
+@@ -68,64 +8,18 @@
+ 
+ #include "math_private.h"
+ 
+-#define MAXNUM 1.0e308
+-
+-static const double DP1 = 3.14159265160560607910E0;
+-static const double DP2 = 1.98418714791870343106E-9;
+-static const double DP3 = 1.14423774522196636802E-17;
+-
+-static double
+-_redupi(double x)
+-{
+-	double t;
+-	long i;
+-
+-	t = x/M_PI;
+-	if(t >= 0.0)
+-		t += 0.5;
+-	else
+-		t -= 0.5;
+-
+-	i = t;	/* the multiple */
+-	t = i;
+-	t = ((x - t * DP1) - t * DP2) - t * DP3;
+-	return (t);
+-}
++#define CT double
++#define CX double complex
++#define CF(f) f
++#define CMK(x, y) CMPLX(x, y)
++#define CT_BIG 0x1p500
++#define CT_TINY 0x1p-30
++#include "k_catrig.h"
+ 
+ double complex
+ catan(double complex z)
+ {
+-	double complex w;
+-	double a, t, x, x2, y;
+-
+-	x = creal (z);
+-	y = cimag (z);
+-
+-	if ((x == 0.0) && (y > 1.0))
+-		goto ovrf;
+-
+-	x2 = x * x;
+-	a = 1.0 - x2 - (y * y);
+-	if (a == 0.0)
+-		goto ovrf;
+-
+-	t = 0.5 * atan2 (2.0 * x, a);
+-	w = _redupi (t);
+-
+-	t = y - 1.0;
+-	a = x2 + (t * t);
+-	if (a == 0.0)
+-	goto ovrf;
+-
+-	t = y + 1.0;
+-	a = (x2 + (t * t))/a;
+-	w = w + (0.25 * log (a)) * I;
+-	return (w);
+-
+-ovrf:
+-	/*mtherr ("catan", OVERFLOW);*/
+-	w = MAXNUM + MAXNUM * I;
+-	return (w);
++	return (ct_catan(z));
+ }
+ 
+ #if	LDBL_MANT_DIG == DBL_MANT_DIG
+diff --git a/src/s_catanh.c b/src/s_catanh.c
+index 3e3eeafe980a974fc1117de1191f416d54e741fe..ae04caccac11989662dd61c6de12283e1c55a21b 100644
+--- a/src/s_catanh.c
++++ b/src/s_catanh.c
+@@ -1,45 +1,5 @@
+-/*	$OpenBSD: s_catanh.c,v 1.6 2013/07/03 04:46:36 espie Exp $	*/
+ /*
+- * Copyright (c) 2008 Stephen L. Moshier <steve@moshier.net>
+- *
+- * Permission to use, copy, modify, and distribute this software for any
+- * purpose with or without fee is hereby granted, provided that the above
+- * copyright notice and this permission notice appear in all copies.
+- *
+- * THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+- * WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+- * MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+- * ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+- * WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+- * ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+- * OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+- */
+-
+-/*							catanh
+- *
+- *	Complex inverse hyperbolic tangent
+- *
+- *
+- *
+- * SYNOPSIS:
+- *
+- * double complex catanh();
+- * double complex z, w;
+- *
+- * w = catanh (z);
+- *
+- *
+- *
+- * DESCRIPTION:
+- *
+- * Inverse tanh, equal to  -i catan (iz);
+- *
+- * ACCURACY:
+- *
+- *                      Relative error:
+- * arithmetic   domain     # trials      peak         rms
+- *    IEEE      -10,+10     30000       2.3e-16     6.2e-17
+- *
++ * catanh: Kahan's formula with the special values of C Annex G (k_catrig.h).
+  */
+ 
+ #include <float.h>
+@@ -48,13 +8,18 @@
+ 
+ #include "math_private.h"
+ 
++#define CT double
++#define CX double complex
++#define CF(f) f
++#define CMK(x, y) CMPLX(x, y)
++#define CT_BIG 0x1p500
++#define CT_TINY 0x1p-30
++#include "k_catrig.h"
++
+ double complex
+ catanh(double complex z)
+ {
+-	double complex w;
+-
+-	w = -1.0 * I * catan (z * I);
+-	return (w);
++	return (ct_catanh(z));
+ }
+ 
+ #if	LDBL_MANT_DIG == DBL_MANT_DIG
+diff --git a/src/s_catanhl.c b/src/s_catanhl.c
+index 711a2686c5c9adee1c8126bb768adb52f9d841d8..5af29579067e21600dee4ce705dd4dfa4a34cb8b 100644
+--- a/src/s_catanhl.c
++++ b/src/s_catanhl.c
+@@ -1,56 +1,23 @@
+-/*	$OpenBSD: s_catanhl.c,v 1.1 2011/07/08 19:25:31 martynas Exp $	*/
+-
+ /*
+- * Copyright (c) 2008 Stephen L. Moshier <steve@moshier.net>
+- *
+- * Permission to use, copy, modify, and distribute this software for any
+- * purpose with or without fee is hereby granted, provided that the above
+- * copyright notice and this permission notice appear in all copies.
+- *
+- * THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+- * WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+- * MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+- * ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+- * WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+- * ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+- * OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+- */
+-
+-/*							catanhl
+- *
+- *	Complex inverse hyperbolic tangent
+- *
+- *
+- *
+- * SYNOPSIS:
+- *
+- * long double complex catanhl();
+- * long double complex z, w;
+- *
+- * w = catanhl (z);
+- *
+- *
+- *
+- * DESCRIPTION:
+- *
+- * Inverse tanh, equal to  -i catan (iz);
+- *
+- * ACCURACY:
+- *
+- *                      Relative error:
+- * arithmetic   domain     # trials      peak         rms
+- *    IEEE      -10,+10     30000       2.3e-16     6.2e-17
+- *
++ * catanhl: Kahan's formula with the special values of C Annex G (k_catrig.h).
+  */
+ 
++#include <float.h>
+ #include <openlibm_complex.h>
+ #include <openlibm_math.h>
+ 
++#include "math_private.h"
++
++#define CT long double
++#define CX long double complex
++#define CF(f) f##l
++#define CMK(x, y) CMPLXL(x, y)
++#define CT_BIG 0x1p8000L
++#define CT_TINY 0x1p-60L
++#include "k_catrig.h"
++
+ long double complex
+ catanhl(long double complex z)
+ {
+-	long double complex w;
+-
+-	w = -1.0L * I * catanl(z * I);
+-	return (w);
++	return (ct_catanh(z));
+ }
+diff --git a/src/s_catanl.c b/src/s_catanl.c
+index acd51b0edcf923cea18b0b5c7ebd35663fe2fe9c..07c1886431c9f531c4a57699d15f8636ee109914 100644
+--- a/src/s_catanl.c
++++ b/src/s_catanl.c
+@@ -1,127 +1,23 @@
+-/*	$OpenBSD: s_catanl.c,v 1.3 2011/07/20 21:02:51 martynas Exp $	*/
+-
+ /*
+- * Copyright (c) 2008 Stephen L. Moshier <steve@moshier.net>
+- *
+- * Permission to use, copy, modify, and distribute this software for any
+- * purpose with or without fee is hereby granted, provided that the above
+- * copyright notice and this permission notice appear in all copies.
+- *
+- * THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+- * WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+- * MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+- * ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+- * WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+- * ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+- * OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+- */
+-
+-/*							catanl()
+- *
+- *	Complex circular arc tangent
+- *
+- *
+- *
+- * SYNOPSIS:
+- *
+- * long double complex catanl();
+- * long double complex z, w;
+- *
+- * w = catanl( z );
+- *
+- *
+- *
+- * DESCRIPTION:
+- *
+- * If
+- *     z = x + iy,
+- *
+- * then
+- *          1       (    2x     )
+- * Re w  =  - arctan(-----------)  +  k PI
+- *          2       (     2    2)
+- *                  (1 - x  - y )
+- *
+- *               ( 2         2)
+- *          1    (x  +  (y+1) )
+- * Im w  =  - log(------------)
+- *          4    ( 2         2)
+- *               (x  +  (y-1) )
+- *
+- * Where k is an arbitrary integer.
+- *
+- *
+- *
+- * ACCURACY:
+- *
+- *                      Relative error:
+- * arithmetic   domain     # trials      peak         rms
+- *    DEC       -10,+10      5900       1.3e-16     7.8e-18
+- *    IEEE      -10,+10     30000       2.3e-15     8.5e-17
+- * The check catan( ctan(z) )  =  z, with |x| and |y| < PI/2,
+- * had peak relative error 1.5e-16, rms relative error
+- * 2.9e-17.  See also clog().
++ * catanl: Kahan's formula with the special values of C Annex G (k_catrig.h).
+  */
+ 
+ #include <float.h>
+ #include <openlibm_complex.h>
+ #include <openlibm_math.h>
+ 
+-static const long double PIL = 3.141592653589793238462643383279502884197169L;
+-static const long double DP1 = 3.14159265358979323829596852490908531763125L;
+-static const long double DP2 = 1.6667485837041756656403424829301998703007e-19L;
+-static const long double DP3 = 1.8830410776607851167459095484560349402753e-39L;
++#include "math_private.h"
+ 
+-static long double
+-redupil(long double x)
+-{
+-	long double t;
+-	long i;
+-
+-	t = x / PIL;
+-	if (t >= 0.0L)
+-		t += 0.5L;
+-	else
+-		t -= 0.5L;
+-
+-	i = t;	/* the multiple */
+-	t = i;
+-	t = ((x - t * DP1) - t * DP2) - t * DP3;
+-	return (t);
+-}
++#define CT long double
++#define CX long double complex
++#define CF(f) f##l
++#define CMK(x, y) CMPLXL(x, y)
++#define CT_BIG 0x1p8000L
++#define CT_TINY 0x1p-60L
++#include "k_catrig.h"
+ 
+ long double complex
+ catanl(long double complex z)
+ {
+-	long double complex w;
+-	long double a, t, x, x2, y;
+-
+-	x = creall(z);
+-	y = cimagl(z);
+-
+-	if ((x == 0.0L) && (y > 1.0L))
+-		goto ovrf;
+-
+-	x2 = x * x;
+-	a = 1.0L - x2 - (y * y);
+-	if (a == 0.0L)
+-		goto ovrf;
+-
+-	t = atan2l(2.0L * x, a) * 0.5L;
+-	w = redupil(t);
+-
+-	t = y - 1.0L;
+-	a = x2 + (t * t);
+-	if (a == 0.0L)
+-		goto ovrf;
+-
+-	t = y + 1.0L;
+-	a = (x2 + (t * t)) / a;
+-	w = w + (0.25L * logl(a)) * I;
+-	return (w);
+-
+-ovrf:
+-	/*mtherr( "catanl", OVERFLOW );*/
+-	w = LDBL_MAX + LDBL_MAX * I;
+-	return (w);
++	return (ct_catan(z));
+ }

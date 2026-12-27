@@ -1,0 +1,151 @@
+diff --git a/src/header/bits_gid-t/mod.rs b/src/header/bits_gid-t/mod.rs
+index e1af88fd48a654f97e58e141105c9fe1cddd698f..701b9697018fd47d9098dc89157fd32875e544d2 100644
+--- a/src/header/bits_gid-t/mod.rs
++++ b/src/header/bits_gid-t/mod.rs
+@@ -1,4 +1,4 @@
+-use crate::platform::types::c_int;
++use crate::platform::types::c_uint;
+ 
+ /// Used for group IDs.
+-pub type gid_t = c_int;
++pub type gid_t = c_uint;
+diff --git a/src/header/bits_uid-t/mod.rs b/src/header/bits_uid-t/mod.rs
+index c0315f71a4986145b352061bd215b55f0b330c41..dc334bc2fbcc02a7377a55a7628644745989805a 100644
+--- a/src/header/bits_uid-t/mod.rs
++++ b/src/header/bits_uid-t/mod.rs
+@@ -1,4 +1,4 @@
+-use crate::platform::types::c_int;
++use crate::platform::types::c_uint;
+ 
+ /// Used for user IDs.
+-pub type uid_t = c_int;
++pub type uid_t = c_uint;
+diff --git a/src/header/grp/mod.rs b/src/header/grp/mod.rs
+index ed474c0b5f1bbab9f4e428ae75b7a2b06443aa9d..38e6f231e3a54137bc4fbda8acf135c23e55f92a 100644
+--- a/src/header/grp/mod.rs
++++ b/src/header/grp/mod.rs
+@@ -536,7 +536,10 @@ pub unsafe extern "C" fn getgrouplist(
+ 
+         let _group_name = parts.next().unwrap_or("");
+         let _group_password = parts.next().unwrap_or("");
+-        let group_id = parts.next().unwrap_or("-1").parse::<c_int>().unwrap();
++        // A line without a valid id is skipped (it panicked).
++        let Ok(group_id) = parts.next().unwrap_or("").parse::<gid_t>() else {
++            continue;
++        };
+         let members = parts
+             .next()
+             .unwrap_or("")
+diff --git a/src/header/unistd/mod.rs b/src/header/unistd/mod.rs
+index 23140c629918c1772c29d39e2c64726bde376911..46e61bc1a31057b855d3236a121fe8a34d7106d3 100644
+--- a/src/header/unistd/mod.rs
++++ b/src/header/unistd/mod.rs
+@@ -1075,13 +1075,13 @@ pub unsafe extern "C" fn rmdir(path: *const c_char) -> c_int {
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/setegid.html>.
+ #[unsafe(no_mangle)]
+ pub extern "C" fn setegid(gid: gid_t) -> c_int {
+-    Sys::setresgid(-1, gid, -1).map(|()| 0).or_minus_one_errno()
++    Sys::setresgid(gid_t::MAX, gid, gid_t::MAX).map(|()| 0).or_minus_one_errno()
+ }
+ 
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/seteuid.html>.
+ #[unsafe(no_mangle)]
+ pub extern "C" fn seteuid(uid: uid_t) -> c_int {
+-    Sys::setresuid(-1, uid, -1).map(|()| 0).or_minus_one_errno()
++    Sys::setresuid(uid_t::MAX, uid, uid_t::MAX).map(|()| 0).or_minus_one_errno()
+ }
+ 
+ /// Set the host name (not in POSIX; as on Linux and the BSDs).
+@@ -1109,7 +1109,7 @@ pub unsafe extern "C" fn sethostname(name: *const c_char, len: size_t) -> c_int
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/setgid.html>.
+ #[unsafe(no_mangle)]
+ pub extern "C" fn setgid(gid: gid_t) -> c_int {
+-    Sys::setresgid(gid, gid, -1)
++    Sys::setresgid(gid, gid, gid_t::MAX)
+         .map(|()| 0)
+         .or_minus_one_errno()
+ }
+@@ -1145,7 +1145,7 @@ pub extern "C" fn setpgrp() -> pid_t {
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/setregid.html>.
+ #[unsafe(no_mangle)]
+ pub extern "C" fn setregid(rgid: gid_t, egid: gid_t) -> c_int {
+-    Sys::setresgid(rgid, egid, -1)
++    Sys::setresgid(rgid, egid, gid_t::MAX)
+         .map(|()| 0)
+         .or_minus_one_errno()
+ }
+@@ -1169,7 +1169,7 @@ pub extern "C" fn setresuid(ruid: uid_t, euid: uid_t, suid: uid_t) -> c_int {
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/setreuid.html>.
+ #[unsafe(no_mangle)]
+ pub extern "C" fn setreuid(ruid: uid_t, euid: uid_t) -> c_int {
+-    Sys::setresuid(ruid, euid, -1)
++    Sys::setresuid(ruid, euid, uid_t::MAX)
+         .map(|()| 0)
+         .or_minus_one_errno()
+ }
+@@ -1194,7 +1194,7 @@ pub extern "C" fn setsid() -> pid_t {
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/setuid.html>.
+ #[unsafe(no_mangle)]
+ pub extern "C" fn setuid(uid: uid_t) -> c_int {
+-    Sys::setresuid(uid, uid, -1)
++    Sys::setresuid(uid, uid, uid_t::MAX)
+         .map(|()| 0)
+         .or_minus_one_errno()
+ }
+diff --git a/src/platform/redox/mod.rs b/src/platform/redox/mod.rs
+index 071ef3896d30169177ee908fe5978155eba9281e..bd5af6f299e5468e4f1f2049519066358b402087 100644
+--- a/src/platform/redox/mod.rs
++++ b/src/platform/redox/mod.rs
+@@ -104,11 +104,12 @@ fn round_up_to_page_size(val: usize) -> Option<usize> {
+         .map(|val| (val - 1) / PAGE_SIZE * PAGE_SIZE)
+ }
+ 
+-fn cvt_uid(id: c_int) -> Result<Option<u32>> {
+-    if id == -1 {
++fn cvt_uid(id: uid_t) -> Result<Option<u32>> {
++    // (uid_t)-1 leaves the id unchanged.
++    if id == uid_t::MAX {
+         return Ok(None);
+     }
+-    Ok(Some(id.try_into().map_err(|_| Errno(EINVAL))?))
++    Ok(Some(id))
+ }
+ 
+ static CLONE_LOCK: RwLock<()> = RwLock::new(());
+diff --git a/src/platform/redox/socket.rs b/src/platform/redox/socket.rs
+index a8a4b783b342ee68b6458e59751a5ab69e3ba22d..2598d3b92f6bb49c761576df5c06c7e945171d1d 100644
+--- a/src/platform/redox/socket.rs
++++ b/src/platform/redox/socket.rs
+@@ -1460,6 +1460,16 @@ impl NumFromBytes for i32 {
+         ))
+     }
+ }
++impl NumFromBytes for u32 {
++    fn from_le_bytes_slice(buffer: &[u8]) -> Result<Self> {
++        Ok(u32::from_le_bytes(
++            buffer
++                .get(..mem::size_of::<u32>())
++                .and_then(|slice| slice.try_into().ok())
++                .ok_or(Errno(EFAULT))?,
++        ))
++    }
++}
+ impl NumFromBytes for usize {
+     fn from_le_bytes_slice(buffer: &[u8]) -> Result<Self> {
+         Ok(usize::from_le_bytes(
+diff --git a/src/platform/types.rs b/src/platform/types.rs
+index 649b3aab1489b35333a2cae260453a80b8d4f825..4e137fcacc2d4c2cacb4cf5b1008e11379dc11c3 100644
+--- a/src/platform/types.rs
++++ b/src/platform/types.rs
+@@ -93,9 +93,9 @@ pub type pid_t = c_int;
+ /// The `id_t` type provided in [`sys/types.h`](crate::header::sys_types).
+ pub type id_t = c_uint;
+ /// The `gid_t` type provided in [`sys/types.h`](crate::header::sys_types).
+-pub type gid_t = c_int;
++pub type gid_t = c_uint;
+ /// The `uid_t` type provided in [`sys/types.h`](crate::header::sys_types).
+-pub type uid_t = c_int;
++pub type uid_t = c_uint;
+ /// The `dev_t` type provided in [`sys/types.h`](crate::header::sys_types).
+ pub type dev_t = c_ulonglong;
+ /// The `ino_t` type provided in [`sys/types.h`](crate::header::sys_types).

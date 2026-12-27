@@ -1,0 +1,47 @@
+diff --git a/netstack/src/scheme/tcp.rs b/netstack/src/scheme/tcp.rs
+index 670476533a20bb6f3d5ba41a1ac8456126935164..61ab45169b94de8f0e431947bf158d8560407f32 100644
+--- a/netstack/src/scheme/tcp.rs
++++ b/netstack/src/scheme/tcp.rs
+@@ -652,10 +652,16 @@ impl<'a> SchemeSocket for TcpSocket<'a> {
+         // block": recvmsg() after the peer closed waited forever (CPython
+         // test_socket testRecvmsgEOF).
+         let eof = !self.can_recv(&socket_file.data) && !SchemeSocket::may_recv(self);
++        let usize_length = size_of::<usize>();
+         if !socket_file.read_enabled {
+-            Ok(0)
++            // After shutdown(SHUT_RD): an empty message in the recvmsg
++            // format, not a bare 0 (relibc failed that with EFAULT).
++            let reply = how
++                .get_mut(..2 * usize_length)
++                .ok_or(SyscallError::new(syscall::EINVAL))?;
++            reply.fill(0);
++            Ok(2 * usize_length)
+         } else if self.can_recv(&socket_file.data) || eof {
+-            let usize_length = size_of::<usize>();
+             let prepared_name_len = usize::from_le_bytes(
+                 how[0..usize_length]
+                     .try_into()
+diff --git a/netstack/src/scheme/udp.rs b/netstack/src/scheme/udp.rs
+index 7607c590602d98151cbb0ff323748daf0ba9200d..8b4822e68eb5969c7203a95f3039e0590898d900 100644
+--- a/netstack/src/scheme/udp.rs
++++ b/netstack/src/scheme/udp.rs
+@@ -412,10 +412,17 @@ impl<'a> SchemeSocket for UdpSocket<'a> {
+             _ => return Err(SyscallError::new(syscall::EBADF)),
+         };
+ 
++        let usize_length = size_of::<usize>();
+         if !socket_file.read_enabled {
+-            Ok(0)
++            // End of file after shutdown(SHUT_RD): an empty reply in the
++            // recvmsg format (no name, no payload). A bare 0 is not one, and
++            // relibc failed it with EFAULT.
++            let reply = how
++                .get_mut(..2 * usize_length)
++                .ok_or(SyscallError::new(syscall::EINVAL))?;
++            reply.fill(0);
++            Ok(2 * usize_length)
+         } else if self.can_recv(&socket_file.data) {
+-            let usize_length = size_of::<usize>();
+             let prepared_name_len = usize::from_le_bytes(
+                 how[0..usize_length]
+                     .try_into()

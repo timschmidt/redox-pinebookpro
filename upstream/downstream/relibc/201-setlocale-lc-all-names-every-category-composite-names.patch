@@ -1,0 +1,95 @@
+diff --git a/src/header/locale/data.rs b/src/header/locale/data.rs
+index 297ea8441f5ecdb84109dec488d47ace5962dde9..8ec305207cbdd6f76b560f40fc53b84de7ffc5e8 100644
+--- a/src/header/locale/data.rs
++++ b/src/header/locale/data.rs
+@@ -255,6 +255,16 @@ impl Clone for LocaleData {
+     }
+ }
+ 
++/// The categories of a composite LC_ALL name, in glibc's order.
++pub(crate) const COMPOSITE_ORDER: [(c_int, &str); 6] = [
++    (LC_CTYPE, "LC_CTYPE"),
++    (LC_NUMERIC, "LC_NUMERIC"),
++    (LC_TIME, "LC_TIME"),
++    (LC_COLLATE, "LC_COLLATE"),
++    (LC_MONETARY, "LC_MONETARY"),
++    (LC_MESSAGES, "LC_MESSAGES"),
++];
++
+ #[derive(Clone)]
+ pub(crate) struct GlobalLocaleData {
+     // names per LC_* constant
+@@ -283,14 +293,40 @@ impl GlobalLocaleData {
+         self.names
+             .get(usize::try_from(category).expect("all category constants are positive"))
+     }
++    /// Names the locale of `category`. LC_ALL names every category; after
++    /// a single category, LC_ALL's name is the common one, or glibc's
++    /// composite "LC_CTYPE=a;LC_NUMERIC=b;..." when they differ (setlocale
++    /// takes it back).
+     pub fn set_name(&mut self, category: i32, name: CString) -> Option<&CString> {
+         let category = usize::try_from(category).expect("all category constants are positive");
+-        if self.names.get(category).is_some() {
++        let all = usize::try_from(LC_ALL).unwrap();
++        if category == all {
++            for n in &mut self.names {
++                *n = name.clone();
++            }
++        } else if category < all {
+             self.names[category] = name;
+-            self.names.get(category)
++            let first = &self.names[0];
++            self.names[all] = if self.names[..all].iter().all(|n| n == first) {
++                first.clone()
++            } else {
++                let mut composite = alloc::vec::Vec::new();
++                for (i, (cat, label)) in COMPOSITE_ORDER.iter().enumerate() {
++                    if i > 0 {
++                        composite.push(b';');
++                    }
++                    composite.extend_from_slice(label.as_bytes());
++                    composite.push(b'=');
++                    composite.extend_from_slice(
++                        self.names[usize::try_from(*cat).unwrap()].as_bytes(),
++                    );
++                }
++                CString::new(composite).ok()?
++            };
+         } else {
+-            None
++            return None;
+         }
++        self.names.get(category)
+     }
+ }
+ unsafe impl Sync for GlobalLocaleData {}
+diff --git a/src/header/locale/mod.rs b/src/header/locale/mod.rs
+index 7ff6322a7bce983075b8b3310d75320563786852..1946f359a5243ccaef20593649283ffb57022ede 100644
+--- a/src/header/locale/mod.rs
++++ b/src/header/locale/mod.rs
+@@ -74,6 +74,25 @@ pub unsafe extern "C" fn setlocale(category: c_int, locale: *const c_char) -> *m
+     }
+ 
+     let requested = unsafe { CStr::from_ptr(locale).to_str().unwrap_or("C") };
++    // A composite name, as setlocale(LC_ALL, NULL) gives when the
++    // categories differ: each category is set in turn.
++    if category == LC_ALL && requested.contains('=') {
++        for part in requested.split(';') {
++            let Some((label, name)) = part.split_once('=') else {
++                return ptr::null_mut();
++            };
++            let Some(&(cat, _)) = COMPOSITE_ORDER.iter().find(|(_, l)| *l == label) else {
++                return ptr::null_mut();
++            };
++            let Ok(name) = CString::from_str(name) else {
++                return ptr::null_mut();
++            };
++            if unsafe { setlocale(cat, name.as_ptr()) }.is_null() {
++                return ptr::null_mut();
++            }
++        }
++        return unsafe { setlocale(LC_ALL, ptr::null()) };
++    }
+     // "" names the locale the environment asks for. It was kept as "", so
+     // setlocale(LC_CTYPE, NULL) said "" and programs could not tell the C
+     // locale (CPython uses surrogateescape for stdio in it: test_sys

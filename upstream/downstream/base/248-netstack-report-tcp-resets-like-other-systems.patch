@@ -1,0 +1,174 @@
+diff --git a/netstack/src/scheme/tcp.rs b/netstack/src/scheme/tcp.rs
+index b54135b6e076432e4d8c7a3d65dff55e7de4aa26..eacce92967aa0b8fe99d70d3f8511f3888776a78 100644
+--- a/netstack/src/scheme/tcp.rs
++++ b/netstack/src/scheme/tcp.rs
+@@ -41,6 +41,37 @@ fn handshake_done(socket: &TcpSocket) -> bool {
+ pub struct TcpData {
+     pub listen: Option<IpListenEndpoint>,
+     pub port: u16,
++    /// The handle had an established connection: once it is gone, reads
++    /// and writes report a reset instead of "not connected".
++    pub connected: bool,
++    /// ECONNRESET was returned once; later calls see EPIPE / end of stream.
++    pub reset_reported: bool,
++}
++
++impl TcpData {
++    fn new(listen: Option<IpListenEndpoint>, port: u16, connected: bool) -> Self {
++        TcpData {
++            listen,
++            port,
++            connected,
++            reset_reported: false,
++        }
++    }
++
++    /// The error for a read or write on a connection that is gone, or None
++    /// when it ended with our own FIN (reads then see end of stream). A
++    /// connection that went to CLOSED while we could still write was reset
++    /// by the peer (or timed out): reported once, as other systems do.
++    fn gone_error(&mut self, socket: &TcpSocket, write_enabled: bool) -> Option<i32> {
++        if !self.connected {
++            return Some(syscall::ENOTCONN);
++        }
++        if socket.state() == TcpState::Closed && write_enabled && !self.reset_reported {
++            self.reset_reported = true;
++            return Some(syscall::ECONNRESET);
++        }
++        None
++    }
+ }
+ 
+ impl<'a> SchemeSocket for TcpSocket<'a> {
+@@ -55,7 +86,15 @@ impl<'a> SchemeSocket for TcpSocket<'a> {
+     }
+ 
+     fn can_send(&self) -> bool {
+-        self.can_send()
++        // Writable when a write would not block: there is room, or the
++        // connection is gone and the write fails at once (as on other
++        // systems). A writer waiting for room after a reset was never
++        // woken: asyncio's sendfile fallback, which pauses reading, hung
++        // when the peer closed in the middle.
++        smoltcp::socket::tcp::Socket::can_send(self)
++            || (!self.may_send()
++                && !handshake_in_progress(self)
++                && self.state() != TcpState::Listen)
+     }
+ 
+     fn can_recv(&mut self, data: &Self::DataT) -> bool {
+@@ -189,10 +228,7 @@ impl<'a> SchemeSocket for TcpSocket<'a> {
+ 
+         Ok((
+             socket_handle,
+-            TcpData {
+-                listen: listen_enpoint,
+-                port: local_endpoint.port,
+-            },
++            TcpData::new(listen_enpoint, local_endpoint.port, false),
+         ))
+     }
+ 
+@@ -309,10 +345,7 @@ impl<'a> SchemeSocket for TcpSocket<'a> {
+     fn accepted_data(data: &TcpData, port_set: &mut PortSet) -> Option<TcpData> {
+         // The connection's handle holds the port too.
+         port_set.acquire_port(data.port);
+-        Some(TcpData {
+-            listen: None,
+-            port: data.port,
+-        })
++        Some(TcpData::new(None, data.port, true))
+     }
+ 
+     fn write_buf(
+@@ -320,11 +353,18 @@ impl<'a> SchemeSocket for TcpSocket<'a> {
+         file: &mut SocketFile<Self::DataT>,
+         buf: &[u8],
+     ) -> SyscallResult<usize> {
++        if file.data.listen.is_none() && handshake_done(self) {
++            file.data.connected = true;
++        }
+         if !file.write_enabled {
+             Err(SyscallError::new(syscall::EPIPE))
+         } else if !self.is_active() {
+-            Err(SyscallError::new(syscall::ENOTCONN))
+-        } else if self.can_send() {
++            let errno = file
++                .data
++                .gone_error(self, file.write_enabled)
++                .unwrap_or(syscall::EPIPE);
++            Err(SyscallError::new(errno))
++        } else if smoltcp::socket::tcp::Socket::can_send(self) {
+             Ok(self.send_slice(buf).expect("Can't send slice"))
+         } else if file.flags & syscall::O_NONBLOCK == syscall::O_NONBLOCK {
+             Err(SyscallError::new(syscall::EAGAIN))
+@@ -338,10 +378,24 @@ impl<'a> SchemeSocket for TcpSocket<'a> {
+         file: &mut SocketFile<Self::DataT>,
+         buf: &mut [u8],
+     ) -> SyscallResult<usize> {
++        if file.data.listen.is_none() && handshake_done(self) {
++            file.data.connected = true;
++        }
+         if !file.read_enabled {
+             Ok(0)
++        } else if file.data.listen.is_none()
++            && !handshake_in_progress(self)
++            && smoltcp::socket::tcp::Socket::can_recv(self)
++        {
++            // Data left after the connection closed (TIME-WAIT) is still
++            // read before the end of stream.
++            let length = self.recv_slice(buf).expect("Can't receive slice");
++            Ok(length)
+         } else if !self.is_active() {
+-            Err(SyscallError::new(syscall::ENOTCONN))
++            match file.data.gone_error(self, file.write_enabled) {
++                Some(errno) => Err(SyscallError::new(errno)),
++                None => Ok(0),
++            }
+         } else if self.can_recv(&file.data) {
+             let length = self.recv_slice(buf).expect("Can't receive slice");
+             Ok(length)
+@@ -389,10 +443,11 @@ impl<'a> SchemeSocket for TcpSocket<'a> {
+                     trace!("TCP creating new listening socket");
+                     // We pass None as data because this new handle is to the active connection so
+                     // not a listening socket
+-                    let new_handle = SchemeFile::Socket(tcp_handle.clone_with_data(TcpData {
+-                        listen: None,
+-                        port: tcp_handle.data.port,
+-                    }));
++                    let new_handle = SchemeFile::Socket(tcp_handle.clone_with_data(TcpData::new(
++                        None,
++                        tcp_handle.data.port,
++                        true,
++                    )));
+ 
+                     // Creating a socket to continue listening
+                     let rx_packets = vec![0; TCP_RX_BUFFER_SIZE];
+@@ -430,7 +485,10 @@ impl<'a> SchemeSocket for TcpSocket<'a> {
+                     }
+                     // Reset by the peer (or never got anywhere).
+                     TcpState::Closed => return Err(SyscallError::new(syscall::ECONNREFUSED)),
+-                    _ => SchemeFile::Socket(tcp_handle.clone_with_data(tcp_handle.data)),
++                    _ => SchemeFile::Socket(tcp_handle.clone_with_data(TcpData {
++                        connected: true,
++                        ..tcp_handle.data
++                    })),
+                 }
+             }
+             _ => {
+@@ -440,10 +498,11 @@ impl<'a> SchemeSocket for TcpSocket<'a> {
+                 } else {
+                     SchemeFile::Socket(SocketFile::new_with_data(
+                         socket_handle,
+-                        TcpData {
+-                            listen: None,
+-                            port: local_endpoint.map_or(0, |endpoint| endpoint.port),
+-                        },
++                        TcpData::new(
++                            None,
++                            local_endpoint.map_or(0, |endpoint| endpoint.port),
++                            false,
++                        ),
+                     ))
+                 }
+             }

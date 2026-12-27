@@ -1,0 +1,18 @@
+diff --git a/bootstrap/src/procmgr.rs b/bootstrap/src/procmgr.rs
+index eed63b97fbfe4beebce870fd2643af8318c0c965..126f91b39558810cae87b8564e7f6d50896eaaba 100644
+--- a/bootstrap/src/procmgr.rs
++++ b/bootstrap/src/procmgr.rs
+@@ -3033,6 +3033,13 @@ impl<'a> ProcScheme<'a> {
+         let [_, pctl_off] = Self::real_tctl_pctl_intra_page_offsets(&sigcontrol_fd)?;
+         let new: Page<SigProcControl> = Page::map(&sigcontrol_fd, PAGE_SIZE, pctl_off)?;
+ 
++        if proc.sig_pctl.is_none() {
++            // A forked child, synced by its parent before it runs: its
++            // control struct is a copy of the parent's, signals pending for
++            // the parent included. POSIX starts the child with none pending
++            // (the children of a server handled their parent's SIGCHLDs).
++            new.pending.store(0, Ordering::Release);
++        }
+         // exec gives the process a new control struct. Signals sent since the
+         // old program last looked are pending in the old one: carry them over,
+         // as POSIX keeps pending signals across exec. They were dropped, so a

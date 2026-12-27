@@ -1,0 +1,387 @@
+diff --git a/drivers/usb/xhcid/src/xhci/scheme/endpoint.rs b/drivers/usb/xhcid/src/xhci/scheme/endpoint.rs
+index df722ebcc0180cf641efa752ec5050b757d1994f..5701d82e2a2833bf9a0cfb9fae08c8b4f03b0853 100644
+--- a/drivers/usb/xhcid/src/xhci/scheme/endpoint.rs
++++ b/drivers/usb/xhcid/src/xhci/scheme/endpoint.rs
+@@ -220,8 +220,15 @@ impl<const N: usize> Xhci<N> {
+         }
+         // Change the endpoint state from anything, but most likely HALTED (otherwise resetting
+         // would be quite meaningless), to stopped.
++        log::info!("port {} endpoint {}: resetting halted endpoint", port_num, endp_num.get());
+         self.reset_endpoint(port_num, endp_num, false).await?;
+         self.restart_endpoint(port_num, endp_num).await?;
++        log::info!(
++            "port {} endpoint {}: reset, now {:?}",
++            port_num,
++            endp_num.get(),
++            self.get_endp_status(port_num, endp_num)
++        );
+ 
+         if clear_feature {
+             self.device_req_no_data(
+@@ -238,58 +245,28 @@ impl<const N: usize> Xhci<N> {
+         }
+         Ok(())
+     }
++    /// After a Reset Endpoint command, move the endpoint's dequeue pointer
++    /// past the TD that halted it, to where the next TD will be enqueued.
+     pub async fn restart_endpoint(&self, port_num: PortId, endp_num: EndpNum) -> Result<()> {
+-        let mut port_state = self
+-            .port_states
+-            .get_mut(&port_num)
+-            .ok_or(Error::new(EBADFD))?;
+-        let slot = port_state.slot;
+-
+-        let mut endpoint_state = port_state
+-            .endpoint_states
+-            .get_mut(&endp_num)
+-            .ok_or(Error::new(EBADFD))?;
+-
+-        let (has_streams, ring) = match &mut endpoint_state.transfer {
+-            &mut RingOrStreams::Ring(ref mut ring) => (false, ring),
+-            &mut RingOrStreams::Streams(ref mut arr) => {
+-                (true, arr.rings.get_mut(&1).ok_or(Error::new(EBADFD))?)
+-            }
+-        };
+-
+-        let (cmd, cycle) = ring.next();
+-        cmd.transfer_no_op(0, false, false, false, cycle);
+-
+-        let deque_ptr_and_cycle = ring.register();
+-
+-        let doorbell = if endp_num.get() != 0 {
+-            let endp_desc = port_state
+-                .dev_desc
+-                .as_ref()
+-                .unwrap()
+-                .config_descs
+-                .get(0)
+-                .ok_or(Error::new(EIO))?
+-                .interface_descs
+-                .get(0)
+-                .ok_or(Error::new(EIO))?
+-                .endpoints
+-                .get(endp_num.index().unwrap())
++        let deque_ptr_and_cycle = {
++            let mut port_state = self
++                .port_states
++                .get_mut(&port_num)
+                 .ok_or(Error::new(EBADFD))?;
+-
+-            let stream_id = 1u16;
+-
+-            Self::endp_doorbell(endp_num, endp_desc, if has_streams { stream_id } else { 0 })
+-        } else {
+-            Self::def_control_endp_doorbell()
++            let endpoint_state = port_state
++                .endpoint_states
++                .get_mut(&endp_num)
++                .ok_or(Error::new(EBADFD))?;
++            match &mut endpoint_state.transfer {
++                RingOrStreams::Ring(ring) => ring.register(),
++                RingOrStreams::Streams(arr) => {
++                    arr.rings.get_mut(&1).ok_or(Error::new(EBADFD))?.register()
++                }
++            }
+         };
+ 
+-        self.dbs.lock().unwrap()[slot as usize].write(doorbell);
+-
+         self.set_tr_deque_ptr(port_num, endp_num, deque_ptr_and_cycle)
+-            .await?;
+-
+-        Ok(())
++            .await
+     }
+     pub fn endp_direction(&self, port_num: PortId, endp_num: EndpNum) -> Result<EndpDirection> {
+         if endp_num.get() == 0 {
+@@ -327,14 +304,26 @@ impl<const N: usize> Xhci<N> {
+             .get_endp_desc(endp_num)
+             .ok_or(Error::new(EBADFD))?;
+         let endp_xhci_dci = endp_desc.xhci_dci();
++        // Stream Context Type and Stream ID must be 0 unless the endpoint
++        // uses streams.
++        let has_streams = matches!(
++            port_state.endpoint_states.get(&endp_num).map(|e| &e.transfer),
++            Some(RingOrStreams::Streams(_))
++        );
++        let (sct, stream_id) = if has_streams {
++            (StreamContextType::PrimaryRing, 1)
++        } else {
++            (StreamContextType::SecondaryRing, 0)
++        };
++        drop(port_state);
+ 
+         let (event_trb, command_trb) = self
+             .execute_command(|trb, cycle| {
+                 trb.set_tr_deque_ptr(
+                     deque_ptr_and_cycle,
+                     cycle,
+-                    StreamContextType::PrimaryRing,
+-                    1,
++                    sct,
++                    stream_id,
+                     endp_xhci_dci,
+                     slot,
+                 )
+@@ -350,71 +339,79 @@ impl<const N: usize> Xhci<N> {
+         endp_num: EndpNum,
+         buf: &[u8],
+     ) -> Result<usize> {
+-        let mut port_state = self
+-            .port_states
+-            .get_mut(&port_num)
+-            .ok_or(Error::new(EBADF))?;
+-
+-        let ep_if_state = &mut port_state
+-            .endpoint_states
+-            .get_mut(&endp_num)
+-            .ok_or(Error::new(EBADF))?
+-            .driver_if_state;
+-
+         let req = serde_json::from_slice::<XhciEndpCtlReq>(buf).or(Err(Error::new(EBADMSG)))?;
+-        match req {
+-            XhciEndpCtlReq::Status => match ep_if_state {
+-                state @ EndpIfState::Init => *state = EndpIfState::WaitingForStatus,
+-                other => {
+-                    return Err(Error::new(EBADF));
+-                }
+-            },
+-            XhciEndpCtlReq::Reset { no_clear_feature } => match ep_if_state {
+-                EndpIfState::Init => {
+-                    self.on_req_reset_device(port_num, endp_num, !no_clear_feature)
+-                        .await?
+-                }
+-                other => {
+-                    return Err(Error::new(EBADF));
++
++        // Update the interface state under the port_states guard. Requests
++        // that issue commands or transfers run after it is dropped: they
++        // lock port_states themselves.
++        enum Then {
++            Nothing,
++            Reset { clear_feature: bool },
++            NoDataTransfer,
++        }
++        let then = {
++            let mut port_state = self
++                .port_states
++                .get_mut(&port_num)
++                .ok_or(Error::new(EBADF))?;
++
++            let ep_if_state = &mut port_state
++                .endpoint_states
++                .get_mut(&endp_num)
++                .ok_or(Error::new(EBADF))?
++                .driver_if_state;
++
++            match (req, ep_if_state) {
++                (XhciEndpCtlReq::Status, state @ EndpIfState::Init) => {
++                    *state = EndpIfState::WaitingForStatus;
++                    Then::Nothing
+                 }
+-            },
+-            XhciEndpCtlReq::Transfer { direction, count } => match ep_if_state {
+-                state @ EndpIfState::Init => {
++                (XhciEndpCtlReq::Reset { no_clear_feature }, EndpIfState::Init) => Then::Reset {
++                    clear_feature: !no_clear_feature,
++                },
++                (XhciEndpCtlReq::Transfer { direction, count }, state @ EndpIfState::Init) => {
+                     if direction == XhciEndpCtlDirection::NoData {
+-                        // Yield the result directly because no bytes have to be sent or received
+-                        // beforehand.
+-                        let (completion_code, bytes_transferred, _) = self
+-                            .transfer(port_num, endp_num, None, PortReqDirection::DeviceToHost)
+-                            .await?;
+-                        if bytes_transferred > 0 {
+-                            return Err(Error::new(EIO));
+-                        }
+-                        let result = Self::transfer_result(completion_code, 0);
+-
+-                        let mut port_state = self
+-                            .port_states
+-                            .get_mut(&port_num)
+-                            .ok_or(Error::new(EBADF))?;
+-                        let new_state = &mut port_state
+-                            .endpoint_states
+-                            .get_mut(&endp_num)
+-                            .ok_or(Error::new(EBADF))?
+-                            .driver_if_state;
+-                        *new_state = EndpIfState::WaitingForTransferResult(result)
++                        Then::NoDataTransfer
+                     } else {
+                         *state = EndpIfState::WaitingForDataPipe {
+                             direction,
+                             bytes_to_transfer: count,
+                             bytes_transferred: 0,
+                         };
++                        Then::Nothing
+                     }
+                 }
+-                other => {
+-                    return Err(Error::new(EBADF));
++                _ => return Err(Error::new(EBADF)),
++            }
++        };
++
++        match then {
++            Then::Nothing => {}
++            Then::Reset { clear_feature } => {
++                self.on_req_reset_device(port_num, endp_num, clear_feature)
++                    .await?
++            }
++            Then::NoDataTransfer => {
++                // Yield the result directly because no bytes have to be sent or received
++                // beforehand.
++                let (completion_code, bytes_transferred, _) = self
++                    .transfer(port_num, endp_num, None, PortReqDirection::DeviceToHost)
++                    .await?;
++                if bytes_transferred > 0 {
++                    return Err(Error::new(EIO));
+                 }
+-            },
+-            other => {
+-                return Err(Error::new(EBADF));
++                let result = Self::transfer_result(completion_code, 0);
++
++                let mut port_state = self
++                    .port_states
++                    .get_mut(&port_num)
++                    .ok_or(Error::new(EBADF))?;
++                let new_state = &mut port_state
++                    .endpoint_states
++                    .get_mut(&endp_num)
++                    .ok_or(Error::new(EBADF))?
++                    .driver_if_state;
++                *new_state = EndpIfState::WaitingForTransferResult(result)
+             }
+         }
+         Ok(buf.len())
+@@ -506,30 +503,38 @@ impl<const N: usize> Xhci<N> {
+         endp_num: EndpNum,
+         buf: &mut [u8],
+     ) -> Result<usize> {
+-        let port_state = &mut self
+-            .port_states
+-            .get_mut(&port_num)
+-            .ok_or(Error::new(EBADF))?;
++        let res: Option<XhciEndpCtlRes> = {
++            let mut port_state = self
++                .port_states
++                .get_mut(&port_num)
++                .ok_or(Error::new(EBADF))?;
+ 
+-        let ep_if_state = &mut port_state
+-            .endpoint_states
+-            .get_mut(&endp_num)
+-            .ok_or(Error::new(EBADF))?
+-            .driver_if_state;
++            let ep_if_state = &mut port_state
++                .endpoint_states
++                .get_mut(&endp_num)
++                .ok_or(Error::new(EBADF))?
++                .driver_if_state;
+ 
+-        let res: XhciEndpCtlRes = match ep_if_state {
+-            &mut EndpIfState::Init => XhciEndpCtlRes::Idle,
++            match ep_if_state {
++                &mut EndpIfState::Init => Some(XhciEndpCtlRes::Idle),
+ 
+-            state @ &mut EndpIfState::WaitingForStatus => {
+-                *state = EndpIfState::Init;
+-                XhciEndpCtlRes::Status(self.get_endp_status(port_num, endp_num)?)
+-            }
+-            &mut EndpIfState::WaitingForDataPipe { .. } => XhciEndpCtlRes::Pending,
+-            &mut EndpIfState::WaitingForTransferResult(status) => {
+-                *ep_if_state = EndpIfState::Init;
+-                XhciEndpCtlRes::TransferResult(status)
++                state @ &mut EndpIfState::WaitingForStatus => {
++                    *state = EndpIfState::Init;
++                    None
++                }
++                &mut EndpIfState::WaitingForDataPipe { .. } => Some(XhciEndpCtlRes::Pending),
++                &mut EndpIfState::WaitingForTransferResult(status) => {
++                    *ep_if_state = EndpIfState::Init;
++                    Some(XhciEndpCtlRes::TransferResult(status))
++                }
+             }
+         };
++        // get_endp_status locks port_states again, so only after the guard
++        // above is dropped (holding it deadlocked the scheme).
++        let res = match res {
++            Some(res) => res,
++            None => XhciEndpCtlRes::Status(self.get_endp_status(port_num, endp_num)?),
++        };
+ 
+         let mut cursor = io::Cursor::new(buf);
+         serde_json::to_writer(&mut cursor, &res).or(Err(Error::new(EIO)))?;
+diff --git a/drivers/usb/xhcid/src/xhci/transfer.rs b/drivers/usb/xhcid/src/xhci/transfer.rs
+index dc00b0a6607f79ff1cb0b7995dda13df82320145..17561ad272f4ed2a806a7f671b207ee760c589ed 100644
+--- a/drivers/usb/xhcid/src/xhci/transfer.rs
++++ b/drivers/usb/xhcid/src/xhci/transfer.rs
+@@ -238,6 +238,18 @@ impl<const N: usize> Xhci<N> {
+         let event_trb = trbs.event_trb;
+         let transfer_trb = trbs.src_trb.ok_or(Error::new(EIO))?;
+ 
++        // A stalled endpoint is reported to the caller (as
++        // PortTransferStatusKind::Stalled), who recovers it with a reset and
++        // CLEAR_FEATURE(ENDPOINT_HALT).
++        if event_trb.completion_code() == TrbCompletionCode::Stall as u8 {
++            log::info!(
++                "port {} endpoint {}: stalled ({:?})",
++                port_num,
++                endp_num.get(),
++                event_trb
++            );
++            return Ok(event_trb);
++        }
+         handle_transfer_event_trb("EXECUTE_TRANSFER", &event_trb, &transfer_trb)?;
+ 
+         // FIXME: EDTLA if event data was set
+diff --git a/drivers/usb/xhcid/src/xhci/transfer/ring.rs b/drivers/usb/xhcid/src/xhci/transfer/ring.rs
+index 05c75808bb71f3197ece6ea32ca64217903141fc..58241c72ae60f032a8990442c94e44a6e708816b 100644
+--- a/drivers/usb/xhcid/src/xhci/transfer/ring.rs
++++ b/drivers/usb/xhcid/src/xhci/transfer/ring.rs
+@@ -43,7 +43,10 @@ impl Ring {
+ 
+                 if self.link {
+                     let address = self.trbs.physical();
+-                    self.trbs[i].link(address, true, self.cycle);
++                    // Continue the chain of the TRB before the link, so a TD
++                    // can wrap around the ring.
++                    let chain = i > 0 && self.trbs[i - 1].chain_bit();
++                    self.trbs[i].link_chained(address, true, chain, self.cycle);
+                     self.cycle = !self.cycle;
+                 } else {
+                     break;
+diff --git a/drivers/usb/xhcid/src/xhci/transfer/trb.rs b/drivers/usb/xhcid/src/xhci/transfer/trb.rs
+index 485594c2f42a92681f06d90163303659d629b606..11ca480dc3d4b6f2c9e29a33d61f477513ae9af0 100644
+--- a/drivers/usb/xhcid/src/xhci/transfer/trb.rs
++++ b/drivers/usb/xhcid/src/xhci/transfer/trb.rs
+@@ -235,13 +235,26 @@ impl Trb {
+     }
+ 
+     pub fn link(&mut self, address: usize, toggle: bool, cycle: bool) {
++        self.link_chained(address, toggle, false, cycle);
++    }
++
++    /// A Link TRB inside a TD (one whose TRBs straddle the end of the ring)
++    /// must have its Chain bit set, or the controller ends the TD there.
++    pub fn link_chained(&mut self, address: usize, toggle: bool, chain: bool, cycle: bool) {
+         self.set(
+             address as u64,
+             0,
+-            ((TrbType::Link as u32) << 10) | (u32::from(toggle) << 1) | u32::from(cycle),
++            ((TrbType::Link as u32) << 10)
++                | (u32::from(chain) << 4)
++                | (u32::from(toggle) << 1)
++                | u32::from(cycle),
+         );
+     }
+ 
++    pub fn chain_bit(&self) -> bool {
++        self.control.read() & (1 << 4) != 0
++    }
++
+     pub fn no_op_cmd(&mut self, cycle: bool) {
+         self.set(0, 0, ((TrbType::NoOpCmd as u32) << 10) | u32::from(cycle));
+     }

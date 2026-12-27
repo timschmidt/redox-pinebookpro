@@ -1,0 +1,434 @@
+diff --git a/bootstrap/src/procmgr.rs b/bootstrap/src/procmgr.rs
+index 3f0a90372441aa9cc4ac1fbd5d7bddf2a3fcb391..357290c09c8dc114261565932b016009c2674211 100644
+--- a/bootstrap/src/procmgr.rs
++++ b/bootstrap/src/procmgr.rs
+@@ -781,8 +781,7 @@ impl<'a> ProcScheme<'a> {
+                         };
+                         let caller_proc = caller_proc_rc.borrow_mut();
+                         // Only a session leader should be able to acquire a controlling terminal
+-                        if caller_proc.pgid != caller_proc.pid && caller_proc.sid != caller_proc.pid
+-                        {
++                        if caller_proc.sid != caller_proc.pid {
+                             return Response::new(Err(Error::new(EPERM)), req);
+                         }
+                         let mut fd_out = usize::MAX;
+@@ -799,12 +798,9 @@ impl<'a> ProcScheme<'a> {
+                             1 => true,
+                             _ => return Response::new(Err(Error::new(EINVAL)), req),
+                         };
+-                        // Can only assign a controlling terminal if the calling session doesn't have one
+-                        if let Some(session) = self.sessions.get(&pid)
+-                            && session.controlling_term.is_some()
+-                        {
+-                            return Response::new(Err(Error::new(EINVAL)), req);
+-                        }
++                        // ptyd decides whether the session may take the
++                        // terminal. A handle kept from an earlier terminal
++                        // (released with TIOCNOTTY) is replaced below.
+                         // Search through all sessions to see if the terminal already belongs to a different one
+                         for (sid, session) in &mut self.sessions {
+                             // Found a session that already has `fd_out` as its controlling terminal
+@@ -838,7 +834,9 @@ impl<'a> ProcScheme<'a> {
+                             }
+                         }
+                         let cont_term = FdGuard::new(fd_out);
+-                        let session = self.sessions.get_mut(&pid).expect("exists");
++                        let Some(session) = self.sessions.get_mut(&pid) else {
++                            return Response::new(Err(Error::new(EPERM)), req);
++                        };
+                         session.controlling_term = Some(cont_term);
+                         Response::ok(0, req)
+                     }
+diff --git a/ptyd/src/pty.rs b/ptyd/src/pty.rs
+index cd4448928f2b6dbc16ea6e96af5dc04caa51bf2d..2563da7f42bd8abe31c2f100b34d3ea80a807056 100644
+--- a/ptyd/src/pty.rs
++++ b/ptyd/src/pty.rs
+@@ -6,6 +6,15 @@ use scheme_utils::FpathWriter;
+ use syscall::error::Result;
+ use syscall::CallFlags;
+ 
++/// The session a terminal is the controlling terminal of (TIOCSCTTY).
++#[derive(Clone, Copy)]
++pub struct Ctty {
++    pub sid: usize,
++    /// The handle procmgr keeps while the session holds the terminal: its
++    /// closing (the session leader exited) releases the terminal.
++    pub handle: usize,
++}
++
+ pub struct Pty {
+     pub id: usize,
+     pub pgrp: usize, // TODO remove when PtyPgrp read and write reimplemented
+@@ -35,6 +44,7 @@ pub struct Pty {
+     /// programs such as CPython's pty.spawn wait for that to see the child
+     /// exit.
+     pub had_slave: bool,
++    pub ctty: Option<Ctty>,
+ }
+ 
+ impl Pty {
+@@ -57,6 +67,7 @@ impl Pty {
+             gid: 0,
+             packet: true,
+             had_slave: false,
++            ctty: None,
+         }
+     }
+ 
+@@ -345,6 +356,21 @@ impl Pty {
+         }
+     }
+ 
++    /// Releases the terminal from its session, sending `signals` to the
++    /// foreground process group (SIGHUP when the session leader exits,
++    /// SIGHUP and SIGCONT for TIOCNOTTY, as Linux does).
++    pub fn release_ctty(&mut self, signals: &[u32]) {
++        if self.ctty.take().is_none() {
++            return;
++        }
++        if self.pgrp != 0 {
++            for &sig in signals {
++                let _ = libredox::call::kill(-(self.pgrp as isize) as usize, sig);
++            }
++        }
++        self.pgrp = 0;
++    }
++
+     fn kill(fd: &libredox::Fd, target: ProcKillTarget, sig: usize) -> Result<()> {
+         Ok(fd
+             .call_wo(
+@@ -355,3 +381,15 @@ impl Pty {
+             .map(|_| ())?)
+     }
+ }
++
++impl Drop for Pty {
++    /// The manager side closed: the terminal hangs up, and the session leader
++    /// of the session it controls gets SIGHUP and SIGCONT.
++    fn drop(&mut self) {
++        if let Some(ctty) = self.ctty.take() {
++            for sig in [libredox::flag::SIGHUP, libredox::flag::SIGCONT] {
++                let _ = libredox::call::kill(ctty.sid, sig as u32);
++            }
++        }
++    }
++}
+diff --git a/ptyd/src/scheme.rs b/ptyd/src/scheme.rs
+index be50c621e1795b790aacf85d023f426e39d104cf..388ee6f2598cfab22f2a8646dccfb2f2d2056f92 100644
+--- a/ptyd/src/scheme.rs
++++ b/ptyd/src/scheme.rs
+@@ -7,7 +7,7 @@ use libredox::protocol::TtyCall;
+ use redox_scheme::scheme::SchemeSync;
+ use redox_scheme::{CallerCtx, OpenResult, Socket};
+ use syscall::data::Stat;
+-use syscall::error::{Error, Result, EACCES, EBADF, EINVAL, ENOENT, ENOTTY, EPIPE};
++use syscall::error::{Error, Result, EACCES, EBADF, EINVAL, EIO, ENOENT, ENOTTY, EPERM, EPIPE};
+ use syscall::flag::{EventFlags, MODE_CHR};
+ use syscall::schemev2::NewFdFlags;
+ use syscall::FobtainFdFlags;
+@@ -16,6 +16,16 @@ use syscall::FobtainFdFlags;
+ /// (7). relibc's ioctl sends the same number.
+ const TTY_CALL_PACKET: u64 = 8;
+ 
++/// Call verb for the controlling-terminal state, shared with relibc. A read
++/// gives three native-endian u32: the session the terminal controls (0 for
++/// none), the foreground process group, and flags (`SESSION_MASTER` for the
++/// manager side). A write of two u32, a session id and flags, releases the
++/// terminal from that session (TIOCNOTTY); `SESSION_HANGUP` sends SIGHUP and
++/// SIGCONT to the foreground process group.
++const TTY_CALL_SESSION: u64 = 9;
++const SESSION_MASTER: u32 = 1;
++const SESSION_HANGUP: u32 = 1;
++
+ use crate::controlterm::PtyControlTerm;
+ use crate::pgrp::PtyPgrp;
+ use crate::ptflow::PtFlow;
+@@ -23,7 +33,7 @@ use crate::ptflush::PtFlush;
+ use crate::ptlock::PtyLock;
+ use crate::ptname::PtsName;
+ use crate::ptsendbreak::PtSendbreak;
+-use crate::pty::Pty;
++use crate::pty::{Ctty, Pty};
+ use crate::resource::Resource;
+ use crate::subterm::PtySubTerm;
+ use crate::termios::PtyTermios;
+@@ -32,6 +42,12 @@ use crate::winsize::PtyWinsize;
+ pub enum Handle {
+     Resource(Box<dyn Resource>),
+     SchemeRoot,
++    /// Kept by procmgr while a session holds the terminal of the manager
++    /// handle `master` as its controlling terminal (made by a "session/<sid>"
++    /// dup at TIOCSCTTY).
++    Session {
++        master: usize,
++    },
+ }
+ 
+ pub struct PtyScheme {
+@@ -52,8 +68,56 @@ impl PtyScheme {
+     fn get_resource_mut(&mut self, id: usize) -> Result<&mut Box<dyn Resource>> {
+         match self.handles.get_mut(&id).ok_or(Error::new(EBADF))? {
+             Handle::Resource(res) => Ok(res),
+-            Handle::SchemeRoot => Err(Error::new(EBADF)),
++            Handle::SchemeRoot | Handle::Session { .. } => Err(Error::new(EBADF)),
++        }
++    }
++
++    fn master_pty(&self, id: usize) -> Option<Rc<RefCell<Pty>>> {
++        match self.handles.get(&id)? {
++            Handle::Resource(res) if res.is_master() => res.pty().upgrade(),
++            _ => None,
++        }
++    }
++
++    /// The terminal that session `sid` controls.
++    fn ctty_of(&self, sid: usize) -> Option<Rc<RefCell<Pty>>> {
++        self.handles
++            .keys()
++            .filter_map(|&id| self.master_pty(id))
++            .find(|pty| pty.borrow().ctty.is_some_and(|ctty| ctty.sid == sid))
++    }
++
++    /// TIOCSCTTY: makes the terminal of `old_id` the controlling terminal of
++    /// session `sid`, returning the handle that keeps it so. relibc has
++    /// checked that the caller leads `sid`, and that it may steal the
++    /// terminal from another session.
++    fn acquire_ctty(&mut self, old_id: usize, sid: usize, steal: bool) -> Result<usize> {
++        let pty_lock = match self.handles.get(&old_id).ok_or(Error::new(EBADF))? {
++            Handle::Resource(res) => res.pty().upgrade().ok_or(Error::new(EIO))?,
++            _ => return Err(Error::new(EBADF)),
++        };
++        if self
++            .ctty_of(sid)
++            .is_some_and(|other| !Rc::ptr_eq(&other, &pty_lock))
++        {
++            // The session already has another controlling terminal.
++            return Err(Error::new(EPERM));
++        }
++        let mut pty = pty_lock.borrow_mut();
++        if pty.ctty.is_some_and(|ctty| ctty.sid != sid) && !steal {
++            return Err(Error::new(EPERM));
+         }
++
++        let id = self.next_id;
++        self.next_id += 1;
++        pty.ctty = Some(Ctty { sid, handle: id });
++        // The session leader's group (its id is the session's) becomes the
++        // foreground process group, as on Linux.
++        pty.pgrp = sid;
++        let master = pty.id;
++        drop(pty);
++        self.handles.insert(id, Handle::Session { master });
++        Ok(id)
+     }
+ }
+ 
+@@ -89,7 +153,18 @@ impl SchemeSync for PtyScheme {
+ 
+         let id = self.next_id;
+ 
+-        if path == "ptmx" {
++        if let Some(sid) = path.strip_prefix("ctty/") {
++            // /dev/tty: the controlling terminal of session `sid`.
++            let sid = sid.parse::<usize>().or(Err(Error::new(ENOENT)))?;
++            let pty = self.ctty_of(sid).ok_or(Error::new(ENOENT))?;
++            self.handles.insert(
++                id,
++                Handle::Resource(Box::new(PtySubTerm::new(
++                    Rc::downgrade(&pty),
++                    flags | fcntl_flags as usize,
++                ))),
++            );
++        } else if path == "ptmx" {
+             let pty = Rc::new(RefCell::new(Pty::new(id)));
+             self.handles.insert(
+                 id,
+@@ -105,7 +180,9 @@ impl SchemeSync for PtyScheme {
+ 
+                 match handle {
+                     Handle::Resource(res) => res.pty(),
+-                    Handle::SchemeRoot => return Err(Error::new(ENOENT)),
++                    Handle::SchemeRoot | Handle::Session { .. } => {
++                        return Err(Error::new(ENOENT));
++                    }
+                 }
+             };
+ 
+@@ -124,12 +201,30 @@ impl SchemeSync for PtyScheme {
+     }
+ 
+     fn dup(&mut self, old_id: usize, buf: &[u8], _ctx: &CallerCtx) -> Result<OpenResult> {
++        // "session/<sid>" or "session/<sid>/steal" (TIOCSCTTY)
++        if let Some(rest) = buf.strip_prefix(b"session/") {
++            let rest = str::from_utf8(rest).or(Err(Error::new(EINVAL)))?;
++            let (sid, steal) = match rest.strip_suffix("/steal") {
++                Some(sid) => (sid, true),
++                None => (rest, false),
++            };
++            let sid = sid.parse::<usize>().or(Err(Error::new(EINVAL)))?;
++            if sid == 0 {
++                return Err(Error::new(EINVAL));
++            }
++            let id = self.acquire_ctty(old_id, sid, steal)?;
++            return Ok(OpenResult::ThisScheme {
++                number: id,
++                flags: NewFdFlags::empty(),
++            });
++        }
++
+         let handle: Box<dyn Resource> = {
+             let old_handle = self.handles.get(&old_id).ok_or(Error::new(EBADF))?;
+ 
+             let old_resource = match old_handle {
+                 Handle::Resource(res) => res,
+-                Handle::SchemeRoot => return Err(Error::new(EBADF)),
++                Handle::SchemeRoot | Handle::Session { .. } => return Err(Error::new(EBADF)),
+             };
+ 
+             if buf == b"pgrp" {
+@@ -206,7 +301,7 @@ impl SchemeSync for PtyScheme {
+         let handle = self.handles.get(&id).ok_or(Error::new(EBADF))?;
+ 
+         match handle {
+-            Handle::SchemeRoot => return Err(Error::new(EBADF)),
++            Handle::SchemeRoot | Handle::Session { .. } => return Err(Error::new(EBADF)),
+             Handle::Resource(res) => {
+                 let pty = res.pty().upgrade().ok_or(Error::new(EPIPE))?;
+                 let pty = pty.borrow();
+@@ -249,7 +344,16 @@ impl SchemeSync for PtyScheme {
+     }
+ 
+     fn on_close(&mut self, id: usize) {
+-        let _ = self.handles.remove(&id);
++        if let Some(Handle::Session { master }) = self.handles.remove(&id) {
++            // procmgr let go of the terminal: the session leader exited, or
++            // the session took another terminal.
++            if let Some(pty) = self.master_pty(master) {
++                let mut pty = pty.borrow_mut();
++                if pty.ctty.is_some_and(|ctty| ctty.handle == id) {
++                    pty.release_ctty(&[libredox::flag::SIGHUP as u32]);
++                }
++            }
++        }
+     }
+ 
+     fn call(
+@@ -268,9 +372,53 @@ impl SchemeSync for PtyScheme {
+ 
+         let old_resource = match old_handle {
+             Handle::Resource(res) => res,
+-            Handle::SchemeRoot => return Err(Error::new(EBADF)),
++            Handle::SchemeRoot | Handle::Session { .. } => return Err(Error::new(EBADF)),
+         };
+ 
++        if verb_raw == TTY_CALL_SESSION {
++            let pty_lock = old_resource.pty().upgrade().ok_or(Error::new(EIO))?;
++            let mut pty = pty_lock.borrow_mut();
++            return match request {
++                REQ_READ => {
++                    let out = payload.get_mut(..12).ok_or(Error::new(EINVAL))?;
++                    let sid = pty.ctty.map_or(0, |ctty| ctty.sid);
++                    let flags = if old_resource.is_master() {
++                        SESSION_MASTER
++                    } else {
++                        0
++                    };
++                    let words = [sid as u32, pty.pgrp as u32, flags];
++                    for (dst, value) in out.chunks_exact_mut(4).zip(words) {
++                        dst.copy_from_slice(&value.to_ne_bytes());
++                    }
++                    Ok(12)
++                }
++                REQ_WRITE => {
++                    let word = |i: usize| -> Result<u32> {
++                        payload
++                            .get(i * 4..i * 4 + 4)
++                            .and_then(|b| <[u8; 4]>::try_from(b).ok())
++                            .map(u32::from_ne_bytes)
++                            .ok_or(Error::new(EINVAL))
++                    };
++                    let (sid, flags) = (word(0)? as usize, word(1)?);
++                    if !pty.ctty.is_some_and(|ctty| ctty.sid == sid) {
++                        return Err(Error::new(ENOTTY));
++                    }
++                    if flags & SESSION_HANGUP != 0 {
++                        pty.release_ctty(&[
++                            libredox::flag::SIGHUP as u32,
++                            libredox::flag::SIGCONT as u32,
++                        ]);
++                    } else {
++                        pty.release_ctty(&[]);
++                    }
++                    Ok(8)
++                }
++                _ => Err(Error::new(EINVAL)),
++            };
++        }
++
+         // TIOCPKT (not in libredox's TtyCall yet; relibc uses the same number):
+         // payload is a native-endian u32, nonzero for packet mode.
+         if verb_raw == TTY_CALL_PACKET {
+@@ -375,12 +523,12 @@ impl SchemeSync for PtyScheme {
+                 let mut new_fds = [usize::MAX];
+                 sendfd_request.obtain_fd(&self.socket, FobtainFdFlags::empty(), &mut new_fds)?;
+                 let object_handle = libredox::Fd::new(new_fds[0]);
+-                let pty_lock = resource.pty().upgrade().expect("all resources have a pty");
++                let pty_lock = resource.pty().upgrade().ok_or(Error::new(EIO))?;
+                 let mut pty: RefMut<Pty> = pty_lock.borrow_mut();
+                 pty.pgrp_handle = Some(object_handle);
+                 Ok(new_fds.len())
+             }
+-            Handle::SchemeRoot => Err(Error::new(EBADF)),
++            Handle::SchemeRoot | Handle::Session { .. } => Err(Error::new(EBADF)),
+         }
+     }
+ }
+diff --git a/ptyd/src/subterm.rs b/ptyd/src/subterm.rs
+index f33c749786bc1b6c64559514e8fa618016767040..883bb644bb997a38b5b7192991a5875ab6ef9edc 100644
+--- a/ptyd/src/subterm.rs
++++ b/ptyd/src/subterm.rs
+@@ -1,12 +1,17 @@
+ use std::cell::RefCell;
+ use std::rc::Weak;
+ 
+-use syscall::error::{Error, Result, EAGAIN, EINVAL, EPIPE, EWOULDBLOCK};
++use syscall::error::{Error, Result, EAGAIN, EINVAL, EIO, EPIPE, EWOULDBLOCK};
+ use syscall::flag::{EventFlags, F_GETFL, F_SETFL, O_ACCMODE, O_NONBLOCK};
+ 
+ use crate::pty::Pty;
+ use crate::resource::Resource;
+ 
++// Not in this redox_syscall's EventFlags yet; poll maps them to POLLHUP and
++// POLLERR.
++const EVENT_HUP: EventFlags = EventFlags::from_bits_retain(4);
++const EVENT_ERR: EventFlags = EventFlags::from_bits_retain(8);
++
+ /// Read side of a pipe
+ pub struct PtySubTerm {
+     pty: Weak<RefCell<Pty>>,
+@@ -89,7 +94,8 @@ impl Resource for PtySubTerm {
+ 
+             Ok(buf.len())
+         } else {
+-            Err(Error::new(EPIPE))
++            // Hung up: the manager side is closed.
++            Err(Error::new(EIO))
+         }
+     }
+ 
+@@ -125,6 +131,15 @@ impl Resource for PtySubTerm {
+     fn events(&mut self) -> EventFlags {
+         let mut events = EventFlags::empty();
+ 
++        if self.pty.strong_count() == 0 {
++            // Hung up: reads give end of file and writes fail.
++            if self.notified_read {
++                return events;
++            }
++            self.notified_read = true;
++            return syscall::EVENT_READ | EVENT_HUP | EVENT_ERR;
++        }
++
+         if let Some(pty_lock) = self.pty.upgrade() {
+             let pty = pty_lock.borrow();
+             if pty.mosi.front().is_some() {

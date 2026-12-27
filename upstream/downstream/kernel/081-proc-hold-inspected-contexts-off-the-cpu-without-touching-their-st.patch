@@ -1,0 +1,82 @@
+diff --git a/src/context/context.rs b/src/context/context.rs
+index 05f6091953324b726641a79d44a814659e909502..9e5dc3adbb13d3408cbc8f97f8a3b0e787204b10 100644
+--- a/src/context/context.rs
++++ b/src/context/context.rs
+@@ -111,6 +111,10 @@ pub struct Context {
+     ///
+     /// Same formal condition as `running` except for percpu.sched_ctxt
+     pub currently_scheduled: bool,
++    /// Number of debugger reads (proc `regs`) holding the context off the CPU. The scheduler
++    /// does not run a held context; its status is left alone so that a wakeup arriving
++    /// meanwhile is not lost.
++    pub inspect_holds: u32,
+     /// Current CPU ID.
+     // TODO: Define more rigorously the role of this field. Its meaning is obvious when `running`
+     // at least.
+@@ -236,6 +240,7 @@ impl Context {
+             status_reason: "",
+             running: false,
+             currently_scheduled: false,
++            inspect_holds: 0,
+             cpu_id: None,
+             schedule_time: 0,
+             switch_time: 0,
+diff --git a/src/context/switch.rs b/src/context/switch.rs
+index 6412bc6d4fbf0062be8b7f1c5d0f42f49b91e7ed..904c379f23eb2dd4bb2a84af2e87001d27977b30 100644
+--- a/src/context/switch.rs
++++ b/src/context/switch.rs
+@@ -94,6 +94,11 @@ fn update_runnable(
+         context.unblock_no_ipi();
+     }
+ 
++    // Held off the CPU while a debugger reads its registers.
++    if context.inspect_holds > 0 {
++        return UpdateResult::Blocked;
++    }
++
+     // If the context is runnable, indicate it can be switched to.
+     if context.status.is_runnable() {
+         UpdateResult::CanSwitch
+diff --git a/src/scheme/proc.rs b/src/scheme/proc.rs
+index 0e0ef288b8ed53c2cceb6be463d8392fa1cdb1dd..ce5992f3f51cb4b38656cfeefd7ffa5c6d8b88cf 100644
+--- a/src/scheme/proc.rs
++++ b/src/scheme/proc.rs
+@@ -60,19 +60,12 @@ fn try_stop_context<T>(
+         let (context, token) = context.token_split();
+         return callback(context, token);
+     }
+-    // Stop process
+-    let (prev_status, mut running) = {
++    // Hold the context off the CPU. Its status is left alone: replacing it (as this used to
++    // do) dropped any wakeup that came in meanwhile, and the thread then slept forever.
++    let mut running = {
+         let mut context = context_ref.write(token.token());
+-
+-        (
+-            core::mem::replace(
+-                &mut context.status,
+-                context::Status::HardBlocked {
+-                    reason: HardBlockedReason::NotYetStarted,
+-                },
+-            ),
+-            context.running,
+-        )
++        context.inspect_holds += 1;
++        context.running
+     };
+ 
+     // Wait until stopped
+@@ -91,11 +84,11 @@ fn try_stop_context<T>(
+     let (context, l4_token) = guard.token_split();
+     let ret = callback(context, l4_token);
+ 
+-    context.status = prev_status;
++    context.inspect_holds -= 1;
+ 
+     let cpu_id = context.cpu_id;
+ 
+-    let wake = context.status.is_runnable();
++    let wake = context.inspect_holds == 0 && context.status.is_runnable();
+     drop(guard);
+     if wake {
+         wakeup_context(&context_ref, cpu_id, &mut token.downgrade());

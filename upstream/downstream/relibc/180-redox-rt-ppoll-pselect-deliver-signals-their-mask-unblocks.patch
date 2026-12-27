@@ -1,0 +1,23 @@
+diff --git a/redox-rt/src/signal.rs b/redox-rt/src/signal.rs
+index c28d7a0c44d6f04b1ee7c93cd30a04796d31b26d..ccfd492751bc18e9d37336866e67d06b4ccdd55e 100644
+--- a/redox-rt/src/signal.rs
++++ b/redox-rt/src/signal.rs
+@@ -1120,8 +1120,16 @@ pub fn callback_or_signal_async<T, F: FnOnce() -> Result<T>>(
+     let control = &unsafe { Tcb::current().unwrap() }.os_specific.control;
+ 
+     let old_allowset = get_allowset_raw(&control.word);
+-    set_allowset_raw(&control.word, old_allowset, inner_allowset);
+-    let res = callback();
++    let thread_pending = set_allowset_raw(&control.word, old_allowset, inner_allowset);
++    let proc_pending = PROC_CONTROL_STRUCT.pending.load(Ordering::Acquire);
++    // A signal that was pending and that the new mask allows is delivered
++    // now (ppoll/pselect with the fds already ready returned without it,
++    // and the restored mask blocked it again): EINTR, as POSIX allows.
++    let res = if (thread_pending | proc_pending) & inner_allowset != 0 {
++        Err(Error::new(EINTR))
++    } else {
++        callback()
++    };
+     if let Err(err) = &res
+         && err.errno == EINTR
+     {

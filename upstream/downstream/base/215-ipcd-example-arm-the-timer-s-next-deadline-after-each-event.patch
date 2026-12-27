@@ -1,0 +1,37 @@
+diff --git a/ipcd/examples/event.rs b/ipcd/examples/event.rs
+index a6f811e7c887c84e7ee838f03ca8ff68b62ff65e..409f1ce7d8ed58abb5caea76a2096cc71dbc77ad 100644
+--- a/ipcd/examples/event.rs
++++ b/ipcd/examples/event.rs
+@@ -30,12 +30,10 @@ fn main() -> io::Result<()> {
+ 
+     let mut time = syscall::TimeSpec::default();
+     time_file.read(&mut time)?;
++    // A timer holds one deadline (each write replaces it): arm the next one
++    // after each timer event.
+     time.tv_sec += 1;
+     time_file.write(&time)?;
+-    time.tv_sec += 2;
+-    time_file.write(&time)?;
+-    time.tv_sec += 2;
+-    time_file.write(&time)?;
+ 
+     const TOKEN_TIMER: usize = 0;
+     const TOKEN_STREAM: usize = 1;
+@@ -59,6 +57,8 @@ fn main() -> io::Result<()> {
+ 
+     event_file.read(&mut event)?;
+     assert_eq!(event.data, TOKEN_TIMER);
++    time.tv_sec += 2;
++    time_file.write(&time)?;
+     assert_eq!(event.flags, syscall::EVENT_READ);
+     println!("-> Timed out");
+ 
+@@ -96,6 +96,8 @@ fn main() -> io::Result<()> {
+ 
+     event_file.read(&mut event)?;
+     assert_eq!(event.data, TOKEN_TIMER);
++    time.tv_sec += 2;
++    time_file.write(&time)?;
+     assert_eq!(event.flags, syscall::EVENT_READ);
+     println!("-> Timed out");
+ 

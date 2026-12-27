@@ -1,0 +1,46 @@
+diff --git a/src/scheme/pipe.rs b/src/scheme/pipe.rs
+index d31671a106b78812ace3efe46a6fae49539bcad0..1119b4e62e743882e808f318e11634903765b771 100644
+--- a/src/scheme/pipe.rs
++++ b/src/scheme/pipe.rs
+@@ -8,14 +8,16 @@ use hashbrown::{hash_map::DefaultHashBuilder, HashMap};
+ use crate::{
+     context::{
+         context::bulk_insert_fds,
+-        file::{InternalFlags, LockedFileDescription},
++        file::{FileDescription, InternalFlags, KernelSchemeRef, LockedFileDescription},
+     },
+     event,
+     sync::{CleanLockToken, Mutex, RwLock, WaitCondition, L1},
+     syscall::{
+         data::Stat,
+         error::{Error, Result, EAGAIN, EBADF, EINTR, EINVAL, ENOENT, EPIPE},
+-        flag::{EventFlags, EVENT_ERR, EVENT_HUP, EVENT_READ, EVENT_WRITE, MODE_FIFO, O_NONBLOCK},
++        flag::{
++            EventFlags, EVENT_ERR, EVENT_HUP, EVENT_READ, EVENT_WRITE, MODE_FIFO, O_NONBLOCK, O_WRONLY,
++        },
+         usercopy::{UserSliceRo, UserSliceRw, UserSliceWo},
+     },
+ };
+@@ -202,10 +204,18 @@ impl KernelScheme for PipeScheme {
+             return Err(Error::new(EBADF));
+         }
+ 
+-        Ok(OpenResult::SchemeLocal(
+-            key | WRITE_NOT_READ_BIT,
+-            InternalFlags::empty(),
+-        ))
++        // A plain SchemeLocal result would give the write end a copy of the
++        // read end's description flags, so F_GETFL would report O_RDONLY for
++        // it forever (F_SETFL cannot change the access mode). libuv trusts
++        // F_GETFL and refuses to write to such a pipe (EPIPE). The caller
++        // (relibc's pipe2) sets O_NONBLOCK etc. with F_SETFL afterwards.
++        Ok(OpenResult::External(Arc::new(RwLock::new(FileDescription {
++            offset: 0,
++            scheme_ref: KernelSchemeRef::Global(GlobalSchemes::Pipe),
++            number: key | WRITE_NOT_READ_BIT,
++            flags: O_WRONLY as u32,
++            internal_flags: InternalFlags::empty(),
++        }))))
+     }
+     fn kopenat(
+         &self,

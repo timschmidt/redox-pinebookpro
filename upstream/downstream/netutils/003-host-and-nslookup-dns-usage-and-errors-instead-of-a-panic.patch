@@ -1,0 +1,48 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 02126cce803ebcca3841477157c7591430683a42..b1a85269df924cee181baf187671bc8fb940b79e 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -28,6 +28,11 @@ path = "src/ping/main.rs"
+ name = "ifconfig"
+ path = "src/ifconfig/main.rs"
+ 
++# host, and nslookup by that name
++[[bin]]
++name = "host"
++path = "src/host/main.rs"
++
+ [dependencies]
+ anyhow = "1"
+ # hyper-rustls = "0.16.1"
+diff --git a/src/dns/main.rs b/src/dns/main.rs
+index a0d7b85fb528b888229784839ced74da53607e49..beac4f8458a85ad48aa1136f1bcea2a826b8968a 100644
+--- a/src/dns/main.rs
++++ b/src/dns/main.rs
+@@ -2,12 +2,21 @@ use std::net::ToSocketAddrs;
+ use std::{env, process};
+ 
+ fn main() {
+-    if let Some(name) = env::args().nth(1) {
+-        for addr in (name.as_str(), 0).to_socket_addrs().unwrap() {
+-            println!("{}", addr.ip());
++    match env::args().nth(1).as_deref() {
++        None | Some("-h") | Some("--help") => {
++            eprintln!("Usage: dns HOSTNAME\nPrints the addresses of HOSTNAME (host shows more).");
++            process::exit(if env::args().nth(1).is_none() { 1 } else { 0 });
+         }
+-    } else {
+-        eprintln!("dns: no hostname provided\n");
+-        process::exit(1);
++        Some(name) => match (name, 0).to_socket_addrs() {
++            Ok(addrs) => {
++                for addr in addrs {
++                    println!("{}", addr.ip());
++                }
++            }
++            Err(e) => {
++                eprintln!("dns: {name}: {e}");
++                process::exit(1);
++            }
++        },
+     }
+ }

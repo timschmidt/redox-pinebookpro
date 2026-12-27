@@ -1,0 +1,55 @@
+diff --git a/src/ld_so/debug.rs b/src/ld_so/debug.rs
+index f58fdcb2ccf20a409cfbcaacaeaf54967f3b6915..25ca392c81bb587f3db46b144a12076d3ab6dbe9 100644
+--- a/src/ld_so/debug.rs
++++ b/src/ld_so/debug.rs
+@@ -213,5 +213,49 @@ pub fn read_exe_path() -> Option<CStr<'static>> {
+ #[unsafe(no_mangle)]
+ pub extern "C" fn _dl_debug_state() {}
+ 
++/// `_r_debug` as debuggers read it: the SVR4 `struct r_debug` at the
++/// symbol's address (gdb finds it by name in static programs, and through
++/// DT_DEBUG in dynamic ones), followed by the lock that guards it.
++#[repr(C)]
++pub struct RDebug {
++    data: core::cell::UnsafeCell<RTLDDebug>,
++    lock: spin::Mutex<()>,
++}
++
++// SAFETY: `data` is only reached through `lock()`.
++unsafe impl Sync for RDebug {}
++
++pub struct RDebugGuard<'a> {
++    _lock: spin::MutexGuard<'a, ()>,
++    data: &'a mut RTLDDebug,
++}
++
++impl RDebug {
++    pub fn lock(&self) -> RDebugGuard<'_> {
++        let lock = self.lock.lock();
++        RDebugGuard {
++            _lock: lock,
++            // SAFETY: the lock is held for the guard's lifetime.
++            data: unsafe { &mut *self.data.get() },
++        }
++    }
++}
++
++impl core::ops::Deref for RDebugGuard<'_> {
++    type Target = RTLDDebug;
++    fn deref(&self) -> &RTLDDebug {
++        self.data
++    }
++}
++
++impl core::ops::DerefMut for RDebugGuard<'_> {
++    fn deref_mut(&mut self) -> &mut RTLDDebug {
++        self.data
++    }
++}
++
+ #[unsafe(no_mangle)]
+-pub static _r_debug: spin::Mutex<RTLDDebug> = spin::Mutex::new(RTLDDebug::NEW);
++pub static _r_debug: RDebug = RDebug {
++    data: core::cell::UnsafeCell::new(RTLDDebug::NEW),
++    lock: spin::Mutex::new(()),
++};

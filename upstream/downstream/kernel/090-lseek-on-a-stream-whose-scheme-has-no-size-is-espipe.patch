@@ -1,0 +1,22 @@
+diff --git a/src/syscall/fs.rs b/src/syscall/fs.rs
+index 0a8efaaa204001af56084a7796957f839cbd54bf..d9a514823734920a1dd2bd122ae89d0416383e3f 100644
+--- a/src/syscall/fs.rs
++++ b/src/syscall/fs.rs
+@@ -553,6 +553,17 @@ pub fn lseek(fd: FileHandle, pos: i64, whence: usize, token: &mut CleanLockToken
+         ) {
+             return Err(Error::new(ESPIPE));
+         }
++        // A stream (no positioned reads: terminals, sockets, event
++        // queues) has no offset either. Its scheme says so by having no
++        // size (ESPIPE, redox-scheme's default); seeking it "worked", so
++        // a terminal looked seekable (CPython test_fileio testAbles).
++        if whence != SEEK_END && !desc.internal_flags.contains(InternalFlags::POSITIONED) {
++            if let Err(err) = scheme.fsize(desc.number, token)
++                && err.errno == ESPIPE
++            {
++                return Err(err);
++            }
++        }
+         // Not while a read or write uses the offset (see PosLock).
+         let _pos = desc.pos_lock.lock(token)?;
+         let fsize = if whence == SEEK_END {

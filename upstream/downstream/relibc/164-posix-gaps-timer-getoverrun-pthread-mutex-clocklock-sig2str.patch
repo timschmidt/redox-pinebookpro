@@ -1,0 +1,347 @@
+diff --git a/redox-rt/src/signal.rs b/redox-rt/src/signal.rs
+index 7f7ec52e45639fbc37fbc3cd74e2d5c711d43ef7..c28d7a0c44d6f04b1ee7c93cd30a04796d31b26d 100644
+--- a/redox-rt/src/signal.rs
++++ b/redox-rt/src/signal.rs
+@@ -1065,6 +1065,10 @@ pub unsafe fn sigaltstack(
+ 
+ pub const MIN_SIGALTSTACK_SIZE: usize = 2048;
+ 
++/// The signals pending for the process (not a thread), whoever blocks them.
++pub fn process_pending() -> u64 {
++    PROC_CONTROL_STRUCT.pending.load(Ordering::Acquire)
++}
+ pub fn currently_pending_blocked() -> u64 {
+     let control = &unsafe { Tcb::current().unwrap() }.os_specific.control;
+     let w0 = control.word[0].load(Ordering::Relaxed);
+diff --git a/src/header/pthread/mutex.rs b/src/header/pthread/mutex.rs
+index c55bfcd5f9ba8b00513e66396dc729d71d2714ff..63f51802c37bdcf97360d0595743aca46a8510b0 100644
+--- a/src/header/pthread/mutex.rs
++++ b/src/header/pthread/mutex.rs
+@@ -83,12 +83,32 @@ pub unsafe extern "C" fn pthread_mutex_timedlock(
+     mutex: *mut pthread_mutex_t,
+     abstime: &timespec,
+ ) -> c_int {
+-    let relative = match timespec_realtime_to_monotonic(abstime) {
+-        Ok(relative) => relative,
+-        Err(err) => return e(Err(err)),
+-    };
++    unsafe { pthread_mutex_clocklock(mutex, crate::header::time::CLOCK_REALTIME, abstime) }
++}
+ 
+-    e((unsafe { &*mutex.cast::<RlctMutex>() }).lock_with_timeout(&relative))
++/// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/pthread_mutex_clocklock.html>.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn pthread_mutex_clocklock(
++    mutex: *mut pthread_mutex_t,
++    clock_id: clockid_t,
++    abstime: &timespec,
++) -> c_int {
++    use crate::header::{
++        errno::{EINVAL, ETIMEDOUT},
++        time::{CLOCK_MONOTONIC, CLOCK_REALTIME},
++    };
++    // The monotonic deadline. One already past still has the mutex taken
++    // if it is free: it is tried before the deadline is.
++    let deadline = match clock_id {
++        CLOCK_MONOTONIC => abstime.clone(),
++        CLOCK_REALTIME => match timespec_realtime_to_monotonic(abstime) {
++            Ok(deadline) => deadline,
++            Err(Errno(ETIMEDOUT)) => timespec::default(),
++            Err(err) => return e(Err(err)),
++        },
++        _ => return EINVAL,
++    };
++    e((unsafe { &*mutex.cast::<RlctMutex>() }).lock_with_timeout(&deadline))
+ }
+ 
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/pthread_mutex_trylock.html>.
+diff --git a/src/header/sched/mod.rs b/src/header/sched/mod.rs
+index a72c98f0a4cbfe80dd9f5bcd438df34d5433baac..b87e5e45ef1090292fb56cf20c864d31230147f7 100644
+--- a/src/header/sched/mod.rs
++++ b/src/header/sched/mod.rs
+@@ -88,10 +88,18 @@ pub extern "C" fn sched_getscheduler(pid: pid_t) -> c_int {
+ }
+ 
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/sched_rr_get_interval.html>.
+-// #[unsafe(no_mangle)]
+-#[expect(unused_variables, reason = "function not yet implemented")]
+-pub extern "C" fn sched_rr_get_interval(pid: pid_t, time: *const timespec) -> c_int {
+-    todo!()
++///
++/// Threads have no fixed time slice to report (no SCHED_RR): zero, as Linux
++/// gives for SCHED_FIFO.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn sched_rr_get_interval(pid: pid_t, time: *mut timespec) -> c_int {
++    (|| {
++        check_pid(pid)?;
++        let time = unsafe { time.as_mut() }.ok_or(Errno(EINVAL))?;
++        *time = timespec::default();
++        Ok(0)
++    })()
++    .or_minus_one_errno()
+ }
+ 
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/sched_setparam.html>.
+diff --git a/src/header/signal/constants.rs b/src/header/signal/constants.rs
+index 808b99ee5f004b099d0bed36df758199f83409c5..e20c7ab9626e655a4178b728f19e5b9ba00bdc7a 100644
+--- a/src/header/signal/constants.rs
++++ b/src/header/signal/constants.rs
+@@ -139,6 +139,8 @@ pub const SS_DISABLE: usize = 2;
+ // Linux note: Those two should be updated from kernel headers
+ /// Minimum stack size for a signal handler.
+ pub const MINSIGSTKSZ: usize = 2048;
++/// Room for any name sig2str gives, with its NUL.
++pub const SIG2STR_MAX: usize = 16;
+ /// Default size in bytes for the alternate signal stack.
+ pub const SIGSTKSZ: usize = 8096;
+ 
+diff --git a/src/header/signal/mod.rs b/src/header/signal/mod.rs
+index 87b55da7132860e42156873c043c18cdf3e17212..b5d51378d956ec64a994cb14c22ae395e29017f7 100644
+--- a/src/header/signal/mod.rs
++++ b/src/header/signal/mod.rs
+@@ -949,3 +949,77 @@ pub unsafe extern "C" fn psiginfo(info: *const siginfo_t, prefix: *const c_char)
+         psignal((*info).si_signo, prefix);
+     }
+ }
++
++/// Signal names without the "SIG" prefix, by number (sig2str, str2sig).
++const SIG_NAMES: [&str; 32] = [
++    "", "HUP", "INT", "QUIT", "ILL", "TRAP", "ABRT", "BUS", "FPE", "KILL", "USR1", "SEGV", "USR2",
++    "PIPE", "ALRM", "TERM", "STKFLT", "CHLD", "CONT", "STOP", "TSTP", "TTIN", "TTOU", "URG",
++    "XCPU", "XFSZ", "VTALRM", "PROF", "WINCH", "IO", "PWR", "SYS",
++];
++
++/// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/sig2str.html>.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn sig2str(signum: c_int, str: *mut c_char) -> c_int {
++    use alloc::string::String;
++    use core::fmt::Write;
++    let Ok(sig) = usize::try_from(signum) else {
++        return -1;
++    };
++    let mut name = String::new();
++    match sig {
++        1..=31 => name.push_str(SIG_NAMES[sig]),
++        SIGRTMIN => name.push_str("RTMIN"),
++        SIGRTMAX => name.push_str("RTMAX"),
++        _ if sig > SIGRTMIN && sig <= (SIGRTMIN + SIGRTMAX) / 2 => {
++            let _ = write!(name, "RTMIN+{}", sig - SIGRTMIN);
++        }
++        _ if sig > SIGRTMIN && sig < SIGRTMAX => {
++            let _ = write!(name, "RTMAX-{}", SIGRTMAX - sig);
++        }
++        _ => return -1,
++    }
++    let len = name.len().min(SIG2STR_MAX - 1);
++    unsafe {
++        ptr::copy_nonoverlapping(name.as_ptr(), str.cast::<u8>(), len);
++        *str.add(len) = 0;
++    }
++    0
++}
++
++/// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/str2sig.html>.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn str2sig(str: *const c_char, pnum: *mut c_int) -> c_int {
++    let s = unsafe { crate::c_str::CStr::from_ptr(str) }.to_bytes();
++    let Ok(s) = core::str::from_utf8(s) else {
++        return -1;
++    };
++    let offset = |rest: &str| -> Option<usize> {
++        if rest.is_empty() {
++            Some(0)
++        } else if rest.bytes().all(|b| b.is_ascii_digit()) {
++            rest.parse().ok()
++        } else {
++            None
++        }
++    };
++    let sig = if let Some(i) = SIG_NAMES.iter().skip(1).position(|&n| n == s) {
++        Some(i + 1)
++    } else if let Some(rest) = s.strip_prefix("RTMIN") {
++        let rest = rest.strip_prefix('+').unwrap_or(rest);
++        offset(rest).map(|n| SIGRTMIN + n)
++    } else if let Some(rest) = s.strip_prefix("RTMAX") {
++        let rest = rest.strip_prefix('-').unwrap_or(rest);
++        offset(rest).and_then(|n| SIGRTMAX.checked_sub(n))
++    } else if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) {
++        s.parse().ok()
++    } else {
++        None
++    };
++    match sig {
++        Some(sig) if (1..=31).contains(&sig) || (SIGRTMIN..=SIGRTMAX).contains(&sig) => {
++            unsafe { pnum.write(sig as c_int) };
++            0
++        }
++        _ => -1,
++    }
++}
+diff --git a/src/header/sys_socket/mod.rs b/src/header/sys_socket/mod.rs
+index 74c90c19cf0e3244bdfd3bb2648fe5e2dfaae44f..1d620510470c90fc5cad8db3e671c32793261713 100644
+--- a/src/header/sys_socket/mod.rs
++++ b/src/header/sys_socket/mod.rs
+@@ -350,6 +350,22 @@ pub unsafe extern "C" fn getsockname(
+     )
+ }
+ 
++/// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/sockatmark.html>.
++///
++/// No socket has out-of-band data, so none is at the mark.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn sockatmark(s: c_int) -> c_int {
++    let mut ty: c_int = 0;
++    let mut len = mem::size_of::<c_int>() as socklen_t;
++    if unsafe { getsockopt(s, SOL_SOCKET, SO_TYPE, (&raw mut ty).cast(), &mut len) } < 0 {
++        if crate::platform::ERRNO.get() == crate::header::errno::ENOTSOCK {
++            crate::platform::ERRNO.set(crate::header::errno::ENOTTY);
++        }
++        return -1;
++    }
++    0
++}
++
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/getsockopt.html>.
+ #[unsafe(no_mangle)]
+ pub unsafe extern "C" fn getsockopt(
+diff --git a/src/header/time/mod.rs b/src/header/time/mod.rs
+index a6dec19b9f2f730078e83146d5babbdcb98a7c1e..f5fb68bac4671e34e8697abd5d1834b7ab6e728b 100755
+--- a/src/header/time/mod.rs
++++ b/src/header/time/mod.rs
+@@ -671,10 +671,10 @@ pub unsafe extern "C" fn strftime_l(
+ }
+ 
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/timer_getoverrun.html>.
+-// #[unsafe(no_mangle)]
+-#[expect(unused_variables, reason = "function not yet implemented")]
++#[cfg(target_os = "redox")]
++#[unsafe(no_mangle)]
+ pub extern "C" fn timer_getoverrun(timerid: timer_t) -> c_int {
+-    unimplemented!();
++    crate::platform::sys::timer::overrun(timerid).or_minus_one_errno()
+ }
+ 
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/timer_gettime.html>.
+diff --git a/src/header/unistd/mod.rs b/src/header/unistd/mod.rs
+index 7d9a9ff392f1dcd3daf8d76f8a2d6bfd1c4e4d07..be6434794f6dbe3c9fe858a28a326fa83b41a2b1 100644
+--- a/src/header/unistd/mod.rs
++++ b/src/header/unistd/mod.rs
+@@ -994,14 +994,19 @@ pub unsafe extern "C" fn pipe2(fildes: *mut c_int, flags: c_int) -> c_int {
+ 
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/posix_close.html>.
+ #[unsafe(no_mangle)]
+-pub extern "C" fn posix_close(fildes: c_int, _flag: c_int) -> c_int {
+-    // Since we do not define `POSIX_CLOSE_RESTART`, this function is
+-    // equivalent to `close`. In the future when we move file descriptors
+-    // to userspace, it would only make sense to define `POSIX_CLOSE_RESTART`
+-    // if `close` is not atomic.
++pub extern "C" fn posix_close(fildes: c_int, flag: c_int) -> c_int {
++    // close is never interrupted, leaving the descriptor open or not: with
++    // or without POSIX_CLOSE_RESTART it is close.
++    if flag & !POSIX_CLOSE_RESTART != 0 {
++        ERRNO.set(errno::EINVAL);
++        return -1;
++    }
+     close(fildes)
+ }
+ 
++/// posix_close: a close interrupted by a signal may be restarted.
++pub const POSIX_CLOSE_RESTART: c_int = 1;
++
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/read.html>.
+ ///
+ /// Equivalent to `read()`, except that it shall read from a given position in
+diff --git a/src/platform/redox/mod.rs b/src/platform/redox/mod.rs
+index 10c69ff66af7e00e50037eff73fb2c14d92bcd1e..0e96af5d98fe209dd52d60cf05e37d09622b707f 100644
+--- a/src/platform/redox/mod.rs
++++ b/src/platform/redox/mod.rs
+@@ -93,7 +93,7 @@ mod ptrace;
+ pub mod ring;
+ pub(crate) mod signal;
+ mod socket;
+-mod timer;
++pub(crate) mod timer;
+ 
+ static mut BRK_CUR: *mut c_void = ptr::null_mut();
+ static mut BRK_END: *mut c_void = ptr::null_mut();
+diff --git a/src/platform/redox/timer.rs b/src/platform/redox/timer.rs
+index 7cfd1ae6282a251a5021c8c99f34754d21872f7c..0bf430c74ce538ef673f7f6062297ffc23322f44 100644
+--- a/src/platform/redox/timer.rs
++++ b/src/platform/redox/timer.rs
+@@ -12,7 +12,7 @@ use crate::{
+     platform::{
+         Pal, PalSignal, Sys,
+         sys::event,
+-        types::{c_void, clockid_t, pid_t, pthread_t, timer_t},
++        types::{c_int, c_void, clockid_t, pid_t, pthread_t, timer_t},
+     },
+     sync::Mutex,
+ };
+@@ -43,6 +43,9 @@ pub(crate) struct RlctTimer {
+     // When non-zero, timer_routine delivers SIGALRM via kill(process_pid, sig)
+     // instead of rlct_kill (thread-specific). Used by alarm().
+     pub process_pid: pid_t,
++    /// Expirations since the last signal was sent that sent none, as it was
++    /// still pending (timer_getoverrun).
++    pub overrun: c_int,
+ }
+ 
+ unsafe impl Send for RlctTimer {}
+@@ -69,6 +72,7 @@ impl RlctTimer {
+             next_wake_time: itimerspec::default(),
+             next_wake_version: 0,
+             process_pid: Sys::getpid(),
++            overrun: 0,
+         };
+         assert!(TIMERS.lock().insert(id, timer_st).is_none());
+         key
+@@ -137,11 +141,17 @@ fn timer_expired(timer_st: &mut RlctTimer) -> Result<()> {
+             fun(timer_st.evp.sigev_value);
+         }
+     } else if timer_st.evp.sigev_notify == signal::SIGEV_SIGNAL {
+-        Sys::sigqueue(
+-            timer_st.process_pid,
+-            timer_st.evp.sigev_signo as _,
+-            timer_st.evp.sigev_value,
+-        )?;
++        // One signal at a time per timer: an expiry while it is still
++        // pending is an overrun.
++        let signo = timer_st.evp.sigev_signo;
++        let pending = (1..=64).contains(&signo)
++            && redox_rt::signal::process_pending() & (1 << (signo - 1)) != 0;
++        if pending {
++            timer_st.overrun = timer_st.overrun.saturating_add(1);
++        } else {
++            timer_st.overrun = 0;
++            Sys::sigqueue(timer_st.process_pid, signo as _, timer_st.evp.sigev_value)?;
++        }
+     }
+ 
+     let interval = ns(&timer_st.next_wake_time.it_interval);
+@@ -152,6 +162,10 @@ fn timer_expired(timer_st: &mut RlctTimer) -> Result<()> {
+     // The next period starts where this one was due, not when the thread
+     // woke up (no drift); periods already over are skipped (overruns).
+     let periods = (ns(&now) - ns(&value)) / interval + 1;
++    if timer_st.evp.sigev_notify == signal::SIGEV_SIGNAL {
++        let missed = c_int::try_from(periods - 1).unwrap_or(c_int::MAX);
++        timer_st.overrun = timer_st.overrun.saturating_add(missed);
++    }
+     let next = ns(&value) + periods * interval;
+     timer_st.next_wake_time.it_value = timespec {
+         tv_sec: (next / 1_000_000_000) as _,
+@@ -192,6 +206,15 @@ pub(crate) fn kernel_deadline(timer_st: &RlctTimer) -> Result<syscall::TimeSpec>
+     })
+ }
+ 
++/// timer_getoverrun().
++pub(crate) fn overrun(timerid: timer_t) -> Result<c_int> {
++    let timers = TIMERS.lock();
++    let timer_st = timers
++        .get(&(timerid as usize))
++        .ok_or(Errno(crate::header::errno::EINVAL))?;
++    Ok(timer_st.overrun)
++}
++
+ fn timer_request_wakeup(timer_st: &mut RlctTimer) -> Result<()> {
+     event::queue_ctl(
+         timer_st.eventfd.as_raw_fd(),

@@ -1,0 +1,243 @@
+diff --git a/src/ld_so/dso.rs b/src/ld_so/dso.rs
+index 3d38a092207ddda79a9fc63439ff7478fcde6cff..1984c17ae056f0bb0b113b14ce1e974c8251f390 100644
+--- a/src/ld_so/dso.rs
++++ b/src/ld_so/dso.rs
+@@ -1749,32 +1749,118 @@ __tlsdesc_dynamic:
+ "
+ );
+ 
++/// Slow path of the AArch64 `__tlsdesc_dynamic`: this thread's DTV has no entry for the module
++/// yet (a thread created after `dlopen`, or one that has not touched the module's TLS), so
++/// allocate it as `__tls_get_addr` does and return the variable's address.
++#[cfg(target_arch = "aarch64")]
++unsafe extern "C" fn tlsdesc_dynamic_slow(descriptor: *const TlsDescriptor) -> usize {
++    let descriptor = unsafe { &*descriptor };
++    let mut tls_index = crate::header::dl_tls::dl_tls_index {
++        ti_module: descriptor.module_id + 1,
++        ti_offset: descriptor.addend,
++    };
++    unsafe { __tls_get_addr(&raw mut tls_index) as usize }
++}
++
++// The TLS descriptor calling convention: x0 holds the descriptor, the result (variable address
++// minus the thread pointer) goes in x0, and every other register, FP/SIMD included, must be
++// preserved.
+ #[cfg(target_arch = "aarch64")]
+ core::arch::global_asm!(
+     "
+ .global __tlsdesc_dynamic
+ .hidden __tlsdesc_dynamic
+ __tlsdesc_dynamic:
+-    stp x1, x2, [sp, #-16]!
++    stp x1, x2, [sp, #-32]!
++    stp x3, x4, [sp, #16]
+ 
+     ldr x0, [x0, #8] // TLS descriptor
+-
+-    // x0 := tls_descriptor.module_id
+-    // x1 := tls_descriptor.addend
+-    ldp x0, x1, [x0]
++    ldp x3, x4, [x0] // x3 := module_id, x4 := addend
+ 
+     mrs x2, tpidr_el0 // ABI ptr
+-    sub x1, x1, x2 // tls_descriptor.addend -= tcb
+     ldr x2, [x2] // TCB ptr
+-
++    ldr x1, [x2, {DTV_LEN_OFF}] // tcb.dtv_len (0 while tcb.dtv_ptr is null)
++    cmp x3, x1
++    b.hs 2f
+     ldr x2, [x2, {DTV_PTR_OFF}] // tcb.dtv_ptr
+-    ldr x2, [x2, x0, lsl #3] // tcb.dtv_ptr[tls_descriptor.module_id]
+-    add x0, x2, x1 // tcb.dtv_ptr[tls_descriptor.module_id] + (tls_descriptor.addend - tcb)
+-
+-    ldp x1, x2, [sp], #16
++    ldr x2, [x2, x3, lsl #3] // tcb.dtv_ptr[module_id]
++    cbz x2, 2f
++    add x0, x2, x4 // tcb.dtv_ptr[module_id] + addend
++
++1:
++    mrs x1, tpidr_el0
++    sub x0, x0, x1 // address - ABI ptr
++    ldp x3, x4, [sp, #16]
++    ldp x1, x2, [sp], #32
+     ret
++
++2:
++    // No DTV entry for the module in this thread yet.
++    stp x29, x30, [sp, #-16]!
++    mov x29, sp
++    sub sp, sp, #624
++    stp x5, x6, [sp, #0]
++    stp x7, x8, [sp, #16]
++    stp x9, x10, [sp, #32]
++    stp x11, x12, [sp, #48]
++    stp x13, x14, [sp, #64]
++    stp x15, x16, [sp, #80]
++    stp x17, x18, [sp, #96]
++    stp q0, q1, [sp, #112]
++    stp q2, q3, [sp, #144]
++    stp q4, q5, [sp, #176]
++    stp q6, q7, [sp, #208]
++    stp q8, q9, [sp, #240]
++    stp q10, q11, [sp, #272]
++    stp q12, q13, [sp, #304]
++    stp q14, q15, [sp, #336]
++    stp q16, q17, [sp, #368]
++    stp q18, q19, [sp, #400]
++    stp q20, q21, [sp, #432]
++    stp q22, q23, [sp, #464]
++    stp q24, q25, [sp, #496]
++    stp q26, q27, [sp, #528]
++    stp q28, q29, [sp, #560]
++    stp q30, q31, [sp, #592]
++    mrs x5, fpcr
++    mrs x6, fpsr
++    stp x5, x6, [sp, #-16]!
++
++    bl {SLOW} // x0 := address of the variable
++
++    ldp x5, x6, [sp], #16
++    msr fpcr, x5
++    msr fpsr, x6
++    ldp q30, q31, [sp, #592]
++    ldp q28, q29, [sp, #560]
++    ldp q26, q27, [sp, #528]
++    ldp q24, q25, [sp, #496]
++    ldp q22, q23, [sp, #464]
++    ldp q20, q21, [sp, #432]
++    ldp q18, q19, [sp, #400]
++    ldp q16, q17, [sp, #368]
++    ldp q14, q15, [sp, #336]
++    ldp q12, q13, [sp, #304]
++    ldp q10, q11, [sp, #272]
++    ldp q8, q9, [sp, #240]
++    ldp q6, q7, [sp, #208]
++    ldp q4, q5, [sp, #176]
++    ldp q2, q3, [sp, #144]
++    ldp q0, q1, [sp, #112]
++    ldp x17, x18, [sp, #96]
++    ldp x15, x16, [sp, #80]
++    ldp x13, x14, [sp, #64]
++    ldp x11, x12, [sp, #48]
++    ldp x9, x10, [sp, #32]
++    ldp x7, x8, [sp, #16]
++    ldp x5, x6, [sp, #0]
++    add sp, sp, #624
++    ldp x29, x30, [sp], #16
++    b 1b
+ ",
+     DTV_PTR_OFF = const offset_of!(Tcb, dtv_ptr),
++    DTV_LEN_OFF = const offset_of!(Tcb, dtv_len),
++    SLOW = sym tlsdesc_dynamic_slow,
+ );
+ 
+ #[cfg(target_arch = "riscv64")]
+diff --git a/tests/Makefile b/tests/Makefile
+index 5d2853419f343b08dc0312e1a102e789c7c9a9eb..7eb48f3f3c096eb0682ba7ee0d523eb9d7f9e848 100644
+--- a/tests/Makefile
++++ b/tests/Makefile
+@@ -181,6 +181,10 @@ $(BUILD)/bins_dynamic/dlopen_scopes: dlopen_scopes.c $(BUILD)/bins_dynamic/libfo
+ 	mkdir -p "$$(dirname "$@")"
+ 	@$(CC) "$<" -o "$@" $(FLAGS) $(DYNAMIC_FLAGS)
+ 
++$(BUILD)/bins_dynamic/dlopen_tls_thread: dlopen_tls_thread.c $(BUILD)/bins_dynamic/libtlsthread.so $(DEPS)
++	mkdir -p "$$(dirname "$@")"
++	@$(CC) "$<" -o "$@" $(FLAGS) $(DYNAMIC_FLAGS)
++
+ $(BUILD)/bins_dynamic/%_cpp: %.cpp $(DEPS)
+ 	mkdir -p "$$(dirname "$@")"
+ 	$(CC) -x c++ "$<" -x none -o "$@" $(FLAGS) $(DYNAMIC_FLAGS)
+diff --git a/tests/Makefile.tests.mk b/tests/Makefile.tests.mk
+index 401155a5df17a7e9d689191adac53bbab426a06c..78fe5051666e82f83fa5d48265320b7e89171bea 100644
+--- a/tests/Makefile.tests.mk
++++ b/tests/Makefile.tests.mk
+@@ -363,7 +363,8 @@ endif
+ # Tests that only working with when ld.so exist
+ DYNAMIC_ONLY_EXPECT_NAMES=\
+ 	dlfcn \
+-	dlopen_scopes
++	dlopen_scopes \
++	dlopen_tls_thread
+ 
+ # Tests that may produce different result when ld.so absent
+ STATIC_CHECK_EXPECT_NAMES=\
+diff --git a/tests/dlopen_tls_thread.c b/tests/dlopen_tls_thread.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..0fb3e6c60e3c38777af06290c757e01d8a9965f5
+--- /dev/null
++++ b/tests/dlopen_tls_thread.c
+@@ -0,0 +1,46 @@
++// Thread-local data of a dlopen()ed library, read first from a thread
++// created after dlopen() (whose DTV is still empty) and then from main.
++#include <dlfcn.h>
++#include <pthread.h>
++#include <stdio.h>
++#include <stdlib.h>
++
++static int (*tls_get)(void);
++static void (*tls_set)(int);
++
++static void *thread_main(void *arg) {
++    (void)arg;
++    int first = tls_get();
++    tls_set(5);
++    printf("thread: first %d, after set %d\n", first, tls_get());
++    return NULL;
++}
++
++int main(void) {
++    void *handle = dlopen("libtlsthread.so", RTLD_NOW | RTLD_LOCAL);
++    if (!handle) {
++        printf("dlopen(libtlsthread.so): %s\n", dlerror());
++        return EXIT_FAILURE;
++    }
++    tls_get = (int (*)(void))dlsym(handle, "tls_get");
++    tls_set = (void (*)(int))dlsym(handle, "tls_set");
++    if (!tls_get || !tls_set) {
++        printf("dlsym failed\n");
++        return EXIT_FAILURE;
++    }
++
++    // The new thread touches the library's TLS before main does.
++    for (int i = 0; i < 2; i++) {
++        pthread_t t;
++        if (pthread_create(&t, NULL, thread_main, NULL) != 0) {
++            printf("pthread_create failed\n");
++            return EXIT_FAILURE;
++        }
++        pthread_join(t, NULL);
++    }
++
++    printf("main: %d\n", tls_get());
++    tls_set(9);
++    printf("main: after set %d\n", tls_get());
++    return EXIT_SUCCESS;
++}
+diff --git a/tests/expected/dlopen_tls_thread.stderr b/tests/expected/dlopen_tls_thread.stderr
+new file mode 100644
+index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
+diff --git a/tests/expected/dlopen_tls_thread.stdout b/tests/expected/dlopen_tls_thread.stdout
+new file mode 100644
+index 0000000000000000000000000000000000000000..2cd421213db0857ae2c27504136c4b985d82c8bf
+--- /dev/null
++++ b/tests/expected/dlopen_tls_thread.stdout
+@@ -0,0 +1,4 @@
++thread: first 21, after set 5
++thread: first 21, after set 5
++main: 21
++main: after set 9
+diff --git a/tests/libtlsthread.c b/tests/libtlsthread.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..eaba13b10ecccbf0fadf9286a61e9c9b176afab2
+--- /dev/null
++++ b/tests/libtlsthread.c
+@@ -0,0 +1,9 @@
++// A dlopen()ed library with thread-local data, reached through TLS
++// descriptors (-fpic on AArch64 and x86_64 with -mtls-dialect=gnu2).
++#include <threads.h>
++
++thread_local int tls_counter = 21;
++thread_local char tls_big[4096] = {1};
++
++int tls_get(void) { return tls_counter + tls_big[0] - 1; }
++void tls_set(int v) { tls_counter = v; }

@@ -1,0 +1,13 @@
+diff --git a/src/header/sys_sem/cbindgen.toml b/src/header/sys_sem/cbindgen.toml
+index d7d2b924c286c2822846b2d8e19289346ea249ed..eccb924a72762c855e7b1bacb11d79f97e470c69 100644
+--- a/src/header/sys_sem/cbindgen.toml
++++ b/src/header/sys_sem/cbindgen.toml
+@@ -17,5 +17,8 @@ cpp_compat = true
+ [enum]
+ prefix_with_name = true
+ 
++[export]
++include = ["semid_ds"]
++
+ [export.rename]
+ "ipc_perm" = "struct ipc_perm"

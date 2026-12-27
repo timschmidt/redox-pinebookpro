@@ -1,0 +1,269 @@
+diff --git a/netstack/src/scheme/mod.rs b/netstack/src/scheme/mod.rs
+index 36d6148f309669035fc081f2e144ca91d0b713fa..203d806d4a06841ba039ad20f1bc9066bf124057 100644
+--- a/netstack/src/scheme/mod.rs
++++ b/netstack/src/scheme/mod.rs
+@@ -717,11 +717,13 @@ where
+                                 || (until.tv_sec == cur_time.tv_sec
+                                     && i64::from(until.tv_nsec) < cur_time.tv_nsec.into())) =>
+                         {
++                            // A read or write past SO_RCVTIMEO or
++                            // SO_SNDTIMEO: EAGAIN, as POSIX says.
+                             let (op, _) = queue.swap_remove(i).packet;
+                             let _ = scheme
+                                 .scheme_file
+                                 .write_response(
+-                                    Response::err(syscall::ETIMEDOUT, op),
++                                    Response::err(syscall::EAGAIN, op),
+                                     SignalBehavior::Restart,
+                                 )
+                                 .map_err(|e| {
+diff --git a/netstack/src/scheme/socket.rs b/netstack/src/scheme/socket.rs
+index 7108baa856361c2153f0ccfacd934d1479bf6da7..1f732ad466a92077b62c79ae194e1dec0b24ccb6 100644
+--- a/netstack/src/scheme/socket.rs
++++ b/netstack/src/scheme/socket.rs
+@@ -41,6 +41,11 @@ pub struct NullFile {
+     pub gid: u32,
+     pub read_enabled: bool,
+     pub write_enabled: bool,
++    /// Settings made before the socket is bound or connected (IP_TTL,
++    /// SO_RCVTIMEO, SO_SNDTIMEO), applied when it is.
++    pub hop_limit: Option<u8>,
++    pub read_timeout: Option<TimeSpec>,
++    pub write_timeout: Option<TimeSpec>,
+ }
+ 
+ pub struct SocketFile<DataT> {
+@@ -90,7 +95,7 @@ impl<DataT> SocketFile<DataT> {
+ }
+ 
+ #[derive(Copy, Clone)]
+-enum Setting<SettingT: Copy> {
++pub enum Setting<SettingT: Copy> {
+     HopLimit,
+     ReadTimeout,
+     WriteTimeout,
+@@ -284,6 +289,12 @@ where
+ {
+     SchemeRoot,
+     Null(NullFile),
++    /// A setting (hop_limit, read_timeout, write_timeout) of the null
++    /// socket `fd`.
++    NullSetting {
++        fd: usize,
++        setting: Setting<SocketT::SettingT>,
++    },
+     File(SchemeFile<SocketT>),
+ }
+ 
+@@ -388,6 +399,32 @@ where
+ 
+         let file = match *file {
+             Handle::File(SchemeFile::Socket(ref mut file)) => file,
++            Handle::Null(ref null) => {
++                return match setting {
++                    Setting::HopLimit => match buf.get_mut(0) {
++                        Some(hop_limit) => {
++                            *hop_limit = null.hop_limit.unwrap_or(64);
++                            Ok(1)
++                        }
++                        None => Err(SyscallError::new(syscall::EIO)),
++                    },
++                    Setting::ReadTimeout | Setting::WriteTimeout => {
++                        let timeout = match setting {
++                            Setting::ReadTimeout => null.read_timeout,
++                            _ => null.write_timeout,
++                        };
++                        match timeout {
++                            Some(timespec) if buf.len() >= size_of::<TimeSpec>() => {
++                                timespec.deref().read(buf).map_err(|err| {
++                                    SyscallError::new(err.raw_os_error().unwrap_or(syscall::EIO))
++                                })
++                            }
++                            _ => Ok(0),
++                        }
++                    }
++                    Setting::Other(_) => Err(SyscallError::new(syscall::EINVAL)),
++                };
++            }
+             _ => return Err(SyscallError::new(syscall::EBADF)),
+         };
+ 
+@@ -433,6 +470,38 @@ where
+         let file = self.handles.get_mut(fd)?;
+         let file = match *file {
+             Handle::File(SchemeFile::Socket(ref mut file)) => file,
++            Handle::Null(ref mut null) => {
++                return match setting {
++                    Setting::HopLimit => match buf.first() {
++                        Some(&hop_limit) => {
++                            null.hop_limit = Some(hop_limit);
++                            Ok(1)
++                        }
++                        None => Err(SyscallError::new(syscall::EIO)),
++                    },
++                    Setting::ReadTimeout | Setting::WriteTimeout => {
++                        let mut timespec = TimeSpec::default();
++                        let (timeout, count) = if buf.len() < size_of::<TimeSpec>() {
++                            (None, 0)
++                        } else {
++                            let count = timespec.deref_mut().write(buf).map_err(|err| {
++                                SyscallError::new(err.raw_os_error().unwrap_or(syscall::EIO))
++                            })?;
++                            if timespec.tv_sec == 0 && timespec.tv_nsec == 0 {
++                                (None, 0)
++                            } else {
++                                (Some(timespec), count)
++                            }
++                        };
++                        match setting {
++                            Setting::ReadTimeout => null.read_timeout = timeout,
++                            _ => null.write_timeout = timeout,
++                        }
++                        Ok(count)
++                    }
++                    Setting::Other(_) => Err(SyscallError::new(syscall::EINVAL)),
++                };
++            }
+             _ => return Err(SyscallError::new(syscall::EBADF)),
+         };
+         match setting {
+@@ -527,7 +596,9 @@ where
+                             Err(SyscallError::new(syscall::EINVAL))
+                         }
+                     }
+-                    Handle::SchemeRoot => Err(SyscallError::new(syscall::EBADF)),
++                    Handle::SchemeRoot | Handle::NullSetting { .. } => {
++                        Err(SyscallError::new(syscall::EBADF))
++                    }
+                 }
+             }
+             // SocketCall::SendMsg => self.handle_sendmsg(id, payload, ctx),
+@@ -557,7 +628,9 @@ where
+                         SocketT::handle_recvmsg(socket, file, payload, flags)
+                     }
+                     Handle::Null(_) => Err(SyscallError::new(syscall::EINVAL)),
+-                    Handle::SchemeRoot => Err(SyscallError::new(syscall::EBADF)),
++                    Handle::SchemeRoot | Handle::NullSetting { .. } => {
++                        Err(SyscallError::new(syscall::EBADF))
++                    }
+                 }
+             }
+ 
+@@ -583,7 +656,9 @@ where
+                         }
+                         Ok(0)
+                     }
+-                    Handle::SchemeRoot => Err(SyscallError::new(syscall::EBADF)),
++                    Handle::SchemeRoot | Handle::NullSetting { .. } => {
++                        Err(SyscallError::new(syscall::EBADF))
++                    }
+                 }
+             }
+             _ => Err(SyscallError::new(EOPNOTSUPP)),
+@@ -606,6 +681,9 @@ where
+                 gid,
+                 read_enabled,
+                 write_enabled,
++                hop_limit: None,
++                read_timeout: None,
++                write_timeout: None,
+             };
+ 
+             let id = self.handles.insert(Handle::Null(null));
+@@ -694,7 +772,7 @@ where
+ 
+         match handle {
+             Handle::SchemeRoot => (),
+-            Handle::Null(_) => (),
++            Handle::Null(_) | Handle::NullSetting { .. } => (),
+             Handle::File(scheme_file) => {
+                 let socket_handle = scheme_file.socket_handle();
+                 let mut socket_set = self.socket_set.borrow_mut();
+@@ -725,7 +803,10 @@ where
+                 };
+ 
+                 if remove {
+-                    if socket_set.get_mut::<SocketT>(socket_handle).linger_on_close() {
++                    if socket_set
++                        .get_mut::<SocketT>(socket_handle)
++                        .linger_on_close()
++                    {
+                         self.lingering
+                             .push((socket_handle, std::time::Instant::now()));
+                     } else {
+@@ -751,6 +832,7 @@ where
+                 Handle::File(SchemeFile::Setting(ref setting_handle)) => {
+                     (setting_handle.fd, setting_handle.setting)
+                 }
++                Handle::NullSetting { fd, setting } => (fd, setting),
+                 Handle::File(SchemeFile::Socket(ref mut file)) => {
+                     let mut socket_set = self.socket_set.borrow_mut();
+                     let socket = socket_set.get_mut::<SocketT>(file.socket_handle);
+@@ -782,6 +864,7 @@ where
+                 Handle::File(SchemeFile::Setting(ref setting_handle)) => {
+                     (setting_handle.fd, setting_handle.setting)
+                 }
++                Handle::NullSetting { fd, setting } => (fd, setting),
+                 Handle::File(SchemeFile::Socket(ref mut file)) => {
+                     let mut socket_set = self.socket_set.borrow_mut();
+                     let socket = socket_set.get_mut::<SocketT>(file.socket_handle);
+@@ -808,7 +891,9 @@ where
+             let handle = self.handles.get_mut(fd)?;
+ 
+             let file = match *handle {
+-                Handle::SchemeRoot => return Err(SyscallError::new(syscall::EBADF)),
++                Handle::SchemeRoot | Handle::NullSetting { .. } => {
++                    return Err(SyscallError::new(syscall::EBADF))
++                }
+                 Handle::Null(ref null) => {
+                     let (flags, uid, gid, read_enabled, write_enabled) = (
+                         null.flags,
+@@ -817,14 +902,47 @@ where
+                         null.read_enabled,
+                         null.write_enabled,
+                     );
++                    let (hop_limit, read_timeout, write_timeout) =
++                        (null.hop_limit, null.read_timeout, null.write_timeout);
+ 
+                     let path =
+                         str::from_utf8(buf).map_err(|_| SyscallError::new(syscall::EINVAL))?;
+ 
++                    // Settings of the socket to be: kept until it opens.
++                    let setting = match path {
++                        "hop_limit" => Some(Setting::HopLimit),
++                        "read_timeout" => Some(Setting::ReadTimeout),
++                        "write_timeout" => Some(Setting::WriteTimeout),
++                        _ => None,
++                    };
++                    if let Some(setting) = setting {
++                        let id = self.handles.insert(Handle::NullSetting { fd, setting });
++                        return Ok(OpenResult::ThisScheme {
++                            number: id,
++                            flags: NewFdFlags::empty(),
++                        });
++                    }
++
+                     SocketT::validate_dup(path)?;
+ 
+                     // dup from empty path to a new path
+-                    return self.open_inner(path, flags, uid, gid, read_enabled, write_enabled);
++                    let result =
++                        self.open_inner(path, flags, uid, gid, read_enabled, write_enabled)?;
++                    if let OpenResult::ThisScheme { number, .. } = result {
++                        if let Ok(Handle::File(SchemeFile::Socket(file))) =
++                            self.handles.get_mut(number)
++                        {
++                            file.read_timeout = read_timeout;
++                            file.write_timeout = write_timeout;
++                            if let Some(hop_limit) = hop_limit {
++                                let mut socket_set = self.socket_set.borrow_mut();
++                                socket_set
++                                    .get_mut::<SocketT>(file.socket_handle)
++                                    .set_hop_limit(hop_limit);
++                            }
++                        }
++                    }
++                    return Ok(result);
+                 }
+                 Handle::File(ref mut file) => file,
+             };

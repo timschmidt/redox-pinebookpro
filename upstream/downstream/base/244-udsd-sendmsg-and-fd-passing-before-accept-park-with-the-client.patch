@@ -1,0 +1,45 @@
+diff --git a/udsd/src/stream.rs b/udsd/src/stream.rs
+index 4ce738a75122f8a9180da30359867ec2402e0f9c..82021c919a7e5042f2e7e87a72ea6bee3f5dc899 100644
+--- a/udsd/src/stream.rs
++++ b/udsd/src/stream.rs
+@@ -301,6 +301,7 @@ impl Socket {
+             conn.peer = new_socket.primary_id;
+             if let Some(ref mut new_conn) = &mut new_socket.connection {
+                 new_conn.packets.append(&mut conn.packets);
++                new_conn.fds.append(&mut conn.fds);
+                 new_conn.queued += std::mem::take(&mut conn.queued);
+             }
+         } else {
+@@ -731,7 +732,16 @@ impl super::scheme::Socket for Socket {
+             let name = socket.borrow().path.clone();
+             let (remote_id, remote_rc) = Socket::get_connected_peer(scheme, socket)?;
+             let mut remote = remote_rc.borrow_mut();
+-            let connection = remote.require_connected_connection(msg_flags)?;
++            // Not accepted yet: park the data with the client until accept()
++            // takes it, as write does. sendmsg answered ENOTCONN, which broke
++            // multiprocessing's forkserver (it sends the fds right after
++            // connect, before the server got round to accept()).
++            let connection = if remote.is_listening() {
++                remote = socket.borrow_mut();
++                remote.require_connection()?
++            } else {
++                remote.require_connected_connection(msg_flags)?
++            };
+             let (pid, uid, gid) = get_uid_gid_from_pid(&scheme.proc_creds_capability, ctx.pid)?;
+ 
+             let packet = DataPacket::from_stream(
+@@ -1022,7 +1032,13 @@ impl super::scheme::Socket for Socket {
+ 
+         {
+             let mut receiver = receiver_rc.borrow_mut();
+-            let connection = receiver.require_connected_connection(MsgFlags::default())?;
++            // Not accepted yet: park the fds with the client (see sendmsg).
++            let connection = if receiver.is_listening() {
++                receiver = socket.borrow_mut();
++                receiver.require_connection()?
++            } else {
++                receiver.require_connected_connection(MsgFlags::default())?
++            };
+             for &new_fd in new_fds {
+                 connection.fds.push_back(new_fd);
+             }

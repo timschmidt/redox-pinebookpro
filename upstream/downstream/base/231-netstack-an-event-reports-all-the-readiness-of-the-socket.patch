@@ -1,0 +1,44 @@
+diff --git a/netstack/src/scheme/socket.rs b/netstack/src/scheme/socket.rs
+index 04fb884d08630f5040a40b92639644a9f5d8a58d..45f43c210f0f087a3291b560fbed7ec2694eb4d8 100644
+--- a/netstack/src/scheme/socket.rs
++++ b/netstack/src/scheme/socket.rs
+@@ -170,6 +170,7 @@ where
+         SocketT: AnySocket<'static>,
+     {
+         let mut revents = 0;
++        let mut ready = 0;
+         if let &mut SchemeFile::Socket(SocketFile {
+             socket_handle,
+             events,
+@@ -184,6 +185,7 @@ where
+             if events & syscall::EVENT_READ.bits() == syscall::EVENT_READ.bits()
+                 && (backlog_ready || socket.can_recv(data) || !socket.may_recv())
+             {
++                ready |= EVENT_READ.bits();
+                 if !*read_notified {
+                     *read_notified = true;
+                     revents |= EVENT_READ.bits();
+@@ -195,6 +197,7 @@ where
+             if events & syscall::EVENT_WRITE.bits() == syscall::EVENT_WRITE.bits()
+                 && socket.can_send()
+             {
++                ready |= EVENT_WRITE.bits();
+                 if !*write_notified {
+                     *write_notified = true;
+                     revents |= EVENT_WRITE.bits();
+@@ -203,7 +206,14 @@ where
+                 *write_notified = false;
+             }
+         }
+-        revents
++        // An event carries everything the socket is ready for, not only
++        // what changed (as epoll does on Linux): a socket that became
++        // readable while it could already be written reports both.
++        if revents != 0 {
++            ready
++        } else {
++            0
++        }
+     }
+ }
+ 

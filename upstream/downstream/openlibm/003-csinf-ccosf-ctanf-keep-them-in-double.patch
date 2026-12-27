@@ -1,0 +1,227 @@
+diff --git a/src/s_ccosf.c b/src/s_ccosf.c
+index b35824f2876815f72aff5d30123644c64c095330..ce382f08da9e149f6732241ca0140674ce7f3a9a 100644
+--- a/src/s_ccosf.c
++++ b/src/s_ccosf.c
+@@ -51,9 +51,34 @@
+ #include <openlibm_complex.h>
+ #include <openlibm_math.h>
+ 
++/* calculate cosh and sinh */
++
++static void
++_cchshf(float xx, float *c, float *s)
++{
++	float x, e, ei;
++
++	x = xx;
++	if(fabsf(x) <= 0.5f) {
++		*c = coshf(x);
++		*s = sinhf(x);
++	}
++	else {
++		e = expf(x);
++		ei = 0.5f/e;
++		e = 0.5f * e;
++		*s = e - ei;
++		*c = e + ei;
++	}
++}
++
+ float complex
+ ccosf(float complex z)
+ {
+-	/* In double, rounded once: the float algorithm lost several ulps. */
+-	return ((float complex)ccos((double complex)z));
++	float complex w;
++	float ch, sh;
++
++	_cchshf( cimagf(z), &ch, &sh );
++	w = cosf( crealf(z) ) * ch + ( -sinf( crealf(z) ) * sh) * I;
++	return (w);
+ }
+diff --git a/src/s_ccoshf.c b/src/s_ccoshf.c
+index 1669e56212b1b918bbe07fa8f99be7f56446ec6f..63ab77419d24c514347332af2d0ec824a7aa5ab0 100644
+--- a/src/s_ccoshf.c
++++ b/src/s_ccoshf.c
+@@ -42,3 +42,10 @@ ccoshf(float complex z)
+ 	/* In double, rounded once: the float algorithm lost several ulps. */
+ 	return ((float complex)ccosh((double complex)z));
+ }
++
++OLM_DLLEXPORT float complex
++ccosf(float complex z)
++{
++	/* In double, rounded once. */
++	return ((float complex)ccos((double complex)z));
++}
+diff --git a/src/s_csinf.c b/src/s_csinf.c
+index f56d1bd54006ae4281a36d8654eb47197a17a3b1..42aa9817f4d44a004da11ec47dff74df2b99fceb 100644
+--- a/src/s_csinf.c
++++ b/src/s_csinf.c
+@@ -52,9 +52,34 @@
+ #include <openlibm_complex.h>
+ #include <openlibm_math.h>
+ 
++/* calculate cosh and sinh */
++
++static void
++cchshf(float xx, float *c, float *s)
++{
++	float x, e, ei;
++
++	x = xx;
++	if(fabsf(x) <= 0.5f) {
++		*c = coshf(x);
++		*s = sinhf(x);
++	}
++	else {
++		e = expf(x);
++		ei = 0.5f/e;
++		e = 0.5f * e;
++		*s = e - ei;
++		*c = e + ei;
++	}
++}
++
+ float complex
+ csinf(float complex z)
+ {
+-	/* In double, rounded once: the float algorithm lost several ulps. */
+-	return ((float complex)csin((double complex)z));
++	float complex w;
++	float ch, sh;
++
++	cchshf(cimagf(z), &ch, &sh);
++	w = sinf(crealf(z)) * ch  + (cosf(crealf(z)) * sh) * I;
++	return (w);
+ }
+diff --git a/src/s_csinhf.c b/src/s_csinhf.c
+index e2a4ec262d9c820f8ebf2334c577d3dfa27fa7a4..b9314a6241ff4c9c03ddb6efae80e8a1ebb88043 100644
+--- a/src/s_csinhf.c
++++ b/src/s_csinhf.c
+@@ -42,3 +42,10 @@ csinhf(float complex z)
+ 	/* In double, rounded once: the float algorithm lost several ulps. */
+ 	return ((float complex)csinh((double complex)z));
+ }
++
++OLM_DLLEXPORT float complex
++csinf(float complex z)
++{
++	/* In double, rounded once. */
++	return ((float complex)csin((double complex)z));
++}
+diff --git a/src/s_ctanf.c b/src/s_ctanf.c
+index a58c7d6616f67db7230cc0c001ccd01eb19f2946..3bb37425b0a2482668d2495ec00105267e5e7591 100644
+--- a/src/s_ctanf.c
++++ b/src/s_ctanf.c
+@@ -56,9 +56,93 @@
+ #include <openlibm_complex.h>
+ #include <openlibm_math.h>
+ 
++#define MACHEPF 3.0e-8
++#define MAXNUMF 1.0e38f
++
++static const double DP1 = 3.140625;
++static const double DP2 = 9.67502593994140625E-4;
++static const double DP3 = 1.509957990978376432E-7;
++
++static float
++_redupif(float xx)
++{
++	float x, t;
++	long i;
++
++	x = xx;
++	t = x/(float)M_PI;
++	if(t >= 0.0)
++		t += 0.5;
++	else
++		t -= 0.5;
++
++	i = t;	/* the multiple */
++	t = i;
++	t = ((x - t * DP1) - t * DP2) - t * DP3;
++	return(t);
++}
++
++/*  Taylor series expansion for cosh(2y) - cos(2x)	*/
++
++static float
++_ctansf(float complex z)
++{
++	float f, x, x2, y, y2, rn, t, d;
++
++	x = fabsf(2.0f * crealf(z));
++	y = fabsf(2.0f * cimagf(z));
++
++	x = _redupif(x);
++
++	x = x * x;
++	y = y * y;
++	x2 = 1.0f;
++	y2 = 1.0f;
++	f = 1.0f;
++	rn = 0.0f;
++	d = 0.0f;
++	do {
++		rn += 1.0f;
++		f *= rn;
++		rn += 1.0f;
++		f *= rn;
++		x2 *= x;
++		y2 *= y;
++		t = y2 + x2;
++		t /= f;
++		d += t;
++
++		rn += 1.0f;
++		f *= rn;
++		rn += 1.0f;
++		f *= rn;
++		x2 *= x;
++		y2 *= y;
++		t = y2 - x2;
++		t /= f;
++		d += t;
++	}
++	while (fabsf(t/d) > MACHEPF)
++		;
++	return(d);
++}
++
+ float complex
+ ctanf(float complex z)
+ {
+-	/* In double, rounded once: the float algorithm lost several ulps. */
+-	return ((float complex)ctan((double complex)z));
++	float complex w;
++	float d;
++
++	d = cosf( 2.0f * crealf(z) ) + coshf( 2.0f * cimagf(z) );
++
++	if(fabsf(d) < 0.25f)
++		d = _ctansf(z);
++
++	if (d == 0.0f) {
++		/*mtherr( "ctanf", OVERFLOW );*/
++		w = MAXNUMF + MAXNUMF * I;
++		return (w);
++	}
++	w = sinf (2.0f * crealf(z)) / d + (sinhf (2.0f * cimagf(z)) / d) * I;
++	return (w);
+ }
+diff --git a/src/s_ctanhf.c b/src/s_ctanhf.c
+index 9294e2f6f0911c0c92ad46a904f47c8c8a4ec674..3e56b86b28944e48debbbfb37464c865ee23e27a 100644
+--- a/src/s_ctanhf.c
++++ b/src/s_ctanhf.c
+@@ -42,3 +42,10 @@ ctanhf(float complex z)
+ 	/* In double, rounded once: the float algorithm lost several ulps. */
+ 	return ((float complex)ctanh((double complex)z));
+ }
++
++OLM_DLLEXPORT float complex
++ctanf(float complex z)
++{
++	/* In double, rounded once. */
++	return ((float complex)ctan((double complex)z));
++}

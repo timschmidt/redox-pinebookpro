@@ -1,0 +1,103 @@
+diff --git a/src/header/unistd/mod.rs b/src/header/unistd/mod.rs
+index 58d876777dac85ce850d94789845c57aaf5c0f54..48b4750b8fff0237501fa6d04ba7c696940b355d 100644
+--- a/src/header/unistd/mod.rs
++++ b/src/header/unistd/mod.rs
+@@ -420,26 +420,33 @@ pub unsafe extern "C" fn execvp(file: *const c_char, argv: *const *mut c_char) -
+     if file_bytes.contains(&b'/') || (cfg!(target_os = "redox") && file_bytes.contains(&b':')) {
+         unsafe { execv(file.as_ptr(), argv) }
+     } else {
+-        let mut error = errno::ENOENT;
+-
+-        let path_env = stdlib::getenv_cstr(c"PATH");
+-        if let Some(path_env) = path_env {
+-            for program_buf in PathSearchIter::new(file.to_bytes(), &path_env) {
+-                // SAFETY: CStr::from_ptr().to_bytes() always stop at null, no need to check again
+-                let program_c =
+-                    unsafe { CStr::from_bytes_with_nul_unchecked(program_buf.as_slice()) };
+-                unsafe { execv(program_c.as_ptr(), argv) };
+-
+-                match platform::ERRNO.get() {
+-                    errno::ENOENT => (),
+-                    other => error = other,
+-                }
++        unsafe { execvp_search(file, argv) }
++    }
++}
++
++/// The PATH search of execvp. Apart, so that its path buffers take no stack
++/// when there is nothing to search: exec from a signal handler may run on an
++/// alternate stack of only SIGSTKSZ bytes.
++#[inline(never)]
++unsafe fn execvp_search(file: CStr, argv: *const *mut c_char) -> c_int {
++    let mut error = errno::ENOENT;
++
++    let path_env = stdlib::getenv_cstr(c"PATH");
++    if let Some(path_env) = path_env {
++        for program_buf in PathSearchIter::new(file.to_bytes(), &path_env) {
++            // SAFETY: CStr::from_ptr().to_bytes() always stop at null, no need to check again
++            let program_c = unsafe { CStr::from_bytes_with_nul_unchecked(program_buf.as_slice()) };
++            unsafe { execv(program_c.as_ptr(), argv) };
++
++            match platform::ERRNO.get() {
++                errno::ENOENT => (),
++                other => error = other,
+             }
+         }
+-
+-        platform::ERRNO.set(error);
+-        -1
+     }
++
++    platform::ERRNO.set(error);
++    -1
+ }
+ 
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/fchdir.html>.
+diff --git a/src/platform/redox/exec.rs b/src/platform/redox/exec.rs
+index 7d9deefd4e6d50a36d4216c46926160a398a9ddb..4e20112f3857b86cecf6b37bb363000c9602a397 100644
+--- a/src/platform/redox/exec.rs
++++ b/src/platform/redox/exec.rs
+@@ -125,7 +125,8 @@ pub fn execve(
+         return Err(Error::new(EPERM));
+     }
+ 
+-    let cwd = super::path::clone_cwd().unwrap_or_default();
++    // On the heap: exec may run on a small signal stack.
++    let cwd = super::path::clone_cwd_vec();
+ 
+     // Path to interpreter binary and args if found
+     let mut exec_fd_guard = ExecFdGuardWrapper::new(exec_fd_guard);
+@@ -247,7 +248,7 @@ pub fn execve(
+         .thread_fd()
+         .dup_into_upper(b"filetable-binary")?;
+     let extrainfo = ExtraInfo {
+-        cwd: Some(cwd.as_bytes()),
++        cwd: Some(&cwd),
+         sigignmask: redox_rt::signal::get_sigignmask_to_inherit(),
+         sigprocmask,
+         umask: redox_rt::sys::get_umask(),
+diff --git a/src/platform/redox/path.rs b/src/platform/redox/path.rs
+index 4d808b48c86a59163b3a2f27989e0f6a6205801c..aaab701b578519986053c7341d00afd8efaab363 100644
+--- a/src/platform/redox/path.rs
++++ b/src/platform/redox/path.rs
+@@ -1,4 +1,4 @@
+-use alloc::{borrow::Cow, string::ToString};
++use alloc::{borrow::Cow, string::ToString, vec::Vec};
+ use arrayvec::ArrayString;
+ use core::{
+     ffi::c_int,
+@@ -189,6 +189,14 @@ pub fn clone_cwd() -> Option<CwdPath> {
+     CWD.read().as_ref().map(|cwd| cwd.path)
+ }
+ 
++/// The working directory's path, copied to the heap (empty if unset).
++pub fn clone_cwd_vec() -> Vec<u8> {
++    let _siglock = tmp_disable_signals();
++    CWD.read()
++        .as_ref()
++        .map_or_else(Vec::new, |cwd| cwd.path.as_bytes().to_vec())
++}
++
+ fn open_absolute(path: &str, flags: usize, to_upper: bool) -> Result<usize> {
+     if path.starts_with(libcscheme::LIBC_SCHEME) && !to_upper {
+         libcscheme::open(path, flags)

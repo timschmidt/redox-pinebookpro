@@ -1,0 +1,50 @@
+diff --git a/redox-rt/src/arch/aarch64.rs b/redox-rt/src/arch/aarch64.rs
+index 304fc3ec516699c8b33efbd8075581e1b0a75662..d816b7167bb61c1cfc7f23c9593550d945243cc7 100644
+--- a/redox-rt/src/arch/aarch64.rs
++++ b/redox-rt/src/arch/aarch64.rs
+@@ -333,7 +333,8 @@ asmfunction!(__relibc_internal_sigentry: ["
+     stp x2, x3, [sp, #-16]!
+ 
+     ldp x2, x3, [x0, #{tcb_sa_off} + {sa_tmp_x1_x2}]
+-    stp x2, x3, [sp, #-16]!
++    // ArchIntRegs and the restore sequence store x2 before x1.
++    stp x3, x2, [sp, #-16]!
+     ldp x3, x4, [x0, #{tcb_sa_off} + {sa_tmp_x3_x4}]
+     stp x4, x3, [sp, #-16]!
+     ldp x5, x6, [x0, #{tcb_sa_off} + {sa_tmp_x5_x6}]
+diff --git a/src/cxa.rs b/src/cxa.rs
+index c1d77247005ae5feb87cf840e547009525203bc1..525e29c7f51c9a1c013e6fa6e82b3a934e38fa37 100644
+--- a/src/cxa.rs
++++ b/src/cxa.rs
+@@ -86,8 +86,12 @@ pub unsafe extern "C" fn __cxa_thread_atexit_impl(
+ 
+ // called internally
+ pub unsafe fn __cxa_thread_finalize() {
+-    let mut dtors = DTORS.borrow_mut();
+-    while let Some(entry) = dtors.pop() {
++    // Destructors may register further thread-local destructors, so never
++    // hold the borrow while running one.
++    loop {
++        let Some(entry) = DTORS.borrow_mut().pop() else {
++            break;
++        };
+         (entry.func)(entry.obj);
+     }
+ }
+diff --git a/src/ld_so/dso.rs b/src/ld_so/dso.rs
+index 17d44dcd9b27736e52a18da48eb651a063d07e18..788f26149b094c8fed9b8d5e08f80a4332cd7406 100644
+--- a/src/ld_so/dso.rs
++++ b/src/ld_so/dso.rs
+@@ -1322,6 +1322,12 @@ impl DSO {
+         } else {
+             *resolver = __tlsdesc_static as *const () as usize;
+             *descriptor = sym + tls_offset + reloc.addend.unwrap_or_default();
++            #[cfg(target_arch = "aarch64")]
++            {
++                // TP points to the 16-byte ABI header immediately before TLS.
++                // DTV entries and master.offset refer to the TLS allocation.
++                *descriptor += 16;
++            }
+         }
+     }
+ 

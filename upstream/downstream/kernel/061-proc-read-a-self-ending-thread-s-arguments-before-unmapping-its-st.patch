@@ -1,0 +1,56 @@
+diff --git a/src/scheme/proc.rs b/src/scheme/proc.rs
+index 631a5162db049feefbac60be32438888a38b6e67..0e0ef288b8ed53c2cceb6be463d8392fa1cdb1dd 100644
+--- a/src/scheme/proc.rs
++++ b/src/scheme/proc.rs
+@@ -1432,9 +1432,13 @@ impl ContextHandle {
+                             //trace!("FORCEKILL SELF {} {}", context.read().debug_id, context.read().pid);
+                             // The following functionality simplifies the cleanup step when detached threads
+                             // terminate.
++                            // Read every argument first: the buffer is
++                            // usually on the stack unmapped below.
++                            let mut close_fd = None;
+                             if let Some(post_unmap) = args.next() {
+                                 let base = post_unmap?;
+                                 let size = args.next().ok_or(Error::new(EINVAL))??;
++                                close_fd = args.next().transpose()?;
+ 
+                                 if size > 0 {
+                                     let addrsp = AddrSpace::current()?;
+@@ -1459,10 +1463,7 @@ impl ContextHandle {
+                             // through, to be closed then (a thread cannot
+                             // close it itself any more; each thread used to
+                             // leave one in the process's file table).
+-                            let close = match args.next() {
+-                                Some(fd) => Some(FileHandle::from(fd?)),
+-                                None => None,
+-                            };
++                            let close = close_fd.map(FileHandle::from);
+                             {
+                                 let mut ctxt = context.write(token.token());
+                                 ctxt.close_on_exit = close;
+@@ -1536,9 +1537,13 @@ impl ContextHandle {
+                             //trace!("FORCEKILL SELF {} {}", context.read().debug_id, context.read().pid);
+                             // The following functionality simplifies the cleanup step when detached threads
+                             // terminate.
++                            // Read every argument first: the buffer is
++                            // usually on the stack unmapped below.
++                            let mut close_fd = None;
+                             if let Some(post_unmap) = args.next() {
+                                 let base = post_unmap?;
+                                 let size = args.next().ok_or(Error::new(EINVAL))??;
++                                close_fd = args.next().transpose()?;
+ 
+                                 if size > 0 {
+                                     let addrsp = AddrSpace::current()?;
+@@ -1563,10 +1568,7 @@ impl ContextHandle {
+                             // through, to be closed then (a thread cannot
+                             // close it itself any more; each thread used to
+                             // leave one in the process's file table).
+-                            let close = match args.next() {
+-                                Some(fd) => Some(FileHandle::from(fd?)),
+-                                None => None,
+-                            };
++                            let close = close_fd.map(FileHandle::from);
+                             {
+                                 let mut ctxt = context.write(token.token());
+                                 ctxt.close_on_exit = close;

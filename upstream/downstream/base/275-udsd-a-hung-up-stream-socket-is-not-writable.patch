@@ -1,0 +1,17 @@
+diff --git a/udsd/src/stream.rs b/udsd/src/stream.rs
+index b8173cb54b40c3c684d38d2f71962b9c3b34db06..9b5df8e825cda30b824f922bfd273ce508645ed2 100644
+--- a/udsd/src/stream.rs
++++ b/udsd/src/stream.rs
+@@ -260,7 +260,11 @@ impl Socket {
+             }
+             // Writable also when writes fail at once (EPIPE), as on Linux
+             // and the BSDs, so that no writer waits on a dead connection.
+-            if !self.peer_full || self.write_shutdown || self.peer_read_shutdown {
++            // A hang-up is never writable (POSIX poll: POLLHUP and POLLOUT
++            // are mutually exclusive); the hang-up wakes such a writer.
++            if !ready.contains(EVENT_HUP)
++                && (!self.peer_full || self.write_shutdown || self.peer_read_shutdown)
++            {
+                 ready |= EVENT_WRITE;
+             }
+         }

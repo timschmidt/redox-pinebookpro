@@ -1,0 +1,579 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 87de14ae327605967ed9e9dc2152d08e0f2c75fc..e4dbe910a06a34eacbb581fa80a99cb4fb460d96 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -2172,6 +2172,20 @@ dependencies = [
+  "scheme-utils",
+ ]
+ 
++[[package]]
++name = "rk3399-wifid"
++version = "0.1.0"
++dependencies = [
++ "common",
++ "daemon",
++ "driver-network",
++ "fdt",
++ "libredox 0.2.0",
++ "log",
++ "redox_event",
++ "redox_syscall 0.9.5",
++]
++
+ [[package]]
+ name = "ron"
+ version = "0.12.3"
+diff --git a/Cargo.toml b/Cargo.toml
+index d1d609fae52d7feeec7f04960db4e417b2c2b92e..41ac9037ed92dbd193d6c5ae8f9eb72ee2483504 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -58,6 +58,7 @@ members = [
+ 
+     "drivers/power/rk3399-powerd",
+     "drivers/audio/rk3399-audiod",
++    "drivers/net/rk3399-wifid",
+ 
+     "drivers/redoxerd",
+ 
+diff --git a/drivers/net/rk3399-wifid/Cargo.toml b/drivers/net/rk3399-wifid/Cargo.toml
+new file mode 100644
+index 0000000000000000000000000000000000000000..6434daa3de6d0810c85a6c5b7d6a9ad11bc1a239
+--- /dev/null
++++ b/drivers/net/rk3399-wifid/Cargo.toml
+@@ -0,0 +1,18 @@
++[package]
++name = "rk3399-wifid"
++description = "Pinebook Pro (RK3399) Wi-Fi: Broadcom BCM43456 (brcmfmac) over the SDIO0 dw_mshc"
++version = "0.1.0"
++edition = "2021"
++
++[dependencies]
++common = { path = "../../common" }
++daemon = { path = "../../../daemon" }
++driver-network = { path = "../driver-network" }
++fdt.workspace = true
++libredox.workspace = true
++log.workspace = true
++redox_event.workspace = true
++redox_syscall = { workspace = true, features = ["std"] }
++
++[lints]
++workspace = true
+diff --git a/drivers/net/rk3399-wifid/src/backplane.rs b/drivers/net/rk3399-wifid/src/backplane.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..13172ccb685c9a5e04add26e0247636340342017
+--- /dev/null
++++ b/drivers/net/rk3399-wifid/src/backplane.rs
+@@ -0,0 +1,116 @@
++//! Silicon backplane access through SDIO function 1.
++//!
++//! Function 1 exposes a 32 KiB window of the chip's 32-bit backplane. The
++//! window base (bits 31:15) is set through SBADDRLOW/MID/HIGH, and an
++//! access to window offset `addr & 0x7fff` with bit 15 (2/4-byte flag) set
++//! performs a 32-bit backplane access.
++//!
++//! References: Linux brcmfmac bcmsdh.c (brcmf_sdiod_set_backplane_window,
++//! brcmf_sdiod_readl/writel, brcmf_sdiod_ramrw), sdio.h.
++
++use log::debug;
++
++use crate::sdio::{SdioHost, SdioResult};
++
++pub const SBSDIO_FUNC1_SBADDRLOW: u32 = 0x1000a;
++pub const SBSDIO_FUNC1_SBADDRMID: u32 = 0x1000b;
++pub const SBSDIO_FUNC1_SBADDRHIGH: u32 = 0x1000c;
++pub const SBSDIO_FUNC1_CHIPCLKCSR: u32 = 0x1000e;
++
++const SB_OFT_ADDR_MASK: u32 = 0x07fff;
++const SB_ACCESS_2_4B_FLAG: u32 = 0x08000;
++const SB_WINDOW_MASK: u32 = !SB_OFT_ADDR_MASK;
++
++pub const FUNC1: u32 = 1;
++pub const FUNC2: u32 = 2;
++
++pub struct Backplane {
++    pub sdio: SdioHost,
++    window: Option<u32>,
++}
++
++impl Backplane {
++    pub fn new(sdio: SdioHost) -> Self {
++        Self { sdio, window: None }
++    }
++
++    fn set_window(&mut self, addr: u32) -> SdioResult<()> {
++        let base = addr & SB_WINDOW_MASK;
++        if self.window == Some(base) {
++            return Ok(());
++        }
++        // Write only the bytes that change, like Linux.
++        let old = self.window.map_or(!base, |w| w);
++        let regs = [
++            SBSDIO_FUNC1_SBADDRLOW,
++            SBSDIO_FUNC1_SBADDRMID,
++            SBSDIO_FUNC1_SBADDRHIGH,
++        ];
++        for (i, reg) in regs.iter().enumerate() {
++            let shift = 8 * (i as u32 + 1);
++            let v = (base >> shift) as u8;
++            if (old >> shift) as u8 != v {
++                self.sdio.write8(FUNC1, *reg, v)?;
++            }
++        }
++        debug!("backplane window {base:#010x}");
++        self.window = Some(base);
++        Ok(())
++    }
++
++    pub fn read32(&mut self, addr: u32) -> SdioResult<u32> {
++        self.set_window(addr)?;
++        let mut b = [0u8; 4];
++        let off = (addr & SB_OFT_ADDR_MASK) | SB_ACCESS_2_4B_FLAG;
++        self.sdio.read_ext(FUNC1, off, true, &mut b)?;
++        Ok(u32::from_le_bytes(b))
++    }
++
++    pub fn write32(&mut self, addr: u32, val: u32) -> SdioResult<()> {
++        self.set_window(addr)?;
++        let off = (addr & SB_OFT_ADDR_MASK) | SB_ACCESS_2_4B_FLAG;
++        self.sdio.write_ext(FUNC1, off, true, &val.to_le_bytes())
++    }
++
++    /// Bulk read/write of backplane memory, split at window boundaries and
++    /// into chunks the host can do in one CMD53.
++    pub fn ram_read(&mut self, mut addr: u32, buf: &mut [u8]) -> SdioResult<()> {
++        let mut done = 0;
++        while done < buf.len() {
++            let n = self.chunk(addr, buf.len() - done);
++            self.set_window(addr)?;
++            let off = (addr & SB_OFT_ADDR_MASK) | SB_ACCESS_2_4B_FLAG;
++            self.sdio
++                .read_ext(FUNC1, off, true, &mut buf[done..done + n])?;
++            done += n;
++            addr += n as u32;
++        }
++        Ok(())
++    }
++
++    pub fn ram_write(&mut self, mut addr: u32, buf: &[u8]) -> SdioResult<()> {
++        let mut done = 0;
++        while done < buf.len() {
++            let n = self.chunk(addr, buf.len() - done);
++            self.set_window(addr)?;
++            let off = (addr & SB_OFT_ADDR_MASK) | SB_ACCESS_2_4B_FLAG;
++            self.sdio.write_ext(FUNC1, off, true, &buf[done..done + n])?;
++            done += n;
++            addr += n as u32;
++        }
++        Ok(())
++    }
++
++    /// Largest transfer at `addr` that stays in the window and is either a
++    /// whole number of F1 blocks or a single byte-mode transfer.
++    fn chunk(&self, addr: u32, left: usize) -> usize {
++        let in_window = (SB_OFT_ADDR_MASK + 1 - (addr & SB_OFT_ADDR_MASK)) as usize;
++        let n = left.min(in_window);
++        let bs = self.sdio.block_size(FUNC1);
++        if bs > 0 && n >= bs {
++            (n / bs * bs).min(bs * 511)
++        } else {
++            n.min(512)
++        }
++    }
++}
+diff --git a/drivers/net/rk3399-wifid/src/hw.rs b/drivers/net/rk3399-wifid/src/hw.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..bdaa457a7453be4152606b69cb3375f0e05ee601
+--- /dev/null
++++ b/drivers/net/rk3399-wifid/src/hw.rs
+@@ -0,0 +1,149 @@
++//! MMIO and timing helpers (copied from rk3399-mmcd).
++
++use std::ptr;
++use std::thread;
++use std::time::{Duration, Instant};
++
++const PAGE_SIZE: usize = 4096;
++
++/// A physically mapped register window.
++///
++/// All accesses are volatile and bounds checked. The window is mapped as
++/// device memory (nGnRE on aarch64), so accesses are neither merged nor
++/// reordered with respect to each other.
++pub struct Mmio {
++    base: *mut u8,
++    len: usize,
++}
++
++impl Mmio {
++    /// Map `len` bytes of physical address space starting at `phys`.
++    ///
++    /// `phys` does not need to be page aligned; the mapping is extended to
++    /// page boundaries internally.
++    pub fn map(phys: usize, len: usize, writable: bool) -> Result<Self, String> {
++        let page_base = phys & !(PAGE_SIZE - 1);
++        let offset = phys - page_base;
++        let map_len = (offset + len).next_multiple_of(PAGE_SIZE);
++        let prot = if writable {
++            common::Prot::RW
++        } else {
++            common::Prot::RO
++        };
++        let virt = unsafe {
++            common::physmap(page_base, map_len, prot, common::MemoryType::DeviceMemory)
++        }
++        .map_err(|err| format!("failed to map {phys:#x}+{len:#x}: {err}"))?;
++        Ok(Self {
++            base: unsafe { (virt as *mut u8).add(offset) },
++            len,
++        })
++    }
++
++    #[inline]
++    fn check(&self, off: usize, size: usize) {
++        assert!(
++            off.is_multiple_of(size) && off + size <= self.len,
++            "MMIO access out of range: {off:#x} (size {size}) in window of {:#x}",
++            self.len
++        );
++    }
++
++    #[inline]
++    pub fn r32(&self, off: usize) -> u32 {
++        self.check(off, 4);
++        unsafe { ptr::read_volatile(self.base.add(off) as *const u32) }
++    }
++
++    #[inline]
++    pub fn w32(&self, off: usize, val: u32) {
++        self.check(off, 4);
++        unsafe { ptr::write_volatile(self.base.add(off) as *mut u32, val) }
++    }
++
++    #[inline]
++    pub fn r16(&self, off: usize) -> u16 {
++        self.check(off, 2);
++        unsafe { ptr::read_volatile(self.base.add(off) as *const u16) }
++    }
++
++    #[inline]
++    pub fn w16(&self, off: usize, val: u16) {
++        self.check(off, 2);
++        unsafe { ptr::write_volatile(self.base.add(off) as *mut u16, val) }
++    }
++
++    #[inline]
++    pub fn r8(&self, off: usize) -> u8 {
++        self.check(off, 1);
++        unsafe { ptr::read_volatile(self.base.add(off)) }
++    }
++
++    #[inline]
++    pub fn w8(&self, off: usize, val: u8) {
++        self.check(off, 1);
++        unsafe { ptr::write_volatile(self.base.add(off), val) }
++    }
++}
++
++/// Sleep for at least `ms` milliseconds.
++pub fn sleep_ms(ms: u64) {
++    thread::sleep(Duration::from_millis(ms));
++}
++
++/// Busy-wait for at least `us` microseconds (for short controller delays).
++pub fn delay_us(us: u64) {
++    let start = Instant::now();
++    let dur = Duration::from_micros(us);
++    while start.elapsed() < dur {
++        std::hint::spin_loop();
++    }
++}
++
++/// Poll `cond` until it returns true or `timeout` elapses.
++///
++/// The condition is always evaluated once more after the deadline, so a
++/// descheduled thread does not cause a spurious timeout.
++pub fn poll_until(timeout: Duration, mut cond: impl FnMut() -> bool) -> bool {
++    let start = Instant::now();
++    let mut spins: u32 = 0;
++    loop {
++        if cond() {
++            return true;
++        }
++        if start.elapsed() > timeout {
++            return cond();
++        }
++        spins = spins.wrapping_add(1);
++        if spins.is_multiple_of(1024) {
++            thread::yield_now();
++        } else {
++            std::hint::spin_loop();
++        }
++    }
++}
++
++/// Simple deadline helper for loops that do more than just poll a condition.
++pub struct Deadline {
++    start: Instant,
++    timeout: Duration,
++}
++
++impl Deadline {
++    pub fn new(timeout: Duration) -> Self {
++        Self {
++            start: Instant::now(),
++            timeout,
++        }
++    }
++
++    pub fn expired(&self) -> bool {
++        self.start.elapsed() > self.timeout
++    }
++}
++
++/// Write-mask helper for Rockchip GRF/CRU registers: the upper 16 bits select
++/// which of the lower 16 bits are written.
++pub const fn hiword_update(val: u32, mask: u32, shift: u32) -> u32 {
++    ((val & mask) << shift) | ((mask << shift) << 16)
++}
+diff --git a/drivers/net/rk3399-wifid/src/main.rs b/drivers/net/rk3399-wifid/src/main.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..d34037164cb8f87ac8ab4776f1b7fcf2a1776c97
+--- /dev/null
++++ b/drivers/net/rk3399-wifid/src/main.rs
+@@ -0,0 +1,136 @@
++//! Pinebook Pro Wi-Fi driver: Broadcom BCM43456 (AP6256 module) on the
++//! RK3399 SDIO0 controller, with the vendor firmware (brcmfmac protocol).
++//!
++//! `rk3399-wifid --probe` brings the chip up from a shell and logs what it
++//! finds, without registering a network scheme.
++
++use std::process;
++use std::time::Duration;
++
++use log::{error, info};
++
++mod backplane;
++mod board;
++mod hw;
++mod sdio;
++
++use backplane::{Backplane, FUNC1, SBSDIO_FUNC1_CHIPCLKCSR};
++use hw::poll_until;
++
++const F1_BLOCK_SIZE: usize = 64;
++const SBSDIO_FORCE_ALP: u8 = 0x01;
++const SBSDIO_ALP_AVAIL_REQ: u8 = 0x08;
++const SBSDIO_FORCE_HW_CLKREQ_OFF: u8 = 0x20;
++const SBSDIO_ALP_AVAIL: u8 = 0x40;
++/// ChipCommon is at the start of the enumeration space; its first register
++/// is the chip id.
++const SI_ENUM_BASE: u32 = 0x1800_0000;
++
++fn bring_up() -> Result<Backplane, String> {
++    let dtb = board::read_dtb().ok_or("no device tree")?;
++    let fdt: board::Fdt<'_> =
++        fdt::Fdt::new_unaligned(&dtb).map_err(|e| format!("bad device tree: {e:?}"))?;
++    let wifi = board::find_wifi(&fdt).ok_or("no SDIO Wi-Fi controller in the device tree")?;
++    info!("{wifi:?}");
++
++    board::apply_pinmux(&wifi.pins)?;
++    board::apply_pinmux(&wifi.reset_pins)?;
++    let ciu_hz = board::setup_clocks()?;
++    board::power_cycle(&wifi, 50)?;
++
++    let mut host = sdio::SdioHost::new(wifi.reg, wifi.size, ciu_hz, wifi.fifo_depth)?;
++    let card = host.init_card(wifi.bus_width, wifi.high_speed)?;
++    info!(
++        "SDIO card: {} functions, vendor {:#06x} device {:#06x}, {} at {} Hz",
++        card.functions,
++        card.vendor,
++        card.device,
++        if card.high_speed { "high speed" } else { "default speed" },
++        host.clock_hz()
++    );
++
++    // Enable function 1 and wait until it is ready.
++    host.write8(0, sdio::CCCR_IOEX, 1 << FUNC1)
++        .map_err(|e| format!("enabling F1 failed: {e:?}"))?;
++    let mut ready = 0;
++    if !poll_until(Duration::from_millis(500), || {
++        ready = host.read8(0, sdio::CCCR_IORX).unwrap_or(0);
++        ready & (1 << FUNC1) != 0
++    }) {
++        return Err(format!("F1 never became ready (IORx {ready:#x})"));
++    }
++    host.set_block_size(FUNC1, F1_BLOCK_SIZE)
++        .map_err(|e| format!("setting F1 block size failed: {e:?}"))?;
++
++    // Request the ALP clock so the backplane can be accessed.
++    let req = SBSDIO_FORCE_HW_CLKREQ_OFF | SBSDIO_ALP_AVAIL_REQ;
++    host.write8(FUNC1, SBSDIO_FUNC1_CHIPCLKCSR, req)
++        .map_err(|e| format!("CHIPCLKCSR write failed: {e:?}"))?;
++    let mut csr = 0;
++    if !poll_until(Duration::from_millis(500), || {
++        csr = host.read8(FUNC1, SBSDIO_FUNC1_CHIPCLKCSR).unwrap_or(0);
++        csr & SBSDIO_ALP_AVAIL != 0
++    }) {
++        return Err(format!("ALP clock never became available (CHIPCLKCSR {csr:#x})"));
++    }
++    host.write8(
++        FUNC1,
++        SBSDIO_FUNC1_CHIPCLKCSR,
++        SBSDIO_FORCE_HW_CLKREQ_OFF | SBSDIO_FORCE_ALP,
++    )
++    .map_err(|e| format!("CHIPCLKCSR force ALP failed: {e:?}"))?;
++    info!("ALP clock available (CHIPCLKCSR {csr:#04x})");
++
++    let mut bp = Backplane::new(host);
++    let id = bp
++        .read32(SI_ENUM_BASE)
++        .map_err(|e| format!("chip id read failed: {e:?}"))?;
++    info!(
++        "chip id {:#06x} rev {} package {} cores {} type {} (raw {id:#010x})",
++        id & 0xffff,
++        (id >> 16) & 0xf,
++        (id >> 20) & 0xf,
++        (id >> 24) & 0xf,
++        if (id >> 28) & 0xf == 1 { "AXI" } else { "SB" }
++    );
++    Ok(bp)
++}
++
++fn main() {
++    common::init();
++    if std::env::args().nth(1).as_deref() == Some("--probe") {
++        common::setup_logging(
++            "net",
++            "dt",
++            "rk3399-wifid",
++            log::LevelFilter::Debug,
++            common::file_level(),
++        );
++        match bring_up() {
++            Ok(_) => info!("probe done"),
++            Err(e) => {
++                error!("probe failed: {e}");
++                process::exit(1);
++            }
++        }
++        return;
++    }
++    daemon::Daemon::new(daemon);
++}
++
++fn daemon(daemon: daemon::Daemon) -> ! {
++    common::setup_logging(
++        "net",
++        "dt",
++        "rk3399-wifid",
++        common::output_level(),
++        common::file_level(),
++    );
++    if common::driver_disabled("rk3399-wifid") {
++        info!("disabled by DRIVER_DISABLE");
++    } else if let Err(e) = bring_up() {
++        error!("{e}");
++    }
++    daemon.ready();
++    process::exit(0);
++}
+diff --git a/drivers/power/rk3399-powerd/src/dt.rs b/drivers/power/rk3399-powerd/src/dt.rs
+index bb6b6b250573915e65330d1697e9be9c020f4746..25bbe4bde9de82bf5c50e51fcae0f90a1ad47835 100644
+--- a/drivers/power/rk3399-powerd/src/dt.rs
++++ b/drivers/power/rk3399-powerd/src/dt.rs
+@@ -355,3 +355,41 @@ fn rk808_always_on(fdt: &Fdt<'_>, compatible: &[&str], prefix: &str, max: u8) ->
+     }
+     out
+ }
++
++/// Names of the enabled nodes whose `clocks` list uses output `index` of the
++/// first RK808 (index 1 is CLKOUT2, the 32 kHz clock of the Wi-Fi/Bluetooth
++/// module on the Pinebook Pro).
++pub fn rk808_clock_consumers(fdt: &Fdt<'_>, compatible: &[&str], index: u32) -> Vec<String> {
++    let mut out = Vec::new();
++    let Some(pmic) = fdt.all_compatible(compatible).next() else {
++        return out;
++    };
++    let Some(pmic_phandle) = prop_u32(&pmic, "phandle") else {
++        return out;
++    };
++    // #clock-cells of each provider, looked up once per phandle.
++    let mut clock_cells = std::collections::BTreeMap::new();
++    for (_depth, node) in fdt.all_nodes() {
++        if !is_okay(&node) {
++            continue;
++        }
++        let cells = prop_u32s(&node, "clocks");
++        let mut i = 0;
++        while i < cells.len() {
++            let phandle = cells[i];
++            let n = *clock_cells.entry(phandle).or_insert_with(|| {
++                find_by_phandle(fdt, phandle).and_then(|p| prop_u32(&p, "#clock-cells"))
++            });
++            let Some(n) = n else {
++                // Unknown provider: the rest of the list can't be parsed.
++                break;
++            };
++            if phandle == pmic_phandle && n == 1 && cells.get(i + 1) == Some(&index) {
++                out.push(node_name(&node));
++                break;
++            }
++            i += 1 + n as usize;
++        }
++    }
++    out
++}
+diff --git a/drivers/power/rk3399-powerd/src/main.rs b/drivers/power/rk3399-powerd/src/main.rs
+index 23c78a201b7d13a0d996364bb11b4b8796a7f28b..de7ea3a6bbf0bc37d991bf2f9c5d932f32846741 100644
+--- a/drivers/power/rk3399-powerd/src/main.rs
++++ b/drivers/power/rk3399-powerd/src/main.rs
+@@ -161,6 +161,7 @@ fn daemon_main(daemon: daemon::Daemon) -> ! {
+                 &i2c,
+                 &dt::rk808_always_on_switches(&fdt, RK808_COMPATIBLE),
+             );
++            chip.enable_clkout2(&i2c, &dt::rk808_clock_consumers(&fdt, RK808_COMPATIBLE, 1));
+             Some(scheme::Pmic { i2c, chip })
+         },
+     );
+diff --git a/drivers/power/rk3399-powerd/src/rk808.rs b/drivers/power/rk3399-powerd/src/rk808.rs
+index bc39e5c6265c9c1bdbfaee737ffca10457397e80..c11f61bf3c431d36cfac925dcccf127a5fbfc5c8 100644
+--- a/drivers/power/rk3399-powerd/src/rk808.rs
++++ b/drivers/power/rk3399-powerd/src/rk808.rs
+@@ -246,6 +246,36 @@ impl Rk808 {
+         );
+     }
+ 
++    /// Switch on the 32.768 kHz CLKOUT2 (CLK32OUT_REG 0x20 bit 0) when the
++    /// device tree has consumers for it, as Linux's clk-rk808 does when they
++    /// prepare the clock.
++    pub fn enable_clkout2(&self, i2c: &I2c, consumers: &[String]) {
++        const REG_CLK32OUT: u8 = 0x20;
++        const CLK32KOUT2_EN: u8 = 1 << 0;
++        if consumers.is_empty() {
++            return;
++        }
++        let val = match i2c.read_reg(self.addr, REG_CLK32OUT) {
++            Ok(v) => v,
++            Err(e) => {
++                warn!("RK808: cannot read CLK32OUT: {e}");
++                return;
++            }
++        };
++        if val & CLK32KOUT2_EN != 0 {
++            info!("RK808: CLKOUT2 is on (CLK32OUT {val:#04x}), used by {consumers:?}");
++            return;
++        }
++        if let Err(e) = i2c.write_reg(self.addr, REG_CLK32OUT, val | CLK32KOUT2_EN) {
++            warn!("RK808: cannot write CLK32OUT: {e}");
++            return;
++        }
++        info!(
++            "RK808: enabled CLKOUT2 for {consumers:?}: CLK32OUT {val:#04x} -> {:#04x}",
++            i2c.read_reg(self.addr, REG_CLK32OUT).unwrap_or(0xff)
++        );
++    }
++
+     pub fn enable_always_on_ldos(&self, i2c: &I2c, ldos: &[crate::dt::AlwaysOnLdo]) {
+         const REG_LDO_EN: u8 = 0x24;
+         let en = match i2c.read_reg(self.addr, REG_LDO_EN) {

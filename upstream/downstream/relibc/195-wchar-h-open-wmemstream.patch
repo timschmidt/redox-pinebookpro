@@ -1,0 +1,215 @@
+diff --git a/src/header/stdio/memstream.rs b/src/header/stdio/memstream.rs
+index 12b74a4c00959e62d8a806faa7f33f0e51b1f59f..a408d026de234ebb6e1e58d9bc1fe7cc3276238a 100644
+--- a/src/header/stdio/memstream.rs
++++ b/src/header/stdio/memstream.rs
+@@ -12,11 +12,11 @@ use crate::{
+     error::{Errno, ResultExtPtrMut},
+     fs::File,
+     header::{
+-        errno::{EINVAL, ENOMEM, ENOSPC, EOVERFLOW},
++        errno::{EILSEQ, EINVAL, ENOMEM, ENOSPC, EOVERFLOW},
+         stdlib::{calloc, free, realloc},
+         unistd::{SEEK_CUR, SEEK_END, SEEK_SET},
+     },
+-    platform::types::{c_char, c_int, c_void, off_t, size_t},
++    platform::types::{c_char, c_int, c_void, off_t, size_t, wchar_t},
+ };
+ 
+ enum Kind {
+@@ -26,6 +26,15 @@ enum Kind {
+         bufp: *mut *mut c_char,
+         sizep: *mut size_t,
+     },
++    /// `open_wmemstream()`: as `Dynamic`, of wide characters. Wide output
++    /// reaches the stream as UTF-8; `pending` keeps an unfinished sequence.
++    /// Sizes and positions count wide characters.
++    Wide {
++        bufp: *mut *mut wchar_t,
++        sizep: *mut size_t,
++        pending: [u8; 4],
++        pending_len: usize,
++    },
+     /// `fmemopen()`: a buffer of fixed size, freed at close if `owned`.
+     /// Write-only streams keep the last byte for a terminating null.
+     Fixed { owned: bool, keep_nul: bool },
+@@ -62,7 +71,17 @@ impl MemFile {
+         if self.append {
+             self.pos = self.len;
+         }
++        if let Kind::Wide { .. } = self.kind {
++            for &b in data {
++                if let Some(c) = self.decode(b)? {
++                    self.write_wide(c)?;
++                }
++            }
++            self.publish();
++            return Ok(data.len());
++        }
+         let n = match self.kind {
++            Kind::Wide { .. } => unreachable!(),
+             Kind::Dynamic { .. } => {
+                 let end = self.pos.checked_add(data.len()).ok_or(Errno(EOVERFLOW))?;
+                 // Room for the terminating null byte too.
+@@ -112,12 +131,76 @@ impl MemFile {
+         off_t::try_from(new).map_err(|_| Errno(EOVERFLOW))
+     }
+ 
++    /// The next byte of wide output: the character it completes, if any.
++    fn decode(&mut self, b: u8) -> Result<Option<u32>, Errno> {
++        let Kind::Wide {
++            ref mut pending,
++            ref mut pending_len,
++            ..
++        } = self.kind
++        else {
++            unreachable!()
++        };
++        pending[*pending_len] = b;
++        *pending_len += 1;
++        let need = match pending[0] {
++            0x00..=0x7F => 1,
++            0xC2..=0xDF => 2,
++            0xE0..=0xEF => 3,
++            0xF0..=0xF4 => 4,
++            _ => 0,
++        };
++        if need == 0 || (*pending_len > 1 && b & 0xC0 != 0x80) {
++            *pending_len = 0;
++            return Err(Errno(EILSEQ));
++        }
++        if *pending_len < need {
++            return Ok(None);
++        }
++        let sequence = &pending[..need];
++        *pending_len = 0;
++        match core::str::from_utf8(sequence) {
++            Ok(s) => Ok(s.chars().next().map(u32::from)),
++            Err(_) => Err(Errno(EILSEQ)),
++        }
++    }
++
++    /// Writes one wide character at the position.
++    fn write_wide(&mut self, c: u32) -> Result<(), Errno> {
++        let end = self.pos.checked_add(2).ok_or(Errno(EOVERFLOW))?;
++        // Room for the terminating null wide character too.
++        self.reserve(end)?;
++        let buf = self.buf.cast::<u32>();
++        if self.pos > self.len {
++            unsafe { ptr::write_bytes(buf.add(self.len), 0, self.pos - self.len) };
++        }
++        unsafe { *buf.add(self.pos) = c };
++        self.pos += 1;
++        if self.pos > self.len {
++            self.len = self.pos;
++            unsafe { *buf.add(self.len) = 0 };
++        }
++        Ok(())
++    }
++
++    /// Bytes of one element of the buffer.
++    fn element_size(&self) -> usize {
++        if let Kind::Wide { .. } = self.kind {
++            size_of::<wchar_t>()
++        } else {
++            1
++        }
++    }
++
+     fn reserve(&mut self, need: usize) -> Result<(), Errno> {
+         if need <= self.cap {
+             return Ok(());
+         }
+         let cap = need.max(self.cap.saturating_mul(2)).max(64);
+-        let buf = unsafe { realloc(self.buf.cast(), cap) }.cast::<u8>();
++        let bytes = cap
++            .checked_mul(self.element_size())
++            .ok_or(Errno(ENOMEM))?;
++        let buf = unsafe { realloc(self.buf.cast(), bytes) }.cast::<u8>();
+         if buf.is_null() {
+             return Err(Errno(ENOMEM));
+         }
+@@ -129,11 +212,16 @@ impl MemFile {
+     /// Tell an `open_memstream()` caller where the data is and how long it
+     /// is: up to the position or the end, whichever comes first.
+     fn publish(&mut self) {
+-        if let Kind::Dynamic { bufp, sizep } = self.kind {
+-            unsafe {
++        match self.kind {
++            Kind::Dynamic { bufp, sizep } => unsafe {
+                 *bufp = self.buf.cast();
+                 *sizep = self.pos.min(self.len);
+-            }
++            },
++            Kind::Wide { bufp, sizep, .. } => unsafe {
++                *bufp = self.buf.cast();
++                *sizep = self.pos.min(self.len);
++            },
++            Kind::Fixed { .. } => {}
+         }
+     }
+ }
+@@ -141,7 +229,7 @@ impl MemFile {
+ impl Drop for MemFile {
+     fn drop(&mut self) {
+         match self.kind {
+-            Kind::Dynamic { .. } => self.publish(),
++            Kind::Dynamic { .. } | Kind::Wide { .. } => self.publish(),
+             Kind::Fixed { owned: true, .. } => unsafe { free(self.buf.cast()) },
+             Kind::Fixed { owned: false, .. } => {}
+         }
+@@ -238,3 +326,35 @@ pub unsafe extern "C" fn open_memstream(bufp: *mut *mut c_char, sizep: *mut size
+     })()
+     .or_errno_null_mut()
+ }
++
++/// `open_wmemstream()`, declared in `wchar.h`.
++///
++/// # Safety
++/// `bufp` and `sizep` must stay valid until the stream is closed.
++pub unsafe fn open_wmemstream(bufp: *mut *mut wchar_t, sizep: *mut size_t) -> *mut FILE {
++    (|| {
++        if bufp.is_null() || sizep.is_null() {
++            return Err(Errno(EINVAL));
++        }
++        let mut mem = MemFile {
++            buf: ptr::null_mut(),
++            cap: 0,
++            len: 0,
++            pos: 0,
++            append: false,
++            readable: false,
++            writable: true,
++            kind: Kind::Wide {
++                bufp,
++                sizep,
++                pending: [0; 4],
++                pending_len: 0,
++            },
++        };
++        mem.reserve(1)?;
++        unsafe { *mem.buf.cast::<wchar_t>() = 0 };
++        mem.publish();
++        Ok(mem_file(mem, F_NORD))
++    })()
++    .or_errno_null_mut()
++}
+diff --git a/src/header/wchar/mod.rs b/src/header/wchar/mod.rs
+index 0a5c56afb390a4db4ddfea6040c09529ff0038f4..c95e7e5b35d1b8f9add57bae9927c848315b9c6b 100644
+--- a/src/header/wchar/mod.rs
++++ b/src/header/wchar/mod.rs
+@@ -191,6 +191,15 @@ pub unsafe extern "C" fn fputws(ws: *const wchar_t, stream: *mut FILE) -> c_int
+     }
+ }
+ 
++/// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/open_wmemstream.html>.
++///
++/// # Safety
++/// `bufp` and `sizep` must stay valid until the stream is closed.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn open_wmemstream(bufp: *mut *mut wchar_t, sizep: *mut size_t) -> *mut FILE {
++    unsafe { crate::header::stdio::memstream::open_wmemstream(bufp, sizep) }
++}
++
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/fwide.html>.
+ #[unsafe(no_mangle)]
+ pub unsafe extern "C" fn fwide(stream: *mut FILE, mode: c_int) -> c_int {

@@ -1,0 +1,99 @@
+diff --git a/src/header/pthread/mod.rs b/src/header/pthread/mod.rs
+index ec0f7c9c639b171e8413c016143ffc74a2846dbc..c5737ad002d989f1a6a963cbe00c701218b8aec5 100644
+--- a/src/header/pthread/mod.rs
++++ b/src/header/pthread/mod.rs
+@@ -14,6 +14,7 @@ use crate::{
+         pthread_rwlock_t, pthread_rwlockattr_t, pthread_t, size_t,
+     },
+     pthread,
++    sync::Mutex,
+ };
+ 
+ pub fn e(result: Result<(), Errno>) -> i32 {
+@@ -93,8 +94,16 @@ pub use self::barrier::*;
+ pub mod cond;
+ pub use self::cond::*;
+ 
+-#[thread_local]
+-pub static mut fork_hooks: [LinkedList<extern "C" fn()>; 3] = [const { LinkedList::new() }; 3];
++/// The pthread_atfork() handlers: prepare, parent and child.
++///
++/// One list for the process. It was thread-local, so fork() ran only the
++/// handlers that the forking thread had registered: the C library's handler
++/// for its epoll table, registered by the first thread to call epoll_ctl(),
++/// did not run when another thread forked, and the child hung in close() on
++/// the table's lock (Go's runtime sets its poller up on one thread and forks
++/// on others).
++pub(crate) static FORK_HOOKS: Mutex<[LinkedList<extern "C" fn()>; 3]> =
++    Mutex::new([const { LinkedList::new() }; 3]);
+ 
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/pthread_cancel.html>.
+ #[unsafe(no_mangle)]
+@@ -150,20 +159,15 @@ pub extern "C" fn pthread_atfork(
+     // parent and child handlers in the order of registration. A later
+     // handler's lock is so taken before an earlier one's (the allocator's,
+     // registered first), which it may need while held.
++    let mut hooks = FORK_HOOKS.lock();
+     if let Some(prepare) = prepare {
+-        unsafe {
+-            fork_hooks[0].push_front(prepare);
+-        }
++        hooks[0].push_front(prepare);
+     }
+     if let Some(parent) = parent {
+-        unsafe {
+-            fork_hooks[1].push_back(parent);
+-        }
++        hooks[1].push_back(parent);
+     }
+     if let Some(child) = child {
+-        unsafe {
+-            fork_hooks[2].push_back(child);
+-        }
++        hooks[2].push_back(child);
+     }
+     0
+ }
+diff --git a/src/header/unistd/mod.rs b/src/header/unistd/mod.rs
+index e56f81271869ea37c37ede9db04edcd3c91b11b5..f2ac608be39994e73933c2996a7ae1aa8f2a9afb 100644
+--- a/src/header/unistd/mod.rs
++++ b/src/header/unistd/mod.rs
+@@ -37,7 +37,6 @@ use crate::{
+ };
+ 
+ pub use self::{brk::*, getopt::*, pathconf::*, sysconf::*};
+-pub use crate::header::pthread::fork_hooks;
+ 
+ // Inclusion of ctermid() prototype marked as obsolescent since Issue 7, cf.
+ // <https://pubs.opengroup.org/onlinepubs/9699919799/basedefs/unistd.h.html>.
+@@ -506,16 +505,27 @@ pub extern "C" fn fdatasync(fildes: c_int) -> c_int {
+ /// operation on the lock results in undefined behaviour.
+ #[unsafe(no_mangle)]
+ pub unsafe extern "C" fn fork() -> pid_t {
+-    for prepare in unsafe { &fork_hooks[0] } {
++    use crate::header::pthread::FORK_HOOKS;
++
++    // The handlers registered so far, run without the list's lock held: a
++    // handler may call pthread_atfork(), and so may a thread holding a lock
++    // that a prepare handler takes.
++    let [prepare_hooks, parent_hooks, child_hooks] = FORK_HOOKS.lock().clone();
++    for prepare in &prepare_hooks {
+         prepare();
+     }
++    // The list itself is locked across the copy (a thread adding to it
++    // would leave it locked in the child, for the child's own fork()).
++    // Code holding it only allocates.
++    unsafe { FORK_HOOKS.manual_lock() };
+     let pid = unsafe { Sys::fork() }.or_minus_one_errno();
++    unsafe { FORK_HOOKS.manual_unlock() };
+     if pid == 0 {
+-        for child in unsafe { &fork_hooks[2] } {
++        for child in &child_hooks {
+             child();
+         }
+     } else if pid != -1 {
+-        for parent in unsafe { &fork_hooks[1] } {
++        for parent in &parent_hooks {
+             parent();
+         }
+     }

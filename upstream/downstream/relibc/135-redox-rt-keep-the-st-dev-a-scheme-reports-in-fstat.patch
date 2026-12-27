@@ -1,0 +1,16 @@
+diff --git a/redox-rt/src/sys.rs b/redox-rt/src/sys.rs
+index 6984f111367b9d74597fb753cbe68cf8df98304e..2cee39129405843fddbcecd48f18794a96853b31 100644
+--- a/redox-rt/src/sys.rs
++++ b/redox-rt/src/sys.rs
+@@ -875,7 +875,10 @@ pub fn std_fs_call_rw<T: Call>(
+ }
+ pub fn fstat(fd: usize, stat: &mut syscall::Stat) -> Result<usize> {
+     let res = std_fs_call_ro(fd, stat, &StdFsCallMeta::new(StdFsCallKind::Fstat, 0, 0));
+-    if res.is_ok() {
++    // A scheme that names the device itself keeps it: an open FIFO reports
++    // the file system and inode of its file (the kernel pipe scheme serves
++    // it), so fstat matches lstat of the path.
++    if res.is_ok() && stat.st_dev == 0 {
+         stat.st_dev =
+             unsafe { syscall::syscall3(syscall::SYS_FCNTL, fd, syscall::F_GET_SCHEMEID, 0) }?
+                 as u64;

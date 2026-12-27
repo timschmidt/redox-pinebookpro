@@ -1,0 +1,816 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 098318309feb8a3eb7ba7276d24fcebe62ea8a05..999766326ca49d17fd149d75967e44732c03774b 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -2671,7 +2671,6 @@ name = "usbscsid"
+ version = "0.1.0"
+ dependencies = [
+  "base64 0.23.1",
+- "daemon",
+  "driver-block",
+  "libredox 0.2.0",
+  "plain",
+@@ -3089,6 +3088,7 @@ dependencies = [
+  "config",
+  "crossbeam-channel",
+  "daemon",
++ "fdt",
+  "futures",
+  "libredox 0.2.0",
+  "log",
+diff --git a/Makefile b/Makefile
+index 6db25674aa9b84b7c2f2b6b3889e677f32488e70..54481a202635f0d3a8e694effeeb49b12a7c6b1f 100644
+--- a/Makefile
++++ b/Makefile
+@@ -43,7 +43,8 @@ ifeq ($(TARGET),aarch64-unknown-redox)
+ 	DRIVERS_BINS += rk3399-mmcd
+ # OHCI driver for device tree platforms. Installed in the rootfs (not the initfs) because
+ # it spawns the class drivers (usbhidd etc.) from /usr/lib/drivers; started by
+-# init.d/10_ohcid.service.
++# init.d/10_ohcid.service. DWC3 USB3 controllers are driven by xhcid --dt
++# (init.d/10_xhcid-dwc3.service).
+ 	DRIVERS_BINS += ohcid
+ # Pinebook Pro power daemon (RTC, fuel gauge, DC-in); init.d/05_rk3399-powerd.service.
+ 	DRIVERS_BINS += rk3399-powerd
+diff --git a/drivers/storage/usbscsid/Cargo.toml b/drivers/storage/usbscsid/Cargo.toml
+index b700ba74946ead272afa9924cc24a13547ebecd7..f82e15d45da7ba75c0a9dc7844e26a6f4cb92800 100644
+--- a/drivers/storage/usbscsid/Cargo.toml
++++ b/drivers/storage/usbscsid/Cargo.toml
+@@ -13,7 +13,6 @@ base64 = "0.23" # Only for debugging
+ libredox.workspace = true
+ plain.workspace = true
+ driver-block = { path = "../driver-block" }
+-daemon = { path = "../../../daemon" }
+ redox_event.workspace = true
+ redox_syscall = { workspace = true, features = ["std"] }
+ thiserror.workspace = true
+diff --git a/drivers/storage/usbscsid/src/main.rs b/drivers/storage/usbscsid/src/main.rs
+index 98f6cb1d6708dcaa1f7f9c721a2d34f2bcd57a93..60c6e3e6976787105c468c08a6cd68eacbc766b5 100644
+--- a/drivers/storage/usbscsid/src/main.rs
++++ b/drivers/storage/usbscsid/src/main.rs
+@@ -11,10 +11,10 @@ pub mod scsi;
+ use crate::protocol::Protocol;
+ use crate::scsi::Scsi;
+ 
++// Started by the USB host controller drivers (xhcid, ohcid) for each mass
++// storage interface, not by init, so there is no readiness pipe to notify
++// (like usbhidd and usbhubd).
+ fn main() {
+-    daemon::Daemon::new(daemon);
+-}
+-fn daemon(daemon: daemon::Daemon) -> ! {
+     let mut args = env::args().skip(1);
+ 
+     const USAGE: &str = "usbscsid <scheme> <port> <protocol>";
+@@ -108,9 +108,6 @@ fn daemon(daemon: daemon::Daemon) -> ! {
+         &driver_block::FuturesExecutor,
+     );
+ 
+-    // FIXME should this wait notifying readiness until the disk scheme is created?
+-    daemon.ready();
+-
+     //libredox::call::setrens(0, 0).expect("usbscsid: failed to enter null namespace");
+ 
+     event_queue
+@@ -137,6 +134,19 @@ struct UsbDisk<'a> {
+     protocol: &'a mut dyn Protocol,
+ }
+ 
++/// Largest transfer per SCSI command, as Linux usb-storage's default
++/// max_sectors (240 x 512 bytes): many USB flash drives stall on larger
++/// READ/WRITE commands.
++const MAX_TRANSFER_BYTES: usize = 240 * 512;
++
++impl UsbDisk<'_> {
++    /// Whole blocks per command, at least one.
++    fn max_transfer_bytes(&self) -> usize {
++        let block_size = (self.scsi.block_size as usize).max(1);
++        (MAX_TRANSFER_BYTES / block_size).max(1) * block_size
++    }
++}
++
+ impl Disk for UsbDisk<'_> {
+     fn block_size(&self) -> u32 {
+         self.scsi.block_size
+@@ -147,22 +157,46 @@ impl Disk for UsbDisk<'_> {
+     }
+ 
+     async fn read(&mut self, block: u64, buffer: &mut [u8]) -> syscall::Result<usize> {
+-        match self.scsi.read(self.protocol, block, buffer) {
+-            Ok(bytes_read) => Ok(bytes_read as usize),
+-            Err(err) => {
+-                eprintln!("usbscsid: READ IO ERROR: {err}");
+-                Err(Error::new(EIO))
++        let chunk = self.max_transfer_bytes();
++        let block_size = u64::from(self.scsi.block_size);
++        let mut done = 0;
++        for part in buffer.chunks_mut(chunk) {
++            let lba = block + (done / block_size as usize) as u64;
++            match self.scsi.read(self.protocol, lba, part) {
++                Ok(bytes_read) => {
++                    done += bytes_read as usize;
++                    if (bytes_read as usize) < part.len() {
++                        break;
++                    }
++                }
++                Err(err) => {
++                    eprintln!("usbscsid: READ IO ERROR: {err}");
++                    return Err(Error::new(EIO));
++                }
+             }
+         }
++        Ok(done)
+     }
+ 
+     async fn write(&mut self, block: u64, buffer: &[u8]) -> syscall::Result<usize> {
+-        match self.scsi.write(self.protocol, block, buffer) {
+-            Ok(bytes_written) => Ok(bytes_written as usize),
+-            Err(err) => {
+-                eprintln!("usbscsid: WRITE IO ERROR: {err}");
+-                Err(Error::new(EIO))
++        let chunk = self.max_transfer_bytes();
++        let block_size = u64::from(self.scsi.block_size);
++        let mut done = 0;
++        for part in buffer.chunks(chunk) {
++            let lba = block + (done / block_size as usize) as u64;
++            match self.scsi.write(self.protocol, lba, part) {
++                Ok(bytes_written) => {
++                    done += bytes_written as usize;
++                    if (bytes_written as usize) < part.len() {
++                        break;
++                    }
++                }
++                Err(err) => {
++                    eprintln!("usbscsid: WRITE IO ERROR: {err}");
++                    return Err(Error::new(EIO));
++                }
+             }
+         }
++        Ok(done)
+     }
+ }
+diff --git a/drivers/usb/xhcid/Cargo.toml b/drivers/usb/xhcid/Cargo.toml
+index d45ed153655d3831f728e4b750b41bacc05bf2c9..75863507eefb0be1d563fc8d5235b25cbbc4b923 100644
+--- a/drivers/usb/xhcid/Cargo.toml
++++ b/drivers/usb/xhcid/Cargo.toml
+@@ -30,6 +30,7 @@ thiserror.workspace = true
+ toml.workspace = true
+ 
+ config = { path = "../../../config" }
++fdt.workspace = true
+ common = { path = "../../common" }
+ daemon = { path = "../../../daemon" }
+ pcid = { path = "../../pcid" }
+diff --git a/drivers/usb/xhcid/drivers.toml b/drivers/usb/xhcid/drivers.toml
+index 837db82cbc96aeac1757e3042d345bab90369851..226824ad3c73390cb4a5631e5b4746287bab8361 100644
+--- a/drivers/usb/xhcid/drivers.toml
++++ b/drivers/usb/xhcid/drivers.toml
+@@ -1,9 +1,8 @@
+-#TODO: causes XHCI errors
+-#[[drivers]]
+-#name = "SCSI over USB"
+-#class = 8 # Mass Storage class
+-#subclass = 6 # SCSI transparent command set
+-#command = ["usbscsid", "$SCHEME", "$PORT", "$IF_PROTO"]
++[[drivers]]
++name = "SCSI over USB"
++class = 8 # Mass Storage class
++subclass = 6 # SCSI transparent command set
++command = ["usbscsid", "$SCHEME", "$PORT", "$IF_PROTO"]
+ 
+ [[drivers]]
+ name = "USB HUB"
+diff --git a/drivers/usb/xhcid/src/main.rs b/drivers/usb/xhcid/src/main.rs
+index fb9635fda02a8af94e0b3e3c788da23214e5d29c..db6137e87eeb62e31b585fb492d56a7a7bd0f7e5 100644
+--- a/drivers/usb/xhcid/src/main.rs
++++ b/drivers/usb/xhcid/src/main.rs
+@@ -43,6 +43,7 @@ use crate::xhci::{InterruptMethod, Xhci};
+ // mean anything.
+ pub mod driver_interface;
+ 
++mod platform;
+ mod usb;
+ mod xhci;
+ 
+@@ -98,6 +99,17 @@ fn daemon_with_context_size<const N: usize>(
+ 
+     log::info!("XHCI {}", pci_config.func.display());
+ 
++    run::<N>(daemon, name, address, interrupt_method, irq_file, Some(pcid_handle))
++}
++
++fn run<const N: usize>(
++    daemon: daemon::Daemon,
++    name: String,
++    address: usize,
++    interrupt_method: InterruptMethod,
++    irq_file: Option<InterruptVector>,
++    pcid_handle: Option<PciFunctionHandle>,
++) -> ! {
+     let scheme_name = format!("usb.{}", name);
+     let socket = Socket::create().expect("xhcid: failed to create usb scheme");
+     let handler = Blocking::new(Box::new(socket), 16);
+@@ -121,7 +133,41 @@ fn daemon_with_context_size<const N: usize>(
+         .expect("xhcid: failed to process requests");
+ }
+ 
++/// `xhcid --dt [address]`: DWC3 controllers from the device tree.
++fn platform_daemon(daemon: daemon::Daemon) -> ! {
++    common::init();
++    if common::driver_disabled("xhcid") {
++        println!("xhcid: disabled by DRIVER_DISABLE in the boot environment");
++        daemon.ready();
++        std::process::exit(0);
++    }
++    let Some(controller) = platform::select_controller() else {
++        println!("xhcid: no enabled DWC3 host controller in the device tree");
++        daemon.ready();
++        std::process::exit(0);
++    };
++    let name = format!("{:x}_xhci", controller.phys);
++    common::setup_logging("usb", "host", &name, common::output_level(), common::file_level());
++    let address = match platform::dwc3_host_init(&controller) {
++        Ok(address) => address,
++        Err(err) => {
++            log::error!("{err}");
++            daemon.ready();
++            std::process::exit(1);
++        }
++    };
++    let cap = unsafe { &mut *(address as *mut xhci::CapabilityRegs) };
++    if cap.csz() {
++        run::<{ xhci::CONTEXT_64 }>(daemon, name, address, InterruptMethod::Polling, None, None)
++    } else {
++        run::<{ xhci::CONTEXT_32 }>(daemon, name, address, InterruptMethod::Polling, None, None)
++    }
++}
++
+ fn main() {
++    if std::env::args().nth(1).as_deref() == Some("--dt") {
++        daemon::Daemon::new(platform_daemon);
++    }
+     pcid_interface::pci_daemon(daemon);
+ }
+ 
+diff --git a/drivers/usb/xhcid/src/platform.rs b/drivers/usb/xhcid/src/platform.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..c49c6e67a1dc26183039ef068807bc2026eb7bb5
+--- /dev/null
++++ b/drivers/usb/xhcid/src/platform.rs
+@@ -0,0 +1,263 @@
++//! Device tree platform mode: xHCI controllers inside Synopsys DWC3 cores
++//! (`snps,dwc3`), as on the RK3399.
++//!
++//! Usage: `xhcid --dt [<controller physical address in hex>]`
++//!
++//! Without an address the first enabled `snps,dwc3` node with `dr_mode =
++//! "host"` is driven by this process and one child `xhcid --dt <address>`
++//! is started for every further one. The scheme is `usb.<address>_xhci`.
++//!
++//! The DWC3 core is put into host mode here (Linux drivers/usb/dwc3/core.c,
++//! U-Boot drivers/usb/host/xhci-dwc3.c). On the RK3399 the SuperSpeed lanes
++//! go through the Type-C PHY, which is not initialized yet; the controller
++//! is switched to USB 2.0 only (Linux phy-rockchip-typec.c
++//! tcphy_cfg_usb3_to_usb2_only), so its ports run at up to high speed.
++
++use std::env;
++use std::process;
++use std::thread;
++use std::time::Duration;
++
++use fdt::Fdt;
++use log::{info, warn};
++
++#[derive(Clone, Copy, Debug)]
++pub struct Controller {
++    pub phys: usize,
++    pub size: usize,
++    rk3399: bool,
++}
++
++/// The xHCI registers are the first 32 KiB; the DWC3 globals follow at 0xc100.
++pub const MAP_SIZE: usize = 0x10000;
++
++const GCTL: usize = 0xc110;
++const GCTL_CORESOFTRESET: u32 = 1 << 11;
++const GCTL_PRTCAPDIR_MASK: u32 = 3 << 12;
++const GCTL_PRTCAPDIR_HOST: u32 = 1 << 12;
++const GUCTL1: usize = 0xc11c;
++const GUCTL1_TX_IPGAP_LINECHECK_DIS: u32 = 1 << 28;
++const GSNPSID: usize = 0xc120;
++const GUSB2PHYCFG0: usize = 0xc200;
++const GUSB2PHYCFG_PHYSOFTRST: u32 = 1 << 31;
++const GUSB2PHYCFG_U2_FREECLK_EXISTS: u32 = 1 << 30;
++const GUSB2PHYCFG_USBTRDTIM_MASK: u32 = 0xf << 10;
++const GUSB2PHYCFG_ENBLSLPM: u32 = 1 << 8;
++const GUSB2PHYCFG_SUSPHY: u32 = 1 << 6;
++const GUSB2PHYCFG_PHYIF: u32 = 1 << 3;
++const GUSB3PIPECTL0: usize = 0xc2c0;
++const GUSB3PIPECTL_PHYSOFTRST: u32 = 1 << 31;
++const GUSB3PIPECTL_DEPOCHANGE: u32 = 1 << 18;
++const GUSB3PIPECTL_SUSPHY: u32 = 1 << 17;
++
++const RK3399_GRF: usize = 0xff77_0000;
++const RK3399_CRU: usize = 0xff76_0000;
++const RK3399_CRU_CLKGATE_CON6: usize = 0x318;
++
++/// Per-controller RK3399 GRF registers (Linux rk3399_usb3phy_port_cfgs and
++/// rk3399_phy_cfgs): (USB3OTG CON1, Type-C PHY CON0, USB2 PHY OTG phy_sus,
++/// USB2 PHY reference clock gate bit).
++fn rk3399_grf(phys: usize) -> Option<(usize, usize, usize, u32)> {
++    match phys {
++        0xfe80_0000 => Some((0x2434, 0xe580, 0xe454, 5)),
++        0xfe90_0000 => Some((0x2444, 0xe58c, 0xe464, 6)),
++        _ => None,
++    }
++}
++
++struct Mmio(*mut u8);
++
++impl Mmio {
++    fn map(phys: usize, size: usize) -> Result<Self, String> {
++        unsafe {
++            common::physmap(phys, size, common::Prot::RW, common::MemoryType::DeviceMemory)
++        }
++        .map(|p| Mmio(p as *mut u8))
++        .map_err(|err| format!("failed to map {phys:#x}: {err}"))
++    }
++    fn r32(&self, off: usize) -> u32 {
++        unsafe { (self.0.add(off) as *const u32).read_volatile() }
++    }
++    fn w32(&self, off: usize, val: u32) {
++        unsafe { (self.0.add(off) as *mut u32).write_volatile(val) }
++    }
++    fn modify(&self, off: usize, clear: u32, set: u32) {
++        self.w32(off, (self.r32(off) & !clear) | set);
++    }
++}
++
++/// GRF-style write: the upper half-word is the write enable mask.
++fn hiword(val: u32, mask: u32, shift: u32) -> u32 {
++    (mask << (shift + 16)) | ((val & mask) << shift)
++}
++
++pub fn find_controllers() -> Result<Vec<Controller>, String> {
++    let dtb = std::fs::read("/scheme/kernel.dtb")
++        .map_err(|err| format!("failed to read device tree: {err}"))?;
++    let fdt = Fdt::new_unaligned(&dtb).map_err(|err| format!("failed to parse device tree: {err}"))?;
++    let rk3399 = fdt.root().compatible().all().any(|c| c == "rockchip,rk3399");
++
++    let mut controllers = Vec::new();
++    for node in fdt.all_compatible(&["snps,dwc3"]) {
++        let name = node.name();
++        let okay = node
++            .property::<fdt::properties::Status>()
++            .is_none_or(|status| status.is_okay())
++            && node
++                .parent()
++                .and_then(|p| p.property::<fdt::properties::Status>())
++                .is_none_or(|status| status.is_okay());
++        let dr_mode = node
++            .raw_property("dr_mode")
++            .and_then(|p| core::str::from_utf8(p.value).ok())
++            .map(|s| s.trim_end_matches('\0').to_string())
++            .unwrap_or_else(|| "otg".to_string());
++        let Some(Ok(entry)) = node.reg().and_then(|r| r.iter::<usize, usize>().next()) else {
++            eprintln!("xhcid: {name:?} has no usable reg property");
++            continue;
++        };
++        println!(
++            "xhcid: found {name:?} at {:#x} (size {:#x}), dr_mode {dr_mode}, {}",
++            entry.address,
++            entry.len,
++            if okay { "enabled" } else { "disabled" }
++        );
++        if okay && dr_mode != "peripheral" {
++            controllers.push(Controller {
++                phys: entry.address,
++                size: entry.len,
++                rk3399,
++            });
++        }
++    }
++    Ok(controllers)
++}
++
++/// Pick this process's controller; start children for the others.
++pub fn select_controller() -> Option<Controller> {
++    let controllers = match find_controllers() {
++        Ok(c) => c,
++        Err(err) => {
++            eprintln!("xhcid: {err}");
++            Vec::new()
++        }
++    };
++    if let Some(arg) = env::args().nth(2) {
++        let phys = match usize::from_str_radix(arg.trim_start_matches("0x"), 16) {
++            Ok(phys) => phys,
++            Err(err) => {
++                eprintln!("xhcid: invalid controller address {arg:?}: {err}");
++                process::exit(1);
++            }
++        };
++        return Some(
++            controllers
++                .iter()
++                .find(|c| c.phys == phys)
++                .copied()
++                .unwrap_or(Controller {
++                    phys,
++                    size: MAP_SIZE,
++                    rk3399: false,
++                }),
++        );
++    }
++    let first = controllers.first().copied()?;
++    let exe = env::args()
++        .next()
++        .filter(|a| a.starts_with('/'))
++        .unwrap_or_else(|| "/usr/lib/drivers/xhcid".to_string());
++    for other in controllers.iter().skip(1) {
++        let mut cmd = process::Command::new(&exe);
++        cmd.arg("--dt").arg(format!("{:x}", other.phys));
++        println!("xhcid: starting {cmd:?}");
++        #[allow(deprecated, reason = "no other way to start a sibling daemon yet")]
++        daemon::Daemon::spawn(cmd);
++    }
++    Some(first)
++}
++
++/// RK3399: USB2 PHY OTG port and reference clock on, SuperSpeed off.
++fn rk3399_setup(phys: usize) -> Result<(), String> {
++    let Some((usb3otg_con1, tcphy_con0, phy_sus, ref_gate)) = rk3399_grf(phys) else {
++        return Ok(());
++    };
++    let cru = Mmio::map(RK3399_CRU, 0x1000)?;
++    if cru.r32(RK3399_CRU_CLKGATE_CON6) & (1 << ref_gate) != 0 {
++        cru.w32(RK3399_CRU_CLKGATE_CON6, hiword(0, 1, ref_gate));
++        info!("USB2 PHY reference clock ungated");
++    }
++    let grf = Mmio::map(RK3399_GRF, 0x10000)?;
++    // phy_sus [1:0]: 1 = suspend, 2 = normal.
++    grf.w32(phy_sus, hiword(2, 3, 0));
++    // usb3tousb2_en, usb3_host_disable on; usb3_host_port off.
++    grf.w32(tcphy_con0, hiword(1, 1, 3));
++    grf.w32(usb3otg_con1, hiword(1, 1, 0) | hiword(0, 1, 12));
++    info!(
++        "RK3399 GRF: USB2 PHY OTG {:#06x}, Type-C PHY CON0 {:#06x}, USB3OTG CON1 {:#06x} (USB 2.0 only)",
++        grf.r32(phy_sus) & 0xffff,
++        grf.r32(tcphy_con0) & 0xffff,
++        grf.r32(usb3otg_con1) & 0xffff
++    );
++    thread::sleep(Duration::from_millis(2));
++    Ok(())
++}
++
++/// Reset the DWC3 core and put it in host mode. Returns the mapped base.
++pub fn dwc3_host_init(controller: &Controller) -> Result<usize, String> {
++    if controller.rk3399 {
++        rk3399_setup(controller.phys)?;
++    }
++    let regs = Mmio::map(controller.phys, MAP_SIZE)?;
++    let id = regs.r32(GSNPSID);
++    if id & 0xffff_0000 != 0x5533_0000 {
++        return Err(format!("GSNPSID {id:#010x} is not a DWC3 USB3 core"));
++    }
++    info!(
++        "DWC3 {:x}.{:03x} at {:#x}: GCTL {:#010x} GUSB2PHYCFG {:#010x} GUSB3PIPECTL {:#010x}",
++        (id >> 12) & 0xf,
++        id & 0xfff,
++        controller.phys,
++        regs.r32(GCTL),
++        regs.r32(GUSB2PHYCFG0),
++        regs.r32(GUSB3PIPECTL0)
++    );
++
++    // Core and PHY interface soft reset.
++    regs.modify(GCTL, 0, GCTL_CORESOFTRESET);
++    regs.modify(GUSB3PIPECTL0, 0, GUSB3PIPECTL_PHYSOFTRST);
++    regs.modify(GUSB2PHYCFG0, 0, GUSB2PHYCFG_PHYSOFTRST);
++    thread::sleep(Duration::from_millis(100));
++    regs.modify(GUSB3PIPECTL0, GUSB3PIPECTL_PHYSOFTRST, 0);
++    regs.modify(GUSB2PHYCFG0, GUSB2PHYCFG_PHYSOFTRST, 0);
++    thread::sleep(Duration::from_millis(100));
++    regs.modify(GCTL, GCTL_CORESOFTRESET, 0);
++
++    // PHY setup for phy_type "utmi_wide" and the RK3399 DT quirks:
++    // dis_u2_susphy, dis_enblslpm, dis-u2-freeclk-exists,
++    // dis-del-phy-power-chg.
++    regs.modify(
++        GUSB2PHYCFG0,
++        GUSB2PHYCFG_USBTRDTIM_MASK
++            | GUSB2PHYCFG_SUSPHY
++            | GUSB2PHYCFG_ENBLSLPM
++            | GUSB2PHYCFG_U2_FREECLK_EXISTS,
++        GUSB2PHYCFG_PHYIF | (5 << 10),
++    );
++    regs.modify(GUSB3PIPECTL0, GUSB3PIPECTL_DEPOCHANGE | GUSB3PIPECTL_SUSPHY, 0);
++    if id & 0xffff >= 0x250a {
++        regs.modify(GUCTL1, 0, GUCTL1_TX_IPGAP_LINECHECK_DIS);
++    }
++    regs.modify(GCTL, GCTL_PRTCAPDIR_MASK, GCTL_PRTCAPDIR_HOST);
++    thread::sleep(Duration::from_millis(10));
++    info!(
++        "DWC3 host mode: GCTL {:#010x} GUSB2PHYCFG {:#010x} GUSB3PIPECTL {:#010x}",
++        regs.r32(GCTL),
++        regs.r32(GUSB2PHYCFG0),
++        regs.r32(GUSB3PIPECTL0)
++    );
++    if controller.size < MAP_SIZE {
++        warn!("reg size {:#x} is smaller than the DWC3 register window", controller.size);
++    }
++    Ok(regs.0 as usize)
++}
+diff --git a/drivers/usb/xhcid/src/xhci.rs b/drivers/usb/xhcid/src/xhci.rs
+index 49f70cb762bb066ec98bc87f3f977ca3bb8c65e4..735b50533dcc7020b8877213575fed092ff861f4 100644
+--- a/drivers/usb/xhcid/src/xhci.rs
++++ b/drivers/usb/xhcid/src/xhci.rs
+@@ -120,7 +120,7 @@ pub struct Xhci<const N: usize> {
+     scheme_name: String,
+ 
+     interrupt_method: InterruptMethod,
+-    pcid_handle: Mutex<PciFunctionHandle>,
++    pcid_handle: Mutex<Option<PciFunctionHandle>>,
+ 
+     irq_reactor: Mutex<Option<thread::JoinHandle<()>>>,
+ 
+diff --git a/drivers/usb/xhcid/src/xhci/controller.rs b/drivers/usb/xhcid/src/xhci/controller.rs
+index 136ec9b192bcbe4327070d14364e9b8a5caae5f7..58fa4c4fff36dc2896b7afc79b714b2afa850a03 100644
+--- a/drivers/usb/xhcid/src/xhci/controller.rs
++++ b/drivers/usb/xhcid/src/xhci/controller.rs
+@@ -37,7 +37,7 @@ impl<const N: usize> Xhci<N> {
+         scheme_name: String,
+         address: usize,
+         interrupt_method: InterruptMethod,
+-        pcid_handle: PciFunctionHandle,
++        pcid_handle: Option<PciFunctionHandle>,
+     ) -> Result<Self> {
+         //Locate the capability registers from the mapped PCI Bar
+         let cap = unsafe { &mut *(address as *mut CapabilityRegs) };
+diff --git a/drivers/usb/xhcid/src/xhci/controller/context.rs b/drivers/usb/xhcid/src/xhci/controller/context.rs
+index 8bb4651884e397b33632ae20ab4c4f89bbd7611a..93adda99b7560f2b9593be4be5d0f18db593c4b5 100644
+--- a/drivers/usb/xhcid/src/xhci/controller/context.rs
++++ b/drivers/usb/xhcid/src/xhci/controller/context.rs
+@@ -153,7 +153,7 @@ impl StreamContextArray {
+         // NOTE: stream_id 0 is reserved
+         assert_ne!(stream_id, 0);
+ 
+-        let ring = Ring::new::<N>(ac64, 16, link)?;
++        let ring = Ring::new::<N>(ac64, crate::xhci::ring::ENDPOINT_RING_TRBS, link)?;
+         let pointer = ring.register();
+         let sct = StreamContextType::PrimaryRing;
+ 
+diff --git a/drivers/usb/xhcid/src/xhci/device/configuration.rs b/drivers/usb/xhcid/src/xhci/device/configuration.rs
+index 24b160ba265e88fd229c3bafcd0b84ab64e6a9f0..6331c1be47da281a09b916ffa490814fdf9bc196 100644
+--- a/drivers/usb/xhcid/src/xhci/device/configuration.rs
++++ b/drivers/usb/xhcid/src/xhci/device/configuration.rs
+@@ -9,7 +9,7 @@ use crate::usb;
+ use crate::usb::endpoint::EndpointTy;
+ use crate::xhci::context::StreamContextArray;
+ use crate::xhci::extended::ProtocolSpeed;
+-use crate::xhci::ring::Ring;
++use crate::xhci::ring::{Ring, ENDPOINT_RING_TRBS};
+ use crate::xhci::scheme::EndpIfState;
+ use crate::xhci::transfer::handle_event_trb;
+ use crate::xhci::{EndpNum, EndpointState, PortId, PortState, RingOrStreams, Xhci};
+@@ -304,7 +304,7 @@ impl<const N: usize> Xhci<N> {
+ 
+                 array_ptr
+             } else {
+-                let ring = Ring::new::<N>(self.cap.ac64(), 16, true)?;
++                let ring = Ring::new::<N>(self.cap.ac64(), ENDPOINT_RING_TRBS, true)?;
+                 let ring_ptr = ring.register();
+ 
+                 assert_eq!(
+diff --git a/drivers/usb/xhcid/src/xhci/transfer.rs b/drivers/usb/xhcid/src/xhci/transfer.rs
+index c93f46e42fd2fc4be8f180c6964747991b20c09e..dc00b0a6607f79ff1cb0b7995dda13df82320145 100644
+--- a/drivers/usb/xhcid/src/xhci/transfer.rs
++++ b/drivers/usb/xhcid/src/xhci/transfer.rs
+@@ -4,7 +4,7 @@ use std::{cmp, fmt};
+ 
+ use common::dma::Dma;
+ use common::io::Io;
+-use log::{debug, error, trace};
++use log::{debug, error, trace, warn};
+ use syscall::{Error, Result, EBADF, EBADFD, EINVAL, EIO, ENOSYS};
+ 
+ use self::irq_reactor::{EventDoorbell, RingId};
+@@ -364,45 +364,58 @@ impl<const N: usize> Xhci<N> {
+             return Err(Error::new(EBADF));
+         }
+ 
+-        let max_packet_size = endp_desc.max_packet_size;
+-        let max_transfer_size = 65536u32;
++        let max_packet_size = usize::from(endp_desc.max_packet_size).max(1);
++        let total_len = dma_buf.as_ref().map(|buf| buf.len()).unwrap_or(0);
++
++        // Small OUT transfers go as immediate data inside the TRB.
++        let idt = total_len <= 8 && max_packet_size >= 8 && direction != EndpDirection::In;
++        let mut buffer = if idt {
++            dma_buf
++                .as_ref()
++                .map(|sbuf| {
++                    let mut bytes = [0u8; 8];
++                    bytes[..sbuf.len()].copy_from_slice(&sbuf);
++                    u64::from_le_bytes(bytes)
++                })
++                .unwrap_or(0)
++        } else {
++            dma_buf.as_ref().map(|dma| dma.physical()).unwrap_or(0) as u64
++        };
+ 
+-        let (buffer, idt, estimated_td_size) = {
+-            let (buffer, idt) = if dma_buf.as_ref().map(|buf| buf.len()).unwrap_or(0) <= 8
+-                && max_packet_size >= 8
+-                && direction != EndpDirection::In
+-            {
+-                dma_buf
+-                    .as_ref()
+-                    .map(|sbuf| {
+-                        let mut bytes = [0u8; 8];
+-                        bytes[..sbuf.len()].copy_from_slice(&sbuf);
+-                        (u64::from_le_bytes(bytes), true)
+-                    })
+-                    .unwrap_or((0, false))
++        // A Normal TRB's buffer must not cross a 64 KiB boundary (xHCI 4.11.7.1).
++        const TRB_BOUNDARY: u64 = 0x1_0000;
++        let trb_len = move |addr: u64, left: usize| -> usize {
++            if idt {
++                left
+             } else {
+-                (
+-                    dma_buf.as_ref().map(|dma| dma.physical()).unwrap_or(0) as u64,
+-                    false,
+-                )
+-            };
+-            let estimated_td_size = cmp::min(
+-                u8::try_from(
+-                    div_round_up(
+-                        dma_buf.as_ref().map(|buf| buf.len()).unwrap_or(0),
+-                        max_transfer_size as usize,
+-                    ) * size_of::<Trb>(),
+-                )
+-                .ok()
+-                .unwrap_or(0x1F),
+-                0x1F,
+-            ); // one trb per td
+-            (buffer, idt, estimated_td_size)
++                cmp::min(left as u64, TRB_BOUNDARY - (addr & (TRB_BOUNDARY - 1))) as usize
++            }
++        };
++        let trb_count = if idt || total_len == 0 {
++            1
++        } else {
++            let (mut addr, mut left, mut count) = (buffer, total_len, 0);
++            while left > 0 {
++                let len = trb_len(addr, left);
++                addr += len as u64;
++                left -= len;
++                count += 1;
++            }
++            count
+         };
++        // The TD must fit in the ring next to the link TRB and still leave
++        // the controller's dequeue position untouched.
++        if trb_count + 2 > super::ring::ENDPOINT_RING_TRBS {
++            warn!(
++                "transfer of {} bytes needs {} TRBs, more than the ring holds",
++                total_len, trb_count
++            );
++            return Err(Error::new(EINVAL));
++        }
+ 
+         let stream_id = 1u16;
+ 
+-        let mut bytes_left = dma_buf.as_ref().map(|buf| buf.len()).unwrap_or(0);
++        let mut bytes_left = total_len;
+ 
+         drop(port_state);
+ 
+@@ -413,11 +426,14 @@ impl<const N: usize> Xhci<N> {
+                 stream_id,
+                 "CUSTOM_TRANSFER",
+                 |trb, cycle| {
+-                    let len = cmp::min(bytes_left, max_transfer_size as usize) as u32;
++                    let len = trb_len(buffer, bytes_left);
++                    let remaining = bytes_left - len;
+ 
+-                    // set the interrupt on completion (IOC) flag for the last trb.
+-                    let ioc = bytes_left <= max_transfer_size as usize;
++                    // Interrupt on completion of the last TRB; chain the others.
++                    let ioc = remaining == 0;
+                     let chain = !ioc;
++                    // TD Size: packets still to transfer after this TRB (4.11.2.4).
++                    let td_size = cmp::min(remaining.div_ceil(max_packet_size), 31) as u8;
+ 
+                     let interrupter = 0;
+                     let ent = false;
+@@ -425,9 +441,9 @@ impl<const N: usize> Xhci<N> {
+                     let bei = false;
+                     trb.normal(
+                         buffer,
+-                        len,
++                        len as u32,
+                         cycle,
+-                        estimated_td_size,
++                        td_size,
+                         interrupter,
+                         ent,
+                         isp,
+@@ -437,7 +453,10 @@ impl<const N: usize> Xhci<N> {
+                         bei,
+                     );
+ 
+-                    bytes_left -= len as usize;
++                    if !idt {
++                        buffer += len as u64;
++                    }
++                    bytes_left = remaining;
+ 
+                     if bytes_left != 0 {
+                         ControlFlow::Continue
+diff --git a/drivers/usb/xhcid/src/xhci/transfer/irq_reactor.rs b/drivers/usb/xhcid/src/xhci/transfer/irq_reactor.rs
+index da5f70b1cde1fcb781b8902159aae24b029a497d..5fe53cdc10bb8018adc56d0408d16c9f1581651b 100644
+--- a/drivers/usb/xhcid/src/xhci/transfer/irq_reactor.rs
++++ b/drivers/usb/xhcid/src/xhci/transfer/irq_reactor.rs
+@@ -121,9 +121,21 @@ impl<const N: usize> IrqReactor<N> {
+             states: Vec::new(),
+         }
+     }
+-    // TODO: Configure the amount of time wait when no more work can be done (for IRQ-less polling).
+-    fn pause(&self) {
+-        std::thread::sleep(std::time::Duration::from_millis(2));
++    /// Wait before polling the event ring again (IRQ-less polling).
++    ///
++    /// A sleep lasts at least one scheduler tick, which adds tens of
++    /// milliseconds to every transfer. While transfers are outstanding, or
++    /// shortly after the last event, only yield the CPU instead.
++    fn pause(&self, last_activity: std::time::Instant) {
++        const BUSY_WINDOW: std::time::Duration = std::time::Duration::from_millis(100);
++        if !self.states.is_empty()
++            || !self.irq_receiver.is_empty()
++            || last_activity.elapsed() < BUSY_WINDOW
++        {
++            std::thread::yield_now();
++        } else {
++            std::thread::sleep(std::time::Duration::from_millis(2));
++        }
+     }
+     fn run_polling(mut self) -> ! {
+         debug!("Running IRQ reactor in polling mode.");
+@@ -138,8 +150,10 @@ impl<const N: usize> IrqReactor<N> {
+                 .next_index()
+         };
+ 
++        let mut last_activity = std::time::Instant::now();
++
+         'trb_loop: loop {
+-            self.pause();
++            self.pause(last_activity);
+ 
+             let mut event_ring = hci_clone.primary_event_ring.lock().unwrap();
+ 
+@@ -148,7 +162,9 @@ impl<const N: usize> IrqReactor<N> {
+                     EventProcessResult::NoEvent | EventProcessResult::EventRingFull => {
+                         continue 'trb_loop
+                     }
+-                    EventProcessResult::RegularEvent => {}
++                    EventProcessResult::RegularEvent => {
++                        last_activity = std::time::Instant::now();
++                    }
+                 }
+             }
+         }
+diff --git a/drivers/usb/xhcid/src/xhci/transfer/ring.rs b/drivers/usb/xhcid/src/xhci/transfer/ring.rs
+index 950a8290c3e8751b71603b2474cb2447567d6f90..05c75808bb71f3197ece6ea32ca64217903141fc 100644
+--- a/drivers/usb/xhcid/src/xhci/transfer/ring.rs
++++ b/drivers/usb/xhcid/src/xhci/transfer/ring.rs
+@@ -6,6 +6,10 @@ use syscall::error::Result;
+ use super::trb::Trb;
+ use crate::xhci::Xhci;
+ 
++/// TRBs in the transfer ring of a non-control endpoint: one page, so a ring
++/// segment never crosses a 64 KiB boundary. One entry is the link TRB.
++pub const ENDPOINT_RING_TRBS: usize = 256;
++
+ pub struct Ring {
+     pub link: bool,
+     pub trbs: Dma<[Trb]>,
+diff --git a/init.d/10_xhcid-dwc3.service b/init.d/10_xhcid-dwc3.service
+new file mode 100644
+index 0000000000000000000000000000000000000000..0608bf70727825236ce02b1190808a3d3db01115
+--- /dev/null
++++ b/init.d/10_xhcid-dwc3.service
+@@ -0,0 +1,12 @@
++[unit]
++description = "xHCI USB host controller driver (device tree snps,dwc3)"
++condition_architecture = ["aarch64"]
++requires_weak = ["00_devoverlay.service"]
++
++[service]
++# `--dt` drives every enabled snps,dwc3 node of the device tree that is not
++# peripheral-only (one process per controller) and exits quietly if there is
++# none. Like ohcid it lives in the rootfs next to the USB class drivers.
++cmd = "/usr/lib/drivers/xhcid"
++args = ["--dt"]
++type = "notify"

@@ -1,0 +1,84 @@
+diff --git a/ptyd/src/pty.rs b/ptyd/src/pty.rs
+index 6f2601615dac12daef93b1cd0d218542b1277fe3..e5165ef526e573929693c9e22fb48de2f20498b6 100644
+--- a/ptyd/src/pty.rs
++++ b/ptyd/src/pty.rs
+@@ -19,6 +19,12 @@ pub struct Pty {
+     pub timeout_count: u64,
+     pub timeout_character: Option<u64>,
+     pub pgrp_handle: Option<libredox::Fd>,
++    /// Permission bits and owner of the terminal, as fstat reports them and
++    /// fchmod/fchown set them (login programs such as sshd give the
++    /// terminal to the user who logs in).
++    pub mode: u16,
++    pub uid: u32,
++    pub gid: u32,
+ }
+ 
+ impl Pty {
+@@ -36,6 +42,9 @@ impl Pty {
+             timeout_count: 0,
+             timeout_character: None,
+             pgrp_handle: None,
++            mode: 0o666,
++            uid: 0,
++            gid: 0,
+         }
+     }
+ 
+diff --git a/ptyd/src/scheme.rs b/ptyd/src/scheme.rs
+index 5e59d32c197002c58f60efff452bc388b92fcc2c..019b8519f40e5762c75a50a96c775f148297fb9e 100644
+--- a/ptyd/src/scheme.rs
++++ b/ptyd/src/scheme.rs
+@@ -7,7 +7,7 @@ use libredox::protocol::TtyCall;
+ use redox_scheme::scheme::SchemeSync;
+ use redox_scheme::{CallerCtx, OpenResult, Socket};
+ use syscall::data::Stat;
+-use syscall::error::{Error, Result, EACCES, EBADF, EINVAL, ENOENT};
++use syscall::error::{Error, Result, EACCES, EBADF, EINVAL, ENOENT, EPIPE};
+ use syscall::flag::{EventFlags, MODE_CHR};
+ use syscall::schemev2::NewFdFlags;
+ use syscall::FobtainFdFlags;
+@@ -203,9 +203,13 @@ impl SchemeSync for PtyScheme {
+ 
+         match handle {
+             Handle::SchemeRoot => return Err(Error::new(EBADF)),
+-            Handle::Resource(_res) => {
++            Handle::Resource(res) => {
++                let pty = res.pty().upgrade().ok_or(Error::new(EPIPE))?;
++                let pty = pty.borrow();
+                 *stat = Stat {
+-                    st_mode: MODE_CHR | 0o666,
++                    st_mode: MODE_CHR | pty.mode,
++                    st_uid: pty.uid,
++                    st_gid: pty.gid,
+                     ..Default::default()
+                 };
+             }
+@@ -214,6 +218,27 @@ impl SchemeSync for PtyScheme {
+         Ok(())
+     }
+ 
++    // As with RedoxFS, permission is checked when the terminal is opened:
++    // a handle to it may change its mode and owner.
++    fn fchmod(&mut self, id: usize, new_mode: u16, _ctx: &CallerCtx) -> Result<()> {
++        let pty = self.get_resource_mut(id)?.pty().upgrade().ok_or(Error::new(EPIPE))?;
++        pty.borrow_mut().mode = new_mode & 0o7777;
++        Ok(())
++    }
++
++    fn fchown(&mut self, id: usize, new_uid: u32, new_gid: u32, _ctx: &CallerCtx) -> Result<()> {
++        let pty = self.get_resource_mut(id)?.pty().upgrade().ok_or(Error::new(EPIPE))?;
++        let mut pty = pty.borrow_mut();
++        // -1 leaves the id as it is (chown(2)).
++        if new_uid != u32::MAX {
++            pty.uid = new_uid;
++        }
++        if new_gid != u32::MAX {
++            pty.gid = new_gid;
++        }
++        Ok(())
++    }
++
+     fn fsync(&mut self, id: usize, _ctx: &CallerCtx) -> Result<()> {
+         let handle = self.get_resource_mut(id)?;
+         handle.sync()

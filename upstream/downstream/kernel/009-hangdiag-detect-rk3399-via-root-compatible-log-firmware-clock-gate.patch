@@ -1,0 +1,45 @@
+diff --git a/src/arch/aarch64/device/hangdiag.rs b/src/arch/aarch64/device/hangdiag.rs
+index 8cdb548b2de2f55763178356147ae5a42d36e004..3342620ee3e7efbb5e74878cab5459c80b65ec37 100644
+--- a/src/arch/aarch64/device/hangdiag.rs
++++ b/src/arch/aarch64/device/hangdiag.rs
+@@ -79,7 +79,7 @@ pub unsafe fn init(fdt: &Fdt<'_>) {
+         DEBUG_BASES[n].store(virt, Ordering::Relaxed);
+         n += 1;
+     }
+-    if n == 0 && fdt.all_compatible(&["rockchip,rk3399"]).next().is_some() {
++    if n == 0 && fdt.root().compatible().all().any(|c| c == "rockchip,rk3399") {
+         for phys in RK3399_DEBUG {
+             let virt = map(phys, 0x1000);
+             unsafe { write_volatile((virt + EDLAR) as *mut u32, 0xc5ac_ce55) };
+@@ -88,6 +88,9 @@ pub unsafe fn init(fdt: &Fdt<'_>) {
+         }
+     }
+     DEBUG_COUNT.store(n, Ordering::Release);
++    if fdt.root().compatible().all().any(|c| c == "rockchip,rk3399") {
++        dump_rk3399_clocks();
++    }
+     if let Some(node) = crate::dtb::diag_uart_node(fdt)
+         && let Some(phys) = node
+             .reg()
+@@ -170,3 +173,21 @@ pub fn report(reason: &str) {
+     let _ = writeln!(w, "==== end hang report ====");
+     REPORTING.store(false, Ordering::Release);
+ }
++
++/// Log RK3399 clock gates and USB PHY state as left by firmware (read-only).
++fn dump_rk3399_clocks() {
++    let cru = map(0xff76_0000, 0x1000);
++    let grf = map(0xff77_e000, 0x1000);
++    let mut line = alloc::string::String::new();
++    for i in 0..35usize {
++        let v = unsafe { read_volatile((cru + 0x300 + i * 4) as *const u32) };
++        line.push_str(&alloc::format!(" {:04x}", v & 0xffff));
++    }
++    info!("rk3399 CRU CLKGATE_CON0-34:{}", line);
++    let mut line = alloc::string::String::new();
++    for off in [0x450usize, 0x454, 0x458, 0x45c, 0x460, 0x464, 0x468, 0x46c] {
++        let v = unsafe { read_volatile((grf + off) as *const u32) };
++        line.push_str(&alloc::format!(" {:x}={:04x}", 0xe000 + off, v & 0xffff));
++    }
++    info!("rk3399 GRF usb2phy:{}", line);
++}

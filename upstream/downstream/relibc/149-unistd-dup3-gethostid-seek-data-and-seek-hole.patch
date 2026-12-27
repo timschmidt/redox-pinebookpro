@@ -1,0 +1,103 @@
+diff --git a/src/header/unistd/mod.rs b/src/header/unistd/mod.rs
+index 46e61bc1a31057b855d3236a121fe8a34d7106d3..0ce2120dd166f249e717a821f11d5d8b9e88353c 100644
+--- a/src/header/unistd/mod.rs
++++ b/src/header/unistd/mod.rs
+@@ -70,6 +70,10 @@ pub const X_OK: c_int = 1;
+ pub const SEEK_SET: c_int = 0;
+ pub const SEEK_CUR: c_int = 1;
+ pub const SEEK_END: c_int = 2;
++/// The next offset holding data (`lseek()`), as on Linux.
++pub const SEEK_DATA: c_int = 3;
++/// The next hole (`lseek()`); without sparse files, the end of the file.
++pub const SEEK_HOLE: c_int = 4;
+ 
+ /// Unlock locked sections.
+ pub const F_ULOCK: c_int = 0;
+@@ -290,10 +294,24 @@ pub extern "C" fn dup2(fildes: c_int, fildes2: c_int) -> c_int {
+ }
+ 
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/dup.html>.
+-// #[unsafe(no_mangle)]
+-#[expect(unused_variables, reason = "function not yet implemented")]
++///
++/// dup2() that fails on equal descriptors and can set close-on-exec.
++#[unsafe(no_mangle)]
+ pub extern "C" fn dup3(fildes: c_int, fildes2: c_int, flag: c_int) -> c_int {
+-    unimplemented!();
++    (|| {
++        if fildes == fildes2 || flag & !fcntl::O_CLOEXEC != 0 {
++            return Err(Errno(EINVAL));
++        }
++        let fd = Sys::dup2(fildes, fildes2)?;
++        if flag & fcntl::O_CLOEXEC != 0 {
++            if let Err(err) = Sys::fcntl(fd, fcntl::F_SETFD, fcntl::FD_CLOEXEC as _) {
++                let _ = Sys::close(fd);
++                return Err(err);
++            }
++        }
++        Ok(fd)
++    })()
++    .or_minus_one_errno()
+ }
+ 
+ // See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/encrypt.html>.
+@@ -610,9 +628,21 @@ pub unsafe extern "C" fn getgroups(size: c_int, list: *mut gid_t) -> c_int {
+ }
+ 
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/gethostid.html>.
+-// #[unsafe(no_mangle)]
++///
++/// The 32-bit identifier in `/etc/hostid` (glibc's file and byte order),
++/// else 0 as on musl.
++#[unsafe(no_mangle)]
+ pub extern "C" fn gethostid() -> c_long {
+-    unimplemented!();
++    let mut id = [0u8; 4];
++    let Ok(fd) = Sys::open(c"/etc/hostid".into(), fcntl::O_RDONLY | fcntl::O_CLOEXEC, 0) else {
++        return 0;
++    };
++    let n = Sys::read(fd, &mut id);
++    let _ = Sys::close(fd);
++    match n {
++        Ok(4) => c_long::from(i32::from_ne_bytes(id)),
++        _ => 0,
++    }
+ }
+ 
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/gethostname.html>.
+diff --git a/src/platform/redox/mod.rs b/src/platform/redox/mod.rs
+index 43f61ad316fff11efd4dc1092792a910bb28c92b..7343e88b3b8179ae9eed3fe5939e3a52d47095bb 100644
+--- a/src/platform/redox/mod.rs
++++ b/src/platform/redox/mod.rs
+@@ -32,7 +32,7 @@ use crate::{
+         bits_sigset_t::sigset_t,
+         errno::{
+             EACCES, EAGAIN, EBADF, EBADFD, EFAULT, EFBIG, EINTR, EINVAL, EIO, EISDIR, EMFILE, ENAMETOOLONG,
+-            ENOENT, ENOEXEC, ENOMEM, ENOSYS, EOPNOTSUPP, EOVERFLOW, EPERM, EPIPE, EWOULDBLOCK,
++            ENOENT, ENOEXEC, ENOMEM, ENOSYS, ENXIO, EOPNOTSUPP, EOVERFLOW, EPERM, EPIPE, EWOULDBLOCK,
+         },
+         fcntl::{
+             self, AT_EACCESS, AT_EMPTY_PATH, AT_FDCWD, AT_REMOVEDIR, AT_SYMLINK_FOLLOW, F_GETLK,
+@@ -1050,6 +1050,22 @@ impl Pal for Sys {
+     }
+ 
+     fn lseek(fd: c_int, offset: off_t, whence: c_int) -> Result<off_t> {
++        // Redox file systems keep no holes, so SEEK_DATA finds data at any
++        // offset inside the file and SEEK_HOLE finds the hole POSIX
++        // assumes at its end.
++        if whence == crate::header::unistd::SEEK_DATA || whence == crate::header::unistd::SEEK_HOLE {
++            let mut st = stat::default();
++            Self::fstat(fd, Out::from_mut(&mut st))?;
++            if offset < 0 || offset >= st.st_size {
++                return Err(Errno(ENXIO));
++            }
++            let target = if whence == crate::header::unistd::SEEK_DATA {
++                offset
++            } else {
++                st.st_size
++            };
++            return Self::lseek(fd, target, SEEK_SET);
++        }
+         Ok(syscall::lseek(fd as usize, offset as isize, whence as usize)? as off_t)
+     }
+ 

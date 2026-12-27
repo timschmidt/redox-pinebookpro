@@ -1,0 +1,201 @@
+diff --git a/udsd/src/scheme.rs b/udsd/src/scheme.rs
+index e3cf23587ef0b14af9e28d4ecc5435cf4a9f49a0..526e173432b3423be7a98040792e73d3f3e5121d 100644
+--- a/udsd/src/scheme.rs
++++ b/udsd/src/scheme.rs
+@@ -123,6 +123,9 @@ pub trait Socket: Sized {
+         recvfd_request: &RecvFdRequest,
+     ) -> Result<Vec<usize>, Result<OpenResult>>;
+     fn read_inner(&mut self, buf: &mut [u8], flags: u32) -> Result<usize>;
++    /// Called after data was read from `socket`, to let a writer blocked
++    /// on a full buffer go on.
++    fn after_read(_scheme: &UdsScheme<Self>, _socket: &RefCell<Self>) {}
+ 
+     fn handle_closure(scheme: &mut UdsScheme<Self>, socket_rc: Rc<RefCell<Self>>);
+ 
+@@ -413,7 +416,10 @@ impl<'sock, S: Socket> SchemeSync for UdsScheme<'sock, S> {
+         flags: u32,
+         _ctx: &CallerCtx,
+     ) -> Result<usize> {
+-        self.get_socket(id)?.borrow_mut().read_inner(buf, flags)
++        let socket = self.get_socket(id)?;
++        let read = socket.borrow_mut().read_inner(buf, flags)?;
++        S::after_read(self, socket);
++        Ok(read)
+     }
+ 
+     fn on_close(&mut self, id: usize) {
+diff --git a/udsd/src/stream.rs b/udsd/src/stream.rs
+index 9d8c81987d0cf05047fca20e2673ef1e96211b35..ef90fc6640f077bb131f6885a4e78f5ecd9a7ced 100644
+--- a/udsd/src/stream.rs
++++ b/udsd/src/stream.rs
+@@ -20,11 +20,19 @@ use crate::scheme::{MsgFlags, UdsScheme};
+ 
+ pub type UdsStreamScheme<'sock> = UdsScheme<'sock, Socket>;
+ 
++/// Unread bytes a stream socket may have queued at its peer before sends
++/// block (EAGAIN when non-blocking), about Linux's default for AF_UNIX.
++/// Without a limit a writer whose peer does not read grows udsd until the
++/// system runs out of memory.
++const SEND_LIMIT: usize = 256 * 1024;
++
+ #[derive(Debug, Default, Clone, PartialEq, Eq)]
+ struct Connection {
+     peer: usize,
+     packets: VecDeque<DataPacket>,
+     fds: VecDeque<usize>,
++    /// Payload bytes in `packets` not read yet.
++    queued: usize,
+ 
+     is_peer_shutdown: bool,
+ }
+@@ -95,6 +103,7 @@ impl Connection {
+                 self.packets.pop_front();
+             }
+         }
++        self.queued = self.queued.saturating_sub(total_copied_len);
+ 
+         let mut msg_writer = MsgWriter::new(stream);
+ 
+@@ -171,6 +180,9 @@ pub struct Socket {
+     ucred: ucred,
+     /// shutdown(SHUT_WR) was called: further writes fail with EPIPE.
+     write_shutdown: bool,
++    /// The peer has SEND_LIMIT unread bytes from this socket: not writable
++    /// until it reads (it clears this and sends EVENT_WRITE).
++    peer_full: bool,
+ }
+ 
+ impl Socket {
+@@ -192,6 +204,7 @@ impl Socket {
+             awaiting: VecDeque::new(),
+             connection,
+             write_shutdown: false,
++            peer_full: false,
+             //TODO: when should ucred be updated? man 7 unix for SO_PEERCRED says on connect, listen, or socketpair
+             ucred: ucred {
+                 pid: ctx.pid as _,
+@@ -207,8 +220,9 @@ impl Socket {
+             if connection.can_read() {
+                 ready |= EVENT_READ;
+             }
+-            //TODO: block on write buffer
+-            ready |= EVENT_WRITE;
++            if !self.peer_full {
++                ready |= EVENT_WRITE;
++            }
+         }
+         match self.state {
+             State::Listening => {
+@@ -265,6 +279,7 @@ impl Socket {
+             conn.peer = new_socket.primary_id;
+             if let Some(ref mut new_conn) = &mut new_socket.connection {
+                 new_conn.packets.append(&mut conn.packets);
++                new_conn.queued += std::mem::take(&mut conn.queued);
+             }
+         } else {
+             // client is dead
+@@ -664,11 +679,12 @@ impl super::scheme::Socket for Socket {
+         if socket.borrow().write_shutdown {
+             return Err(Error::new(EPIPE));
+         }
+-        let (bytes_written, remote_id) = {
++        let nonblocking = socket.borrow().flags & O_NONBLOCK == O_NONBLOCK || msg_flags.nonblock();
++        let pushed = {
+             let name = socket.borrow().path.clone();
+             let (remote_id, remote_rc) = Socket::get_connected_peer(scheme, socket)?;
+-            let mut socket = remote_rc.borrow_mut();
+-            let connection = socket.require_connected_connection(msg_flags)?;
++            let mut remote = remote_rc.borrow_mut();
++            let connection = remote.require_connected_connection(msg_flags)?;
+             let (pid, uid, gid) = get_uid_gid_from_pid(&scheme.proc_creds_capability, ctx.pid)?;
+ 
+             let packet = DataPacket::from_stream(
+@@ -686,9 +702,23 @@ impl super::scheme::Socket for Socket {
+                 return Ok(0);
+             }
+ 
+-            connection.packets.push_back(packet);
+-            (payload_len, remote_id)
++            // Stream sockets have a bounded buffer: wait (or EAGAIN) while
++            // the peer has SEND_LIMIT unread bytes. One send may go past it.
++            if connection.queued >= SEND_LIMIT {
++                None
++            } else {
++                connection.packets.push_back(packet);
++                connection.queued += payload_len;
++                Some((payload_len, remote_id, connection.queued >= SEND_LIMIT))
++            }
++        };
++        let Some((bytes_written, remote_id, now_full)) = pushed else {
++            socket.borrow_mut().peer_full = true;
++            return Err(Error::new(if nonblocking { EAGAIN } else { EWOULDBLOCK }));
+         };
++        if now_full {
++            socket.borrow_mut().peer_full = true;
++        }
+ 
+         scheme.post_fevent(remote_id, EVENT_READ)?;
+         Ok(bytes_written)
+@@ -725,7 +755,10 @@ impl super::scheme::Socket for Socket {
+                 Err(Error::new(EWOULDBLOCK))
+             };
+         }
+-        Self::recvmsg_inner(&mut socket, scheme, msg_flags, msg_stream)
++        let written = Self::recvmsg_inner(&mut socket, scheme, msg_flags, msg_stream)?;
++        drop(socket);
++        Self::after_read(scheme, socket_rc);
++        Ok(written)
+     }
+ 
+     fn handle_shutdown(
+@@ -898,7 +931,18 @@ impl super::scheme::Socket for Socket {
+                 receiver.require_connected_connection(MsgFlags::default())?
+             };
+ 
++            if !buf.is_empty() && connection.queued >= SEND_LIMIT {
++                drop(receiver);
++                let mut sender = sender.borrow_mut();
++                sender.peer_full = true;
++                return Err(Error::new(if sender.flags & O_NONBLOCK == O_NONBLOCK {
++                    EAGAIN
++                } else {
++                    EWOULDBLOCK
++                }));
++            }
+             if !buf.is_empty() {
++                connection.queued += buf.len();
+                 // Send readable only if it wasn't readable before
+                 let ancillary_data = AncillaryData::new(
+                     Credential::new(ctx.pid as i32, ctx.uid as i32, ctx.gid as i32),
+@@ -966,6 +1010,23 @@ impl super::scheme::Socket for Socket {
+         }
+     }
+ 
++    fn after_read(scheme: &UdsScheme<Self>, socket: &RefCell<Self>) {
++        let (peer, below_limit) = match socket.borrow().connection.as_ref() {
++            Some(connection) => (connection.peer, connection.queued < SEND_LIMIT),
++            None => return,
++        };
++        // A writer that hit SEND_LIMIT can send again (its blocked send is
++        // retried with the other waiting requests).
++        if below_limit {
++            if let Ok(peer_rc) = scheme.get_socket(peer) {
++                let was_full = std::mem::replace(&mut peer_rc.borrow_mut().peer_full, false);
++                if was_full {
++                    let _ = scheme.post_fevent(peer, EVENT_WRITE);
++                }
++            }
++        }
++    }
++
+     fn read_inner(&mut self, buf: &mut [u8], flags: u32) -> Result<usize> {
+         let connection = match self.state {
+             State::Established | State::Accepted | State::Connecting => {
+@@ -1009,6 +1070,7 @@ impl super::scheme::Socket for Socket {
+                 connection.packets.pop_front();
+             }
+         }
++        connection.queued = connection.queued.saturating_sub(total_copied_len);
+ 
+         if total_copied_len > 0 {
+             Ok(total_copied_len)

@@ -1,0 +1,56 @@
+diff --git a/drivers/power/rk3399-powerd/src/scheme.rs b/drivers/power/rk3399-powerd/src/scheme.rs
+index 05425e1aa4790730e5a51efa444851de675ba5c2..701a5ac9fa7fb112920842ab7a9265ef452eb7c4 100644
+--- a/drivers/power/rk3399-powerd/src/scheme.rs
++++ b/drivers/power/rk3399-powerd/src/scheme.rs
+@@ -68,6 +68,9 @@ pub struct Hw {
+     battery: Cached,
+     rtc: Cached,
+     soc_warned: bool,
++    /// Last state of charge in 0..=100; the gauge reports 255 for a while
++    /// after waking up.
++    last_soc: Option<u8>,
+ }
+ 
+ impl Hw {
+@@ -79,6 +82,7 @@ impl Hw {
+             battery: Cached::default(),
+             rtc: Cached::default(),
+             soc_warned: false,
++            last_soc: None,
+         }
+     }
+ 
+@@ -99,22 +103,29 @@ impl Hw {
+             return Ok("status=unknown\nerror=no fuel gauge\n".to_string());
+         };
+         let soc_warned = &mut self.soc_warned;
++        let last_soc = &mut self.last_soc;
+         self.battery.get(|| {
+             let mut s = String::new();
+             match gauge.chip.read(&gauge.i2c) {
+                 Ok(r) => {
+-                    if r.soc > 100 && !*soc_warned {
++                    if r.soc <= 100 {
++                        *last_soc = Some(r.soc);
++                    } else if !*soc_warned {
++                        // Like Linux, keep the previous value (if any).
+                         warn!("CW2015 reports invalid SoC {}%", r.soc);
+                         *soc_warned = true;
+                     }
+-                    let capacity = r.soc.min(100);
++                    let capacity = *last_soc;
+                     let status = match ac {
+-                        Some(true) if capacity >= 100 => "full",
++                        Some(true) if capacity == Some(100) => "full",
+                         Some(true) => "charging",
+                         Some(false) => "discharging",
+                         None => "unknown",
+                     };
+-                    s.push_str(&format!("capacity={capacity}\n"));
++                    match capacity {
++                        Some(c) => s.push_str(&format!("capacity={c}\n")),
++                        None => s.push_str("capacity=unknown\n"),
++                    }
+                     s.push_str(&format!("voltage_uv={}\n", r.voltage_uv));
+                     s.push_str(&format!("status={status}\n"));
+                     if status == "discharging" && r.rrt_min > 0 && r.rrt_min < 0x1fff {

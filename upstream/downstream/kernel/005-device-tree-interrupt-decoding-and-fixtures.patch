@@ -1,0 +1,442 @@
+diff --git a/src/dtb/interrupts.rs b/src/dtb/interrupts.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..f301c2c022334d5585dd7dfc83a1395429ec01fa
+--- /dev/null
++++ b/src/dtb/interrupts.rs
+@@ -0,0 +1,122 @@
++//! Resolve inherited interrupt parents without the pinned fdt parser's
++//! immediate-parent fallback. Root-level RK3399/QEMU devices inherit the
++//! root's interrupt-parent property, not the root node as their controller.
++use super::{irqcell::IrqCell, Fdt, FdtNode};
++use fdt::properties::PHandle;
++
++pub(crate) fn parent<'a>(fdt: &Fdt<'a>, node: FdtNode<'a>) -> Option<FdtNode<'a>> {
++    let mut current = node;
++    loop {
++        if let Some(property) = current.raw_property("interrupt-parent") {
++            let handle = property.as_value::<u32>().ok()?;
++            return fdt.root().resolve_phandle(PHandle::new(handle));
++        }
++        current = current.parent()?;
++        if current.raw_property("interrupt-controller").is_some() {
++            return Some(current);
++        }
++    }
++}
++
++fn cell_count(node: FdtNode<'_>) -> Option<usize> {
++    let count = node
++        .raw_property("#interrupt-cells")?
++        .as_value::<u32>()
++        .ok()?;
++    (1..=4).contains(&count).then_some(count as usize)
++}
++
++pub(crate) fn get<'a>(
++    fdt: &Fdt<'a>,
++    node: FdtNode<'a>,
++    index: usize,
++) -> Option<(FdtNode<'a>, IrqCell)> {
++    // interrupts-extended takes precedence and names each parent explicitly.
++    if let Some(property) = node.raw_property("interrupts-extended") {
++        if property.value.len() % 4 != 0 {
++            return None;
++        }
++        let mut cells = property
++            .value
++            .chunks_exact(4)
++            .map(|bytes| u32::from_be_bytes(bytes.try_into().unwrap()));
++        let mut current = 0;
++        while let Some(handle) = cells.next() {
++            let parent = fdt.root().resolve_phandle(PHandle::new(handle))?;
++            let count = cell_count(parent)?;
++            if cells.len() < count {
++                return None;
++            }
++            let irq = IrqCell::from_cells(cells.by_ref().take(count))?;
++            if current == index {
++                return Some((parent, irq));
++            }
++            current += 1;
++        }
++        return None;
++    }
++    let property = node.raw_property("interrupts")?;
++    let parent = parent(fdt, node)?;
++    let stride = cell_count(parent)? * 4;
++    if property.value.len() % stride != 0 {
++        return None;
++    }
++    let start = index.checked_mul(stride)?;
++    let bytes = property.value.get(start..start.checked_add(stride)?)?;
++    let cells = bytes
++        .chunks_exact(4)
++        .map(|bytes| u32::from_be_bytes(bytes.try_into().unwrap()));
++    Some((parent, IrqCell::from_cells(cells)?))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn fixture() -> std::vec::Vec<u32> {
++        include_bytes!("testdata/interrupts.dtb")
++            .chunks_exact(4)
++            .map(|bytes| u32::from_ne_bytes(bytes.try_into().unwrap()))
++            .collect()
++    }
++
++    #[test]
++    fn root_level_uart_and_timer_inherit_root_interrupt_parent() {
++        let data = fixture();
++        let fdt = Fdt::new(&data).unwrap();
++        let uart = fdt.find_node("/serial@ff1a0000").unwrap();
++        let timer = fdt.find_node("/timer").unwrap();
++        let gic = fdt.find_node("/interrupt-controller@fee00000").unwrap();
++        let (controller, irq) = get(&fdt, uart, 0).unwrap();
++        assert_eq!(controller.id(), gic.id());
++        assert_eq!(irq, IrqCell::L4(0, 100, 4, 0));
++        assert_eq!(get(&fdt, timer, 2).unwrap().1, IrqCell::L4(1, 11, 8, 0));
++        assert!(get(&fdt, timer, 4).is_none());
++    }
++
++    #[test]
++    fn nested_bus_override_and_extended_interrupts_use_correct_controller() {
++        let data = fixture();
++        let fdt = Fdt::new(&data).unwrap();
++        let gpio = fdt.find_node("/gpio").unwrap();
++        let nested = fdt.find_node("/bus/device").unwrap();
++        let (controller, irq) = get(&fdt, nested, 0).unwrap();
++        assert_eq!(controller.id(), gpio.id());
++        assert_eq!(irq, IrqCell::L2(7, 4));
++        let extended = fdt.find_node("/extended").unwrap();
++        assert_eq!(get(&fdt, extended, 0).unwrap().1, IrqCell::L4(0, 100, 4, 0));
++        let (controller, irq) = get(&fdt, extended, 1).unwrap();
++        assert_eq!(controller.id(), gpio.id());
++        assert_eq!(irq, IrqCell::L2(8, 1));
++    }
++
++    #[test]
++    fn maintenance_ppi_resolves_to_self_and_malformed_specifier_is_rejected() {
++        let data = fixture();
++        let fdt = Fdt::new(&data).unwrap();
++        let gic = fdt.find_node("/interrupt-controller@fee00000").unwrap();
++        assert_eq!(get(&fdt, gic, 0).unwrap().0.id(), gic.id());
++        assert!(get(&fdt, fdt.find_node("/truncated").unwrap(), 0).is_none());
++        assert!(get(&fdt, fdt.find_node("/truncated-extended").unwrap(), 0).is_none());
++    }
++}
+diff --git a/src/dtb/irqcell.rs b/src/dtb/irqcell.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..49762daf21fbe51694c7f42a28333079e9717e4c
+--- /dev/null
++++ b/src/dtb/irqcell.rs
+@@ -0,0 +1,72 @@
++/// Device-tree interrupt specifiers. The fourth GICv3 cell is a PPI affinity
++/// partition phandle; zero means there is no partition restriction.
++#[derive(Debug, Copy, Clone, PartialEq, Eq)]
++#[allow(dead_code)]
++pub enum IrqCell {
++    L1(u32),
++    L2(u32, u32),
++    L3(u32, u32, u32),
++    L4(u32, u32, u32, u32),
++}
++
++impl IrqCell {
++    pub(super) fn from_cells(mut cells: impl Iterator<Item = u32>) -> Option<Self> {
++        match (
++            cells.next(),
++            cells.next(),
++            cells.next(),
++            cells.next(),
++            cells.next(),
++        ) {
++            (Some(a), None, None, None, None) => Some(Self::L1(a)),
++            (Some(a), Some(b), None, None, None) => Some(Self::L2(a, b)),
++            (Some(a), Some(b), Some(c), None, None) => Some(Self::L3(a, b, c)),
++            (Some(a), Some(b), Some(c), Some(d), None) => Some(Self::L4(a, b, c, d)),
++            _ => None,
++        }
++    }
++
++    /// A three-cell GIC binding, or a GICv3 binding without a PPI partition.
++    /// Partitioned PPIs require CPU affinity handling that is not implemented.
++    pub(crate) fn gic_v3(self) -> Option<(u32, u32, u32)> {
++        match self {
++            Self::L3(kind, irq, flags) | Self::L4(kind, irq, flags, 0) => Some((kind, irq, flags)),
++            _ => None,
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::IrqCell;
++
++    #[test]
++    fn accepts_rk3399_uart_and_timer_four_cell_specifiers() {
++        let uart = IrqCell::from_cells([0, 100, 4, 0].into_iter()).unwrap();
++        let timer = IrqCell::from_cells([1, 11, 8, 0].into_iter()).unwrap();
++        assert_eq!(uart.gic_v3(), Some((0, 100, 4)));
++        assert_eq!(timer.gic_v3(), Some((1, 11, 8)));
++    }
++
++    #[test]
++    fn preserves_legacy_specifiers_and_rejects_invalid_lengths() {
++        assert_eq!(IrqCell::from_cells([7].into_iter()), Some(IrqCell::L1(7)));
++        assert_eq!(
++            IrqCell::from_cells([7, 4].into_iter()),
++            Some(IrqCell::L2(7, 4))
++        );
++        assert_eq!(
++            IrqCell::from_cells([0, 100, 4].into_iter())
++                .unwrap()
++                .gic_v3(),
++            Some((0, 100, 4))
++        );
++        assert_eq!(IrqCell::from_cells([].into_iter()), None);
++        assert_eq!(IrqCell::from_cells([0, 100, 4, 0, 0].into_iter()), None);
++    }
++
++    #[test]
++    fn rejects_partitioned_ppi_instead_of_discarding_affinity() {
++        assert_eq!(IrqCell::L4(1, 11, 8, 42).gic_v3(), None);
++    }
++}
+diff --git a/src/dtb/irqchip.rs b/src/dtb/irqchip.rs
+index b320d1f6541b1ef07cb04c7ac23fc6cc6b4da998..201f467cb51fdc378a2a7d11fd269943fe6f7f34 100644
+--- a/src/dtb/irqchip.rs
++++ b/src/dtb/irqchip.rs
+@@ -4,37 +4,14 @@ use crate::{
+     sync::CleanLockToken,
+ };
+ use alloc::{boxed::Box, vec::Vec};
+-use fdt::properties::{
+-    interrupts::{InterruptCells, InterruptSpecifier, Interrupts},
+-    Compatible, PHandle,
+-};
++use fdt::properties::{interrupts::InterruptCells, Compatible, PHandle};
+ use syscall::{Error, Result, EINVAL};
+ 
+ pub trait InterruptHandler {
+     fn irq_handler(&mut self, irq: u32, token: &mut CleanLockToken);
+ }
+ 
+-#[derive(Debug, Copy, Clone)]
+-#[allow(dead_code)]
+-pub enum IrqCell {
+-    L1(u32),
+-    L2(u32, u32),
+-    L3(u32, u32, u32),
+-}
+-
+-impl IrqCell {
+-    pub(super) fn from_interrupt_specifier(
+-        interrupt_specifier: InterruptSpecifier<'_>,
+-    ) -> Option<Self> {
+-        let mut iter = interrupt_specifier.iter();
+-        match (iter.next(), iter.next(), iter.next(), iter.next()) {
+-            (Some(a), None, None, None) => Some(IrqCell::L1(a)),
+-            (Some(a), Some(b), None, None) => Some(IrqCell::L2(a, b)),
+-            (Some(a), Some(b), Some(c), None) => Some(IrqCell::L3(a, b, c)),
+-            _ => None,
+-        }
+-    }
+-}
++pub use super::irqcell::IrqCell;
+ 
+ pub trait InterruptController: InterruptHandler {
+     fn irq_init(
+@@ -125,51 +102,28 @@ impl IrqChipList {
+                     match addr {
+                         IrqCell::L1(u32::MAX)
+                         | IrqCell::L2(u32::MAX, _)
+-                        | IrqCell::L3(u32::MAX, _, _) => None,
++                        | IrqCell::L3(u32::MAX, _, _)
++                        | IrqCell::L4(u32::MAX, _, _, _) => None,
+                         _ => Some(addr),
+                     }
+                 }
+ 
+-                if let Some(interrupts) = node.property::<Interrupts>() {
+-                    match interrupts {
+-                        Interrupts::Legacy(interrupts) => {
+-                            let parent_phandle =
+-                                interrupts.interrupt_parent().property::<PHandle>().unwrap();
+-                            debug!("interrupt-parent = 0x{:08x}", parent_phandle.as_u32());
+-                            debug!("interrupts begin:");
+-                            for interrupt in interrupts.iter() {
+-                                if let Some(parent_interrupt) =
+-                                    IrqCell::from_interrupt_specifier(interrupt)
+-                                {
+-                                    debug!("{:?}, ", parent_interrupt);
+-                                    item.parents.push(IrqConnection {
+-                                        parent_phandle,
+-                                        parent: 0,
+-                                        parent_interrupt: gate_interrupt_address(parent_interrupt),
+-                                    });
+-                                }
+-                            }
+-                            debug!("interrupts end");
+-                        }
+-                        Interrupts::Extended(interrupts) => {
+-                            for interrupt in interrupts.iter() {
+-                                if let Some(parent_phandle) =
+-                                    interrupt.interrupt_parent().property::<PHandle>()
+-                                    && let Some(parent_interrupt) =
+-                                        IrqCell::from_interrupt_specifier(
+-                                            interrupt.interrupt_specifier(),
+-                                        )
+-                                {
+-                                    debug!("{:?}, ", parent_interrupt);
+-                                    item.parents.push(IrqConnection {
+-                                        parent_phandle,
+-                                        parent: 0,
+-                                        parent_interrupt: gate_interrupt_address(parent_interrupt),
+-                                    });
+-                                }
+-                            }
+-                        }
++                let mut index = 0;
++                while let Some((parent, irq)) = super::interrupts::get(fdt, node, index) {
++                    index += 1;
++                    // A root GIC's maintenance PPI names the GIC itself.
++                    // It is not a cascade edge in the controller graph.
++                    if parent.id() == node.id() {
++                        continue;
+                     }
++                    let Some(parent_phandle) = parent.property::<PHandle>() else {
++                        continue;
++                    };
++                    item.parents.push(IrqConnection {
++                        parent_phandle,
++                        parent: 0,
++                        parent_interrupt: gate_interrupt_address(irq),
++                    });
+                 }
+ 
+                 self.chips.push(item);
+@@ -305,12 +259,8 @@ impl IrqChipCore {
+     }
+ 
+     pub fn irq_xlate(&self, ic_idx: usize, irq_data: &[u32]) -> Result<usize, Error> {
+-        let irq_data = match irq_data.len() {
+-            1 => IrqCell::L1(irq_data[0]),
+-            2 => IrqCell::L2(irq_data[0], irq_data[1]),
+-            3 => IrqCell::L3(irq_data[0], irq_data[1], irq_data[2]),
+-            _ => return Err(Error::new(EINVAL)),
+-        };
++        let irq_data =
++            IrqCell::from_cells(irq_data.iter().copied()).ok_or_else(|| Error::new(EINVAL))?;
+         self.irq_chip_list.chips[ic_idx].ic.irq_xlate(irq_data)
+     }
+ 
+diff --git a/src/dtb/mod.rs b/src/dtb/mod.rs
+index 8c3e79f29cde0b696cc1b1a0efedc1d7673a1712..58c0212315763f790cb1df3fd6a6373935f3dbb4 100644
+--- a/src/dtb/mod.rs
++++ b/src/dtb/mod.rs
+@@ -1,4 +1,8 @@
+ #[cfg(dtb)]
++pub(crate) mod interrupts;
++#[cfg_attr(not(dtb), allow(dead_code))]
++mod irqcell;
++#[cfg(dtb)]
+ pub mod irqchip;
+ pub mod serial;
+ 
+@@ -6,8 +10,6 @@ pub mod serial;
+ use crate::dtb::irqchip::IrqCell;
+ use crate::startup::memory::{register_memory_region, BootloaderMemoryKind};
+ use core::slice;
+-#[cfg(dtb)]
+-use fdt::properties::interrupts::Interrupts;
+ use fdt::{
+     properties::{
+         cells::{AddressCells, CellSizes, SizeCells},
+@@ -578,33 +580,14 @@ pub fn get_mmio_address(
+     Some(mapped_addr)
+ }
+ 
+-#[cfg_attr(not(dtb), expect(dead_code))]
++#[cfg(dtb)]
+ pub fn interrupt_parent<'a>(fdt: &Fdt<'a>, node: FdtNode<'a>) -> Option<FdtNode<'a>> {
+-    // FIXME traverse device tree up
+-    node.property::<InterruptParent>()
+-        .or_else(|| {
+-            fdt.find_node("/soc")
+-                .and_then(|soc| soc.property::<InterruptParent>())
+-        })
+-        .or_else(|| {
+-            fdt.find_node("/")
+-                .and_then(|node| node.property::<InterruptParent>())
+-        })
+-        .map(|parent| (*parent).clone())
++    interrupts::parent(fdt, node)
+ }
+ 
+ #[cfg(dtb)]
+-pub fn get_interrupt(node: &FdtNode, idx: usize) -> Option<IrqCell> {
+-    let interrupts = node.property::<Interrupts>()?;
+-    match interrupts {
+-        Interrupts::Legacy(interrupts) => interrupts
+-            .iter()
+-            .nth(idx)
+-            .and_then(IrqCell::from_interrupt_specifier),
+-        Interrupts::Extended(interrupts) => interrupts.iter().nth(idx).and_then(|interrupt| {
+-            IrqCell::from_interrupt_specifier(interrupt.interrupt_specifier())
+-        }),
+-    }
++pub fn get_interrupt<'a>(fdt: &Fdt<'a>, node: &FdtNode<'a>, idx: usize) -> Option<IrqCell> {
++    interrupts::get(fdt, *node, idx).map(|(_, irq)| irq)
+ }
+ 
+ pub fn diag_uart_node<'a>(dtb: &Fdt<'a>) -> Option<FdtNode<'a>> {
+diff --git a/src/dtb/testdata/interrupts.dtb b/src/dtb/testdata/interrupts.dtb
+new file mode 100644
+index 0000000000000000000000000000000000000000..6a5025b120a698fcaadfc92a9a9a8099393d7c8b
+GIT binary patch
+literal 832
+zcmZuvyG{c!5S%1P5FiM83Zyg?oJ2%JL2=>_=xLn0O|Wz?*-n(t;Ik<C5q<%o@!2^i
+zVw$_%ot@cT`Fr;J159!N&%pQ#z&(H)0N3cT1IC}>KgB2n696aSpSh84oEWp|TvoJ=
+zGi_Cg$yXweL{DVT1$~sMAJ)3awoksmJaG%`br(TD`n(1XW6t<SPXN<oj>vrvwK2a|
+zj8;{?S}jzZB-J3wM8o$uU5n`r$>p7*-weQ6n1%jVM=|$H>*q=Awbz|)LqD~N<Gsm?
+zyZpB|@si9Ox!jw*-e<Y7<i#4{^QCNcAwFh}vvRl7pttXros*^%-i9FeF5D`<f#bVT
+zi#6}#%%&-nivsMw3|>U+J>+HwuCa&Q)HBXF9o}50j5H2KTX)LoWhEGD!+XR$$x2mO
+X%vD($u{P_&ec7V>P)(WY*kQOooC#!R
+
+literal 0
+HcmV?d00001
+
+diff --git a/src/dtb/testdata/interrupts.dts b/src/dtb/testdata/interrupts.dts
+new file mode 100644
+index 0000000000000000000000000000000000000000..ea9f1ea105c09622e42eba68381d37ea7f1d6333
+--- /dev/null
++++ b/src/dtb/testdata/interrupts.dts
+@@ -0,0 +1,26 @@
++/dts-v1/;
++/ {
++    interrupt-parent = <&gic>;
++    gic: interrupt-controller@fee00000 {
++        compatible = "arm,gic-v3";
++        interrupt-controller;
++        #interrupt-cells = <4>;
++        #address-cells = <0>;
++        interrupts = <1 9 4 0>;
++    };
++    serial@ff1a0000 { interrupts = <0 100 4 0>; };
++    timer { interrupts = <1 13 8 0>, <1 14 8 0>, <1 11 8 0>, <1 10 8 0>; };
++    gpio: gpio {
++        interrupt-controller;
++        #interrupt-cells = <2>;
++        #address-cells = <0>;
++        interrupts = <0 60 4 0>;
++    };
++    bus {
++        interrupt-parent = <&gpio>;
++        device { interrupts = <7 4>; };
++    };
++    extended { interrupts-extended = <&gic 0 100 4 0>, <&gpio 8 1>; };
++    truncated { interrupts = <0 100 4>; };
++    truncated-extended { interrupts-extended = <&gic 0 100>; };
++};

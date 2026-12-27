@@ -1,0 +1,25 @@
+diff --git a/src/header/utmp/mod.rs b/src/header/utmp/mod.rs
+index 8512050b292ec23798a3c35ae92a16f809e1eaee..1f906d8b3520da3396f6ebb34b361f3972b0fee8 100644
+--- a/src/header/utmp/mod.rs
++++ b/src/header/utmp/mod.rs
+@@ -13,15 +13,11 @@ pub unsafe extern "C" fn login_tty(fd: c_int) -> c_int {
+     // Create a new session
+     unistd::setsid();
+ 
+-    // Set controlling terminal
+-    let mut arg: c_int = 0;
+-    if unsafe {
+-        sys_ioctl::ioctl(
+-            fd,
+-            sys_ioctl::TIOCSCTTY,
+-            core::ptr::from_mut::<c_int>(&mut arg).cast::<c_void>(),
+-        )
+-    } != 0
++    // Set controlling terminal. TIOCSCTTY takes the steal flag (0) as the
++    // argument itself, not a pointer to it: a pointer failed with EINVAL, so
++    // login_tty and forkpty always failed.
++    if unsafe { sys_ioctl::ioctl(fd, sys_ioctl::TIOCSCTTY, core::ptr::null_mut::<c_void>()) }
++        != 0
+     {
+         return -1;
+     }

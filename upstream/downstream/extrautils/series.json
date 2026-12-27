@@ -1,0 +1,115 @@
+{
+  "base": "f5e8626a89484549c8ac38525a534d831e64ff31",
+  "tree": "eff288d0ce56f4d92abf1fa5dd868e782c13f6cc",
+  "patches": [
+    {
+      "file": "001-less-a-usable-pager-search-g-g-less-options-pipes.patch",
+      "source": [
+        "0be6b693ad1255c7cd51abe6f37a397aec69197f",
+        "290cdaed1acb34ed76745c85630eb25c990c9bc6"
+      ]
+    },
+    {
+      "file": "002-gzip-gunzip-zcat-streams-options-and-safe-replacement.patch",
+      "source": [
+        "7a70383a79b49352d9afc63f743039223bf07ad4"
+      ]
+    },
+    {
+      "file": "003-tar-gnu-style-options-compression-everywhere-safe-extraction.patch",
+      "source": [
+        "3172e1f635c1625b658d12d65319a78d29f777d3",
+        "5767f4edc3aeb62c12b8d3ea82b08ecef5ac77b2",
+        "079740e3cc5a4d04f98d4ba8b79d3e1dd91b743b"
+      ]
+    },
+    {
+      "file": "004-zip-and-unzip-src-bin-unzip-rs.patch",
+      "source": [
+        "14c4154a58c4e9144d6960dcee2cfa150feb1fbc",
+        "99775b4ea41384ad71bff2a77cc5f16add671e45"
+      ]
+    },
+    {
+      "file": "005-zip-and-unzip-src-bin-zip-rs.patch",
+      "source": [
+        "14c4154a58c4e9144d6960dcee2cfa150feb1fbc",
+        "99775b4ea41384ad71bff2a77cc5f16add671e45"
+      ]
+    },
+    {
+      "file": "006-zip-and-unzip-info-zip-compatible-tools.patch",
+      "source": [
+        "14c4154a58c4e9144d6960dcee2cfa150feb1fbc",
+        "99775b4ea41384ad71bff2a77cc5f16add671e45"
+      ]
+    },
+    {
+      "file": "007-ed-src-bin-ed-rs.patch",
+      "source": [
+        "5ce2110d9b4c99fa624a2fa29f8a5cba07cdc638"
+      ]
+    },
+    {
+      "file": "008-ed-posix-line-editor.patch",
+      "source": [
+        "5ce2110d9b4c99fa624a2fa29f8a5cba07cdc638"
+      ]
+    },
+    {
+      "file": "009-lsof-and-fuser-src-bin-lsof-rs.patch",
+      "source": [
+        "b4a85c818d2529458ec76759ba4f84e7ae5458bd"
+      ]
+    },
+    {
+      "file": "010-lsof-and-fuser.patch",
+      "source": [
+        "b4a85c818d2529458ec76759ba4f84e7ae5458bd"
+      ]
+    },
+    {
+      "file": "011-screen-src-bin-screen-rs.patch",
+      "source": [
+        "88a34a79cf7e1c482567e409a3e9bcf6465d9d32"
+      ]
+    },
+    {
+      "file": "012-screen-terminal-multiplexer-with-detachable-sessions.patch",
+      "source": [
+        "88a34a79cf7e1c482567e409a3e9bcf6465d9d32"
+      ]
+    },
+    {
+      "file": "013-lsof-name-anonymous-pipes-pipe.patch",
+      "source": [
+        "fed8815643390d8c72e82b6c38a3c4cfce2962d3"
+      ]
+    },
+    {
+      "file": "014-gencat-compile-message-catalogs.patch",
+      "source": [
+        "5ac556d4bdbd83b60561f232d0451a91348e9652",
+        "217a6bcb1001667e350a86c6124266718937c1aa"
+      ]
+    },
+    {
+      "file": "015-locale-new-utility-posix-locale-1.patch",
+      "source": [
+        "5961bba89c2bd79f966df158b796eb9438af4d6d"
+      ]
+    },
+    {
+      "file": "016-dig-new-utility-dns-lookups-as-isc-dig.patch",
+      "source": [
+        "1da1487f2e10f19846dc667495c7e779aa446a59"
+      ]
+    },
+    {
+      "file": "017-ntpdate-new-utility-set-the-clock-from-ntp-servers.patch",
+      "source": [
+        "8952410bb4bc2830d0820df5df5cb87ab313978b"
+      ]
+    }
+  ]
+}

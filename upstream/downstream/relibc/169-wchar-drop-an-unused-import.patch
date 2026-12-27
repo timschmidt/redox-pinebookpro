@@ -1,0 +1,13 @@
+diff --git a/src/header/wchar/mod.rs b/src/header/wchar/mod.rs
+index 68f651e496fbad45bb141b1a267960f017e42048..8bb95a17c7280589e61019450ecc2d5459133abb 100644
+--- a/src/header/wchar/mod.rs
++++ b/src/header/wchar/mod.rs
+@@ -21,7 +21,7 @@ use crate::{
+     platform::{
+         self, ERRNO,
+         types::{
+-            c_char, c_double, c_int, c_long, c_longlong, c_uchar, c_ulong, c_ulonglong, c_void,
++            c_char, c_double, c_int, c_long, c_longlong, c_ulong, c_ulonglong, c_void,
+             size_t, wchar_t, wint_t,
+         },
+     },

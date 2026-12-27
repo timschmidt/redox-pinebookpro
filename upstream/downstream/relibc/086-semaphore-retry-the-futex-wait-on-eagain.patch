@@ -1,0 +1,30 @@
+diff --git a/src/sync/semaphore.rs b/src/sync/semaphore.rs
+index 8528524da8cbb89c03122f52ebdf8cd3398b850e..904c2ba3ca726e1f8ac073fbab87ec9f48329d32 100644
+--- a/src/sync/semaphore.rs
++++ b/src/sync/semaphore.rs
+@@ -62,17 +62,22 @@ impl Semaphore {
+                 return Ok(());
+             }
+             // value must be zero
+-            if let Some(timeout) = timeout_opt {
++            let result = if let Some(timeout) = timeout_opt {
+                 let relative = match clock_id {
+                     // FUTEX expect monotonic clock
+                     CLOCK_MONOTONIC => timeout.clone(),
+                     CLOCK_REALTIME => timespec_realtime_to_monotonic(timeout)?,
+                     _ => return Err(Errno(errno::EINVAL)),
+                 };
+-                unsafe { Sys::futex_wait(self.count.ptr(), 0, Some(&relative))? };
++                unsafe { Sys::futex_wait(self.count.ptr(), 0, Some(&relative)) }
+             } else {
+                 // Use futex to wait for the next change, without a timeout
+-                unsafe { Sys::futex_wait(self.count.ptr(), 0, None)? };
++                unsafe { Sys::futex_wait(self.count.ptr(), 0, None) }
++            };
++            match result {
++                // EAGAIN: a post changed the count after try_wait; retry.
++                Ok(()) | Err(Errno(errno::EAGAIN)) => {}
++                Err(err) => return Err(err),
+             }
+         }
+     }

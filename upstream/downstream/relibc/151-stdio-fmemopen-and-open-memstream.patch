@@ -1,0 +1,444 @@
+diff --git a/src/fs.rs b/src/fs.rs
+index 1a65c974f63c485ff78311fd96bb8117006a40d6..b64aecd7c30faa936561e01d8602c56c794d047b 100644
+--- a/src/fs.rs
++++ b/src/fs.rs
+@@ -3,6 +3,7 @@ use crate::{
+     error::{Errno, ResultExt},
+     header::{
+         fcntl::O_CREAT,
++        stdio::memstream::MemFile,
+         sys_stat::stat,
+         unistd::{SEEK_CUR, SEEK_END, SEEK_SET},
+     },
+@@ -13,13 +14,23 @@ use crate::{
+         types::{c_int, mode_t, off_t, ssize_t},
+     },
+ };
+-use core::ops::Deref;
++use alloc::boxed::Box;
++use core::{ops::Deref, ptr};
++
++/// A memory stream standing in for the descriptor (see `MemFile`).
++#[derive(Clone, Copy)]
++pub struct MemPtr(*mut MemFile);
++// Like the descriptor it replaces, it's up to the user to serialize access.
++unsafe impl Send for MemPtr {}
++unsafe impl Sync for MemPtr {}
+ 
+ pub struct File {
+     pub fd: c_int,
+     /// To avoid self referential FILE struct that needs both a reader and a writer,
+     /// make "reference" files that share fd but don't close on drop.
+     pub reference: bool,
++    /// Not null for a memory stream, whose `fd` is -1.
++    pub mem: MemPtr,
+ }
+ 
+ impl File {
+@@ -28,7 +39,29 @@ impl File {
+         Self {
+             fd,
+             reference: false,
++            mem: MemPtr(ptr::null_mut()),
++        }
++    }
++
++    /// A memory stream; dropping the (non-reference) file drops `mem`.
++    pub fn from_mem(mem: Box<MemFile>) -> Self {
++        Self {
++            fd: -1,
++            reference: false,
++            mem: MemPtr(Box::into_raw(mem)),
++        }
++    }
++
++    pub fn is_mem(&self) -> bool {
++        !self.mem.0.is_null()
++    }
++
++    /// `lseek()`, or its memory stream equivalent.
++    pub fn lseek(&self, off: off_t, whence: c_int) -> Result<off_t, Errno> {
++        if self.is_mem() {
++            return unsafe { (*self.mem.0).seek(off, whence) };
+         }
++        Sys::lseek(self.fd, off, whence)
+     }
+ 
+     pub fn open(path: CStr, oflag: c_int) -> Result<Self, Errno> {
+@@ -80,12 +113,17 @@ impl File {
+         Self {
+             fd: self.fd,
+             reference: true,
++            mem: self.mem,
+         }
+     }
+ }
+ 
+ impl io::Read for &File {
+     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
++        if self.is_mem() {
++            return unsafe { (*self.mem.0).read(buf) }
++                .map_err(|e| io::Error::from_raw_os_error(e.0));
++        }
+         match Sys::read(self.fd, buf).map(|read| read as ssize_t).or_minus_one_errno() /* TODO */ {
+             -1 => Err(io::last_os_error()),
+             ok => Ok(ok.cast_unsigned()),
+@@ -95,6 +133,10 @@ impl io::Read for &File {
+ 
+ impl io::Write for &File {
+     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
++        if self.is_mem() {
++            return unsafe { (*self.mem.0).write(buf) }
++                .map_err(|e| io::Error::from_raw_os_error(e.0));
++        }
+         match Sys::write(self.fd, buf)
+             .map(|read| read as ssize_t)
+             .or_minus_one_errno()
+@@ -117,7 +159,7 @@ impl io::Seek for &File {
+             io::SeekFrom::End(end) => (end as off_t, SEEK_END),
+         };
+ 
+-        Ok(Sys::lseek(self.fd, offset, whence)?.cast_unsigned())
++        Ok(self.lseek(offset, whence)?.cast_unsigned())
+     }
+ }
+ 
+@@ -153,6 +195,12 @@ impl Deref for File {
+ 
+ impl Drop for File {
+     fn drop(&mut self) {
++        if self.is_mem() {
++            if !self.reference {
++                drop(unsafe { Box::from_raw(self.mem.0) });
++            }
++            return;
++        }
+         if !self.reference
+             && let Err(e) = Sys::close(self.fd)
+         {
+diff --git a/src/header/stdio/helpers.rs b/src/header/stdio/helpers.rs
+index fd6ffdcf33a659a77bd2196acdb4adf1ac6d1827..2aa6465e89a0edff4695f7f3e44ea634881de7ac 100644
+--- a/src/header/stdio/helpers.rs
++++ b/src/header/stdio/helpers.rs
+@@ -79,13 +79,17 @@ pub fn _fdopen(fd: c_int, mode: CStr) -> Result<Box<FILE>, Errno> {
+         flags |= F_APP;
+     }
+ 
+-    let file = File::new(fd);
++    Ok(new_file(File::new(fd), flags))
++}
++
++/// A buffered stream on `file`, with `FILE` flags `flags`.
++pub fn new_file(file: File, flags: c_int) -> Box<FILE> {
+     let writer = BufWriter::new(unsafe { file.get_ref() });
+     const MUTEX_ATTR: pthread::RlctMutexAttr = pthread::RlctMutexAttr {
+         ty: pthread::PTHREAD_MUTEX_RECURSIVE,
+         ..pthread::RlctMutexAttr::default_const()
+     };
+-    Ok(Box::new(FILE {
++    Box::new(FILE {
+         lock: pthread::RlctMutex::new(&MUTEX_ATTR).unwrap(),
+         file,
+         flags,
+@@ -96,5 +100,5 @@ pub fn _fdopen(fd: c_int, mode: CStr) -> Result<Box<FILE>, Errno> {
+         writer: super::FileInnerWriter::Buf(writer),
+         pid: None,
+         orientation: 0,
+-    }))
++    })
+ }
+diff --git a/src/header/stdio/memstream.rs b/src/header/stdio/memstream.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..bea5dd83ae4339be036dffed510ff3f1f7a70268
+--- /dev/null
++++ b/src/header/stdio/memstream.rs
+@@ -0,0 +1,235 @@
++//! Memory streams: `fmemopen()` and `open_memstream()`.
++//!
++//! The stream's `File` points at a [`MemFile`] instead of a descriptor;
++//! `crate::fs::File` sends reads, writes and seeks here.
++
++use alloc::boxed::Box;
++use core::ptr;
++
++use super::{FILE, constants::F_NORD, constants::F_NOWR, helpers};
++use crate::{
++    c_str::CStr,
++    error::{Errno, ResultExtPtrMut},
++    fs::File,
++    header::{
++        errno::{EINVAL, ENOMEM, ENOSPC, EOVERFLOW},
++        stdlib::{calloc, free, realloc},
++        unistd::{SEEK_CUR, SEEK_END, SEEK_SET},
++    },
++    platform::types::{c_char, c_int, c_void, off_t, size_t},
++};
++
++enum Kind {
++    /// `open_memstream()`: a growing `malloc()`ed buffer, published to the
++    /// caller through these pointers.
++    Dynamic {
++        bufp: *mut *mut c_char,
++        sizep: *mut size_t,
++    },
++    /// `fmemopen()`: a buffer of fixed size, freed at close if `owned`.
++    Fixed { owned: bool },
++}
++
++pub struct MemFile {
++    buf: *mut u8,
++    /// Bytes `buf` holds.
++    cap: usize,
++    /// End of the data.
++    len: usize,
++    pos: usize,
++    append: bool,
++    readable: bool,
++    writable: bool,
++    kind: Kind,
++}
++
++impl MemFile {
++    pub fn read(&mut self, out: &mut [u8]) -> Result<usize, Errno> {
++        if !self.readable {
++            return Err(Errno(crate::header::errno::EBADF));
++        }
++        let n = self.len.saturating_sub(self.pos).min(out.len());
++        unsafe { ptr::copy_nonoverlapping(self.buf.add(self.pos), out.as_mut_ptr(), n) };
++        self.pos += n;
++        Ok(n)
++    }
++
++    pub fn write(&mut self, data: &[u8]) -> Result<usize, Errno> {
++        if !self.writable {
++            return Err(Errno(crate::header::errno::EBADF));
++        }
++        if self.append {
++            self.pos = self.len;
++        }
++        let n = match self.kind {
++            Kind::Dynamic { .. } => {
++                let end = self.pos.checked_add(data.len()).ok_or(Errno(EOVERFLOW))?;
++                // Room for the terminating null byte too.
++                self.reserve(end + 1)?;
++                if self.pos > self.len {
++                    // Written past the end after a seek: the gap reads as 0.
++                    unsafe { ptr::write_bytes(self.buf.add(self.len), 0, self.pos - self.len) };
++                }
++                data.len()
++            }
++            Kind::Fixed { .. } => {
++                let n = self.cap.saturating_sub(self.pos).min(data.len());
++                if n == 0 && !data.is_empty() {
++                    return Err(Errno(ENOSPC));
++                }
++                n
++            }
++        };
++        unsafe { ptr::copy_nonoverlapping(data.as_ptr(), self.buf.add(self.pos), n) };
++        self.pos += n;
++        if self.pos > self.len {
++            self.len = self.pos;
++            if self.len < self.cap {
++                unsafe { *self.buf.add(self.len) = 0 };
++            }
++        }
++        self.publish();
++        Ok(n)
++    }
++
++    pub fn seek(&mut self, off: off_t, whence: c_int) -> Result<off_t, Errno> {
++        let base = match whence {
++            SEEK_SET => 0,
++            SEEK_CUR => self.pos,
++            SEEK_END => self.len,
++            _ => return Err(Errno(EINVAL)),
++        };
++        let base = off_t::try_from(base).map_err(|_| Errno(EOVERFLOW))?;
++        let new = base.checked_add(off).ok_or(Errno(EOVERFLOW))?;
++        let new = usize::try_from(new).map_err(|_| Errno(EINVAL))?;
++        if matches!(self.kind, Kind::Fixed { .. }) && new > self.cap {
++            return Err(Errno(EINVAL));
++        }
++        self.pos = new;
++        self.publish();
++        off_t::try_from(new).map_err(|_| Errno(EOVERFLOW))
++    }
++
++    fn reserve(&mut self, need: usize) -> Result<(), Errno> {
++        if need <= self.cap {
++            return Ok(());
++        }
++        let cap = need.max(self.cap.saturating_mul(2)).max(64);
++        let buf = unsafe { realloc(self.buf.cast(), cap) }.cast::<u8>();
++        if buf.is_null() {
++            return Err(Errno(ENOMEM));
++        }
++        self.buf = buf;
++        self.cap = cap;
++        Ok(())
++    }
++
++    /// Tell an `open_memstream()` caller where the data is and how long it
++    /// is: up to the position or the end, whichever comes first.
++    fn publish(&mut self) {
++        if let Kind::Dynamic { bufp, sizep } = self.kind {
++            unsafe {
++                *bufp = self.buf.cast();
++                *sizep = self.pos.min(self.len);
++            }
++        }
++    }
++}
++
++impl Drop for MemFile {
++    fn drop(&mut self) {
++        match self.kind {
++            Kind::Dynamic { .. } => self.publish(),
++            Kind::Fixed { owned: true } => unsafe { free(self.buf.cast()) },
++            Kind::Fixed { owned: false } => {}
++        }
++    }
++}
++
++fn mem_file(mem: MemFile, flags: c_int) -> *mut FILE {
++    Box::into_raw(helpers::new_file(File::from_mem(Box::new(mem)), flags))
++}
++
++/// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/fmemopen.html>.
++///
++/// # Safety
++/// `buf`, if not null, must hold `size` bytes and outlive the stream;
++/// `mode` must be a string.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn fmemopen(buf: *mut c_void, size: size_t, mode: *const c_char) -> *mut FILE {
++    let mode = unsafe { CStr::from_ptr(mode) };
++    (|| {
++        let first = mode.first();
++        if size == 0 || !matches!(first, b'r' | b'w' | b'a') {
++            return Err(Errno(EINVAL));
++        }
++        let plus = mode.contains(b'+');
++        let owned = buf.is_null();
++        let buf = if owned {
++            unsafe { calloc(size, 1) }.cast::<u8>()
++        } else {
++            buf.cast::<u8>()
++        };
++        if buf.is_null() {
++            return Err(Errno(ENOMEM));
++        }
++        let len = match first {
++            b'r' => size,
++            b'w' => {
++                unsafe { *buf = 0 };
++                0
++            }
++            // Appending starts at the first null byte.
++            _ => (0..size)
++                .find(|&i| unsafe { *buf.add(i) } == 0)
++                .unwrap_or(size),
++        };
++        let mem = MemFile {
++            buf,
++            cap: size,
++            len,
++            pos: if first == b'a' { len } else { 0 },
++            append: first == b'a',
++            readable: first == b'r' || plus,
++            writable: first != b'r' || plus,
++            kind: Kind::Fixed { owned },
++        };
++        let flags = if plus {
++            0
++        } else if first == b'r' {
++            F_NOWR
++        } else {
++            F_NORD
++        };
++        Ok(mem_file(mem, flags))
++    })()
++    .or_errno_null_mut()
++}
++
++/// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/open_memstream.html>.
++///
++/// # Safety
++/// `bufp` and `sizep` must stay valid until the stream is closed.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn open_memstream(bufp: *mut *mut c_char, sizep: *mut size_t) -> *mut FILE {
++    (|| {
++        if bufp.is_null() || sizep.is_null() {
++            return Err(Errno(EINVAL));
++        }
++        let mut mem = MemFile {
++            buf: ptr::null_mut(),
++            cap: 0,
++            len: 0,
++            pos: 0,
++            append: false,
++            readable: false,
++            writable: true,
++            kind: Kind::Dynamic { bufp, sizep },
++        };
++        mem.reserve(1)?;
++        unsafe { *mem.buf = 0 };
++        mem.publish();
++        Ok(mem_file(mem, F_NORD))
++    })()
++    .or_errno_null_mut()
++}
+diff --git a/src/header/stdio/mod.rs b/src/header/stdio/mod.rs
+index be24b9b5d5dada77c8f7512912745707ec000356..639385dccb0507d29a047e38eb04332e8ab5d291 100644
+--- a/src/header/stdio/mod.rs
++++ b/src/header/stdio/mod.rs
+@@ -51,6 +51,7 @@ mod getdelim;
+ 
+ mod ext;
+ mod helpers;
++pub mod memstream;
+ pub mod printf;
+ pub mod reader;
+ pub mod scanf;
+@@ -501,6 +502,12 @@ pub unsafe extern "C" fn fclose(stream: *mut FILE) -> c_int {
+     unsafe { flockfile(stream) };
+ 
+     let mut r = stream.flush().is_err();
++    if stream.file.is_mem() {
++        // Whatever didn't fit is lost; dropping the stream frees the memory.
++        stream.writer.purge();
++        drop(unsafe { Box::from_raw(stream) });
++        return c_int::from(r);
++    }
+     // TODO: better error handling
+     let close = Sys::close(*stream.file).map(|()| 0).or_minus_one_errno() == -1;
+     r = r || close;
+@@ -683,6 +690,10 @@ pub unsafe extern "C" fn fgets(
+ #[unsafe(no_mangle)]
+ pub unsafe extern "C" fn fileno(stream: *mut FILE) -> c_int {
+     let stream = unsafe { (*stream).lock() };
++    if stream.file.is_mem() {
++        platform::ERRNO.set(errno::EBADF);
++        return -1;
++    }
+     *stream.file
+ }
+ 
+@@ -901,7 +912,7 @@ pub unsafe fn fseek_locked(stream: &mut FILE, mut off: off_t, whence: c_int) ->
+         return -1;
+     }
+ 
+-    if Sys::lseek(*stream.file, off, whence).or_minus_one_errno() < 0 {
++    if stream.file.lseek(off, whence).or_minus_one_errno() < 0 {
+         return -1;
+     }
+ 
+@@ -938,7 +949,7 @@ pub unsafe extern "C" fn ftello(stream: *mut FILE) -> off_t {
+ }
+ 
+ pub unsafe extern "C" fn ftell_locked(stream: &mut FILE) -> off_t {
+-    let pos = Sys::lseek(*stream.file, 0, SEEK_CUR).or_minus_one_errno();
++    let pos = stream.file.lseek(0, SEEK_CUR).or_minus_one_errno();
+     if pos < 0 {
+         return -1;
+     }

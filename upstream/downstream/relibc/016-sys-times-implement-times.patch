@@ -1,0 +1,168 @@
+diff --git a/src/header/mod.rs b/src/header/mod.rs
+index dffef13cb1e939ee671898789c3d30c293f45d0f..5478f60a6c747cc0b9944ef343a1ff5b95d6c324 100644
+--- a/src/header/mod.rs
++++ b/src/header/mod.rs
+@@ -173,7 +173,7 @@ pub mod sys_syscall;
+ pub mod sys_time;
+ #[deprecated]
+ pub mod sys_timeb;
+-//pub mod sys_times;
++pub mod sys_times;
+ pub mod arch_aarch64_user;
+ pub mod arch_riscv64_user;
+ pub mod arch_x64_user;
+diff --git a/src/header/sys_times/mod.rs b/src/header/sys_times/mod.rs
+index bf4cb3e757746d9918c60bac464f42e0cdfc8c5a..d001d35fc235459d8659b5a33761469a6ae65547 100644
+--- a/src/header/sys_times/mod.rs
++++ b/src/header/sys_times/mod.rs
+@@ -2,19 +2,71 @@
+ //!
+ //! See <https://pubs.opengroup.org/onlinepubs/9799919799/basedefs/sys_times.h.html>.
+ 
+-use crate::platform::types::clock_t;
++use core::mem::MaybeUninit;
++
++use crate::{
++    error::ResultExt,
++    header::{
++        sys_resource::{RUSAGE_CHILDREN, RUSAGE_SELF, rusage},
++        sys_select::timeval,
++        time::{CLOCK_MONOTONIC, timespec},
++        unistd::{_SC_CLK_TCK, sysconf},
++    },
++    out::Out,
++    platform::{
++        Pal, Sys,
++        types::clock_t,
++    },
++};
+ 
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/basedefs/sys_times.h.html>.
+ #[repr(C)]
+ pub struct tms {
+-    tms_utime: clock_t,
+-    tms_stime: clock_t,
+-    tms_cutime: clock_t,
+-    tms_cstime: clock_t,
++    pub tms_utime: clock_t,
++    pub tms_stime: clock_t,
++    pub tms_cutime: clock_t,
++    pub tms_cstime: clock_t,
++}
++
++fn ticks(sec: i64, usec: i64, hz: i64) -> clock_t {
++    (sec * hz + usec * hz / 1_000_000) as clock_t
++}
++
++fn usage(who: i32, hz: i64) -> Result<(clock_t, clock_t), crate::error::Errno> {
++    let mut r = MaybeUninit::<rusage>::uninit();
++    Sys::getrusage(who, Out::from_uninit_mut(&mut r))?;
++    // SAFETY: getrusage succeeded and initialized it.
++    let r = unsafe { r.assume_init() };
++    let t = |tv: timeval| ticks(tv.tv_sec as i64, tv.tv_usec as i64, hz);
++    Ok((t(r.ru_utime), t(r.ru_stime)))
+ }
+ 
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/times.html>.
++///
++/// Returns the elapsed real time in clock ticks since an arbitrary point
++/// (the monotonic clock's epoch) and fills `out` with the CPU times of the
++/// process and of its waited-for children.
+ #[unsafe(no_mangle)]
+-pub extern "C" fn times(out: *mut tms) -> clock_t {
+-    todo_panic!(0, "TODO: times not implemented");
++pub unsafe extern "C" fn times(out: *mut tms) -> clock_t {
++    let hz = i64::from(unsafe { sysconf(_SC_CLK_TCK) }).max(1);
++    let result = (|| {
++        let (utime, stime) = usage(RUSAGE_SELF, hz)?;
++        let (cutime, cstime) = usage(RUSAGE_CHILDREN, hz)?;
++        let mut now = MaybeUninit::<timespec>::uninit();
++        Sys::clock_gettime(CLOCK_MONOTONIC, Out::from_uninit_mut(&mut now))?;
++        // SAFETY: clock_gettime succeeded and initialized it.
++        let now = unsafe { now.assume_init() };
++        if !out.is_null() {
++            unsafe {
++                out.write(tms {
++                    tms_utime: utime,
++                    tms_stime: stime,
++                    tms_cutime: cutime,
++                    tms_cstime: cstime,
++                });
++            }
++        }
++        Ok(ticks(now.tv_sec as i64, (now.tv_nsec / 1000) as i64, hz))
++    })();
++    result.or_minus_one_errno()
+ }
+diff --git a/tests/Makefile.tests.mk b/tests/Makefile.tests.mk
+index 6e7e7ab94e9103601180e1d72f3f579aac433582..06e9ca25a7800fb5d9f2cb6019db40ae0c5076e9 100644
+--- a/tests/Makefile.tests.mk
++++ b/tests/Makefile.tests.mk
+@@ -29,8 +29,6 @@ FAILING_TESTS += sigqueue
+ FAILING_TESTS += pthread/customstack
+ # Returning garbage values
+ FAILING_TESTS += sys_resource/getrusage
+-# No times.h header
+-#FAILING_TESTS += time/times
+ # Incomplete in redox, ENOSYS in linux, EACCESS in glibc
+ #FAILING_TESTS += spawn
+ 
+@@ -314,6 +312,7 @@ VARIED_NAMES=\
+ 	sys_time/utimes \
+ 	sys_utsname/uname \
+ 	time/gettimeofday \
++	time/times \
+ 	unistd/chdir \
+ 	unistd/getcwd \
+ 	unistd/gethostname \
+diff --git a/tests/time/times.c b/tests/time/times.c
+index 018f9423e7d86c08b3363ab6db1b4fe6af0658e3..a0f043be3803dda357cbdb7a77d48e50c434f76e 100644
+--- a/tests/time/times.c
++++ b/tests/time/times.c
+@@ -1,17 +1,39 @@
+ #include <stdio.h>
+ #include <sys/times.h>
++#include <time.h>
+ #include <unistd.h>
+ 
+ #include "test_helpers.h"
+ 
+ int main(void) {
+-    struct tms tms;
++    struct tms start, end;
++    long hz = sysconf(_SC_CLK_TCK);
++    ERROR_IF(sysconf, hz, <= 0);
+ 
+-    int status = times(&tms);
+-    ERROR_IF(times, status, == (time_t)-1);
++    clock_t real_start = times(&start);
++    ERROR_IF(times, real_start, == (clock_t)-1);
+ 
+-    printf("tm_utime: %ld\n", tms.tms_utime);
+-    printf("tm_stime: %ld\n", tms.tms_stime);
+-    printf("tm_cutime: %ld\n", tms.tms_cutime);
+-    printf("tm_cstime: %ld\n", tms.tms_cstime);
++    // Burn about half a second of CPU time.
++    clock_t cpu_start = clock();
++    volatile unsigned long spin = 0;
++    while (clock() - cpu_start < CLOCKS_PER_SEC / 2) {
++        spin++;
++    }
++
++    clock_t real_end = times(&end);
++    ERROR_IF(times, real_end, == (clock_t)-1);
++
++    clock_t cpu = (end.tms_utime + end.tms_stime) - (start.tms_utime + start.tms_stime);
++    clock_t real = real_end - real_start;
++    printf("hz: %ld, cpu: %ld ticks, real: %ld ticks\n", hz, (long)cpu, (long)real);
++
++    // At least 0.4 s of CPU time, and wall time is at least the CPU time.
++    if (cpu < hz * 4 / 10 || real < cpu - hz / 10) {
++        fprintf(stderr, "unexpected tick counts\n");
++        return 1;
++    }
++
++    // A null buffer is allowed by Linux and the BSDs.
++    ERROR_IF(times, times(NULL), == (clock_t)-1);
++    return 0;
+ }

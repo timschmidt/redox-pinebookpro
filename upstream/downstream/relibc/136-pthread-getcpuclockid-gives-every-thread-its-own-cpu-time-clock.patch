@@ -1,0 +1,85 @@
+diff --git a/src/platform/redox/mod.rs b/src/platform/redox/mod.rs
+index bd5af6f299e5468e4f1f2049519066358b402087..43f61ad316fff11efd4dc1092792a910bb28c92b 100644
+--- a/src/platform/redox/mod.rs
++++ b/src/platform/redox/mod.rs
+@@ -104,6 +104,26 @@ fn round_up_to_page_size(val: usize) -> Option<usize> {
+         .map(|val| (val - 1) / PAGE_SIZE * PAGE_SIZE)
+ }
+ 
++/// CPU-time clock ids of threads, as Linux makes them: negative, the low
++/// three bits 6 (or 7 for a descriptor in the lower table), the rest the
++/// complement of the thread descriptor's index.
++pub(crate) fn thread_cpu_clock_id(thread_fd: usize) -> Option<clockid_t> {
++    let upper = thread_fd & syscall::UPPER_FDTBL_TAG != 0;
++    let index = c_int::try_from(thread_fd & !syscall::UPPER_FDTBL_TAG).ok()?;
++    if index > (c_int::MAX >> 3) {
++        return None;
++    }
++    Some(!(index << 3) & !7 | if upper { 6 } else { 7 })
++}
++
++fn thread_cpu_clock_fd(clk_id: clockid_t) -> Option<usize> {
++    if clk_id >= 0 || clk_id & 6 != 6 {
++        return None;
++    }
++    let index = usize::try_from(!(clk_id >> 3)).ok()?;
++    Some(if clk_id & 7 == 6 { index | syscall::UPPER_FDTBL_TAG } else { index })
++}
++
+ fn cvt_uid(id: uid_t) -> Result<Option<u32>> {
+     // (uid_t)-1 leaves the id unchanged.
+     if id == uid_t::MAX {
+@@ -240,6 +260,7 @@ impl Pal for Sys {
+             CLOCK_MONOTONIC | CLOCK_PROCESS_CPUTIME_ID | CLOCK_THREAD_CPUTIME_ID => {
+                 "/scheme/time/4/getres"
+             }
++            id if thread_cpu_clock_fd(id).is_some() => "/scheme/time/4/getres",
+             _ => return Err(Errno(EINVAL)),
+         };
+         let timerfd = FdGuard::open_into_upper(path, syscall::O_RDONLY)?;
+@@ -261,7 +282,23 @@ impl Pal for Sys {
+         Ok(())
+     }
+ 
+-    fn clock_gettime(clk_id: clockid_t, tp: Out<timespec>) -> Result<()> {
++    fn clock_gettime(clk_id: clockid_t, mut tp: Out<timespec>) -> Result<()> {
++        if let Some(thread_fd) = thread_cpu_clock_fd(clk_id) {
++            // Another thread's CPU-time clock (pthread_getcpuclockid): the
++            // kernel's CLOCK_THREAD_CPUTIME_ID is the caller's only.
++            let cputime = FdGuard::new(
++                redox_rt::sys::dup(thread_fd, b"cputime").map_err(|_| Errno(EINVAL))?,
++            );
++            let mut redox_ts = syscall::TimeSpec::default();
++            let len = mem::size_of::<syscall::TimeSpec>();
++            let buffer =
++                unsafe { slice::from_raw_parts_mut((&raw mut redox_ts).cast::<u8>(), len) };
++            if redox_rt::sys::posix_read(cputime.as_raw_fd(), buffer)? < len {
++                return Err(Errno(EIO));
++            }
++            tp.write((&redox_ts).into());
++            return Ok(());
++        }
+         libredox::clock_gettime(clk_id as usize, tp)?;
+         Ok(())
+     }
+diff --git a/src/pthread/mod.rs b/src/pthread/mod.rs
+index 515a2ffea5e188494faa4fe9c7e8a76b56902303..281387660671894da8f9a431be7edf54e333b2e4 100644
+--- a/src/pthread/mod.rs
++++ b/src/pthread/mod.rs
+@@ -483,7 +483,15 @@ pub fn set_cancel_type(ty: c_int) -> Result<c_int, Errno> {
+     })
+ }
+ pub fn get_cpu_clkid(thread: &Pthread) -> Result<clockid_t, Errno> {
+-    // The kernel only has a CPU-time clock for the calling thread.
++    // A clock of its own for each thread, as on Linux (CPython checks it
++    // is not CLOCK_THREAD_CPUTIME_ID): clock_gettime reads the thread's CPU
++    // time through its thread descriptor.
++    #[cfg(target_os = "redox")]
++    {
++        let thread_fd = unsafe { (*thread.os_tid.get()).thread_fd };
++        crate::platform::sys::thread_cpu_clock_id(thread_fd).ok_or(Errno(ENOENT))
++    }
++    #[cfg(not(target_os = "redox"))]
+     match current_thread() {
+         Some(cur) if ptr::eq(cur, thread) => Ok(crate::header::time::CLOCK_THREAD_CPUTIME_ID),
+         _ => Err(Errno(ENOENT)),

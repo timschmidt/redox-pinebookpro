@@ -1,0 +1,12 @@
+{
+  "base": "84288a2f5dd35d7d64bf3c0aba063f9f81ff48c2",
+  "tree": "9474d0652f2a61d821d2cf1752b36aaf09c6d09c",
+  "patches": [
+    {
+      "file": "001-open-a-volume-without-allocator-replay-or-writes.patch",
+      "source": [
+        "17bfbf5db110fac7761818bcf2abf7d9856cfe5d"
+      ]
+    }
+  ]
+}

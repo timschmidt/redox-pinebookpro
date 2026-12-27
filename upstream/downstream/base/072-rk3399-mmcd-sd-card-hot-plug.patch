@@ -1,0 +1,529 @@
+diff --git a/drivers/storage/driver-block/src/lib.rs b/drivers/storage/driver-block/src/lib.rs
+index c867468c07b0366fa23e8caf8be127f5c27e0f40..125b958370916adcbb49d4c9c50695e426cb0cd5 100644
+--- a/drivers/storage/driver-block/src/lib.rs
++++ b/drivers/storage/driver-block/src/lib.rs
+@@ -17,7 +17,7 @@ use scheme_utils::{FpathWriter, HandleMap};
+ use syscall::dirent::DirentBuf;
+ use syscall::schemev2::NewFdFlags;
+ use syscall::{
+-    Error, Result, Stat, EACCES, EAGAIN, EBADF, EINTR, EINVAL, EISDIR, ENOENT, ENOLCK, EOPNOTSUPP,
++    Error, Result, Stat, EACCES, EAGAIN, EBADF, EINTR, EINVAL, EISDIR, ENODEV, ENOENT, ENOLCK, EOPNOTSUPP,
+     EOVERFLOW, EWOULDBLOCK, MODE_DIR, MODE_FILE, O_DIRECTORY, O_STAT,
+ };
+ 
+@@ -329,6 +329,34 @@ impl<T: Disk> DiskScheme<T> {
+         self.socket.inner()
+     }
+ 
++    /// Add a disk (a newly inserted removable medium) as `id`, reading its
++    /// partition table. Replaces nothing: `id` must not be in use.
++    pub fn insert_disk(&mut self, id: u32, disk: T, executor: &impl ExecutorTrait) {
++        assert!(!self.inner.disks.contains_key(&id), "disk {id} already present");
++        self.inner
++            .disks
++            .insert(id, DiskWrapper::new(disk, executor));
++    }
++
++    /// Remove disk `id` (its medium went away) and hand it back. Handles
++    /// still open on it or its partitions become stale and fail with
++    /// ENODEV from now on, even if another medium is later inserted under
++    /// the same id.
++    pub fn remove_disk(&mut self, id: u32) -> Option<T> {
++        let disk = self.inner.disks.remove(&id)?;
++        for (_, handle) in self.inner.handles.iter_mut() {
++            match *handle {
++                Handle::Disk(i) | Handle::Partition(i, _) if i == id => *handle = Handle::Stale,
++                _ => {}
++            }
++        }
++        Some(disk.disk)
++    }
++
++    pub fn has_disk(&self, id: u32) -> bool {
++        self.inner.disks.contains_key(&id)
++    }
++
+     /// Process pending and new requests.
+     ///
+     /// This needs to be called each time there is a new event on the scheme.
+@@ -385,6 +413,8 @@ enum Handle {
+     List(Vec<u8>),       // entries
+     Disk(u32),           // disk num
+     Partition(u32, u32), // disk num, part num
++    /// A disk or partition whose medium was removed.
++    Stale,
+     SchemeRoot,
+ }
+ 
+@@ -591,6 +621,7 @@ impl<T: Disk> SchemeAsync for DiskSchemeInner<T> {
+                 stat.st_blksize = disk.block_size();
+                 Ok(())
+             }
++            Handle::Stale => Err(Error::new(ENODEV)),
+             Handle::SchemeRoot => Err(Error::new(EBADF)),
+         }
+     }
+@@ -605,6 +636,7 @@ impl<T: Disk> SchemeAsync for DiskSchemeInner<T> {
+                 Handle::Partition(disk_num, part_num) => {
+                     write!(w, "{disk_num}p{part_num}").unwrap();
+                 }
++                Handle::Stale => return Err(Error::new(ENODEV)),
+                 Handle::SchemeRoot => return Err(Error::new(EBADF)),
+             }
+             Ok(())
+@@ -639,6 +671,7 @@ impl<T: Disk> SchemeAsync for DiskSchemeInner<T> {
+                 let block = offset / u64::from(disk.block_size());
+                 disk.read(Some(part_num as usize), block, buf).await
+             }
++            Handle::Stale => Err(Error::new(ENODEV)),
+             Handle::SchemeRoot => Err(Error::new(EBADF)),
+         }
+     }
+@@ -663,6 +696,7 @@ impl<T: Disk> SchemeAsync for DiskSchemeInner<T> {
+                 let block = offset / u64::from(disk.block_size());
+                 disk.write(Some(part_num as usize), block, buf).await
+             }
++            Handle::Stale => Err(Error::new(ENODEV)),
+             Handle::SchemeRoot => Err(Error::new(EBADF)),
+         }
+     }
+@@ -686,6 +720,7 @@ impl<T: Disk> SchemeAsync for DiskSchemeInner<T> {
+ 
+                 part.size * u64::from(disk.block_size())
+             }
++            Handle::Stale => return Err(Error::new(ENODEV)),
+             Handle::SchemeRoot => return Err(Error::new(EBADF)),
+         })
+     }
+diff --git a/drivers/storage/rk3399-mmcd/src/dt.rs b/drivers/storage/rk3399-mmcd/src/dt.rs
+index 409e1c32bd50a05ab4cf5db66d91c7df3151c1de..c6415ce80d82599f98ca9ab4a338908f4d82dc5f 100644
+--- a/drivers/storage/rk3399-mmcd/src/dt.rs
++++ b/drivers/storage/rk3399-mmcd/src/dt.rs
+@@ -22,6 +22,19 @@ pub struct MmcNode {
+     pub has_phys: bool,
+     /// `/scheme/irq/phandle-…` path of the controller's interrupt.
+     pub irq: Option<String>,
++    /// Card detect line from `cd-gpios`.
++    pub cd_gpio: Option<CdGpio>,
++    /// `broken-cd`: no card detect, the slot must be polled.
++    pub broken_cd: bool,
++}
++
++/// A card-detect GPIO: the bank's register base, the pin, and whether a
++/// low level means "card present".
++#[derive(Clone, Copy, Debug)]
++pub struct CdGpio {
++    pub bank_base: usize,
++    pub pin: u32,
++    pub active_low: bool,
+ }
+ 
+ pub fn read_dtb() -> Option<Vec<u8>> {
+@@ -91,6 +104,8 @@ pub fn find_mmc_nodes(fdt: &Fdt<'_>, compatible: &[&str]) -> Vec<MmcNode> {
+             sdio: prop_present(&node, "cap-sdio-irq") || prop_present(&node, "mmc-pwrseq"),
+             has_phys: prop_present(&node, "phys"),
+             irq: irq_path(fdt, &node),
++            cd_gpio: cd_gpio(fdt, &node),
++            broken_cd: prop_present(&node, "broken-cd"),
+         });
+     }
+     out
+@@ -150,3 +165,25 @@ pub fn irq_path(fdt: &Fdt<'_>, node: &DtNode<'_>) -> Option<String> {
+     let addr: Vec<String> = cells[..ncells].iter().map(u32::to_string).collect();
+     Some(format!("/scheme/irq/phandle-{parent}/{}", addr.join(",")))
+ }
++
++/// Resolve `cd-gpios = <&gpioN pin flags>` to the GPIO bank's registers.
++pub fn cd_gpio(fdt: &Fdt<'_>, node: &DtNode<'_>) -> Option<CdGpio> {
++    let v = node.raw_property("cd-gpios")?.value;
++    let cells: Vec<u32> = v
++        .chunks_exact(4)
++        .map(|c| u32::from_be_bytes([c[0], c[1], c[2], c[3]]))
++        .collect();
++    let (&phandle, &pin) = (cells.first()?, cells.get(1)?);
++    let flags = cells.get(2).copied().unwrap_or(0);
++    let bank = fdt.all_nodes().map(|(_, n)| n).find(|n| {
++        n.raw_property("phandle")
++            .is_some_and(|p| p.value.len() >= 4 && u32::from_be_bytes([p.value[0], p.value[1], p.value[2], p.value[3]]) == phandle)
++    })?;
++    let (bank_base, _) = first_reg(&bank)?;
++    Some(CdGpio {
++        bank_base,
++        pin,
++        // GPIO_ACTIVE_LOW
++        active_low: flags & 1 != 0,
++    })
++}
+diff --git a/drivers/storage/rk3399-mmcd/src/dwmmc.rs b/drivers/storage/rk3399-mmcd/src/dwmmc.rs
+index ad2c61e8af980f57e89b7823cd1beb69e466c30c..5f4605d4f9b1450567d8ced13a746c5b7eea3796 100644
+--- a/drivers/storage/rk3399-mmcd/src/dwmmc.rs
++++ b/drivers/storage/rk3399-mmcd/src/dwmmc.rs
+@@ -232,6 +232,7 @@ enum DataDir<'a> {
+     Write(&'a [u8]),
+ }
+ 
++#[derive(Clone)]
+ pub struct Options {
+     /// Use PIO even if the controller has an IDMAC.
+     pub pio: bool,
+@@ -254,10 +255,13 @@ pub struct DwMmc {
+     idmac: Option<Idmac>,
+     /// The controller interrupt, for DMA completion (polled without it).
+     irq: Option<IrqWaiter>,
++    opts: Options,
++    /// The IDMAC, set aside while a card is brought up with PIO.
++    has_idmac: bool,
+ }
+ 
+ impl DwMmc {
+-    /// Probe the controller and initialize the card.
++    /// Probe the controller. No card is touched: see `insert_card`.
+     pub fn new(
+         phys: usize,
+         size: usize,
+@@ -336,6 +340,8 @@ impl DwMmc {
+             idmac: None,
+             irq: None,
+             name,
++            opts: opts.clone(),
++            has_idmac: false,
+         };
+         if opts.pio {
+             info!("{}: PIO requested", host.name);
+@@ -350,16 +356,49 @@ impl DwMmc {
+                 Err(err) => warn!("{}: {err}; using PIO", host.name),
+             }
+         }
+-        host.init_controller()?;
++        host.has_idmac = host.idmac.is_some();
++        Ok(host)
++    }
++
++    /// Reset the controller and initialize a (newly inserted) card.
++    pub fn insert_card(&mut self) -> std::result::Result<(), String> {
++        self.blocks = 0;
++        self.rca = 0;
++        self.high_capacity = false;
++        if self.has_idmac && self.idmac.is_none() {
++            match Idmac::new() {
++                Ok(idmac) => self.idmac = Some(idmac),
++                Err(err) => warn!("{}: {err}; using PIO", self.name),
++            }
++        }
++        self.init_controller()?;
+         // Bring the card up with PIO; DMA is only used once it has passed
+         // the self-test.
+-        let idmac = host.idmac.take();
+-        host.init_card(opts)?;
+-        host.idmac = idmac;
+-        if host.idmac.is_some() {
+-            host.dma_self_test();
++        let idmac = self.idmac.take();
++        let opts = self.opts.clone();
++        let result = self.init_card(&opts);
++        self.idmac = idmac;
++        if let Err(err) = result {
++            self.blocks = 0;
++            return Err(err);
+         }
+-        Ok(host)
++        if self.idmac.is_some() {
++            self.dma_self_test();
++        }
++        Ok(())
++    }
++
++    /// Forget the card (it was removed): stop the card clock and cut card
++    /// power, so the next card starts from a clean power-on.
++    pub fn remove_card(&mut self) {
++        self.blocks = 0;
++        self.rca = 0;
++        self.high_capacity = false;
++        self.idmac_stop();
++        self.regs.w32(CLKENA, 0);
++        let _ = self.update_clock();
++        self.regs.w32(PWREN, 0);
++        self.clock_hz = 0;
+     }
+ 
+     /// Check the IDMAC against PIO on the last blocks of the card before
+@@ -415,7 +454,7 @@ impl DwMmc {
+     fn init_controller(&mut self) -> std::result::Result<(), String> {
+         let name = self.name.clone();
+         if self.regs.r32(PWREN) & 1 == 0 {
+-            warn!("{name}: card power was off, enabling PWREN");
++            info!("{name}: card power was off, enabling PWREN");
+             self.regs.w32(PWREN, 1);
+             sleep_ms(20);
+         }
+diff --git a/drivers/storage/rk3399-mmcd/src/main.rs b/drivers/storage/rk3399-mmcd/src/main.rs
+index f79ff515f9b8f8c3bb02a320b9a86177779137c9..ce99861f8410a710b90d06168f98e25a90e86f34 100644
+--- a/drivers/storage/rk3399-mmcd/src/main.rs
++++ b/drivers/storage/rk3399-mmcd/src/main.rs
+@@ -4,7 +4,11 @@
+ //!     (`--max-khz` replaces the device tree's `max-frequency`)
+ //!     Drives the SD card slot (Synopsys DesignWare MSHC, compatible
+ //!     "rockchip,rk3399-dw-mshc"/"rockchip,rk3288-dw-mshc"), read/write,
+-//!     and registers the `disk.sdmmc` scheme.
++//!     and registers the `disk.sdmmc` scheme. Cards are hot-pluggable: the
++//!     card-detect line (`cd-gpios`, else the controller's own) is polled,
++//!     a card appears as `disk.sdmmc/N` (and its partitions) once
++//!     initialized, and disappears when removed; handles opened on a removed
++//!     card fail with ENODEV.
+ //!
+ //! `rk3399-mmcd emmc [--rw] [--pio] [--no-high-speed] [--max-khz N] [--bus-width 1|4|8] [--no-phy]`
+ //!     Drives the eMMC (Arasan SDHCI 5.1, compatible
+@@ -13,8 +17,8 @@
+ //!     never written.
+ //!
+ //! Controllers are found in the device tree from `/scheme/kernel.dtb`.
+-//! If no matching enabled controller (or no card) is found, the daemon
+-//! signals readiness and exits with status 0.
++//! If no matching enabled controller (or, for the eMMC, no device) is found,
++//! the daemon signals readiness and exits with status 0.
+ 
+ use std::process;
+ 
+@@ -164,7 +168,7 @@ fn daemon_main(daemon: daemon::Daemon) -> ! {
+ 
+     match args.mode {
+         Mode::Sd => {
+-            let mut disks = Vec::new();
++            let mut slots = Vec::new();
+             for node in dt::find_mmc_nodes(&fdt, SD_COMPATIBLE) {
+                 let desc = format!("{} ({:#x})", node.path_name, node.reg_addr);
+                 if !node.okay {
+@@ -222,7 +226,7 @@ fn daemon_main(daemon: daemon::Daemon) -> ! {
+                     bus_width: args.bus_width.unwrap_or(node.bus_width.unwrap_or(4)).min(4),
+                     fifo_depth: node.fifo_depth,
+                 };
+-                let name = format!("sdmmc{}", disks.len());
++                let name = format!("sdmmc{}", slots.len());
+                 match dwmmc::DwMmc::new(node.reg_addr, node.reg_size, ciu_hz, &opts, name.clone()) {
+                     Ok(mut host) => {
+                         match node.irq.as_deref().map(hw::IrqWaiter::open) {
+@@ -235,19 +239,19 @@ fn daemon_main(daemon: daemon::Daemon) -> ! {
+                             }
+                             _ => {}
+                         }
+-                        info!(
+-                            "{logname}: {desc}: SD card ready as disk.sdmmc/{}: {} ({} bytes), clock {} Hz",
+-                            disks.len(),
+-                            card::size_string(host.size() / card::BLOCK_SIZE as u64),
+-                            host.size(),
+-                            host.clock_hz()
+-                        );
+-                        disks.push(host);
++                        let detect = CardDetect::new(&node, logname, &desc);
++                        slots.push(Slot {
++                            id: slots.len() as u32,
++                            host: Some(host),
++                            detect,
++                            seen: 0,
++                            failed: false,
++                        });
+                     }
+                     Err(err) => error!("{logname}: {desc}: initialization failed: {err}"),
+                 }
+             }
+-            run_scheme(daemon, "disk.sdmmc", disks, logname);
++            run_sd_scheme(daemon, slots, logname);
+         }
+         Mode::Emmc => {
+             let mut disks = Vec::new();
+@@ -367,3 +371,195 @@ fn run_scheme<T: Disk>(
+     }
+     process::exit(0);
+ }
++
++/// Where a slot's card-detect state comes from.
++enum CardDetect {
++    /// A GPIO input (`cd-gpios`).
++    Gpio { regs: hw::Mmio, pin: u32, active_low: bool },
++    /// The controller's CDETECT input (bit 0, active low), through a
++    /// mapping of its own: the controller itself lives in the scheme while
++    /// a card is in.
++    Controller { regs: hw::Mmio },
++    /// `broken-cd`: keep trying to initialize a card while there is none.
++    Poll,
++}
++
++impl CardDetect {
++    fn new(node: &dt::MmcNode, logname: &str, desc: &str) -> Self {
++        if node.broken_cd {
++            info!("{logname}: {desc}: broken-cd, polling for cards");
++            return Self::Poll;
++        }
++        if let Some(cd) = node.cd_gpio {
++            match hw::Mmio::map(cd.bank_base, 0x100, false) {
++                Ok(regs) => {
++                    info!(
++                        "{logname}: {desc}: card detect on GPIO {:#x} pin {} (active {})",
++                        cd.bank_base,
++                        cd.pin,
++                        if cd.active_low { "low" } else { "high" }
++                    );
++                    return Self::Gpio { regs, pin: cd.pin, active_low: cd.active_low };
++                }
++                Err(err) => warn!("{logname}: {desc}: cannot map card-detect GPIO: {err}"),
++            }
++        }
++        match hw::Mmio::map(node.reg_addr, 0x1000, false) {
++            Ok(regs) => {
++                info!("{logname}: {desc}: card detect from the controller");
++                Self::Controller { regs }
++            }
++            Err(err) => {
++                warn!("{logname}: {desc}: cannot map controller for card detect ({err}); polling");
++                Self::Poll
++            }
++        }
++    }
++
++    /// `None` when the slot cannot tell (Poll).
++    fn present(&self) -> Option<bool> {
++        const GPIO_EXT_PORTA: usize = 0x50;
++        const CDETECT: usize = 0x50;
++        match self {
++            Self::Gpio { regs, pin, active_low } => {
++                let high = regs.r32(GPIO_EXT_PORTA) & (1 << pin) != 0;
++                Some(high != *active_low)
++            }
++            Self::Controller { regs } => Some(regs.r32(CDETECT) & 1 == 0),
++            Self::Poll => None,
++        }
++    }
++}
++
++struct Slot {
++    id: u32,
++    /// The controller while no card is in the scheme.
++    host: Option<dwmmc::DwMmc>,
++    detect: CardDetect,
++    /// Consecutive polls that saw a card (debounce).
++    seen: u32,
++    /// The current card failed to initialize; wait for it to be removed.
++    failed: bool,
++}
++
++/// Polls per second for card detect.
++const DETECT_POLL_MS: i64 = 250;
++/// Polls a card must be seen before it is initialized (contacts settle).
++const DETECT_DEBOUNCE: u32 = 2;
++
++fn update_slot(slot: &mut Slot, scheme: &mut DiskScheme<dwmmc::DwMmc>, logname: &str) {
++    let inserted = scheme.has_disk(slot.id);
++    let present = slot.detect.present();
++    match present {
++        Some(false) => {
++            slot.seen = 0;
++            slot.failed = false;
++            if inserted {
++                info!("{logname}: card removed from slot {}", slot.id);
++                if let Some(mut host) = scheme.remove_disk(slot.id) {
++                    host.remove_card();
++                    slot.host = Some(host);
++                }
++            }
++        }
++        Some(true) | None => {
++            if inserted || slot.failed {
++                return;
++            }
++            slot.seen = slot.seen.wrapping_add(1);
++            match present {
++                Some(_) if slot.seen < DETECT_DEBOUNCE => return,
++                // Without a detect line, try every 2 s (a failed attempt
++                // takes up to 2 s itself).
++                None if slot.seen % 8 != 1 && slot.seen != DETECT_DEBOUNCE + 1 => return,
++                _ => {}
++            }
++            let Some(mut host) = slot.host.take() else {
++                return;
++            };
++            match host.insert_card() {
++                Ok(()) => {
++                    info!(
++                        "{logname}: SD card ready as disk.sdmmc/{}: {} ({} bytes), clock {} Hz",
++                        slot.id,
++                        card::size_string(host.size() / card::BLOCK_SIZE as u64),
++                        host.size(),
++                        host.clock_hz()
++                    );
++                    scheme.insert_disk(slot.id, host, &TrivialExecutor);
++                }
++                Err(err) => {
++                    // With a detect line, retry only after the card has
++                    // been taken out; when polling, retry every few seconds.
++                    if present.is_some() {
++                        warn!("{logname}: card in slot {} failed to initialize: {err}", slot.id);
++                        slot.failed = true;
++                    } else if slot.seen <= DETECT_DEBOUNCE + 1 {
++                        info!("{logname}: no usable card in slot {}: {err}", slot.id);
++                    }
++                    host.remove_card();
++                    slot.host = Some(host);
++                }
++            }
++        }
++    }
++}
++
++fn run_sd_scheme(daemon: daemon::Daemon, mut slots: Vec<Slot>, logname: &str) -> ! {
++    if slots.is_empty() {
++        info!("{logname}: no usable SD controllers, exiting");
++        exit_quietly(daemon);
++    }
++    let mut scheme = DiskScheme::new(
++        Some(daemon),
++        "disk.sdmmc".to_string(),
++        std::collections::BTreeMap::new(),
++        &TrivialExecutor,
++    );
++    info!("{logname}: registered disk.sdmmc");
++    for slot in &mut slots {
++        // A card present at boot is set up at once.
++        slot.seen = DETECT_DEBOUNCE;
++        update_slot(slot, &mut scheme, logname);
++    }
++
++    let timer = libredox::Fd::open(
++        &format!("/scheme/time/{}", syscall::CLOCK_MONOTONIC),
++        libredox::flag::O_CLOEXEC | libredox::flag::O_RDWR | libredox::flag::O_NONBLOCK,
++        0,
++    )
++    .expect("rk3399-mmcd: no timer");
++    let arm = |fd: &libredox::Fd| {
++        let mut t = syscall::data::TimeSpec::default();
++        if fd.read(&mut t).is_ok() {
++            let ns = i64::from(t.tv_nsec) + DETECT_POLL_MS * 1_000_000;
++            t.tv_sec += ns / 1_000_000_000;
++            t.tv_nsec = (ns % 1_000_000_000) as i32;
++            let _ = fd.write(&t);
++        }
++    };
++    let event_queue = RawEventQueue::new().expect("rk3399-mmcd: failed to open event queue");
++    event_queue
++        .subscribe(scheme.event_handle().raw(), 0, EventFlags::READ)
++        .expect("rk3399-mmcd: failed to subscribe to scheme events");
++    event_queue
++        .subscribe(timer.raw(), 1, EventFlags::READ)
++        .expect("rk3399-mmcd: failed to subscribe to the timer");
++    arm(&timer);
++
++    libredox::call::setrens(0, 0).expect("rk3399-mmcd: failed to enter null namespace");
++
++    for event in event_queue {
++        let event = event.expect("rk3399-mmcd: event queue error");
++        if event.user_data == 1 {
++            arm(&timer);
++            for slot in &mut slots {
++                update_slot(slot, &mut scheme, logname);
++            }
++        }
++        if let Err(err) = TrivialExecutor.block_on(scheme.tick()) {
++            error!("{logname}: scheme error: {err}");
++        }
++    }
++    process::exit(0);
++}

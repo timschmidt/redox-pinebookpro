@@ -1,0 +1,19 @@
+--- a/src/mount/redox/resource.rs
++++ b/src/mount/redox/resource.rs
+@@ -668,7 +668,15 @@
+             tx.on_open_node(self.node_ptr)?;
+         }
+ 
+-        let new_size = (offset as usize + aligned_size).next_multiple_of(PAGE_SIZE);
++        // Reserve the whole file at once (anonymous pages cost nothing until
++        // touched). Growing the buffer later moves it (mremap): pages of a
++        // reply the kernel had not borrowed yet were then gone (the mapping
++        // failed with EIO, ~1 in 100 execs under load), and mappings made
++        // before the move no longer shared this buffer.
++        let file_size = block_on(tx.read_tree(self.node_ptr))?.data().size() as usize;
++        let new_size = (offset as usize + aligned_size)
++            .max(file_size)
++            .next_multiple_of(PAGE_SIZE);
+         if new_size > fmap_info.size {
+             fmap_info.base = if fmap_info.base.is_null() {
+                 unsafe {

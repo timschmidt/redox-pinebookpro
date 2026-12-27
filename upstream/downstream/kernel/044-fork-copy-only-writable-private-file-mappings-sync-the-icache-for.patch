@@ -1,0 +1,93 @@
+diff --git a/src/context/memory.rs b/src/context/memory.rs
+index fa9c1a97fac79b37f758644da4af10b87b74a828..7ded24de1011b57a5375705edb681d549c9b7dac 100644
+--- a/src/context/memory.rs
++++ b/src/context/memory.rs
+@@ -255,13 +255,17 @@ impl AddrSpaceWrapper {
+                     &mut NopFlusher,
+                     false,
+                 )?,
+-                // A private file mapping: the child gets its own copy of
+-                // every page, the parent's private writes included, as
++                // A writable private file mapping: the child gets its own copy
++                // of every page, the parent's private writes included, as
+                 // private anonymous memory. (These used to be skipped here
+                 // and, being reported as GRANT_SHARED, re-mapped MAP_SHARED
+                 // by redox-rt's fork, so the child's writes went into the
+-                // file and into the parent's view of it.)
+-                Provider::FmapBorrowed { private: true, .. } => {
++                // file and into the parent's view of it.) Read-only ones
++                // (program and library text) still take the re-map path
++                // below: nobody can write them, and copying them made every
++                // fork of a dynamically linked program copy its libraries.
++                Provider::FmapBorrowed { private: true, .. } if grant_info.flags.has_write() => {
++                    let exec = grant_info.flags.has_execute();
+                     let new_mapper = &mut new.inner.get_mut().table.utable;
+                     for page in PageSpan::new(grant_base, grant_info.page_count).pages() {
+                         let Some((phys, _)) = this_mapper.translate(page.start_address()) else {
+@@ -273,6 +277,9 @@ impl AddrSpaceWrapper {
+                             copy_frame_to_frame_directly(new_frame, Frame::containing(phys));
+                         }
+                         sync_frames_for_mapping(new_frame, 1, grant_info.flags);
++                        if exec {
++                            clean_dcache_to_pou(new_frame.base(), PAGE_SIZE);
++                        }
+                         let flush = unsafe {
+                             new_mapper.map_phys(
+                                 page.start_address(),
+@@ -286,6 +293,9 @@ impl AddrSpaceWrapper {
+                             flush.ignore();
+                         }
+                     }
++                    if exec {
++                        invalidate_icache_all();
++                    }
+                     Grant {
+                         base: grant_base,
+                         info: GrantInfo {
+@@ -299,8 +309,8 @@ impl AddrSpaceWrapper {
+                         },
+                     }
+                 }
+-                // Shared file mappings are re-mapped in the child by
+-                // redox-rt's fork (GRANT_SCHEME | GRANT_SHARED).
++                // Other file mappings are re-mapped in the child by redox-rt's
++                // fork (GRANT_SCHEME | GRANT_SHARED).
+                 Provider::FmapBorrowed { .. } => continue,
+             };
+ 
+@@ -2476,7 +2486,12 @@ impl GrantInfo {
+             }
+             Provider::FmapBorrowed { private, .. } => {
+                 flags |= GrantFlags::GRANT_SCHEME;
+-                flags.set(GrantFlags::GRANT_SHARED, !private);
++                // Writable private ones are copied by fork (try_clone), and
++                // redox-rt's fork must not map them again.
++                flags.set(
++                    GrantFlags::GRANT_SHARED,
++                    !(private && self.flags.has_write()),
++                );
+             }
+         }
+ 
+@@ -2965,7 +2980,7 @@ fn correct_inner<'l>(
+         Provider::FmapBorrowed { private: true, .. }
+             if access == AccessMode::Write && faulting_pageinfo_opt.is_some() =>
+         {
+-            match faulting_pageinfo_opt {
++            let frame = match faulting_pageinfo_opt {
+                 Some((frame, Some(info))) => {
+                     let result = cow(frame, info, RefKind::Cow)?;
+                     if let Some(old_frame) = result.old_frame {
+@@ -2985,7 +3000,12 @@ fn correct_inner<'l>(
+                     new_frame
+                 }
+                 None => unreachable!("checked by the match guard"),
++            };
++            if grant_flags.has_execute() {
++                clean_dcache_to_pou(frame.base(), PAGE_SIZE);
++                invalidate_icache_all();
+             }
++            frame
+         }
+         // TODO: NonfatalInternalError if !MAP_LAZY and this page fault occurs.
+         Provider::FmapBorrowed {

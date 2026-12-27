@@ -1,0 +1,13 @@
+diff --git a/redox-slot/src/main.rs b/redox-slot/src/main.rs
+index 9688a32af2623c04c81778076e4b5b1bf05cfbd1..ab46003332e96db1dd88e97466948d46ecf502ef 100644
+--- a/redox-slot/src/main.rs
++++ b/redox-slot/src/main.rs
+@@ -61,6 +61,8 @@ const KEEP: &[&str] = &[
+     "/etc/group",
+     "/etc/hostname",
+     "/etc/net/wifi.conf",
++    // Bluetooth bonds (rk3399-btd)
++    "/var/lib/bluetooth",
+ ];
+ 
+ type Result<T> = std::result::Result<T, String>;

@@ -1,0 +1,35 @@
+diff --git a/src/scheme/user.rs b/src/scheme/user.rs
+index c434dcff6d6beb8260fdff1ec1ae92e58b747db5..0f6e48b7c8b2e73777381efb2bcd722c302e22b1 100644
+--- a/src/scheme/user.rs
++++ b/src/scheme/user.rs
+@@ -553,6 +553,12 @@ impl UserInner {
+         let mut map_flags = MapFlags::empty();
+         map_flags.set(MapFlags::PROT_READ, READ);
+         map_flags.set(MapFlags::PROT_WRITE, WRITE);
++        // The head and tail are copies in kernel bounce pages, copied back to
++        // the caller only if WRITE. Map them writable either way, so a scheme
++        // that writes into a payload its caller passed read-only (e.g. an old
++        // libc omitting CallFlags::READ for waitpid's status) has its writes
++        // discarded instead of taking a fatal fault: procmgr is PID 0.
++        let bounce_map_flags = MapFlags::PROT_READ | MapFlags::PROT_WRITE;
+ 
+         if user_buf.is_empty() {
+             // NOTE: Rather than returning NULL, we return a dummy dangling address, which
+@@ -682,7 +688,7 @@ impl UserInner {
+                 &dst_space_lock,
+                 Some(free_span.base),
+                 ONE,
+-                map_flags | MAP_FIXED_NOREPLACE,
++                bounce_map_flags | MAP_FIXED_NOREPLACE,
+                 None,
+                 move |dst_page, page_flags, mapper, flusher| {
+                     let is_pinned = true;
+@@ -760,7 +766,7 @@ impl UserInner {
+                 &dst_space_lock,
+                 Some(tail_dst_page),
+                 ONE,
+-                map_flags | MAP_FIXED_NOREPLACE,
++                bounce_map_flags | MAP_FIXED_NOREPLACE,
+                 None,
+                 move |dst_page, page_flags, mapper, flusher| {
+                     let is_pinned = true;

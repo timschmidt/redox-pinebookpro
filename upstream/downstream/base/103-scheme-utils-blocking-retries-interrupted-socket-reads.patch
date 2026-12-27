@@ -1,0 +1,18 @@
+diff --git a/scheme-utils/src/blocking.rs b/scheme-utils/src/blocking.rs
+index 6b273535c67c030086079d6700fc62996cb56089..e7de23b377c41775b07cd70ab03db6552a7f3974 100644
+--- a/scheme-utils/src/blocking.rs
++++ b/scheme-utils/src/blocking.rs
+@@ -101,9 +101,10 @@ impl<S: Deref<Target = Socket>> Blocking<S> {
+         loop {
+             match self.process_requests_nonblocking(&mut scheme)? {
+                 ControlFlow::Continue(()) => {}
+-                ControlFlow::Break(()) => {
+-                    panic!("process_requests_blocking should not be used on non-blocking schemes");
+-                }
++                // The read of the (blocking) scheme socket was interrupted, e.g. by a
++                // signal: retry. (A non-blocking socket would spin here; use
++                // process_requests_nonblocking for those.)
++                ControlFlow::Break(()) => {}
+             }
+         }
+     }

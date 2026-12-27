@@ -1,0 +1,327 @@
+diff -ruN a/src/filesystem.rs b/src/filesystem.rs
+--- a/src/filesystem.rs	2026-12-18 11:16:37.119895573 -0500
++++ b/src/filesystem.rs	2026-12-18 12:55:52.309374377 -0500
+@@ -277,12 +277,15 @@
+     /// Like [`FileSystem::tx`], but leave the changes uncommitted, for
+     /// later transactions to add to, unless they exceed [`PENDING_MAX`]
+     /// bytes. Committing each small file write on its own rewrote the
+-    /// file's record, its node and the tree above it every time.
++    /// file's record, its node and the tree above it every time; each new
++    /// file took several commits (create, chmod, times).
+     ///
+-    /// The pending changes reach the disk at the next transaction that
+-    /// changes anything else, at [`FileSystem::flush`] (the mount loop
+-    /// flushes within about a second) or at unmount. A crash before then
+-    /// loses them, leaving the file system as it was at the last commit.
++    /// The pending changes reach the disk at the next [`FileSystem::tx`]
++    /// that changes something, at [`FileSystem::flush`] (the mount loop
++    /// flushes within about a second; fsync flushes) or at unmount. They
++    /// are committed as one transaction, so a crash before then loses all
++    /// of them and leaves the file system as it was at the last commit,
++    /// never a part of them.
+     pub async fn tx_deferred<F: AsyncFnOnce(&mut Transaction<D>) -> Result<T>, T>(
+         &mut self,
+         f: F,
+diff -ruN a/src/mount/redox/scheme.rs b/src/mount/redox/scheme.rs
+--- a/src/mount/redox/scheme.rs	2026-12-18 11:16:37.120695408 -0500
++++ b/src/mount/redox/scheme.rs	2026-12-18 12:55:52.309039480 -0500
+@@ -235,7 +235,7 @@
+         //TODO: try to move things into one transaction
+         let scheme_name = &self.scheme_name;
+         let mut nodes = SmallVec::new();
+-        let node_opt = block_on(self.fs.tx(async |tx| {
++        let node_opt = block_on(self.fs.tx_deferred(async |tx| {
+             Self::path_nodes(scheme_name, tx, start_ptr, &path, uid, gid, &mut nodes)
+         }))?;
+         let parent_ptr_opt = nodes.last().map(|x| x.0.ptr());
+@@ -254,7 +254,7 @@
+                         let mut children = Vec::new();
+                         block_on(
+                             self.fs
+-                                .tx(async |tx| tx.child_nodes(node.ptr(), &mut children).await),
++                                .tx_deferred(async |tx| tx.child_nodes(node.ptr(), &mut children).await),
+                         )?;
+ 
+                         let mut data = Vec::new();
+@@ -299,7 +299,7 @@
+                 {
+                     // Without O_NOFOLLOW, we have to continue traversing symlink
+                     let mut resolve_nodes = SmallVec::new();
+-                    let resolved = block_on(self.fs.tx(async |tx| {
++                    let resolved = block_on(self.fs.tx_deferred(async |tx| {
+                         Self::resolve_symlink(
+                             scheme_name,
+                             tx,
+@@ -366,7 +366,7 @@
+                         }
+ 
+                         let mtime = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+-                        block_on(self.fs.tx(async |tx| {
++                        block_on(self.fs.tx_deferred(async |tx| {
+                             tx.truncate_node(node_ptr, 0, mtime.as_secs(), mtime.subsec_nanos())
+                                 .await
+                         }))?;
+@@ -417,7 +417,7 @@
+                     Node::MODE_FILE
+                 };
+ 
+-                let node_ptr = block_on(self.fs.tx(async |tx| {
++                let node_ptr = block_on(self.fs.tx_deferred(async |tx| {
+                     let ctime = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+                     let mut node = tx
+                         .create_node(
+@@ -459,7 +459,7 @@
+                 .or_insert_with(FileMmapInfo::new);
+             if !fmap_info.in_use() {
+                 // Notify filesystem of open
+-                block_on(self.fs.tx(async |tx| tx.on_open_node(node_ptr)))?;
++                block_on(self.fs.tx_deferred(async |tx| tx.on_open_node(node_ptr)))?;
+             }
+             fmap_info.open_fds += 1;
+         }
+@@ -514,7 +514,7 @@
+ 
+         let scheme_name = &self.scheme_name;
+ 
+-        let unlink_result = block_on(self.fs.tx(async |tx| {
++        let unlink_result = block_on(self.fs.tx_deferred(async |tx| {
+             let mut nodes = SmallVec::new();
+ 
+             let Some((child, child_name)) =
+@@ -765,7 +765,7 @@
+         let file = Handle::get_resource_mut(self.handles.get_mut(&id))?;
+ 
+         let scheme_name = &self.scheme_name;
+-        block_on(self.fs.tx(async |tx| {
++        block_on(self.fs.tx_deferred(async |tx| {
+             let (_, orig_node, new_parent, new_name) =
+                 Self::validate_new_link(scheme_name, file, start_ptr, &new_path, uid, gid, tx)?;
+ 
+@@ -831,7 +831,7 @@
+ 
+         let scheme_name = &self.scheme_name;
+         let old_name = old_name.as_ref();
+-        block_on(self.fs.tx(async |tx| {
++        block_on(self.fs.tx_deferred(async |tx| {
+             let mut old_nodes = SmallVec::new();
+             let Some((orig_node, _)) = Self::path_nodes(
+                 scheme_name,
+@@ -976,7 +976,7 @@
+         let file = Handle::get_resource_mut(self.handles.get_mut(&id))?;
+         block_on(
+             self.fs
+-                .tx(async |tx| file.read(&mut self.fmap, buf, offset, tx)),
++                .tx_deferred(async |tx| file.read(&mut self.fmap, buf, offset, tx)),
+         )
+     }
+ 
+@@ -999,17 +999,17 @@
+     fn fsize(&mut self, id: usize, _ctx: &CallerCtx) -> Result<u64> {
+         // println!("Seek {}, {} {}", id, pos, whence);
+         let file = Handle::get_resource_mut(self.handles.get_mut(&id))?;
+-        block_on(self.fs.tx(async |tx| file.fsize(tx)))
++        block_on(self.fs.tx_deferred(async |tx| file.fsize(tx)))
+     }
+ 
+     fn fchmod(&mut self, id: usize, mode: u16, _ctx: &CallerCtx) -> Result<()> {
+         let file = Handle::get_resource_mut(self.handles.get_mut(&id))?;
+-        block_on(self.fs.tx(async |tx| file.fchmod(mode, tx)))
++        block_on(self.fs.tx_deferred(async |tx| file.fchmod(mode, tx)))
+     }
+ 
+     fn fchown(&mut self, id: usize, new_uid: u32, new_gid: u32, _ctx: &CallerCtx) -> Result<()> {
+         let file = Handle::get_resource_mut(self.handles.get_mut(&id))?;
+-        block_on(self.fs.tx(async |tx| file.fchown(new_uid, new_gid, tx)))
++        block_on(self.fs.tx_deferred(async |tx| file.fchown(new_uid, new_gid, tx)))
+     }
+ 
+     fn fcntl(&mut self, id: usize, cmd: usize, arg: usize, _ctx: &CallerCtx) -> Result<usize> {
+@@ -1123,7 +1123,7 @@
+     fn fstat(&mut self, id: usize, stat: &mut Stat, _ctx: &CallerCtx) -> Result<()> {
+         // println!("Fstat {}, {:X}", id, stat as *mut Stat as usize);
+         let file = Handle::get_resource(self.handles.get(&id))?;
+-        block_on(self.fs.tx(async |tx| file.stat(stat, tx)))
++        block_on(self.fs.tx_deferred(async |tx| file.stat(stat, tx)))
+     }
+ 
+     fn fstatvfs(&mut self, id: usize, stat: &mut StatVfs, _ctx: &CallerCtx) -> Result<()> {
+@@ -1149,13 +1149,13 @@
+     fn ftruncate(&mut self, id: usize, len: u64, _ctx: &CallerCtx) -> Result<()> {
+         // println!("Ftruncate {}, {}", id, len);
+         let file = Handle::get_resource_mut(self.handles.get_mut(&id))?;
+-        block_on(self.fs.tx(async |tx| file.truncate(len, tx)))
++        block_on(self.fs.tx_deferred(async |tx| file.truncate(len, tx)))
+     }
+ 
+     fn futimens(&mut self, id: usize, times: &[TimeSpec], _ctx: &CallerCtx) -> Result<()> {
+         // println!("Futimens {}, {}", id, times.len());
+         let file = Handle::get_resource_mut(self.handles.get_mut(&id))?;
+-        block_on(self.fs.tx(async |tx| file.utimens(times, tx)))
++        block_on(self.fs.tx_deferred(async |tx| file.utimens(times, tx)))
+     }
+ 
+     fn getdents<'buf>(
+@@ -1165,7 +1165,7 @@
+         opaque_offset: u64,
+     ) -> Result<DirentBuf<&'buf mut [u8]>> {
+         let file = Handle::get_resource_mut(self.handles.get_mut(&id))?;
+-        block_on(self.fs.tx(async |tx| file.getdents(buf, opaque_offset, tx)))
++        block_on(self.fs.tx_deferred(async |tx| file.getdents(buf, opaque_offset, tx)))
+     }
+ 
+     fn mmap_prep(
+@@ -1181,7 +1181,7 @@
+ 
+         block_on(
+             self.fs
+-                .tx(async |tx| file.fmap(fmaps, flags, size, offset, tx)),
++                .tx_deferred(async |tx| file.fmap(fmaps, flags, size, offset, tx)),
+         )
+     }
+     fn munmap(
+@@ -1195,7 +1195,7 @@
+         let file = Handle::get_resource_mut(self.handles.get_mut(&id))?;
+         let fmaps = &mut self.fmap;
+ 
+-        block_on(self.fs.tx(async |tx| file.funmap(fmaps, offset, size, tx)))
++        block_on(self.fs.tx_deferred(async |tx| file.funmap(fmaps, offset, size, tx)))
+     }
+ 
+     fn on_close(&mut self, id: usize) {
+@@ -1219,7 +1219,7 @@
+         // Check if node no longer in use
+         if !file_info.in_use() {
+             // Notify filesystem of close
+-            if let Err(err) = block_on(self.fs.tx(async |tx| tx.on_close_node(node_ptr).await)) {
++            if let Err(err) = block_on(self.fs.tx_deferred(async |tx| tx.on_close_node(node_ptr).await)) {
+                 log::error!("failed to close node {}: {}", node_ptr.id(), err);
+             }
+ 
+@@ -1248,7 +1248,7 @@
+ 
+         let parent_node = block_on(
+             self.fs
+-                .tx(async |tx| tx.read_tree(parent_resource_ptr).await),
++                .tx_deferred(async |tx| tx.read_tree(parent_resource_ptr).await),
+         )?;
+         if !parent_node.data().is_dir() {
+             return Err(Error::new(ENOTDIR));
+@@ -1271,7 +1271,7 @@
+             let mode_type = stat.st_mode as u16 & Node::MODE_TYPE;
+ 
+             let flags = 0o777;
+-            let node_ptr = block_on(self.fs.tx(async |tx| {
++            let node_ptr = block_on(self.fs.tx_deferred(async |tx| {
+                 if tx
+                     .find_node(parent_resource_ptr, last_part.as_ref())
+                     .await
+diff -ruN a/src/tests.rs b/src/tests.rs
+--- a/src/tests.rs	2026-12-18 11:16:37.121514151 -0500
++++ b/src/tests.rs	2026-12-18 12:56:21.866857518 -0500
+@@ -1463,4 +1463,106 @@
+         }
+         fs::remove_file(path).unwrap();
+     }
++
++    async fn exists(fs: &mut FileSystem<impl crate::Disk>, name: &str) -> bool {
++        fs.tx(async |tx| tx.find_node(TreePtr::root(), name).await.map(|_| ()))
++            .await
++            .is_ok()
++    }
++
++    /// Run the same deferred metadata changes twice: once dropping the
++    /// file system without a flush (a crash), which must leave exactly the
++    /// last commit, and once flushing, which must keep all of them.
++    #[pollster::test]
++    async fn deferred_metadata_and_crash() {
++        for crash in [true, false] {
++            let path = format!("deferred3-{crash}.bin");
++            {
++                let disk = DiskSparse::create(&path, 256 * 1024 * 1024).unwrap();
++                let mut fs = FileSystem::create(disk, None, 1, 0).await.unwrap();
++                for i in 0..10u64 {
++                    let n = create(&mut fs, &format!("c{i}")).await;
++                    write(&mut fs, n, 0, &pattern(i, 5000)).await;
++                }
++                fs.flush().await.unwrap();
++                assert!(!fs.has_pending());
++                let gen0 = generation(&fs);
++
++                for i in 0..200u64 {
++                    let name = format!("d{i}");
++                    let n = fs
++                        .tx_deferred(async |tx| {
++                            tx.create_node(TreePtr::root(), &name, Node::MODE_FILE | 0o644, 1, 0)
++                                .await
++                                .map(|n| n.ptr())
++                        })
++                        .await
++                        .unwrap();
++                    write(&mut fs, n, 0, &pattern(1000 + i, 3000)).await;
++                    if i % 50 == 7 {
++                        // A failing step (creates, then errors) in between.
++                        let r: Result<(), Error> = fs
++                            .tx_deferred(async |tx| {
++                                tx.create_node(TreePtr::root(), "x", Node::MODE_FILE | 0o644, 1, 0)
++                                    .await?;
++                                tx.remove_node(TreePtr::root(), "c9", Node::MODE_FILE).await?;
++                                Err(Error::new(EIO))
++                            })
++                            .await;
++                        assert!(r.is_err());
++                    }
++                }
++                for i in 0..5 {
++                    let name = format!("c{i}");
++                    fs.tx_deferred(async |tx| {
++                        tx.remove_node(TreePtr::root(), &name, Node::MODE_FILE).await.map(|_| ())
++                    })
++                    .await
++                    .unwrap();
++                }
++                fs.tx_deferred(async |tx| {
++                    tx.rename_node(TreePtr::root(), "c5", TreePtr::root(), "r5").await
++                })
++                .await
++                .unwrap();
++                assert!(fs.has_pending());
++                assert_eq!(generation(&fs), gen0, "deferred metadata committed early");
++                assert!(exists(&mut fs, "d199").await && exists(&mut fs, "r5").await);
++                assert!(!exists(&mut fs, "c0").await && !exists(&mut fs, "c5").await);
++                assert!(!exists(&mut fs, "x").await && exists(&mut fs, "c9").await);
++                if !crash {
++                    fs.flush().await.unwrap();
++                }
++                // Dropped here: without the flush, a crash.
++            }
++            {
++                let disk = DiskFile::open(&path).unwrap();
++                let mut fs = FileSystem::open(disk, None, None, false).await.unwrap();
++                assert!(!exists(&mut fs, "x").await);
++                assert!(exists(&mut fs, "c9").await);
++                for i in 0..5 {
++                    assert_eq!(exists(&mut fs, &format!("c{i}")).await, crash);
++                }
++                assert_eq!(exists(&mut fs, "c5").await, crash);
++                assert_eq!(exists(&mut fs, "r5").await, !crash);
++                for i in [0u64, 57, 199] {
++                    assert_eq!(exists(&mut fs, &format!("d{i}")).await, !crash);
++                }
++                let name = if crash { "c5" } else { "r5" };
++                let node = fs
++                    .tx(async |tx| tx.find_node(TreePtr::root(), name).await.map(|n| n.ptr()))
++                    .await
++                    .unwrap();
++                assert_eq!(read_all(&mut fs, node, 5000).await, pattern(5, 5000));
++                if !crash {
++                    let node = fs
++                        .tx(async |tx| tx.find_node(TreePtr::root(), "d57").await.map(|n| n.ptr()))
++                        .await
++                        .unwrap();
++                    assert_eq!(read_all(&mut fs, node, 3000).await, pattern(1057, 3000));
++                }
++            }
++            fs::remove_file(&path).unwrap();
++        }
++    }
+ }

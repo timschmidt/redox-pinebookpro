@@ -1,0 +1,276 @@
+diff --git a/drivers/usb/ohcid/src/hc.rs b/drivers/usb/ohcid/src/hc.rs
+index 79a299aa70b2abc62b5a327436b00eb5e00d0375..43f5b099b0f0fd3602d6594d66d112b837f1bc50 100644
+--- a/drivers/usb/ohcid/src/hc.rs
++++ b/drivers/usb/ohcid/src/hc.rs
+@@ -121,6 +121,8 @@ pub struct Hc {
+     pub ndp: u8,
+     fm_interval: u32,
+     stopped: bool,
++    /// Completions raise WDH (the controller has an IRQ line).
++    completion_irq: bool,
+ }
+ 
+ impl Hc {
+@@ -162,6 +164,7 @@ impl Hc {
+             ndp: 0,
+             fm_interval: 0,
+             stopped: false,
++            completion_irq: false,
+         };
+ 
+         // Static interrupt tree.
+@@ -501,6 +504,32 @@ impl Hc {
+         Ok(status & RH_PS_LSDA != 0)
+     }
+ 
++    /// Interrupt on writeback of the done queue, i.e. whenever a transfer
++    /// descriptor completes (used when the controller has an IRQ line).
++    pub fn enable_completion_interrupt(&mut self) {
++        self.completion_irq = true;
++        self.regs.write(HC_INTERRUPT_STATUS, INT_WDH);
++        self.regs.write(HC_INTERRUPT_ENABLE, INT_WDH | INT_MIE);
++    }
++
++    /// TD DelayInterrupt: with an IRQ line, write the done queue back (and
++    /// raise WDH) at the end of the frame in which a TD completes;
++    /// otherwise never, completion is polled.
++    fn td_di(&self) -> u32 {
++        if self.completion_irq {
++            TD_DI_0
++        } else {
++            TD_DI_NONE
++        }
++    }
++
++    /// Clear a pending completion interrupt so the IRQ line drops.
++    pub fn clear_completion_interrupt(&mut self) {
++        if self.regs.read(HC_INTERRUPT_STATUS) & INT_WDH != 0 {
++            self.regs.write(HC_INTERRUPT_STATUS, INT_WDH);
++        }
++    }
++
+     /// Logs (and acknowledges) controller error conditions. Returns false if the controller
+     /// stopped working.
+     pub fn check_health(&mut self) -> bool {
+@@ -776,7 +805,7 @@ impl Hc {
+             Dir::In => TD_DP_IN,
+             Dir::Out => TD_DP_OUT,
+         };
+-        let common = TD_CC_NOT_ACCESSED | dp | TD_T_CARRY | TD_DI_NONE;
++        let common = TD_CC_NOT_ACCESSED | dp | TD_T_CARRY | self.td_di();
+         let mut specs = Vec::new();
+         let mut offset = 0;
+         loop {
+@@ -952,7 +981,7 @@ impl Hc {
+         let setup_phys = phys32(self.setup_buf.physical());
+         let buf_phys = phys32(self.ctrl_buf.physical());
+         let mut specs = vec![(
+-            TD_CC_NOT_ACCESSED | TD_DP_SETUP | TD_T_DATA0 | TD_DI_NONE,
++            TD_CC_NOT_ACCESSED | TD_DP_SETUP | TD_T_DATA0 | self.td_di(),
+             setup_phys,
+             8,
+             false,
+@@ -960,7 +989,7 @@ impl Hc {
+         if let Some(dir) = data_dir {
+             let dp = if dir == Dir::In { TD_DP_IN } else { TD_DP_OUT };
+             specs.push((
+-                TD_CC_NOT_ACCESSED | dp | TD_T_DATA1 | TD_DI_NONE | TD_R,
++                TD_CC_NOT_ACCESSED | dp | TD_T_DATA1 | self.td_di() | TD_R,
+                 buf_phys,
+                 data_len as u32,
+                 true,
+@@ -969,7 +998,7 @@ impl Hc {
+         // Status stage: opposite direction of the data stage, IN if there is none.
+         let status_dp = if data_dir == Some(Dir::In) { TD_DP_OUT } else { TD_DP_IN };
+         specs.push((
+-            TD_CC_NOT_ACCESSED | status_dp | TD_T_DATA1 | TD_DI_NONE,
++            TD_CC_NOT_ACCESSED | status_dp | TD_T_DATA1 | self.td_di(),
+             0,
+             0,
+             false,
+diff --git a/drivers/usb/ohcid/src/main.rs b/drivers/usb/ohcid/src/main.rs
+index 86d6ed3e9830ea60364a7a9de68d1d187154582f..2c415e69b1d90c64d575a303bd0b5b1bd4504ed9 100644
+--- a/drivers/usb/ohcid/src/main.rs
++++ b/drivers/usb/ohcid/src/main.rs
+@@ -39,14 +39,18 @@ const MMIO_MAP_SIZE: usize = 0x1000;
+ const ROOT_POLL_INTERVAL: Duration = Duration::from_millis(250);
+ /// Deferred (blocked) transfers are re-checked this often.
+ const TRANSFER_POLL_INTERVAL: Duration = Duration::from_millis(1);
++/// Transfer polling when completions raise an interrupt (a safety net).
++const TRANSFER_POLL_FALLBACK: Duration = Duration::from_millis(50);
+ 
+-#[derive(Clone, Copy, Debug)]
++#[derive(Clone, Debug)]
+ struct Controller {
+     phys: usize,
+     size: usize,
+     /// RK3399: GRF offset of the companion USB2 PHY host port's suspend
+     /// control (`phy_sus`), if this controller needs it powered.
+     rk3399_phy_sus: Option<usize>,
++    /// `/scheme/irq/phandle-…` path of the controller's interrupt.
++    irq: Option<String>,
+ }
+ 
+ /// RK3399 GRF, which holds the USB2 PHY control registers.
+@@ -183,12 +187,50 @@ fn find_controllers() -> Result<Vec<Controller>, String> {
+                 phys,
+                 size: entry.len,
+                 rk3399_phy_sus: if rk3399 { rk3399_phy_sus_for(phys) } else { None },
++                irq: irq_path(&fdt, &node),
+             });
+         }
+     }
+     Ok(controllers)
+ }
+ 
++/// The kernel IRQ scheme path for a node's first interrupt: its
++/// `interrupts` cells under the `interrupt-parent` phandle (the node's own
++/// or the root's).
++type DtParser<'a> = (
++    fdt::parsing::unaligned::UnalignedParser<'a>,
++    fdt::parsing::Panic,
++);
++
++fn irq_path<'a>(
++    fdt: &Fdt<'a, DtParser<'a>>,
++    node: &fdt::nodes::Node<'a, DtParser<'a>>,
++) -> Option<String> {
++    let be32 = |b: &[u8]| -> Vec<u32> {
++        b.chunks_exact(4)
++            .map(|c| u32::from_be_bytes([c[0], c[1], c[2], c[3]]))
++            .collect()
++    };
++    let cells = be32(node.raw_property("interrupts")?.value);
++    let parent = node
++        .raw_property("interrupt-parent")
++        .or_else(|| fdt.find_node("/")?.raw_property("interrupt-parent"))
++        .map(|p| be32(p.value))?;
++    let parent = *parent.first()?;
++    let ic = fdt.all_nodes().map(|(_, n)| n).find(|n| {
++        n.raw_property("phandle")
++            .is_some_and(|p| be32(p.value).first() == Some(&parent))
++    })?;
++    let ncells = ic
++        .raw_property("#interrupt-cells")
++        .and_then(|p| be32(p.value).first().copied())? as usize;
++    if ncells == 0 || cells.len() < ncells {
++        return None;
++    }
++    let addr: Vec<String> = cells[..ncells].iter().map(u32::to_string).collect();
++    Some(format!("/scheme/irq/phandle-{parent}/{}", addr.join(",")))
++}
++
+ fn main() {
+     daemon::Daemon::new(daemon_main);
+ }
+@@ -221,7 +263,7 @@ fn daemon_main(daemon: daemon::Daemon) -> ! {
+                 }
+             };
+             match controllers.iter().find(|c| c.phys == phys) {
+-                Some(c) => *c,
++                Some(c) => c.clone(),
+                 None => {
+                     eprintln!(
+                         "ohcid: {:#x} is not an enabled generic-ohci node, using it anyway",
+@@ -231,12 +273,13 @@ fn daemon_main(daemon: daemon::Daemon) -> ! {
+                         phys,
+                         size: MMIO_MAP_SIZE,
+                         rk3399_phy_sus: None,
++                        irq: None,
+                     }
+                 }
+             }
+         }
+         None => {
+-            let Some(first) = controllers.first().copied() else {
++            let Some(first) = controllers.first().cloned() else {
+                 eprintln!("ohcid: no enabled generic-ohci controller in the device tree");
+                 daemon.ready();
+                 process::exit(0);
+@@ -319,10 +362,32 @@ fn run(daemon: daemon::Daemon, controller: Controller) -> ! {
+         .expect("ohcid: failed to register scheme");
+     info!("registered scheme {}", scheme_name);
+ 
++    // Completion interrupts, if the controller has an IRQ line; transfers
++    // are then only polled as a fallback.
++    let mut irq_file = controller.irq.as_ref().and_then(|path| {
++        OpenOptions::new()
++            .read(true)
++            .write(true)
++            .create(true)
++            .open(path)
++            .inspect(|_| info!("using interrupt {path}"))
++            .inspect_err(|err| warn!("cannot open interrupt {path}: {err}; polling"))
++            .ok()
++    });
++    if irq_file.is_some() {
++        scheme.ohci.hc.enable_completion_interrupt();
++    }
++    let transfer_poll = if irq_file.is_some() {
++        TRANSFER_POLL_FALLBACK
++    } else {
++        TRANSFER_POLL_INTERVAL
++    };
++
+     user_data! {
+         enum Source {
+             Scheme,
+             Timer,
++            Irq,
+         }
+     }
+     let event_queue = EventQueue::<Source>::new().expect("ohcid: failed to create event queue");
+@@ -341,6 +406,11 @@ fn run(daemon: daemon::Daemon, controller: Controller) -> ! {
+             event::EventFlags::READ,
+         )
+         .expect("ohcid: failed to watch timer");
++    if let Some(file) = irq_file.as_ref() {
++        event_queue
++            .subscribe(file.as_raw_fd() as usize, Source::Irq, event::EventFlags::READ)
++            .expect("ohcid: failed to watch interrupt");
++    }
+ 
+     daemon.ready();
+ 
+@@ -350,8 +420,18 @@ fn run(daemon: daemon::Daemon, controller: Controller) -> ! {
+         let event = event_queue
+             .next_event()
+             .expect("ohcid: failed to get next event");
+-        if let Source::Timer = event.user_data {
+-            timer.fired();
++        match event.user_data {
++            Source::Timer => timer.fired(),
++            Source::Irq => {
++                if let Some(file) = irq_file.as_mut() {
++                    let mut count = [0u8; size_of::<usize>()];
++                    if file.read(&mut count).unwrap_or(0) == count.len() {
++                        scheme.ohci.hc.clear_completion_interrupt();
++                        let _ = file.write(&count);
++                    }
++                }
++            }
++            Source::Scheme => {}
+         }
+         // The socket is non-blocking; read on every wake-up in case requests were left over
+         // from an earlier batch.
+@@ -376,7 +456,7 @@ fn run(daemon: daemon::Daemon, controller: Controller) -> ! {
+             .expect("ohcid: failed to write scheme responses");
+ 
+         let delay = if scheme.ohci.would_block {
+-            TRANSFER_POLL_INTERVAL
++            transfer_poll
+         } else {
+             next_root_poll.saturating_duration_since(Instant::now())
+         };
+diff --git a/drivers/usb/ohcid/src/regs.rs b/drivers/usb/ohcid/src/regs.rs
+index 302477a3d654bbbcea4755d873e47dc505817893..74e01297fd8ba69e4d9c8060e1669a2f6e0bd32e 100644
+--- a/drivers/usb/ohcid/src/regs.rs
++++ b/drivers/usb/ohcid/src/regs.rs
+@@ -122,6 +122,7 @@ pub const TD_DP_SETUP: u32 = 0b00 << 19;
+ pub const TD_DP_OUT: u32 = 0b01 << 19;
+ pub const TD_DP_IN: u32 = 0b10 << 19;
+ pub const TD_DI_NONE: u32 = 0b111 << 21;
++pub const TD_DI_0: u32 = 0b000 << 21;
+ /// Toggle taken from the ED's toggle carry.
+ pub const TD_T_CARRY: u32 = 0b00 << 24;
+ pub const TD_T_DATA0: u32 = 0b10 << 24;

@@ -1,0 +1,76 @@
+diff --git a/src/platform/redox/socket.rs b/src/platform/redox/socket.rs
+index d8b09874e4327165664c04631b3f24de5df9fc5e..bd118bf96b4c3dfbcf2c5174834be2a7ed547001 100644
+--- a/src/platform/redox/socket.rs
++++ b/src/platform/redox/socket.rs
+@@ -18,11 +18,11 @@ use crate::{
+         bits_safamily_t::sa_family_t,
+         bits_ucred::ucred,
+         errno::{
+-            EAFNOSUPPORT, EDOM, EFAULT, EINVAL, EMSGSIZE, ENOMEM, ENOSYS, ENOTSOCK, EOPNOTSUPP,
+-            EPIPE, EPROTONOSUPPORT,
++            EAFNOSUPPORT, EDOM, EFAULT, EINVAL, EMSGSIZE, ENOMEM, ENOPROTOOPT, ENOSYS, ENOTSOCK,
++            EOPNOTSUPP, EPIPE, EPROTONOSUPPORT,
+         },
+         fcntl,
+-        netinet_in::{IPPROTO_TCP, in_addr, in_addr_t, in_port_t, sockaddr_in},
++        netinet_in::{IP_TTL, IPPROTO_IP, IPPROTO_TCP, in_addr, in_addr_t, in_port_t, sockaddr_in},
+         netinet_tcp::{TCP_KEEPCNT, TCP_KEEPIDLE, TCP_KEEPINTVL, TCP_NODELAY},
+         signal::SIGPIPE,
+         sys_select::timeval,
+@@ -215,6 +215,18 @@ fn socket_domain_type(socket: c_int) -> Result<(c_int, c_int)> {
+     )
+ }
+ 
++/// The IP TTL of a netstack socket, through its `hop_limit` setting file.
++fn hop_limit_file(socket: c_int) -> Result<FdGuard> {
++    if socket_domain_type(socket)?.0 != AF_INET {
++        return Err(Errno(ENOPROTOOPT));
++    }
++    let _siglock = tmp_disable_signals();
++    Ok(FdGuard::new(redox_rt::sys::dup(
++        socket as usize,
++        b"hop_limit",
++    )?))
++}
++
+ fn socket_kind(mut kind: c_int) -> (c_int, usize) {
+     let mut flags = O_RDWR;
+     if kind & SOCK_NONBLOCK == SOCK_NONBLOCK {
+@@ -756,6 +768,15 @@ impl PalSocket for Sys {
+             }
+         }
+ 
++        if level == c_int::from(IPPROTO_IP) && option_name == IP_TTL {
++            let option = option_c_int(option_value)?;
++            let fd = hop_limit_file(socket)?;
++            let mut ttl = [0u8; 1];
++            Sys::read(fd.as_c_fd().unwrap(), &mut ttl)?;
++            *option = c_int::from(ttl[0]);
++            return Ok(size_of::<c_int>() as socklen_t);
++        }
++
+         todo_skip!(
+             0,
+             "getsockopt({}, {}, {}, {:#x?})",
+@@ -1073,6 +1094,21 @@ impl PalSocket for Sys {
+             }
+         }
+ 
++        // IP_TTL: 1 to 255, or -1 for the default.
++        if level == c_int::from(IPPROTO_IP) && option_name == IP_TTL {
++            let bytes = option_value
++                .get(..size_of::<c_int>())
++                .ok_or(Errno(EINVAL))?;
++            let ttl = match *plain::from_bytes::<c_int>(bytes).unwrap() {
++                -1 => 64,
++                ttl @ 1..=255 => ttl as u8,
++                _ => return Err(Errno(EINVAL)),
++            };
++            let fd = hop_limit_file(socket)?;
++            Self::write(fd.as_c_fd().unwrap(), &[ttl])?;
++            return Ok(());
++        }
++
+         // Nagle and keepalive tuning are hints the network stack has no
+         // knob for yet. Every TCP client sets them, so ignore them quietly.
+         if level == c_int::from(IPPROTO_TCP)

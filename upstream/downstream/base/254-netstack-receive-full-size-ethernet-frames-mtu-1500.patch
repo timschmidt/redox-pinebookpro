@@ -1,0 +1,83 @@
+diff --git a/netstack/src/link/ethernet.rs b/netstack/src/link/ethernet.rs
+index bb43686e36f906fd5e4deae3140c67467b525c82..e1c8550e4277e46187e24cb88115f45f2437a90e 100644
+--- a/netstack/src/link/ethernet.rs
++++ b/netstack/src/link/ethernet.rs
+@@ -55,6 +55,11 @@ impl EthernetLink {
+     // TODO: Review these constants
+     const MAX_WAITING_PACKET_COUNT: usize = 10;
+     const MTU: usize = 1500;
++    /// A whole frame: header, an MTU-sized IP packet, and room for a VLAN
++    /// tag and an FCS. The buffer was MTU bytes, header included, so a
++    /// full-size frame (a 1500-byte IP packet, as every fragment of a
++    /// large datagram is) was cut short and dropped.
++    const MAX_FRAME: usize = 14 + Self::MTU + 4 + 4;
+     const WAITING_PACKET_BUFFER_SIZE: usize = Self::MTU * Self::MAX_WAITING_PACKET_COUNT;
+ 
+     const NEIGHBOR_LIVE_TIME: Duration = Duration::from_secs(60);
+@@ -76,8 +81,8 @@ impl EthernetLink {
+             waiting_packets,
+             hardware_address: None,
+             ip_address: None,
+-            input_buffer: vec![0u8; Self::MTU],
+-            output_buffer: Vec::with_capacity(Self::MTU),
++            input_buffer: vec![0u8; Self::MAX_FRAME],
++            output_buffer: Vec::with_capacity(Self::MAX_FRAME),
+             arp_state: Default::default(),
+             neighbor_cache: Default::default(),
+             dead: false,
+@@ -406,17 +411,20 @@ impl LinkDevice for EthernetLink {
+ 
+         let mut input_buffer = std::mem::take(&mut self.input_buffer);
+         loop {
+-            if let Err(e) = self.network_file.read(&mut input_buffer) {
+-                if e.kind() != ErrorKind::WouldBlock {
+-                    self.fail("read", e);
+-                } else {
+-                    // No packet to read but we check if we have arp to send
+-                    self.send_arp(now);
++            let len = match self.network_file.read(&mut input_buffer) {
++                Ok(len) => len,
++                Err(e) => {
++                    if e.kind() != ErrorKind::WouldBlock {
++                        self.fail("read", e);
++                    } else {
++                        // No packet to read but we check if we have arp to send
++                        self.send_arp(now);
++                    }
++                    self.input_buffer = input_buffer;
++                    return None;
+                 }
+-                self.input_buffer = input_buffer;
+-                return None;
+-            }
+-            let packet = EthernetFrame::new_unchecked(&input_buffer[..]);
++            };
++            let packet = EthernetFrame::new_unchecked(&input_buffer[..len]);
+             let Ok(repr) = EthernetRepr::parse(&packet) else {
+                 debug!("Dropped incomming frame on {} (Malformed)", self.name);
+                 continue;
+@@ -434,7 +442,9 @@ impl LinkDevice for EthernetLink {
+             match repr.ethertype {
+                 EthernetProtocol::Ipv4 => {
+                     self.input_buffer = input_buffer;
+-                    return Some(EthernetFrame::new_unchecked(&self.input_buffer[..]).payload());
++                    // Only the bytes read: the router queued the whole
++                    // buffer for every packet.
++                    return Some(EthernetFrame::new_unchecked(&self.input_buffer[..len]).payload());
+                 }
+                 EthernetProtocol::Arp => self.process_arp(packet.payload(), now),
+                 _ => continue,
+diff --git a/netstack/src/router/mod.rs b/netstack/src/router/mod.rs
+index 3d9c27c925264b63276b3cb2399a77f60acaaf08..8c9b0116cd90dbbba448b957cc2cfce9c3661b56 100644
+--- a/netstack/src/router/mod.rs
++++ b/netstack/src/router/mod.rs
+@@ -65,7 +65,8 @@ impl Router {
+         }
+     }
+ 
+-    pub const MTU: usize = 1486;
++    /// The largest IP packet: what an Ethernet frame carries.
++    pub const MTU: usize = 1500;
+ 
+     pub fn can_recv(&self) -> bool {
+         let mut can_recv = false;

@@ -1,0 +1,310 @@
+diff -ruN a/src/allocator.rs b/src/allocator.rs
+--- a/src/allocator.rs	2026-12-19 16:34:58.156970754 -0500
++++ b/src/allocator.rs	2026-12-19 16:34:58.158194150 -0500
+@@ -95,12 +95,18 @@
+     pub fn allocate_exact(&mut self, exact_addr: BlockAddr) -> Option<BlockAddr> {
+         // This function only supports level 0 right now
+         assert_eq!(exact_addr.level().0, 0);
+-        let exact_index = exact_addr.index();
++        let index = self.take(exact_addr.index(), 0)?;
++        Some(unsafe { BlockAddr::new(index, exact_addr.meta()) })
++    }
+ 
++    /// Remove the free block of `exact_level` that contains `exact_index`,
++    /// splitting larger free blocks, and return its index. [`None`] (and no
++    /// change) if no free block of `exact_level` or more contains it.
++    fn take(&mut self, exact_index: u64, exact_level: usize) -> Option<u64> {
+         let mut index_opt = None;
+ 
+         // Go from the highest to the lowest level
+-        for level in (0..self.levels.len()).rev() {
++        for level in (exact_level..self.levels.len()).rev() {
+             let level_size = 1 << level;
+ 
+             // Split higher block if found
+@@ -109,30 +115,29 @@
+                 self.levels[level].insert(index + level_size);
+             }
+ 
+-            // Look for matching block and remove it
+-            for &start in self.levels[level].iter() {
+-                if start <= exact_index {
+-                    let end = start + level_size;
+-                    if end > exact_index {
+-                        self.levels[level].remove(&start);
+-                        index_opt = Some(start);
+-                        break;
+-                    }
++            // Free blocks of one level do not overlap: only the last one
++            // starting at or before exact_index can contain it.
++            if let Some(&start) = self.levels[level].range(..=exact_index).next_back() {
++                if start + level_size > exact_index {
++                    self.levels[level].remove(&start);
++                    index_opt = Some(start);
+                 }
+             }
+         }
+ 
+-        Some(unsafe { BlockAddr::new(index_opt?, exact_addr.meta()) })
++        index_opt
+     }
+ 
+     /// Deallocate the given block, marking it "free" so that it can be re-used later.
+     pub fn deallocate(&mut self, addr: BlockAddr) {
++        self.free_block(addr.index(), addr.level().0);
++    }
++
++    fn free_block(&mut self, mut index: u64, mut level: usize) {
+         // When we deallocate, we check if block we're deallocating has a free sibling.
+         // If it does, we join the two to create one free block in the next (higher) level.
+         //
+         // We repeat this until we no longer have a sibling to join.
+-        let mut index = addr.index();
+-        let mut level = addr.level().0;
+         loop {
+             while level >= self.levels.len() {
+                 self.levels.push(BTreeSet::new());
+@@ -141,26 +146,22 @@
+             let level_size = 1 << level;
+             let next_size = level_size << 1;
+ 
+-            let mut found = false;
+-            // look at all free blocks in the current level...
+-            for &level_index in self.levels[level].iter() {
+-                // - the block we just freed aligns with the next largest block, and
+-                // - the second block we're looking at is the right sibling of this block
+-                if index % next_size == 0 && index + level_size == level_index {
+-                    // "alloc" the next highest block, repeat deallocation process.
+-                    self.levels[level].remove(&level_index);
+-                    found = true;
+-                    break;
+-                // - the index of this block doesn't align with the next largest block, and
+-                // - the block we're looking at is the left neighbor of this block
+-                } else if level_index % next_size == 0 && level_index + level_size == index {
+-                    // "alloc" the next highest block, repeat deallocation process.
+-                    self.levels[level].remove(&level_index);
+-                    index = level_index; // index moves to left block
+-                    found = true;
+-                    break;
++            // - the block we just freed aligns with the next largest block,
++            //   and its right sibling is free, or
++            // - it doesn't, and its left sibling is free:
++            // "alloc" the next highest block, repeat deallocation process.
++            let found = if index % next_size == 0 {
++                self.levels[level].remove(&(index + level_size))
++            } else if index >= level_size && (index - level_size) % next_size == 0 {
++                let left = index - level_size;
++                let found = self.levels[level].remove(&left);
++                if found {
++                    index = left; // index moves to left block
+                 }
+-            }
++                found
++            } else {
++                false
++            };
+ 
+             // We couldn't find a higher block,
+             // deallocate this one and finish
+@@ -174,6 +175,38 @@
+             level += 1;
+         }
+     }
++
++    /// Apply an entry of the allocation log: `count` blocks from `index`
++    /// were freed (positive) or allocated (negative). Works on the largest
++    /// aligned runs instead of block by block: opening a file system replays
++    /// the whole log, and a large free range is millions of blocks.
++    pub fn apply_entry(&mut self, index: u64, count: i64) {
++        let mut index = index;
++        let mut left = count.unsigned_abs();
++        while left > 0 {
++            let align = if index == 0 { 63 } else { index.trailing_zeros() };
++            let fit = 63 - left.leading_zeros();
++            let level = align.min(fit) as usize;
++            let size = 1u64 << level;
++            if count > 0 {
++                self.free_block(index, level);
++            } else {
++                match self.take(index, level) {
++                    Some(start) => assert_eq!(start, index),
++                    // Free, but not as one block: block by block, as before.
++                    None => {
++                        for i in 0..size {
++                            let addr = unsafe { BlockAddr::new(index + i, BlockMeta::default()) };
++                            //TODO: replace assert with error?
++                            assert_eq!(self.allocate_exact(addr), Some(addr));
++                        }
++                    }
++                }
++            }
++            index += size;
++            left -= size;
++        }
++    }
+ }
+ 
+ #[repr(C, packed)]
+@@ -392,3 +425,135 @@
+         assert_eq!(alloc.levels[level], [0u64; 0].into());
+     }
+ }
++
++/// The allocator as it was (linear scans, block by block), to check
++/// [`Allocator::apply_entry`] against.
++#[cfg(test)]
++#[derive(Default)]
++struct ReferenceAllocator {
++    levels: Vec<BTreeSet<u64>>,
++}
++
++#[cfg(test)]
++impl ReferenceAllocator {
++    fn allocate_exact(&mut self, exact_index: u64) -> Option<u64> {
++        let mut index_opt = None;
++        for level in (0..self.levels.len()).rev() {
++            let level_size = 1 << level;
++            if let Some(index) = index_opt.take() {
++                self.levels[level].insert(index);
++                self.levels[level].insert(index + level_size);
++            }
++            for &start in self.levels[level].iter() {
++                if start <= exact_index {
++                    let end = start + level_size;
++                    if end > exact_index {
++                        self.levels[level].remove(&start);
++                        index_opt = Some(start);
++                        break;
++                    }
++                }
++            }
++        }
++        index_opt
++    }
++
++    fn deallocate(&mut self, mut index: u64) {
++        let mut level = 0;
++        loop {
++            while level >= self.levels.len() {
++                self.levels.push(BTreeSet::new());
++            }
++            let level_size = 1 << level;
++            let next_size = level_size << 1;
++            let mut found = false;
++            for &level_index in self.levels[level].iter() {
++                if index % next_size == 0 && index + level_size == level_index {
++                    self.levels[level].remove(&level_index);
++                    found = true;
++                    break;
++                } else if level_index % next_size == 0 && level_index + level_size == index {
++                    self.levels[level].remove(&level_index);
++                    index = level_index;
++                    found = true;
++                    break;
++                }
++            }
++            if !found {
++                self.levels[level].insert(index);
++                return;
++            }
++            level += 1;
++        }
++    }
++
++    fn apply_entry(&mut self, index: u64, count: i64) {
++        for i in 0..count.unsigned_abs() {
++            if count < 0 {
++                assert_eq!(self.allocate_exact(index + i), Some(index + i));
++            } else {
++                self.deallocate(index + i);
++            }
++        }
++    }
++}
++
++#[cfg(test)]
++fn trimmed(levels: &[BTreeSet<u64>]) -> &[BTreeSet<u64>] {
++    let len = levels.iter().rposition(|l| !l.is_empty()).map_or(0, |i| i + 1);
++    &levels[..len]
++}
++
++#[test]
++fn apply_entry_matches_block_by_block() {
++    // xorshift: no extra test dependency
++    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
++    let mut rand = move |n: u64| {
++        seed ^= seed << 13;
++        seed ^= seed >> 7;
++        seed ^= seed << 17;
++        seed % n
++    };
++    for round in 0..40 {
++        let base = rand(5000);
++        let blocks = 1 + rand(if round % 4 == 0 { 40_000 } else { 3000 });
++        let mut free = vec![false; blocks as usize];
++        let mut fast = Allocator::default();
++        let mut reference = ReferenceAllocator::default();
++        // As a new file system's log starts: everything freed
++        let mut entries = vec![(base, blocks as i64)];
++        free.iter_mut().for_each(|f| *f = true);
++        for _ in 0..300 {
++            // Flip a run of blocks that are all in the same state
++            let start = rand(blocks);
++            let state = free[start as usize];
++            let long = rand(3) == 0;
++            let max = 1 + rand(if long { blocks } else { 64 });
++            let mut len = 0;
++            while start + len < blocks && len < max && free[(start + len) as usize] == state {
++                free[(start + len) as usize] = !state;
++                len += 1;
++            }
++            let count = if state { -(len as i64) } else { len as i64 };
++            entries.push((base + start, count));
++        }
++        for (index, count) in entries {
++            fast.apply_entry(index, count);
++            reference.apply_entry(index, count);
++            assert_eq!(trimmed(&fast.levels), trimmed(&reference.levels));
++        }
++        let free_count = free.iter().filter(|&&f| f).count() as u64;
++        assert_eq!(fast.free(), free_count);
++    }
++}
++
++#[test]
++fn apply_entry_large_range() {
++    // A 29 GiB file system: 7.6 million blocks freed, then some allocated.
++    let mut alloc = Allocator::default();
++    let blocks = 29 * 1024 * 1024 * 1024 / crate::BLOCK_SIZE;
++    alloc.apply_entry(4096, blocks as i64);
++    alloc.apply_entry(4096 + 12345, -100_000);
++    alloc.apply_entry(4096 + 12345 + 50_000, 1000);
++    assert_eq!(alloc.free(), blocks - 100_000 + 1000);
++}
+diff -ruN a/src/filesystem.rs b/src/filesystem.rs
+--- a/src/filesystem.rs	2026-12-19 16:34:58.157016401 -0500
++++ b/src/filesystem.rs	2026-12-19 16:34:58.158244117 -0500
+@@ -386,22 +386,7 @@
+ 
+         for alloc in allocs {
+             for entry in alloc.data().entries.iter() {
+-                let index = entry.index();
+-                let count = entry.count();
+-                if count < 0 {
+-                    for i in 0..-count {
+-                        //TODO: replace assert with error?
+-                        let addr =
+-                            unsafe { BlockAddr::new(index + i as u64, BlockMeta::default()) };
+-                        assert_eq!(self.allocator.allocate_exact(addr), Some(addr));
+-                    }
+-                } else {
+-                    for i in 0..count {
+-                        let addr =
+-                            unsafe { BlockAddr::new(index + i as u64, BlockMeta::default()) };
+-                        self.allocator.deallocate(addr);
+-                    }
+-                }
++                self.allocator.apply_entry(entry.index(), entry.count());
+             }
+         }
+ 

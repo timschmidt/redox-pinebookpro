@@ -1,0 +1,493 @@
+diff --git a/src/main.rs b/src/main.rs
+index 16664ec692eb9e7717a1e94253afe4aba9196a48..16b5a73bf4a2d2cfaf088fca033ac1f6b68c7cf9 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -25,6 +25,7 @@ mod arch;
+ mod editor;
+ mod logger;
+ mod serial_16550;
++mod slot;
+ 
+ const KIBI: usize = 1024;
+ const MIBI: usize = KIBI * KIBI;
+@@ -77,6 +78,11 @@ pub static mut KERNEL_64BIT: bool = false;
+ 
+ pub static mut LIVE_OPT: Option<(u64, &'static [u8])> = None;
+ 
++/// A/B slot requested for this boot (set before opening the filesystem).
++pub static mut SLOT_WANTED: Option<slot::Slot> = None;
++/// A/B slot actually booted (set by `Os::filesystem`).
++pub static mut SLOT_BOOTED: Option<slot::Slot> = None;
++
+ struct SliceWriter<'a> {
+     slice: &'a mut [u8],
+     i: usize,
+@@ -128,7 +134,9 @@ fn select_mode(
+     output_i: usize,
+     live: &mut bool,
+     edit_env: &mut bool,
++    slot_switch: Option<(&mut bool, slot::Slot)>,
+ ) -> Option<OsVideoMode> {
++    let mut slot_switch = slot_switch;
+     let mut modes = Vec::new();
+     for mode in os.video_modes(output_i) {
+         let mut aspect_w = mode.width;
+@@ -178,6 +186,18 @@ fn select_mode(
+         println!("Press l to  enable live mode");
+     }
+     println!("Press e to edit boot environment");
++    let slot_line = os.get_text_position();
++    let print_slot = |switch: bool, slot: slot::Slot| {
++        let shown = if switch { slot.other() } else { slot };
++        println!(
++            "Press s to boot the other system slot (this boot: slot {}{})",
++            shown.letter().to_ascii_uppercase(),
++            if switch { ", once" } else { "         " }
++        );
++    };
++    if let Some((switch, slot)) = slot_switch.as_ref() {
++        print_slot(**switch, *slot);
++    }
+     println!();
+     print!(" ");
+ 
+@@ -282,6 +302,13 @@ fn select_mode(
+                     println!("Press l to  enable live mode");
+                 }
+             }
++            OsKey::Char('s') if slot_switch.is_some() => {
++                if let Some((switch, slot)) = slot_switch.as_mut() {
++                    **switch = !**switch;
++                    os.set_text_position(slot_line.0, slot_line.1);
++                    print_slot(**switch, *slot);
++                }
++            }
+             OsKey::Char('e') => {
+                 if let Some(mode_i) = modes.iter().position(|x| x.0.id == selected) {
+                     if let Some((mode, _text)) = modes.get(mode_i) {
+@@ -491,6 +518,50 @@ fn main(os: &impl Os) -> (usize, u64, KernelArgs) {
+         OsHwDesc::NotFound => (0, 0),
+     };
+ 
++    // A/B system slots: the slot this boot would use (the menu can switch
++    // to the other one once).
++    let slot_state = os.slot_state();
++    let slot_plan = slot_state.as_ref().map(|s| slot::choose(s, false).0);
++    let mut slot_switch = false;
++    let mut slot_trial = false;
++
++    let mut mode_opts = Vec::new();
++    let mut live = cfg!(feature = "live");
++    let mut edit_env = false;
++    for output_i in 0..os.video_outputs() {
++        if output_i > 0 {
++            os.clear_text();
++        }
++        let switch = slot_plan.map(|slot| (&mut slot_switch, slot));
++        mode_opts.push(select_mode(os, output_i, &mut live, &mut edit_env, switch));
++    }
++
++    if let Some(state) = slot_state.as_ref() {
++        let (slot, trial, update) = slot::choose(state, slot_switch);
++        if let Some(update) = update.as_ref() {
++            if !os.store_slot_state(update) {
++                println!("Warning: could not update {}", slot::SLOT_FILE);
++            }
++        }
++        println!(
++            "System slot {}{}",
++            slot.letter().to_ascii_uppercase(),
++            if trial {
++                format!(" (trial boot, {} more after this)", state.tries - 1)
++            } else if slot_switch {
++                String::from(" (chosen in the boot menu)")
++            } else if update.is_some() {
++                String::from(" (trial of the other slot ran out of tries)")
++            } else {
++                String::new()
++            }
++        );
++        slot_trial = trial;
++        unsafe {
++            SLOT_WANTED = Some(slot);
++        }
++    }
++
+     let (mut fs, password_opt) = redoxfs(os);
+ 
+     print!("RedoxFS ");
+@@ -504,16 +575,6 @@ fn main(os: &impl Os) -> (usize, u64, KernelArgs) {
+     println!(": {} MiB", fs.header.size() / MIBI as u64);
+     println!();
+ 
+-    let mut mode_opts = Vec::new();
+-    let mut live = cfg!(feature = "live");
+-    let mut edit_env = false;
+-    for output_i in 0..os.video_outputs() {
+-        if output_i > 0 {
+-            os.clear_text();
+-        }
+-        mode_opts.push(select_mode(os, output_i, &mut live, &mut edit_env));
+-    }
+-
+     let stack_size = 128 * KIBI;
+     let stack_base = os.alloc_zeroed_page_aligned(stack_size);
+     if stack_base.is_null() {
+@@ -662,6 +723,14 @@ fn main(os: &impl Os) -> (usize, u64, KernelArgs) {
+             write!(w, "{:>02x}", fs.header.uuid()[i]).unwrap();
+         }
+         writeln!(w).unwrap();
++        if let Some(slot) = unsafe { SLOT_BOOTED } {
++            writeln!(w, "REDOX_SLOT={}", slot.letter()).unwrap();
++            // A trial only counts if the trial slot is what booted (not
++            // the other slot after it failed to open).
++            if slot_trial && unsafe { SLOT_WANTED } == Some(slot) {
++                writeln!(w, "REDOX_SLOT_TRIAL=1").unwrap();
++            }
++        }
+         if let Some(password) = password_opt {
+             writeln!(
+                 w,
+diff --git a/src/os/mod.rs b/src/os/mod.rs
+index 898a5f6ae7d1b908065649f4a2f8f9901a6fca1e..19e9165a761168f7e278cbc16f6cd2b17ad7581b 100644
+--- a/src/os/mod.rs
++++ b/src/os/mod.rs
+@@ -110,6 +110,17 @@ pub trait Os {
+         None
+     }
+ 
++    /// A/B system slot state from the boot partition (`crate::slot`), on
++    /// installations that have two slots.
++    fn slot_state(&self) -> Option<crate::slot::SlotState> {
++        None
++    }
++
++    /// Store the slot state on the boot partition.
++    fn store_slot_state(&self, _state: &crate::slot::SlotState) -> bool {
++        false
++    }
++
+     fn video_outputs(&self) -> usize;
+     fn video_modes(&self, output_i: usize) -> Self::V;
+     fn set_video_mode(&self, output_i: usize, mode: &mut OsVideoMode);
+diff --git a/src/os/uefi/device.rs b/src/os/uefi/device.rs
+index 04df5842976d1c992fedf3b787f062fdef09c5af..7892351302b2e894016d3723f38819c09a13543e 100644
+--- a/src/os/uefi/device.rs
++++ b/src/os/uefi/device.rs
+@@ -120,8 +120,63 @@ pub fn esp_read_file(name: &str) -> Option<Vec<u8>> {
+     Some(buffer)
+ }
+ 
++/// Overwrite an existing file on the boot partition in place. Used with
++/// fixed-size files, so the firmware only rewrites their data.
++pub fn esp_overwrite_file(name: &str, data: &[u8]) -> Result<(), Status> {
++    use uefi::fs::{File as InnerFile, FILE_MODE_READ, FILE_MODE_WRITE};
++
++    let esp_handle = LoadedImage::handle_protocol(std::handle())?.0.DeviceHandle;
++    let mut esp_fs = FileSystem::handle_protocol(esp_handle)?;
++    let root = esp_fs.root()?;
++    let mut wide: Vec<u16> = name.encode_utf16().collect();
++    wide.push(0);
++    let mut interface = ptr::null_mut::<InnerFile>();
++    let status = ((root.0).0.Open)(
++        (root.0).0,
++        &mut interface,
++        wide.as_ptr(),
++        FILE_MODE_READ | FILE_MODE_WRITE,
++        0,
++    );
++    if status != Status::SUCCESS {
++        return Err(status);
++    }
++    let mut file = uefi_std::fs::File(unsafe { &mut *interface });
++    let written = file.write(data)?;
++    let status = (file.0.Flush)(file.0);
++    if written != data.len() {
++        return Err(Status::DEVICE_ERROR);
++    }
++    if status != Status::SUCCESS {
++        return Err(status);
++    }
++    Ok(())
++}
++
++/// Partition number (1-based) of the last hard-drive node of a device path.
++fn partition_number(device_path: &DevicePath) -> Option<u32> {
++    let mut found = None;
++    for (node, node_data) in DevicePathIter::new(device_path) {
++        if DevicePathType::try_from(node.Type) == Ok(DevicePathType::Media)
++            && DevicePathMediaType::try_from(node.SubType) == Ok(DevicePathMediaType::Harddrive)
++            && node_data.len() == mem::size_of::<DevicePathHarddrive>()
++        {
++            found = Some(u32::from_le_bytes([
++                node_data[0],
++                node_data[1],
++                node_data[2],
++                node_data[3],
++            ]));
++        }
++    }
++    found
++}
++
+ pub struct DiskDevice {
+     pub handle: Handle,
++    /// Partition number, for partitions of the disk the loader was started
++    /// from.
++    pub boot_partition: Option<u32>,
+     pub disk: DiskOrFileEfi,
+     pub partition_offset: u64,
+     pub device_path: DevicePathProtocol,
+@@ -156,6 +211,7 @@ pub fn disk_device_priority() -> Vec<DiskDevice> {
+         if let Some(buffer) = esp_live_image(esp_handle, esp_device_path.0) {
+             return vec![DiskDevice {
+                 handle: esp_handle,
++                boot_partition: None,
+                 // Support both a copy of livedisk.iso and a standalone redoxfs partition
+                 partition_offset: if &buffer[512..520] == b"EFI PART" {
+                     //TODO: get block from partition table
+@@ -210,6 +266,7 @@ pub fn disk_device_priority() -> Vec<DiskDevice> {
+ 
+         devices.push(DiskDevice {
+             handle,
++            boot_partition: None,
+             partition_offset: if disk.0.Media.LogicalPartition {
+                 0
+             } else {
+@@ -248,7 +305,9 @@ pub fn disk_device_priority() -> Vec<DiskDevice> {
+                 if let DevicePathRelation::Child(0) =
+                     device_path_relation(devices[i].device_path.0, boot_disk.device_path.0)
+                 {
+-                    priority.push(devices.remove(i));
++                    let mut device = devices.remove(i);
++                    device.boot_partition = partition_number(device.device_path.0);
++                    priority.push(device);
+                     continue;
+                 }
+             }
+diff --git a/src/os/uefi/mod.rs b/src/os/uefi/mod.rs
+index 17c272d955e8d0bdc70660d0c252c0f81e7ec668..c2add6ff3b4c14bdbf2509cf3e82f78bc15bbfd6 100644
+--- a/src/os/uefi/mod.rs
++++ b/src/os/uefi/mod.rs
+@@ -208,9 +208,22 @@ impl Os for OsEfi {
+     ) -> syscall::Result<redoxfs::FileSystem<DiskOrFileEfi>> {
+         let mut seen_enokey = false;
+ 
+-        // Search for RedoxFS on disks in prioritized order
++        // Search for RedoxFS on disks in prioritized order; with A/B slots,
++        // the wanted slot's partition first, then the other slot's.
+         println!("Looking for RedoxFS:");
+-        for device in disk_device_priority() {
++        let mut devices = disk_device_priority();
++        let wanted = unsafe { crate::SLOT_WANTED };
++        if let Some(wanted) = wanted {
++            devices.sort_by_key(|d| match d.boot_partition {
++                Some(n) if n == wanted.partition() => 0,
++                Some(n) if n == wanted.other().partition() => 1,
++                _ => 2,
++            });
++        }
++        for device in devices {
++            let slot = device
++                .boot_partition
++                .and_then(crate::slot::Slot::from_partition);
+             if let Some(file_path) = device.file_path {
+                 log::debug!(
+                     " - {}\\{}",
+@@ -224,7 +237,20 @@ impl Os for OsEfi {
+             let block = device.partition_offset / redoxfs::BLOCK_SIZE;
+ 
+             match redoxfs::FileSystem::open(device.disk, password_opt, Some(block), false) {
+-                Ok(ok) => return Ok(ok),
++                Ok(ok) => {
++                    if let Some(wanted) = wanted {
++                        if slot != Some(wanted) {
++                            println!(
++                                "Warning: system slot {} has no usable RedoxFS",
++                                wanted.letter().to_ascii_uppercase()
++                            );
++                        }
++                        unsafe {
++                            crate::SLOT_BOOTED = slot;
++                        }
++                    }
++                    return Ok(ok);
++                }
+                 Err(err) => match err.errno {
+                     // Ignore header not found error
+                     syscall::ENOENT => (),
+@@ -247,6 +273,21 @@ impl Os for OsEfi {
+         Err(syscall::Error::new(syscall::ENOENT))
+     }
+ 
++    fn slot_state(&self) -> Option<crate::slot::SlotState> {
++        device::esp_read_file(crate::slot::SLOT_FILE)
++            .and_then(|data| crate::slot::SlotState::parse(&data))
++    }
++
++    fn store_slot_state(&self, state: &crate::slot::SlotState) -> bool {
++        match device::esp_overwrite_file(crate::slot::SLOT_FILE, &state.to_bytes()) {
++            Ok(()) => true,
++            Err(err) => {
++                log::warn!("Failed to write {}: {:?}", crate::slot::SLOT_FILE, err);
++                false
++            }
++        }
++    }
++
+     fn boot_file_override(&self, name: &str) -> Option<&'static mut [u8]> {
+         let data = device::esp_read_file(name)?;
+         if data.is_empty() {
+diff --git a/src/slot.rs b/src/slot.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..b85e308fd848251c15a049f96d16da61e032414c
+--- /dev/null
++++ b/src/slot.rs
+@@ -0,0 +1,147 @@
++//! A/B system slots.
++//!
++//! An installation with two system slots keeps them in GPT partitions 2
++//! (slot A) and 3 (slot B) of the boot disk, next to the boot partition
++//! (partition 1), and its state in `redox\slot` on the boot partition:
++//!
++//! ```text
++//! default=a     slot to boot normally
++//! try=b         optional: boot this slot instead while tries remain
++//! tries=2       boots of the trial slot left
++//! failed=b      optional: a trial that ran out of tries (informational)
++//! ```
++//!
++//! The file always has `SLOT_FILE_SIZE` bytes (padded with newlines), so
++//! updates overwrite it in place and the firmware's FAT driver never has to
++//! allocate. The running system confirms a trial with `redox-slot
++//! mark-good`, which makes the trial slot the default; a trial that never
++//! gets confirmed falls back to the default once its tries are used up.
++
++use alloc::{format, string::String, vec::Vec};
++
++pub const SLOT_FILE: &str = "redox\\slot";
++pub const SLOT_FILE_SIZE: usize = 256;
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Slot {
++    A,
++    B,
++}
++
++impl Slot {
++    fn parse(s: &str) -> Option<Self> {
++        match s.trim() {
++            "a" | "A" => Some(Slot::A),
++            "b" | "B" => Some(Slot::B),
++            _ => None,
++        }
++    }
++
++    pub fn other(self) -> Self {
++        match self {
++            Slot::A => Slot::B,
++            Slot::B => Slot::A,
++        }
++    }
++
++    pub fn letter(self) -> char {
++        match self {
++            Slot::A => 'a',
++            Slot::B => 'b',
++        }
++    }
++
++    /// GPT partition number (1-based) on the boot disk.
++    pub fn partition(self) -> u32 {
++        match self {
++            Slot::A => 2,
++            Slot::B => 3,
++        }
++    }
++
++    pub fn from_partition(n: u32) -> Option<Self> {
++        match n {
++            2 => Some(Slot::A),
++            3 => Some(Slot::B),
++            _ => None,
++        }
++    }
++}
++
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct SlotState {
++    pub default: Slot,
++    pub try_slot: Option<Slot>,
++    pub tries: u32,
++    pub failed: Option<Slot>,
++}
++
++impl SlotState {
++    pub fn parse(data: &[u8]) -> Option<Self> {
++        let data = &data[..data.len().min(SLOT_FILE_SIZE)];
++        let text = core::str::from_utf8(data).ok()?;
++        let mut default = None;
++        let mut state = SlotState {
++            default: Slot::A,
++            try_slot: None,
++            tries: 0,
++            failed: None,
++        };
++        for line in text.lines() {
++            let line = line.trim();
++            if line.starts_with('#') {
++                continue;
++            }
++            match line.split_once('=') {
++                Some(("default", v)) => default = Slot::parse(v),
++                Some(("try", v)) => state.try_slot = Slot::parse(v),
++                Some(("tries", v)) => state.tries = v.trim().parse().unwrap_or(0),
++                Some(("failed", v)) => state.failed = Slot::parse(v),
++                _ => {}
++            }
++        }
++        state.default = default?;
++        Some(state)
++    }
++
++    pub fn to_bytes(&self) -> Vec<u8> {
++        let mut s = String::from("# Redox A/B system slots; see redox-slot\n");
++        s += &format!("default={}\n", self.default.letter());
++        if let Some(t) = self.try_slot {
++            s += &format!("try={}\ntries={}\n", t.letter(), self.tries);
++        }
++        if let Some(f) = self.failed {
++            s += &format!("failed={}\n", f.letter());
++        }
++        let mut bytes = s.into_bytes();
++        bytes.resize(SLOT_FILE_SIZE, b'\n');
++        bytes
++    }
++}
++
++/// The slot to boot, whether it is a trial boot, and the state to store
++/// before booting (if it changed). `switch` boots the other slot this once
++/// (boot menu), leaving the state alone.
++pub fn choose(state: &SlotState, switch: bool) -> (Slot, bool, Option<SlotState>) {
++    let (slot, trial, update) = match state.try_slot {
++        Some(t) if state.tries > 0 => {
++            let mut next = state.clone();
++            next.tries -= 1;
++            (t, true, Some(next))
++        }
++        Some(t) => {
++            // The trial never got confirmed: give up on it.
++            let mut next = state.clone();
++            next.try_slot = None;
++            next.tries = 0;
++            next.failed = Some(t);
++            (state.default, false, Some(next))
++        }
++        None => (state.default, false, None),
++    };
++    if switch {
++        (slot.other(), false, None)
++    } else {
++        (slot, trial, update)
++    }
++}

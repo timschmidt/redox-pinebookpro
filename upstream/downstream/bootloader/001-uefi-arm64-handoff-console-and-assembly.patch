@@ -1,0 +1,527 @@
+diff --git a/src/os/uefi/arch/aarch64.rs b/src/os/uefi/arch/aarch64.rs
+index daab81135c04ea886662bb13cabbe0bc1fd8c36b..edbf23af9faeab34a133c266e6af400b98387eb4 100644
+--- a/src/os/uefi/arch/aarch64.rs
++++ b/src/os/uefi/arch/aarch64.rs
+@@ -1,4 +1,4 @@
+-use core::{arch::asm, fmt::Write, mem, slice};
++use core::{arch::asm, fmt::Write, slice};
+ use uefi::status::Result;
+ 
+ use crate::{
+@@ -9,6 +9,9 @@ use crate::{
+ 
+ use super::super::{OsEfi, memory_map::memory_map};
+ 
++mod handoff_asm;
++mod handoff_console;
++
+ unsafe fn dump_page_tables(table_phys: u64, table_virt: u64, table_level: u64) {
+     unsafe {
+         let entries = slice::from_raw_parts(table_phys as *const u64, PAGE_ENTRIES);
+@@ -42,157 +45,26 @@ unsafe extern "C" fn kernel_entry(
+     args: *const KernelArgs,
+ ) -> ! {
+     unsafe {
++        let console = if (*args).acpi_rsdp_base != 0 {
++            handoff_console::HandoffConsole::from_dtb(slice::from_raw_parts(
++                (*args).acpi_rsdp_base as *const u8,
++                (*args).acpi_rsdp_size as usize,
++            ))
++        } else {
++            None
++        };
++        handoff_console::mark(&console, b"\r\nR0: before ExitBootServices\r\n");
+         // Read memory map and exit boot services
+         memory_map().exit_boot_services();
+-
+-        let currentel: u64;
+-        asm!(
+-            "mrs {0}, currentel", // Read current exception level
+-            out(reg) currentel,
++        handoff_console::mark(&console, b"R1: after ExitBootServices\r\n");
++
++        handoff_asm::enter(
++            page_phys,
++            stack,
++            func,
++            args as usize,
++            console.as_ref().map_or(0, |c| c.base()),
+         );
+-        if currentel == (2 << 2) {
+-            // Need to drop from EL2 to EL1
+-
+-            // Allow access to timers
+-            asm!(
+-                "mrs {0}, cnthctl_el2",
+-                "orr {0}, {0}, #0x3",
+-                "msr cnthctl_el2, {0}",
+-                "msr cntvoff_el2, xzr",
+-                out(reg) _
+-            );
+-
+-            // Initialize ID registers
+-            asm!(
+-                "mrs {0}, midr_el1",
+-                "msr vpidr_el2, {0}",
+-                "mrs {0}, mpidr_el1",
+-                "msr vmpidr_el2, {0}",
+-                out(reg) _
+-            );
+-
+-            // Disable traps
+-            asm!(
+-                "msr cptr_el2, {0}",
+-                "msr hstr_el2, xzr",
+-                in(reg) 0x33FF as u64
+-            );
+-
+-            // Enable floating point
+-            asm!(
+-                "msr cpacr_el1, {0}",
+-                in(reg) (3 << 20) as u64
+-            );
+-
+-            // Set EL1 system control register
+-            asm!(
+-                "msr sctlr_el1, {0}",
+-                in(reg) 0x30d00800 as u64
+-            );
+-
+-            // Set EL1 stack and VBAR
+-            asm!(
+-                "mov {0}, sp",
+-                "msr sp_el1, {0}",
+-                "mrs {0}, vbar_el2",
+-                "msr vbar_el1, {0}",
+-                out(reg) _
+-            );
+-
+-            // Configure execution state of EL1 as aarch64 and disable hypervisor call.
+-            asm!(
+-                "msr hcr_el2, {0}",
+-                in(reg) ((1u64 << 31) | (1u64 << 29)),
+-            );
+-
+-            // Set saved program status register
+-            asm!(
+-                "msr spsr_el2, {0}",
+-                in(reg) 0x3C5 as u64
+-            );
+-
+-            // Switch to EL1
+-            asm!(
+-                "adr {0}, 1f",
+-                "msr elr_el2, {0}",
+-                "eret",
+-                "1:",
+-                out(reg) _
+-            );
+-        } else if currentel == (1 << 2) {
+-            // Already in EL1
+-        } else {
+-            //TODO: what to do if not EL2 or already EL1?
+-            loop {
+-                asm!("wfi");
+-            }
+-        }
+-
+-        // Disable MMU
+-        asm!(
+-            "mrs {0}, sctlr_el1", // Read system control register
+-            "bic {0}, {0}, 1", // Clear MMU enable bit
+-            "msr sctlr_el1, {0}", // Write system control register
+-            "isb", // Instruction sync barrier
+-            out(reg) _,
+-        );
+-
+-        // Set MAIR
+-        // You can think about MAIRs as of an array with 8 elements each of 8 bits long.
+-        // You can store inside MAIRs up to 8 attributes sets and reffer them by the index 0..7 stored in INDX (AttrIndx) field of the table descriptor.
+-        // https://lowenware.com/blog/aarch64-mmu-programming/
+-        // https://developer.arm.com/documentation/102376/0200/Describing-memory-in-AArch64
+-        // https://developer.arm.com/documentation/ddi0595/2021-06/AArch64-Registers/MAIR-EL1--Memory-Attribute-Indirection-Register--EL1-
+-        // Attribute 0 (0xFF) - normal memory, caches are enabled
+-        // Attribute 1 (0x44) - normal memory, caches are disabled. Atomics wouldn't work here if memory doesn't support exclusive access (most real hardware don't)
+-        // Attribute 2 (0x00) - nGnRnE device memory, caches are disabled, gathering, re-ordering, and early write acknowledgement aren't allowed.
+-        // Attribute 3 (0xBB) - normal memory, write-through caches
+-        asm!(
+-            "msr mair_el1, {0}",
+-            in(reg) 0x0000_0000_BB00_44FF as u64, // MAIR: Device, Normal Non-Cache, Normal Write-Back, Normal Write-Through
+-        );
+-
+-        // Set TCR
+-        asm!(
+-            "mrs {1}, id_aa64mmfr0_el1", // Read memory model feature register
+-            "bfi {0}, {1}, #32, #3",
+-            "msr tcr_el1, {0}", // Write translation control register
+-            "isb", // Instruction sync barrier
+-            in(reg) 0x10b5103510u64, // TCR: (TxSZ, ASID_16, TG1_4K, Cache Attrs, SH0/SH1=Inner Shareable, SMP Attrs)
+-            out(reg) _,
+-        );
+-
+-        // Set page tables
+-        asm!(
+-            "dsb sy", // Data sync barrier
+-            "msr ttbr1_el1, {0}", // Set higher half page table
+-            "msr ttbr0_el1, {0}", // Set lower half page table
+-            "isb", // Instruction sync barrier
+-            "dsb ishst", // Data sync barrier, only for stores, and only for inner shareable domain
+-            "tlbi vmalle1is", // Invalidate TLB
+-            "dsb ish", // Dta sync bariar, only for inner shareable domain
+-            "isb", // Instruction sync barrier
+-            in(reg) page_phys,
+-        );
+-
+-        // Enable MMU
+-        asm!(
+-            "mrs {2}, sctlr_el1", // Read system control register
+-            "bic {2}, {2}, {0}", // Clear bits
+-            "orr {2}, {2}, {1}", // Set bits
+-            "msr sctlr_el1, {2}", // Write system control register
+-            "isb", // Instruction sync barrier
+-            in(reg) 0x32802c2u64,  // Clear SCTLR bits: (EE, EOE, IESB, WXN, UMA, ITD, THEE, A)
+-            in(reg) 0x3485d13du64, // Set SCTLR bits: (LSMAOE, nTLSMD, UCI, SPAN, nTWW, nTWI, UCT, DZE, I, SED, SA0, SA, C, M, CP15BEN)
+-            out(reg) _,
+-        );
+-
+-        // Set stack
+-        asm!("mov sp, {}", in(reg) stack);
+-
+-        // Call kernel entry
+-        let entry_fn: extern "C" fn(*const KernelArgs) -> ! = mem::transmute(func);
+-        entry_fn(args);
+     }
+ }
+ 
+diff --git a/src/os/uefi/arch/aarch64/handoff_asm.rs b/src/os/uefi/arch/aarch64/handoff_asm.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..adccdd66fabd9f552a58bbd7e9f78c6a37a782c4
+--- /dev/null
++++ b/src/os/uefi/arch/aarch64/handoff_asm.rs
+@@ -0,0 +1,212 @@
++//! The cache/MMU transition must not spill to the firmware stack. In
++//! particular, EL1 with its MMU off cannot read dirty EL2 stack or page-table
++//! cache lines. Keep all handoff state in registers until the kernel branch.
++use core::arch::naked_asm;
++
++/// Firmware uses identity addresses for this routine, the stack, and tables.
++/// Other CPUs and DMA must be quiescent. `page_phys` is the new EL1 root;
++/// `stack`/`entry` are addresses in that mapping. UART is zero or the verified
++/// firmware-configured Pinebook Pro UART2 address. This routine never returns.
++#[unsafe(naked)]
++pub(super) unsafe extern "C" fn enter(
++    page_phys: usize,
++    stack: u64,
++    entry: u64,
++    args: usize,
++    uart: usize,
++) -> ! {
++    naked_asm!(
++        // No loads from, stores to, or calls through a compiler stack frame
++        // are permitted anywhere in this routine.
++        "mov x19, x0",
++        "mov x20, x1",
++        "mov x21, x2",
++        "mov x22, x3",
++        "mov x23, x4",
++        "msr daifset, #15",
++        "mrs x24, CurrentEL",
++        "cmp x24, #8",
++        "b.eq .Lhandoff_el2_cache",
++        "cmp x24, #4",
++        "b.ne .Lhandoff_halt",
++        "mrs x0, sctlr_el1",
++        "bic x0, x0, #4",
++        "msr sctlr_el1, x0",
++        "b .Lhandoff_clean",
++        ".Lhandoff_el2_cache:",
++        "mrs x0, sctlr_el2",
++        "bic x0, x0, #4",
++        "msr sctlr_el2, x0",
++        ".Lhandoff_clean:",
++        "isb",
++        "dsb sy",
++        // Clean/invalidate every data/unified cache level to the PoC. Use
++        // architectural geometry, including the FEAT_CCIDX CCSIDR layout.
++        // RK3399 has no additional system cache outside these levels.
++        "mrs x15, csselr_el1",
++        "mrs x14, id_aa64mmfr2_el1",
++        "ubfx x14, x14, #20, #4",
++        "mrs x13, clidr_el1",
++        "ubfx x12, x13, #24, #3",
++        "mov x11, #0",
++        ".Lhandoff_cache_level:",
++        "cmp x11, x12",
++        "b.hs .Lhandoff_cache_done",
++        "add x0, x11, x11, lsl #1",
++        "lsr x0, x13, x0",
++        "and x0, x0, #7",
++        "cmp x0, #2",
++        "b.lo .Lhandoff_next_level",
++        "cmp x0, #4",
++        "b.hi .Lhandoff_next_level",
++        "lsl x10, x11, #1",
++        "msr csselr_el1, x10",
++        "isb",
++        "mrs x9, ccsidr_el1",
++        "and x8, x9, #7",
++        "add x8, x8, #4",
++        "cbnz x14, .Lhandoff_ccidx",
++        "ubfx x7, x9, #3, #10",
++        "ubfx x6, x9, #13, #15",
++        "b .Lhandoff_geometry",
++        ".Lhandoff_ccidx:",
++        "ubfx x7, x9, #3, #21",
++        "ubfx x6, x9, #32, #24",
++        ".Lhandoff_geometry:",
++        "clz w5, w7",
++        ".Lhandoff_cache_set:",
++        "mov x4, x7",
++        "lsl x3, x6, x8",
++        "orr x3, x3, x10",
++        ".Lhandoff_cache_way:",
++        "lsl x2, x4, x5",
++        "orr x2, x2, x3",
++        "dc cisw, x2",
++        "subs x4, x4, #1",
++        "b.pl .Lhandoff_cache_way",
++        "subs x6, x6, #1",
++        "b.pl .Lhandoff_cache_set",
++        "dsb sy",
++        ".Lhandoff_next_level:",
++        "add x11, x11, #1",
++        "b .Lhandoff_cache_level",
++        ".Lhandoff_cache_done:",
++        "msr csselr_el1, x15",
++        "dsb sy",
++        "ic iallu",
++        "dsb sy",
++        "isb",
++        "adr x0, .Lhandoff_msg_cache",
++        "bl .Lhandoff_uart",
++        "cmp x24, #8",
++        "b.ne .Lhandoff_el1_off",
++        // Leave firmware's EL2 translation/cache regime before entering
++        // EL1. From here until the new MMU is active, only registers, code,
++        // read-only marker strings and Device UART accesses are used.
++        "mrs x0, sctlr_el2",
++        "bic x0, x0, #1",
++        "bic x0, x0, #4",
++        "bic x0, x0, #0x1000",
++        "msr sctlr_el2, x0",
++        "isb",
++        "mrs x0, cnthctl_el2",
++        "orr x0, x0, #3",
++        "msr cnthctl_el2, x0",
++        "msr cntvoff_el2, xzr",
++        "mrs x0, midr_el1",
++        "msr vpidr_el2, x0",
++        "mrs x0, mpidr_el1",
++        "msr vmpidr_el2, x0",
++        "mov x0, #0x33ff",
++        "msr cptr_el2, x0",
++        "msr hstr_el2, xzr",
++        "mov x0, #0x300000",
++        "msr cpacr_el1, x0",
++        "movz x0, #0x0800",
++        "movk x0, #0x30d0, lsl #16",
++        "msr sctlr_el1, x0",
++        "mov x0, sp",
++        "msr sp_el1, x0",
++        "mrs x0, vbar_el2",
++        "msr vbar_el1, x0",
++        "mov x0, #0xa0000000",
++        "msr hcr_el2, x0",
++        "mov x0, #0x3c5",
++        "msr spsr_el2, x0",
++        "adr x0, .Lhandoff_at_el1",
++        "msr elr_el2, x0",
++        "isb",
++        "eret",
++        ".Lhandoff_el1_off:",
++        "mrs x0, sctlr_el1",
++        "bic x0, x0, #1",
++        "bic x0, x0, #4",
++        "bic x0, x0, #0x1000",
++        "msr sctlr_el1, x0",
++        "isb",
++        ".Lhandoff_at_el1:",
++        "adr x0, .Lhandoff_msg_el1",
++        "bl .Lhandoff_uart",
++        "movz x0, #0x44ff",
++        "movk x0, #0xbb00, lsl #16",
++        "msr mair_el1, x0",
++        "movz x0, #0x3510",
++        "movk x0, #0xb510, lsl #16",
++        "movk x0, #0x10, lsl #32",
++        "mrs x1, id_aa64mmfr0_el1",
++        "bfi x0, x1, #32, #3",
++        "msr tcr_el1, x0",
++        "isb",
++        "dsb sy",
++        "msr ttbr0_el1, x19",
++        "msr ttbr1_el1, x19",
++        "isb",
++        "tlbi vmalle1is",
++        "dsb ish",
++        "isb",
++        "mrs x0, sctlr_el1",
++        "movz x1, #0x02c2",
++        "movk x1, #0x0328, lsl #16",
++        "bic x0, x0, x1",
++        "movz x1, #0xd13d",
++        "movk x1, #0x3485, lsl #16",
++        "orr x0, x0, x1",
++        "msr sctlr_el1, x0",
++        "isb",
++        "adr x0, .Lhandoff_msg_mmu",
++        "bl .Lhandoff_uart",
++        "mov x0, x22",
++        "mov sp, x20",
++        "br x21",
++        ".Lhandoff_halt:",
++        "wfi",
++        "b .Lhandoff_halt",
++        // Stackless bounded DW APB output; x19..x24 remain untouched.
++        ".Lhandoff_uart:",
++        "cbz x23, .Lhandoff_uart_return",
++        "ldr w4, [x23, #0x0c]",
++        "tbnz w4, #7, .Lhandoff_uart_return",
++        ".Lhandoff_uart_byte:",
++        "ldrb w1, [x0], #1",
++        "cbz w1, .Lhandoff_uart_return",
++        "movz w2, #0x86a0",
++        "movk w2, #1, lsl #16",
++        ".Lhandoff_uart_poll:",
++        "ldr w3, [x23, #0x14]",
++        "tbnz w3, #5, .Lhandoff_uart_send",
++        "subs w2, w2, #1",
++        "b.ne .Lhandoff_uart_poll",
++        "b .Lhandoff_uart_return",
++        ".Lhandoff_uart_send:",
++        "str w1, [x23]",
++        "b .Lhandoff_uart_byte",
++        ".Lhandoff_uart_return:",
++        "ret",
++        ".Lhandoff_msg_cache:",
++        r#".asciz "R1C: caches synchronized\r\n""#,
++        ".Lhandoff_msg_el1:",
++        r#".asciz "R1E: entered EL1 with MMU off\r\n""#,
++        ".Lhandoff_msg_mmu:",
++        r#".asciz "R2: EL1 page tables active; entering kernel\r\n""#,
++    );
++}
+diff --git a/src/os/uefi/arch/aarch64/handoff_console.rs b/src/os/uefi/arch/aarch64/handoff_console.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..3be8bb83bf4eb1b9e79c9080cebad703bd0364e4
+--- /dev/null
++++ b/src/os/uefi/arch/aarch64/handoff_console.rs
+@@ -0,0 +1,108 @@
++//! Bounded diagnostic output after UEFI console services cease to be usable.
++//! Only enabled for the known Pinebook Pro UART2 register layout. The port is
++//! already configured by firmware; do not change its divisor, clock or format.
++use core::ptr::{read_volatile, write_volatile};
++
++pub(super) struct HandoffConsole {
++    base: usize,
++}
++
++impl HandoffConsole {
++    pub(super) fn base(&self) -> usize {
++        self.base
++    }
++
++    pub(super) fn from_dtb(bytes: &[u8]) -> Option<Self> {
++        let fdt = fdt::Fdt::new(bytes).ok()?;
++        if !fdt
++            .find_node("/")?
++            .compatible()?
++            .all()
++            .any(|s| s == "pine64,pinebook-pro")
++        {
++            return None;
++        }
++        let node = fdt.find_node("/serial@ff1a0000")?;
++        if !node.compatible()?.all().any(|s| s == "snps,dw-apb-uart")
++            || node.property("reg-shift")?.as_usize()? != 2
++            || node.property("reg-io-width")?.as_usize()? != 4
++        {
++            return None;
++        }
++        let reg = node.reg()?.next()?;
++        let base = reg.starting_address as usize;
++        if base != 0xff1a0000 || reg.size? < 0x80 {
++            return None;
++        }
++        Some(Self { base })
++    }
++
++    pub(super) fn write(&self, bytes: &[u8]) -> bool {
++        // A write to offset zero with DLAB set changes the baud divisor.
++        if unsafe { read_volatile((self.base + 0x0c) as *const u32) } & (1 << 7) != 0 {
++            return false;
++        }
++        for &byte in bytes {
++            let mut ready = false;
++            for _ in 0..100_000 {
++                if unsafe { read_volatile((self.base + 0x14) as *const u32) } & (1 << 5) != 0 {
++                    ready = true;
++                    break;
++                }
++                core::hint::spin_loop();
++            }
++            if !ready {
++                return false;
++            }
++            unsafe {
++                write_volatile(self.base as *mut u32, u32::from(byte));
++            }
++        }
++        true
++    }
++}
++
++pub(super) fn mark(console: &Option<HandoffConsole>, bytes: &[u8]) -> bool {
++    console.as_ref().is_some_and(|c| c.write(bytes))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn diagnostic_does_not_reprogram_uart() {
++        let mut registers = [0x1234u32; 32];
++        registers[5] = 1 << 5;
++        let before = registers;
++        let console = HandoffConsole {
++            base: registers.as_mut_ptr() as usize,
++        };
++        assert!(console.write(b"R0"));
++        assert_eq!(registers[0], u32::from(b'0'));
++        assert_eq!(&registers[1..], &before[1..]);
++    }
++
++    #[test]
++    fn stuck_uart_cannot_block_handoff_forever() {
++        let mut registers = [0u32; 32];
++        let console = HandoffConsole {
++            base: registers.as_mut_ptr() as usize,
++        };
++        assert!(!console.write(b"R0"));
++        assert_eq!(registers, [0; 32]);
++    }
++
++    #[test]
++    fn divisor_latch_is_never_written() {
++        let mut registers = [0u32; 32];
++        registers[3] = 1 << 7;
++        registers[5] = 1 << 5;
++        let before = registers;
++        let console = HandoffConsole {
++            base: registers.as_mut_ptr() as usize,
++        };
++        assert!(!console.write(b"R0"));
++        assert_eq!(registers, before);
++    }
++}

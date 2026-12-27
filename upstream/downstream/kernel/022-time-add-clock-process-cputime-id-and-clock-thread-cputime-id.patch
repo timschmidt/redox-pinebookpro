@@ -1,0 +1,72 @@
+diff --git a/src/syscall/time.rs b/src/syscall/time.rs
+index 63c9b2f2e17f6ac3844b724f57469c79bed8fd1c..908c0861cdfa81e37dca1e437201ae7136a5a9a0 100644
+--- a/src/syscall/time.rs
++++ b/src/syscall/time.rs
+@@ -4,7 +4,7 @@ use crate::{
+     syscall::{
+         data::TimeSpec,
+         error::*,
+-        flag::{CLOCK_MONOTONIC, CLOCK_REALTIME},
++        flag::{CLOCK_MONOTONIC, CLOCK_PROCESS_CPUTIME_ID, CLOCK_REALTIME, CLOCK_THREAD_CPUTIME_ID},
+     },
+     time,
+ };
+@@ -15,12 +15,45 @@ pub fn clock_gettime(clock: usize, buf: UserSliceWo, token: &mut CleanLockToken)
+     let arch_time = match clock {
+         CLOCK_REALTIME => time::realtime(token),
+         CLOCK_MONOTONIC => time::monotonic(token),
++        CLOCK_THREAD_CPUTIME_ID => {
++            let now = time::monotonic(token);
++            let current = context::current();
++            let context = current.read(token.token());
++            cpu_time(&context, now)
++        }
++        CLOCK_PROCESS_CPUTIME_ID => {
++            let now = time::monotonic(token);
++            let pid = context::current().read(token.token()).pid;
++            let mut contexts = context::contexts(token.downgrade());
++            let (contexts, mut token) = contexts.token_split();
++            contexts
++                .iter()
++                .map(|context_ref| {
++                    let context = context_ref.read(token.token());
++                    if context.pid == pid {
++                        cpu_time(&context, now)
++                    } else {
++                        0
++                    }
++                })
++                .sum()
++        }
+         _ => return Err(Error::new(EINVAL)),
+     };
+ 
+     buf.copy_exactly(&TimeSpec::from_nanos(arch_time))
+ }
+ 
++/// CPU time a context has used, including its current slice if it is running.
++fn cpu_time(context: &context::Context, now: u128) -> u128 {
++    let current_slice = if context.running {
++        now.saturating_sub(context.switch_time)
++    } else {
++        0
++    };
++    context.active_cpu_time + current_slice
++}
++
+ /// Nanosleep will sleep by switching the current context
+ pub fn nanosleep(
+     req_buf: UserSliceRo,
+diff --git a/syscall/src/flag.rs b/syscall/src/flag.rs
+index 096de7ab64ad46fe37c82111af83a707dde412cd..628b8748543d7199449fdf3fb542f91fd49d14ea 100644
+--- a/syscall/src/flag.rs
++++ b/syscall/src/flag.rs
+@@ -40,6 +40,8 @@ macro_rules! bitflags {
+ }
+ 
+ pub const CLOCK_REALTIME: usize = 1;
++pub const CLOCK_PROCESS_CPUTIME_ID: usize = 2;
++pub const CLOCK_THREAD_CPUTIME_ID: usize = 3;
+ pub const CLOCK_MONOTONIC: usize = 4;
+ 
+ bitflags! {

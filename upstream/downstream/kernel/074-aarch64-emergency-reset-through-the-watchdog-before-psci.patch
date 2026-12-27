@@ -1,0 +1,65 @@
+diff --git a/src/arch/aarch64/device/watchdog.rs b/src/arch/aarch64/device/watchdog.rs
+index e6690a692e6d0ba5fef92c8b5a6ce91e86017574..f90a88298352e3d27abeb9748c7ed23fb4c3d40e 100644
+--- a/src/arch/aarch64/device/watchdog.rs
++++ b/src/arch/aarch64/device/watchdog.rs
+@@ -25,6 +25,8 @@ const WDT_CRR: usize = 0x0c;
+ const WDT_CRR_RESTART: u32 = 0x76;
+ 
+ static BASE: AtomicUsize = AtomicUsize::new(0);
++/// Set once `reset_now` has run: the watchdog is no longer restarted.
++static FORCED: AtomicU8 = AtomicU8::new(0);
+ /// Response mode bits written to WDT_CR.
+ static RMOD: AtomicUsize = AtomicUsize::new(0);
+ 
+@@ -72,6 +74,30 @@ pub unsafe fn init(fdt: &Fdt<'_>) {
+     info!("Watchdog {:#x} armed, restarted from BSP timer tick", phys);
+ }
+ 
++/// Resets the board through the watchdog: shortest timeout, reset on the
++/// first one, no more restarts. Unlike PSCI SYSTEM_RESET this needs no
++/// firmware, which has been seen to stop partway (board still running, no
++/// reset). Returns after about a second if no reset happened, or at once
++/// without a watchdog, so the caller can try another way.
++pub fn reset_now() {
++    let base = BASE.load(Ordering::Acquire);
++    if base == 0 {
++        return;
++    }
++    FORCED.store(1, Ordering::Release);
++    unsafe {
++        // TOP = 0: 2^16 watchdog clock cycles.
++        write_volatile((base + WDT_TORR) as *mut u32, 0);
++        let cr = read_volatile((base + WDT_CR) as *const u32);
++        write_volatile((base + WDT_CR) as *mut u32, (cr & !0x2) | 0x1);
++        write_volatile((base + WDT_CRR) as *mut u32, WDT_CRR_RESTART);
++    }
++    let (start, freq) = counter();
++    while counter().0.wrapping_sub(start) < freq {
++        core::hint::spin_loop();
++    }
++}
++
+ /// How long a trial boot may take to confirm itself.
+ const TRIAL_SECONDS: u64 = 420;
+ 
+@@ -161,7 +187,7 @@ pub fn trial_ok(_arg: &[u8], _token: &mut crate::sync::CleanLockToken) -> crate:
+ #[inline]
+ pub fn pet() {
+     let base = BASE.load(Ordering::Relaxed);
+-    if base != 0 && trial_allows_pet() {
++    if base != 0 && FORCED.load(Ordering::Relaxed) == 0 && trial_allows_pet() {
+         unsafe { write_volatile((base + WDT_CRR) as *mut u32, WDT_CRR_RESTART) };
+     }
+ }
+diff --git a/src/arch/aarch64/stop.rs b/src/arch/aarch64/stop.rs
+index 97ecfde8dd48a6880e928d7c1e504f84b36bf339..c71bd74f30a9eaa1c01616b1fdb0321eab71dba9 100644
+--- a/src/arch/aarch64/stop.rs
++++ b/src/arch/aarch64/stop.rs
+@@ -19,6 +19,7 @@ pub unsafe fn kreset() -> ! {
+ }
+ 
+ pub unsafe fn emergency_reset() -> ! {
++    crate::arch::device::watchdog::reset_now();
+     match psci::system_reset() {
+         Ok(()) => unreachable!(),
+         Err(error) => halt_after_failed_psci("SYSTEM_RESET", error),

@@ -1,0 +1,33 @@
+diff --git a/src/header/mod.rs b/src/header/mod.rs
+index 5b6feffa12df1f0dff00105daf450d97c83292af..dc54eb9e2e95ad9f9e653606fa19c7f5260cce9f 100644
+--- a/src/header/mod.rs
++++ b/src/header/mod.rs
+@@ -133,6 +133,7 @@ pub mod pty;
+ pub mod pwd;
+ // TODO: re_comp.h (deprecated)
+ pub mod regex;
++pub mod resolv;
+ // TODO: regexp.h (deprecated)
+ pub mod sched;
+ // TODO: search.h
+diff --git a/src/header/resolv/mod.rs b/src/header/resolv/mod.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..02b08cca6aa501370cbe0d53f375d98b33b4e91b
+--- /dev/null
++++ b/src/header/resolv/mod.rs
+@@ -0,0 +1,15 @@
++//! `res_init` from `resolv.h` (no header is generated: the rest of the
++//! resolver interface, res_query and the like, is missing, and a
++//! resolv.h would tell configure scripts it is there).
++//!
++//! Non-POSIX, see <https://www.man7.org/linux/man-pages/man3/resolver.3.html>.
++
++use crate::platform::types::c_int;
++
++/// Reloads the resolver configuration. relibc's resolver reads it (the
++/// name server, `/etc/net/dns` on Redox, `/etc/resolv.conf` on Linux) at
++/// every lookup, so there is nothing to reload: succeeds.
++#[unsafe(no_mangle)]
++pub extern "C" fn res_init() -> c_int {
++    0
++}

@@ -1,0 +1,90 @@
+diff --git a/src/header/ftw/cbindgen.toml b/src/header/ftw/cbindgen.toml
+index b94862ffb038751c90fec7811473ce9bf9e671fb..69fac31a8d805f038d290c3e5815fe7f52915052 100644
+--- a/src/header/ftw/cbindgen.toml
++++ b/src/header/ftw/cbindgen.toml
+@@ -5,7 +5,8 @@
+ #   for st_mode and the file type test macros as described in <sys/stat.h>."
+ # - "Inclusion of the <ftw.h> header may also make visible all symbols from
+ #   <sys/stat.h>."
+-sys_includes = ["sys/stat.h"]
++# features.h for the #[deprecated] annotation of ftw
++sys_includes = ["features.h", "sys/stat.h"]
+ include_guard = "_RELIBC_FTW_H"
+ language = "C"
+ style = "Tag"
+diff --git a/src/header/ftw/mod.rs b/src/header/ftw/mod.rs
+index b53433d5dd9993d39fadbc34ecc7a25059e972d9..3b00c1a8659fc9ec8d18e5fae0653ec7c8a160dc 100644
+--- a/src/header/ftw/mod.rs
++++ b/src/header/ftw/mod.rs
+@@ -2,7 +2,7 @@
+ //!
+ //! See <https://pubs.opengroup.org/onlinepubs/9799919799/basedefs/ftw.h.html>.
+ 
+-use alloc::{boxed::Box, vec::Vec};
++use alloc::{boxed::Box, collections::BTreeSet, vec::Vec};
+ use core::mem::MaybeUninit;
+ 
+ use crate::{
+@@ -66,6 +66,9 @@ struct Walk {
+     callback: Callback,
+     flags: c_int,
+     root_dev: u64,
++    /// Directories walked (device, inode): when links are followed, one
++    /// seen before is not walked again (as glibc), which also ends loops.
++    visited: BTreeSet<(u64, u64)>,
+     /// The path, NUL-terminated.
+     path: Vec<u8>,
+ }
+@@ -121,9 +124,10 @@ impl Walk {
+         } else if unsafe { stat(name, &mut st) } < 0 {
+             let errno = platform::ERRNO.get();
+             if unsafe { lstat(name, &mut st) } == 0 && st.st_mode & S_IFMT == S_IFLNK {
++                // ftw has no FTW_SLN: glibc reports such a link FTW_NS.
+                 Some(match self.callback {
+                     Callback::Nftw(_) => FTW_SLN,
+-                    Callback::Ftw(_) => FTW_SL,
++                    Callback::Ftw(_) => FTW_NS,
+                 })
+             } else {
+                 if level == 0 {
+@@ -149,6 +153,10 @@ impl Walk {
+             return self.report(&st, FTW_F, base, level);
+         }
+ 
++        if !phys && !self.visited.insert((st.st_dev as u64, st.st_ino as u64)) {
++            return 0;
++        }
++
+         // A directory: its entries are read in full first, so a walk holds
+         // one directory open at a time whatever its depth.
+         let dir = unsafe { opendir(name) };
+@@ -240,20 +248,23 @@ fn start(path: *const c_char, callback: Callback, flags: c_int) -> c_int {
+         platform::ERRNO.set(ENOENT);
+         return -1;
+     }
+-    // The name starts after the last separator (trailing ones aside).
+-    let trimmed = match path.iter().rposition(|&b| b != b'/') {
++    // Trailing separators are dropped (as glibc), "/" aside; the name
++    // starts after the last separator.
++    let path = match path.iter().rposition(|&b| b != b'/') {
+         Some(end) => &path[..=end],
+         None => &path[..1],
+     };
+-    let base = trimmed
+-        .iter()
+-        .rposition(|&b| b == b'/')
+-        .map_or(0, |slash| slash + 1);
++    let base = if path == b"/" {
++        0
++    } else {
++        path.iter().rposition(|&b| b == b'/').map_or(0, |slash| slash + 1)
++    };
+ 
+     let mut walk = Walk {
+         callback,
+         flags,
+         root_dev: 0,
++        visited: BTreeSet::new(),
+         path: Vec::with_capacity(path.len() + 256),
+     };
+     walk.path.extend_from_slice(path);

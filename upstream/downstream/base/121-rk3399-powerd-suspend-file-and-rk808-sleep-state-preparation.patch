@@ -1,0 +1,227 @@
+diff --git a/drivers/power/rk3399-powerd/src/main.rs b/drivers/power/rk3399-powerd/src/main.rs
+index 80b731d6bfc9369c12107a7ffa3fc50f23d09dde..9f315fc2b2678ac57f53a80626245648f5ba9e1d 100644
+--- a/drivers/power/rk3399-powerd/src/main.rs
++++ b/drivers/power/rk3399-powerd/src/main.rs
+@@ -288,6 +288,12 @@ fn daemon_main(daemon: daemon::Daemon) -> ! {
+         }
+         Err(err) => warn!("cannot open /scheme/sys/update_time_offset: {err}"),
+     }
++    match std::fs::OpenOptions::new().write(true).open("/scheme/sys/suspend") {
++        Ok(file) => {
++            let _ = SUSPEND.set(file);
++        }
++        Err(err) => info!("no system suspend: {err}"),
++    }
+ 
+     // Power the board off when the kernel stops (`shutdown`): the firmware's
+     // PSCI SYSTEM_OFF only halts the CPUs on the Pinebook Pro. The kernel
+@@ -549,6 +555,16 @@ const THERMAL_POLL_SECS: i64 = 2;
+ const TICK_MS: i64 = 20;
+ 
+ static TIME_OFFSET: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
++/// `/scheme/sys/suspend`, opened before entering the null namespace.
++static SUSPEND: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
++
++pub(crate) fn kernel_suspend(arg: &[u8]) -> std::io::Result<()> {
++    use std::io::Write;
++    let mut file = SUSPEND
++        .get()
++        .ok_or_else(|| std::io::Error::from_raw_os_error(syscall::ENODEV))?;
++    file.write_all(arg)
++}
+ 
+ pub(crate) fn set_system_time(epoch: i64) {
+     let Ok(epoch) = u128::try_from(epoch) else {
+diff --git a/drivers/power/rk3399-powerd/src/rk808.rs b/drivers/power/rk3399-powerd/src/rk808.rs
+index c11f61bf3c431d36cfac925dcccf127a5fbfc5c8..3399bc7b66bdbc49c33d156603497e606545bff9 100644
+--- a/drivers/power/rk3399-powerd/src/rk808.rs
++++ b/drivers/power/rk3399-powerd/src/rk808.rs
+@@ -347,6 +347,64 @@ impl Rk808 {
+         );
+     }
+ 
++    /// Registers 0x20..=0x4b (clock, enables, sleep-off, voltages), for
++    /// `/scheme/power/pmic`.
++    pub fn dump(&self, i2c: &I2c) -> Result<String, I2cError> {
++        let mut regs = [0u8; 0x2c];
++        i2c.read_regs(self.addr, 0x20, &mut regs)?;
++        let mut out = String::new();
++        for (row, chunk) in regs.chunks(16).enumerate() {
++            out += &format!("{:#04x}:", 0x20 + row * 16);
++            for v in chunk {
++                out += &format!(" {v:02x}");
++            }
++            out.push('\n');
++        }
++        Ok(out)
++    }
++
++    /// Prepare for system suspend. TF-A asserts the RK808 sleep pin, which
++    /// switches every output to its sleep setting: off if its bit in
++    /// SLEEP_SET_OFF_REG1/2 is set, else at its *_SLP_VSEL voltage. Linux
++    /// programs these from the device tree's regulator-state-mem; here
++    /// every output simply keeps its running state, so the PMU's own
++    /// supplies (vcc_3v0, vcc1v8_pmupll) and DDR stay up.
++    pub fn prepare_suspend(&self, i2c: &I2c) -> Result<(), I2cError> {
++        const SLEEP_SET_OFF: [u8; 2] = [0x25, 0x26];
++        // (ON_VSEL, SLP_VSEL): BUCK1, BUCK2, BUCK4, LDO1..LDO8.
++        const VSEL: [(u8, u8); 11] = [
++            (0x2f, 0x30),
++            (0x33, 0x34),
++            (0x38, 0x39),
++            (0x3b, 0x3c),
++            (0x3d, 0x3e),
++            (0x3f, 0x40),
++            (0x41, 0x42),
++            (0x43, 0x44),
++            (0x45, 0x46),
++            (0x47, 0x48),
++            (0x49, 0x4a),
++        ];
++        let mut changed = Vec::new();
++        for (on, slp) in VSEL {
++            let v = i2c.read_reg(self.addr, on)?;
++            let old = i2c.read_reg(self.addr, slp)?;
++            if old != v {
++                i2c.write_reg(self.addr, slp, v)?;
++                changed.push(format!("{slp:#04x} {old:#04x}->{v:#04x}"));
++            }
++        }
++        for reg in SLEEP_SET_OFF {
++            let old = i2c.read_reg(self.addr, reg)?;
++            if old != 0 {
++                i2c.write_reg(self.addr, reg, 0)?;
++                changed.push(format!("{reg:#04x} {old:#04x}->0"));
++            }
++        }
++        info!("RK808 sleep state = run state ({})", if changed.is_empty() { "unchanged".to_string() } else { changed.join(", ") });
++        Ok(())
++    }
++
+     /// Turn the board off. Only called on an explicit request.
+     pub fn power_off(&self, i2c: &I2c) -> Result<(), I2cError> {
+         let devctrl = i2c.read_reg(self.addr, REG_DEVCTRL)?;
+diff --git a/drivers/power/rk3399-powerd/src/scheme.rs b/drivers/power/rk3399-powerd/src/scheme.rs
+index b0ef4e469a2072ae4c68fc36ca6073d3c256f85a..57c13d97ef4b91c89fda1d500f68e30d578af1c3 100644
+--- a/drivers/power/rk3399-powerd/src/scheme.rs
++++ b/drivers/power/rk3399-powerd/src/scheme.rs
+@@ -52,6 +52,10 @@ struct Cached {
+ }
+ 
+ impl Cached {
++    fn invalidate(&mut self) {
++        self.at = None;
++    }
++
+     fn get(&mut self, f: impl FnOnce() -> std::result::Result<String, i32>) -> Result<String> {
+         let fresh = self.at.is_some_and(|t| t.elapsed() < REFRESH);
+         if !fresh || self.text.is_none() {
+@@ -253,6 +257,36 @@ impl Hw {
+         Ok(())
+     }
+ 
++    /// Suspend to RAM (`mem`, optionally followed by kernel options such as
++    /// `led=...`): prepare the PMIC, suspend through the kernel, and set the
++    /// system clock from the RTC afterwards (the CPU counters stop while
++    /// suspended).
++    fn suspend(&mut self, arg: &[u8]) -> Result<()> {
++        if !arg.starts_with(b"mem") {
++            return Err(Error::new(EINVAL));
++        }
++        let pmic = self.pmic.as_ref().ok_or(Error::new(ENODEV))?;
++        pmic.chip.prepare_suspend(&pmic.i2c).map_err(|err| {
++            error!("suspend: PMIC preparation failed: {err}");
++            Error::new(EIO)
++        })?;
++        info!("suspending");
++        let result = crate::kernel_suspend(arg);
++        match pmic.chip.read_time(&pmic.i2c) {
++            Ok((dt, epoch)) => {
++                info!("resumed; RTC {dt}");
++                crate::set_system_time(epoch);
++            }
++            Err(err) => warn!("resumed; cannot read the RTC: {err}"),
++        }
++        self.rtc.invalidate();
++        self.battery.invalidate();
++        result.map_err(|err| {
++            error!("suspend failed: {err}");
++            Error::new(err.raw_os_error().unwrap_or(EIO))
++        })
++    }
++
+     fn power_off(&mut self) -> Result<()> {
+         let Some(pmic) = self.pmic.as_ref() else {
+             return Err(Error::new(ENODEV));
+@@ -306,7 +340,9 @@ enum Kind {
+     Thermal,
+     Backlight,
+     Lid,
++    Pmic,
+     Poweroff,
++    Suspend,
+ }
+ 
+ const FILES: &[(&str, Kind)] = &[
+@@ -314,8 +350,10 @@ const FILES: &[(&str, Kind)] = &[
+     ("backlight", Kind::Backlight),
+     ("battery", Kind::Battery),
+     ("lid", Kind::Lid),
++    ("pmic", Kind::Pmic),
+     ("poweroff", Kind::Poweroff),
+     ("rtc", Kind::Rtc),
++    ("suspend", Kind::Suspend),
+     ("thermal", Kind::Thermal),
+ ];
+ 
+@@ -354,7 +392,11 @@ impl PowerScheme {
+                 Some(closed) => format!("state={}\n", if closed { "closed" } else { "open" }),
+                 None => return Err(Error::new(ENODEV)),
+             },
+-            Kind::Root | Kind::Poweroff => String::new(),
++            Kind::Pmic => {
++                let pmic = self.hw.pmic.as_ref().ok_or(Error::new(ENODEV))?;
++                pmic.chip.dump(&pmic.i2c).map_err(|_| Error::new(EIO))?
++            }
++            Kind::Root | Kind::Poweroff | Kind::Suspend => String::new(),
+         };
+         Ok(text.into_bytes())
+     }
+@@ -475,7 +517,7 @@ impl SchemeSync for PowerScheme {
+             }
+             let accmode = flags & O_ACCMODE;
+             match kind {
+-                Kind::Poweroff => {
++                Kind::Poweroff | Kind::Suspend => {
+                     if accmode != O_WRONLY || ctx.uid != 0 {
+                         return Err(Error::new(EACCES));
+                     }
+@@ -546,7 +588,7 @@ impl SchemeSync for PowerScheme {
+         ctx: &CallerCtx,
+     ) -> Result<usize> {
+         let h = self.handles.get(id)?;
+-        if h.stat || !matches!(h.kind, Kind::Poweroff | Kind::Rtc | Kind::Backlight) {
++        if h.stat || !matches!(h.kind, Kind::Poweroff | Kind::Rtc | Kind::Backlight | Kind::Suspend) {
+             return Err(Error::new(EBADF));
+         }
+         if ctx.uid != 0 {
+@@ -563,6 +605,10 @@ impl SchemeSync for PowerScheme {
+             backlight.set(percent);
+             return Ok(buf.len());
+         }
++        if h.kind == Kind::Suspend {
++            self.hw.suspend(buf.trim_ascii())?;
++            return Ok(buf.len());
++        }
+         if h.kind == Kind::Rtc {
+             let text = std::str::from_utf8(buf).map_err(|_| Error::new(EINVAL))?;
+             let epoch = parse_time(text.trim()).ok_or(Error::new(EINVAL))?;
+@@ -585,7 +631,7 @@ impl SchemeSync for PowerScheme {
+         let h = self.handles.get(id)?;
+         match h.kind {
+             Kind::Root => stat.st_mode = MODE_DIR | 0o555,
+-            Kind::Poweroff => stat.st_mode = MODE_FILE | 0o200,
++            Kind::Poweroff | Kind::Suspend => stat.st_mode = MODE_FILE | 0o200,
+             Kind::Rtc | Kind::Backlight => stat.st_mode = MODE_FILE | 0o644,
+             _ => stat.st_mode = MODE_FILE | 0o444,
+         }

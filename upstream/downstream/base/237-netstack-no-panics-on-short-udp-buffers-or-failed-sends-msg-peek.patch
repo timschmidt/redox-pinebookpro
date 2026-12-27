@@ -1,0 +1,146 @@
+diff --git a/netstack/src/scheme/tcp.rs b/netstack/src/scheme/tcp.rs
+index 8a894edde8c697bc5847043a04ac272b18c25761..44cbdf9fa394a7df350d86f4c64b9456a77b95e8 100644
+--- a/netstack/src/scheme/tcp.rs
++++ b/netstack/src/scheme/tcp.rs
+@@ -527,16 +527,25 @@ impl<'a> SchemeSocket for TcpSocket<'a> {
+                 None => format!("{}0.0.0.0:0", Self::BASE_PATH),
+             };
+ 
++            if 2 * usize_length + address.len() > how.len() {
++                return Err(SyscallError::new(syscall::EINVAL));
++            }
+             how[..usize_length].copy_from_slice(&address.len().to_le_bytes());
+             how[usize_length..address.len() + usize_length].copy_from_slice(address.as_bytes());
++            let payload_end = (address.len() + 2 * usize_length + prepared_whole_iov_size).min(how.len());
++            let payload = how
++                .get_mut(address.len() + 2 * usize_length..payload_end)
++                .ok_or(SyscallError::new(syscall::EINVAL))?;
++            // MSG_PEEK leaves the data queued (it was ignored, so a peek
++            // consumed what the next read should get).
+             let payload_length = if eof {
+                 0
++            } else if flags & flag::MSG_PEEK as usize != 0 {
++                self.peek_slice(payload)
++                    .map_err(|_| SyscallError::new(syscall::EAGAIN))?
+             } else {
+-                self.recv_slice(
+-                    &mut how[address.len() + 2 * usize_length
+-                        ..address.len() + 2 * usize_length + prepared_whole_iov_size],
+-                )
+-                .unwrap()
++                self.recv_slice(payload)
++                    .map_err(|_| SyscallError::new(syscall::EAGAIN))?
+             };
+             how[address.len() + usize_length..address.len() + 2 * usize_length]
+                 .copy_from_slice(&payload_length.to_le_bytes());
+diff --git a/netstack/src/scheme/udp.rs b/netstack/src/scheme/udp.rs
+index 324b4ff5c6d8051dbf1133649bdddf686d065111..ac6ffd7b94aeb6ce06aaaa661a4ab355ce2a33a2 100644
+--- a/netstack/src/scheme/udp.rs
++++ b/netstack/src/scheme/udp.rs
+@@ -3,7 +3,7 @@ use std::str;
+ use libredox::flag;
+ use scheme_utils::FpathWriter;
+ use smoltcp::iface::SocketHandle;
+-use smoltcp::socket::udp::{
++use smoltcp::socket::udp::{self,
+     PacketBuffer as UdpSocketBuffer, PacketMetadata as UdpPacketMetadata, Socket as UdpSocket,
+ };
+ use smoltcp::wire::{IpEndpoint, IpListenEndpoint};
+@@ -12,6 +12,28 @@ use syscall::{self, Error as SyscallError, Result as SyscallResult};
+ use super::socket::{Context, DupResult, SchemeFile, SchemeSocket, SocketFile};
+ use super::{parse_endpoint, SchemeWrapper, Smolnetd, SocketSet};
+ use crate::port_set::PortSet;
++
++/// Takes the next datagram (or with `peek` only looks at it), copying what
++/// fits in `buf`. Returns the copied length and the sender. recv_slice
++/// fails on a datagram larger than the buffer (and drops it), and the
++/// expect on it brought netstack down, and every interface with it, on a
++/// read or recvmsg with a short buffer.
++fn take_datagram<'a>(
++    socket: &mut UdpSocket<'a>,
++    buf: &mut [u8],
++    peek: bool,
++) -> Option<(usize, IpEndpoint)> {
++    let (data, endpoint) = if peek {
++        let (data, meta) = socket.peek().ok()?;
++        (data, meta.endpoint)
++    } else {
++        let (data, meta) = socket.recv().ok()?;
++        (data, meta.endpoint)
++    };
++    let length = data.len().min(buf.len());
++    buf[..length].copy_from_slice(&data[..length]);
++    Some((length, endpoint))
++}
+ use crate::router::Router;
+ 
+ const SO_SNDBUF: usize = 7;
+@@ -207,8 +229,23 @@ impl<'a> SchemeSocket for UdpSocket<'a> {
+                     .expect("If we can send, this should be specified"),
+                 endpoint.port,
+             );
+-            self.send_slice(buf, endpoint).expect("Can't send slice");
+-            Ok(buf.len())
++            // send_slice fails (it panicked netstack) for port 0 or an
++            // unspecified address, and when the datagram does not fit:
++            // EMSGSIZE if it never can, else wait for room.
++            match self.send_slice(buf, endpoint) {
++                Ok(()) => Ok(buf.len()),
++                Err(udp::SendError::Unaddressable) => Err(SyscallError::new(syscall::EINVAL)),
++                Err(udp::SendError::BufferFull) if buf.len() > self.payload_send_capacity() => {
++                    Err(SyscallError::new(syscall::EMSGSIZE))
++                }
++                Err(udp::SendError::BufferFull) => Err(SyscallError::new(
++                    if file.flags & syscall::O_NONBLOCK == syscall::O_NONBLOCK {
++                        syscall::EAGAIN
++                    } else {
++                        syscall::EWOULDBLOCK
++                    },
++                )),
++            }
+         } else if file.flags & syscall::O_NONBLOCK == syscall::O_NONBLOCK {
+             Err(SyscallError::new(syscall::EAGAIN))
+         } else {
+@@ -224,7 +261,8 @@ impl<'a> SchemeSocket for UdpSocket<'a> {
+         if !file.read_enabled {
+             Ok(0)
+         } else if self.can_recv(&file.data) {
+-            let (length, _) = self.recv_slice(buf).expect("Can't receive slice");
++            let (length, _) =
++                take_datagram(self, buf, false).ok_or(SyscallError::new(syscall::EAGAIN))?;
+             Ok(length)
+         } else if file.flags & syscall::O_NONBLOCK == syscall::O_NONBLOCK {
+             Err(SyscallError::new(syscall::EAGAIN))
+@@ -350,21 +388,23 @@ impl<'a> SchemeSocket for UdpSocket<'a> {
+             //the relibc deserialization functions expect NO GAPS between the name and payload slices
+             //so the payload must be temporarily stored during recv_slice
+             let mut payload_tmp = vec![0u8; prepared_whole_iov_size];
+-            let (length, address) = self
+-                .recv_slice(&mut payload_tmp)
+-                .expect("Can't recieve slice");
++            let peek = flags & flag::MSG_PEEK as usize != 0;
++            let (length, endpoint) = take_datagram(self, &mut payload_tmp, peek)
++                .ok_or(SyscallError::new(syscall::EAGAIN))?;
+ 
+             //Address Handling
+             let address_formatted = if prepared_name_len > 0 {
+-                format!(
+-                    "{}{}:{}",
+-                    Self::BASE_PATH,
+-                    address.endpoint.addr,
+-                    address.endpoint.port
+-                )
++                format!("{}{}:{}", Self::BASE_PATH, endpoint.addr, endpoint.port)
+             } else {
+                 String::from("")
+             };
++            // The reply must fit the caller's buffer, which was sized for
++            // a sockaddr rather than this path.
++            let length = length.min(
++                how.len()
++                    .checked_sub(2 * usize_length + address_formatted.len())
++                    .ok_or(SyscallError::new(syscall::EINVAL))?,
++            );
+             how[..usize_length].copy_from_slice(&address_formatted.len().to_le_bytes());
+             let payload_len_index = address_formatted.len() + usize_length;
+             how[usize_length..payload_len_index].copy_from_slice(address_formatted.as_bytes());

@@ -1,0 +1,94 @@
+diff --git a/src/arch/aarch64/device/serial.rs b/src/arch/aarch64/device/serial.rs
+index 19cc6eb3ece49c771414879f9f5917a69a755fe6..16a7749eb0b0a847a0138dbe01890c25bb19313d 100644
+--- a/src/arch/aarch64/device/serial.rs
++++ b/src/arch/aarch64/device/serial.rs
+@@ -8,7 +8,10 @@ use crate::{
+         irqchip::{register_irq, InterruptHandler, IRQ_CHIP},
+         Fdt,
+     },
+-    scheme::irq::irq_trigger,
++    scheme::{
++        debug::{debug_input, debug_notify},
++        irq::irq_trigger,
++    },
+     sync::CleanLockToken,
+ };
+ 
+@@ -16,7 +19,19 @@ pub struct Com1Irq {}
+ 
+ impl InterruptHandler for Com1Irq {
+     fn irq_handler(&mut self, irq: u32, token: &mut CleanLockToken) {
+-        COM1.lock().receive(token);
++        // Drain a bounded batch with COM1 held, then deliver it without COM1:
++        // debug_input/debug_notify take wait queue, context and event locks, and
++        // kernel code prints (takes COM1) while holding such locks, so holding COM1
++        // across them can deadlock against another CPU. The bound keeps a noisy
++        // line from monopolizing COM1; a fuller FIFO re-raises the level interrupt.
++        let mut buf = [0u8; 64];
++        let n = COM1.lock().receive_bytes(&mut buf, token);
++        for &c in &buf[..n] {
++            debug_input(c, token);
++        }
++        if n > 0 {
++            debug_notify(token);
++        }
+         unsafe {
+             // FIXME add_irq accepts a u8 as irq number
+             // PercpuBlock::current().stats.add_irq(irq);
+diff --git a/src/devices/serial.rs b/src/devices/serial.rs
+index 26a76c81e1390bf7f131101ca6256091a5641837..0b390e5d992b737731ab928bcd6671055057c01e 100644
+--- a/src/devices/serial.rs
++++ b/src/devices/serial.rs
+@@ -86,6 +86,52 @@ impl SerialKind {
+         }
+     }
+ 
++    /// Drains up to `buf.len()` received bytes without handing them to the debug scheme, so
++    /// that the caller can do that after releasing the serial port lock. Returns the number of
++    /// bytes stored. Ports without a byte-wise receive path deliver their input directly and
++    /// return 0.
++    pub fn receive_bytes(&mut self, buf: &mut [u8], token: &mut CleanLockToken) -> usize {
++        let mut n = 0;
++        match self {
++            Self::NotPresent => {}
++            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
++            Self::Ns16550Pio(inner) => {
++                while n < buf.len() && let Some(c) = inner.receive() {
++                    buf[n] = c;
++                    n += 1;
++                }
++            }
++            Self::Ns16550u8(inner) => {
++                while n < buf.len() && let Some(c) = inner.receive() {
++                    buf[n] = c;
++                    n += 1;
++                }
++            }
++            Self::Ns16550u32(inner) => {
++                while n < buf.len() && let Some(c) = inner.receive() {
++                    buf[n] = c;
++                    n += 1;
++                }
++            }
++            Self::DwApb(inner) => {
++                while n < buf.len() && let Some(c) = inner.receive() {
++                    if magic_key(c) {
++                        let mut report = [0u8; 64];
++                        let msg = magic_report(&mut report);
++                        inner.write(msg);
++                        #[cfg(target_arch = "aarch64")]
++                        crate::arch::device::hangdiag::report("magic key");
++                    }
++                    buf[n] = c;
++                    n += 1;
++                }
++            }
++            Self::Meson(inner) => inner.receive(token),
++            Self::Pl011(inner) => inner.receive(token),
++        }
++        n
++    }
++
+     pub fn write(&mut self, buf: &[u8]) {
+         match self {
+             Self::NotPresent => {}

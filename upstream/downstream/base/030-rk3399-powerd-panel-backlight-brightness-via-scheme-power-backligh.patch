@@ -1,0 +1,207 @@
+diff --git a/drivers/power/rk3399-powerd/src/backlight.rs b/drivers/power/rk3399-powerd/src/backlight.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..b1c693b0a48149ea36dacb14062366941bf41c59
+--- /dev/null
++++ b/drivers/power/rk3399-powerd/src/backlight.rs
+@@ -0,0 +1,44 @@
++//! Pinebook Pro panel backlight: PWM0 (rockchip,rk3399-pwm at 0xff420000),
++//! which the firmware leaves enabled at 100 % duty (`pwm-backlight`,
++//! 125 us period). Brightness is the duty cycle.
++
++use log::info;
++
++use crate::mmio::Mmio;
++
++pub const PBP_PWM0_BASE: usize = 0xff42_0000;
++
++const PERIOD: usize = 0x04;
++const DUTY: usize = 0x08;
++const CTRL: usize = 0x0c;
++const CTRL_ENABLE: u32 = 1 << 0;
++
++pub struct Backlight {
++    regs: Mmio,
++}
++
++impl Backlight {
++    /// Use PWM0 only if the firmware set it up (enabled, nonzero period).
++    pub fn new(base: usize) -> Result<Self, String> {
++        let regs = Mmio::map(base, 0x10, true)?;
++        let (period, duty, ctrl) = (regs.r32(PERIOD), regs.r32(DUTY), regs.r32(CTRL));
++        info!("backlight: PWM at {base:#x}: period {period} duty {duty} ctrl {ctrl:#x}");
++        if ctrl & CTRL_ENABLE == 0 || period == 0 {
++            return Err("PWM not enabled by the firmware".to_string());
++        }
++        Ok(Self { regs })
++    }
++
++    /// Brightness in percent.
++    pub fn get(&self) -> u32 {
++        let period = u64::from(self.regs.r32(PERIOD)).max(1);
++        let duty = u64::from(self.regs.r32(DUTY)).min(period);
++        ((duty * 100 + period / 2) / period) as u32
++    }
++
++    pub fn set(&self, percent: u32) {
++        let period = u64::from(self.regs.r32(PERIOD));
++        let duty = period * u64::from(percent.min(100)) / 100;
++        self.regs.w32(DUTY, duty as u32);
++    }
++}
+diff --git a/drivers/power/rk3399-powerd/src/main.rs b/drivers/power/rk3399-powerd/src/main.rs
+index e3c98051c877cea1712575e211b8b4dfd1781465..c0123c5b3ae5bd32b4ce8505214f4e2c1f3f52ad 100644
+--- a/drivers/power/rk3399-powerd/src/main.rs
++++ b/drivers/power/rk3399-powerd/src/main.rs
+@@ -10,7 +10,8 @@
+ //! - Reads the CPU temperature (TSADC) every two seconds, scales the CPU
+ //!   clusters' frequency and voltage with it (full speed below 70 C), and
+ //!   powers the board off if it stays at the critical temperature.
+-//! - Serves `/scheme/power/{battery,ac,rtc,thermal,poweroff}`.
++//! - Controls the panel backlight (PWM0 duty cycle).
++//! - Serves `/scheme/power/{ac,backlight,battery,rtc,thermal,poweroff}`.
+ //! - Powers the board off through the RK808 when the kernel stops
+ //!   (`shutdown`), via the kernel's kstop handle.
+ //!
+@@ -29,6 +30,7 @@ use redox_scheme::scheme::register_sync_scheme;
+ use redox_scheme::Socket;
+ use scheme_utils::Blocking;
+ 
++mod backlight;
+ mod charger;
+ mod cpufreq;
+ mod cw2015;
+@@ -157,6 +159,15 @@ fn daemon_main(daemon: daemon::Daemon) -> ! {
+         },
+     );
+ 
++    // Panel backlight (Pinebook Pro PWM0).
++    let backlight = if is_pbp {
++        backlight::Backlight::new(backlight::PBP_PWM0_BASE)
++            .inspect_err(|err| warn!("backlight: {err}"))
++            .ok()
++    } else {
++        None
++    };
++
+     // CPU frequency scaling (needs the PMIC bus for the CPU supplies).
+     let cpufreq = pmic.as_ref().and_then(|pmic| {
+         if common::driver_disabled("cpufreq") {
+@@ -238,7 +249,7 @@ fn daemon_main(daemon: daemon::Daemon) -> ! {
+         }
+     });
+ 
+-    let mut power = scheme::PowerScheme::new(scheme::Hw::new(pmic, gauge, dc, tsadc, cpufreq));
++    let mut power = scheme::PowerScheme::new(scheme::Hw::new(pmic, gauge, dc, tsadc, cpufreq, backlight));
+     power.log_summary();
+ 
+     let socket = match Socket::nonblock() {
+diff --git a/drivers/power/rk3399-powerd/src/scheme.rs b/drivers/power/rk3399-powerd/src/scheme.rs
+index 4519365331f82b19f8981303b8cda95aec15b0b0..fe85c4472fd58d90ccea2eaf25d92008578596e4 100644
+--- a/drivers/power/rk3399-powerd/src/scheme.rs
++++ b/drivers/power/rk3399-powerd/src/scheme.rs
+@@ -6,6 +6,7 @@
+ //!   write `epoch=N` or `time=YYYY-MM-DDTHH:MM:SSZ` (UTC) to set the RTC and
+ //!   the system clock
+ //! - `/scheme/power/thermal`  `cpu_milli_c=N`, `critical_milli_c=N`, `guard_checks=N`
++//! - `/scheme/power/backlight` `brightness=0..100`; root may write a percentage
+ //! - `/scheme/power/poweroff` write `1` (root only) to power the board off
+ //!
+ //! File contents are generated when a handle is opened and regenerated on
+@@ -28,6 +29,7 @@ use crate::charger::DcCharger;
+ use crate::cw2015::Cw2015;
+ use crate::i2c::I2c;
+ use crate::rk808::Rk808;
++use crate::backlight::Backlight;
+ use crate::cpufreq::CpuFreq;
+ use crate::thermal::{self, Tsadc};
+ 
+@@ -70,6 +72,7 @@ pub struct Hw {
+     pub dc: Option<DcCharger>,
+     pub tsadc: Option<Tsadc>,
+     pub cpufreq: Option<CpuFreq>,
++    pub backlight: Option<Backlight>,
+     overheat_count: u32,
+     /// Number of periodic over-temperature checks (visible in `thermal`).
+     guard_checks: u64,
+@@ -88,11 +91,13 @@ impl Hw {
+         dc: Option<DcCharger>,
+         tsadc: Option<Tsadc>,
+         cpufreq: Option<CpuFreq>,
++        backlight: Option<Backlight>,
+     ) -> Self {
+         Self {
+             pmic,
+             tsadc,
+             cpufreq,
++            backlight,
+             overheat_count: 0,
+             guard_checks: 0,
+             gauge,
+@@ -293,11 +298,13 @@ enum Kind {
+     Ac,
+     Rtc,
+     Thermal,
++    Backlight,
+     Poweroff,
+ }
+ 
+ const FILES: &[(&str, Kind)] = &[
+     ("ac", Kind::Ac),
++    ("backlight", Kind::Backlight),
+     ("battery", Kind::Battery),
+     ("poweroff", Kind::Poweroff),
+     ("rtc", Kind::Rtc),
+@@ -331,6 +338,10 @@ impl PowerScheme {
+             Kind::Ac => self.hw.ac_text()?,
+             Kind::Rtc => self.hw.rtc_text()?,
+             Kind::Thermal => self.hw.thermal_text()?,
++            Kind::Backlight => match self.hw.backlight.as_ref() {
++                Some(b) => format!("brightness={}\n", b.get()),
++                None => return Err(Error::new(ENODEV)),
++            },
+             Kind::Root | Kind::Poweroff => String::new(),
+         };
+         Ok(text.into_bytes())
+@@ -428,7 +439,7 @@ impl SchemeSync for PowerScheme {
+                         return Err(Error::new(EACCES));
+                     }
+                 }
+-                Kind::Rtc if accmode != O_RDONLY => {
++                Kind::Rtc | Kind::Backlight if accmode != O_RDONLY => {
+                     if ctx.uid != 0 {
+                         return Err(Error::new(EACCES));
+                     }
+@@ -494,12 +505,23 @@ impl SchemeSync for PowerScheme {
+         ctx: &CallerCtx,
+     ) -> Result<usize> {
+         let h = self.handles.get(id)?;
+-        if h.stat || !matches!(h.kind, Kind::Poweroff | Kind::Rtc) {
++        if h.stat || !matches!(h.kind, Kind::Poweroff | Kind::Rtc | Kind::Backlight) {
+             return Err(Error::new(EBADF));
+         }
+         if ctx.uid != 0 {
+             return Err(Error::new(EACCES));
+         }
++        if h.kind == Kind::Backlight {
++            let text = std::str::from_utf8(buf).map_err(|_| Error::new(EINVAL))?.trim();
++            let text = text.strip_prefix("brightness=").unwrap_or(text);
++            let percent: u32 = text.parse().map_err(|_| Error::new(EINVAL))?;
++            if percent > 100 {
++                return Err(Error::new(EINVAL));
++            }
++            let backlight = self.hw.backlight.as_ref().ok_or(Error::new(ENODEV))?;
++            backlight.set(percent);
++            return Ok(buf.len());
++        }
+         if h.kind == Kind::Rtc {
+             let text = std::str::from_utf8(buf).map_err(|_| Error::new(EINVAL))?;
+             let epoch = parse_time(text.trim()).ok_or(Error::new(EINVAL))?;
+@@ -523,7 +545,7 @@ impl SchemeSync for PowerScheme {
+         match h.kind {
+             Kind::Root => stat.st_mode = MODE_DIR | 0o555,
+             Kind::Poweroff => stat.st_mode = MODE_FILE | 0o200,
+-            Kind::Rtc => stat.st_mode = MODE_FILE | 0o644,
++            Kind::Rtc | Kind::Backlight => stat.st_mode = MODE_FILE | 0o644,
+             _ => stat.st_mode = MODE_FILE | 0o444,
+         }
+         stat.st_size = h.data.len() as u64;

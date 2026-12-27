@@ -1,0 +1,515 @@
+diff --git a/drivers/power/rk3399-powerd/src/main.rs b/drivers/power/rk3399-powerd/src/main.rs
+index 840bcefac72a3b3577f935a515acc1f3a81a68d6..9307ed7f3b4e1e16c53965144fd3fe1ede48573a 100644
+--- a/drivers/power/rk3399-powerd/src/main.rs
++++ b/drivers/power/rk3399-powerd/src/main.rs
+@@ -7,7 +7,9 @@
+ //!   (unless `--no-set-clock`, or the RTC time is invalid/unset).
+ //! - Reads the CW2015 fuel gauge (waking it from sleep if needed).
+ //! - Reads the DC-in detect GPIO (`gpio-charger`).
+-//! - Serves `/scheme/power/{battery,ac,rtc,poweroff}`.
++//! - Reads the CPU temperature (TSADC) every two seconds and powers the
++//!   board off if it stays at the critical temperature.
++//! - Serves `/scheme/power/{battery,ac,rtc,thermal,poweroff}`.
+ //! - Powers the board off through the RK808 when the kernel stops
+ //!   (`shutdown`), via the kernel's kstop handle.
+ //!
+@@ -34,6 +36,7 @@ mod mmio;
+ mod rk808;
+ mod scheme;
+ mod soc;
++mod thermal;
+ mod time;
+ 
+ use dt::Fdt;
+@@ -110,15 +113,38 @@ fn daemon_main(daemon: daemon::Daemon) -> ! {
+ 
+     common::init();
+ 
++    let grf_base =
++        dt::find_reg_by_compatible(&fdt, "rockchip,rk3399-grf").unwrap_or(soc::GRF_DEFAULT_BASE);
++    let cru_base =
++        dt::find_reg_by_compatible(&fdt, "rockchip,rk3399-cru").unwrap_or(soc::CRU_DEFAULT_BASE);
+     let soc = soc::Soc::new(
+         dt::find_reg_by_compatible(&fdt, "rockchip,rk3399-pmucru")
+             .unwrap_or(soc::PMUCRU_DEFAULT_BASE),
+-        dt::find_reg_by_compatible(&fdt, "rockchip,rk3399-cru").unwrap_or(soc::CRU_DEFAULT_BASE),
++        cru_base,
+         dt::find_reg_by_compatible(&fdt, "rockchip,rk3399-pmugrf")
+             .unwrap_or(soc::PMUGRF_DEFAULT_BASE),
+-        dt::find_reg_by_compatible(&fdt, "rockchip,rk3399-grf").unwrap_or(soc::GRF_DEFAULT_BASE),
++        grf_base,
+     );
+ 
++    // TSADC (CPU temperature) for the over-temperature guard.
++    let tsadc = {
++        let base = dt::find_reg_by_compatible(&fdt, "rockchip,rk3399-tsadc")
++            .unwrap_or(thermal::TSADC_DEFAULT_BASE);
++        match thermal::Tsadc::new(cru_base, grf_base, base) {
++            Ok(tsadc) => {
++                match tsadc.cpu_milli_c() {
++                    Some(t) => info!("TSADC: CPU at {}.{} C", t / 1000, (t % 1000) / 100),
++                    None => warn!("TSADC: no valid CPU temperature reading"),
++                }
++                Some(tsadc)
++            }
++            Err(err) => {
++                warn!("TSADC: {err}");
++                None
++            }
++        }
++    };
++
+     // RK808 PMIC (RTC, power off)
+     let pmic = locate(&fdt, "RK808", RK808_COMPATIBLE, is_pbp.then_some(PBP_RK808)).and_then(
+         |(bus, addr)| {
+@@ -199,7 +225,7 @@ fn daemon_main(daemon: daemon::Daemon) -> ! {
+         }
+     });
+ 
+-    let mut power = scheme::PowerScheme::new(scheme::Hw::new(pmic, gauge, dc));
++    let mut power = scheme::PowerScheme::new(scheme::Hw::new(pmic, gauge, dc, tsadc));
+     power.log_summary();
+ 
+     let socket = match Socket::nonblock() {
+@@ -240,6 +266,17 @@ fn daemon_main(daemon: daemon::Daemon) -> ! {
+         None
+     };
+ 
++    // Periodic over-temperature check.
++    let timer = power.has_thermal().then(|| {
++        libredox::Fd::open(
++            &format!("/scheme/time/{}", syscall::CLOCK_MONOTONIC),
++            libredox::flag::O_CLOEXEC | libredox::flag::O_RDWR | libredox::flag::O_NONBLOCK,
++            0,
++        )
++        .inspect_err(|err| warn!("no timer for the thermal guard: {err}"))
++        .ok()
++    }).flatten();
++
+     let mut event_queue = match RawEventQueue::new() {
+         Ok(q) => q,
+         Err(err) => {
+@@ -252,6 +289,10 @@ fn daemon_main(daemon: daemon::Daemon) -> ! {
+         .and_then(|()| match kstop.as_ref() {
+             Some(fd) => event_queue.subscribe(fd.raw(), 1, EventFlags::READ),
+             None => Ok(()),
++        })
++        .and_then(|()| match timer.as_ref() {
++            Some(fd) => event_queue.subscribe(fd.raw(), 2, EventFlags::READ),
++            None => Ok(()),
+         });
+     if let Err(err) = subscribed {
+         error!("rk3399-powerd: failed to subscribe to events: {err}");
+@@ -262,6 +303,17 @@ fn daemon_main(daemon: daemon::Daemon) -> ! {
+         warn!("rk3399-powerd: failed to enter null namespace: {err}");
+     }
+ 
++    let arm_timer = |fd: &libredox::Fd| {
++        let mut now = syscall::data::TimeSpec::default();
++        if fd.read(&mut now).is_ok() {
++            now.tv_sec += THERMAL_POLL_SECS;
++            let _ = fd.write(&now);
++        }
++    };
++    if let Some(fd) = timer.as_ref() {
++        arm_timer(fd);
++    }
++
+     let mut handler = Blocking::new(&socket, 16);
+     loop {
+         let event = match event_queue.next() {
+@@ -272,6 +324,13 @@ fn daemon_main(daemon: daemon::Daemon) -> ! {
+             }
+             None => process::exit(0),
+         };
++        if event.user_data == 2 {
++            power.thermal_check();
++            if let Some(fd) = timer.as_ref() {
++                arm_timer(fd);
++            }
++            continue;
++        }
+         if event.user_data == 1 {
+             let Some(fd) = kstop.as_ref() else { continue };
+             let stopping = fd
+@@ -399,6 +458,8 @@ fn clock_ns(clock: libc::clockid_t) -> Option<u128> {
+ /// Set the realtime clock. The kernel computes realtime as
+ /// `START + monotonic`, and `/scheme/sys/update_time_offset` sets START
+ /// (nanoseconds since the epoch at monotonic time zero).
++const THERMAL_POLL_SECS: i64 = 2;
++
+ static TIME_OFFSET: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
+ 
+ pub(crate) fn set_system_time(epoch: i64) {
+diff --git a/drivers/power/rk3399-powerd/src/scheme.rs b/drivers/power/rk3399-powerd/src/scheme.rs
+index 1c6dd30b170b722693dbb4df2dc55a3472fd05d5..1777d88910b65036ed0132a251ee6007056e8db4 100644
+--- a/drivers/power/rk3399-powerd/src/scheme.rs
++++ b/drivers/power/rk3399-powerd/src/scheme.rs
+@@ -5,6 +5,7 @@
+ //! - `/scheme/power/rtc`      `time=YYYY-MM-DDTHH:MM:SSZ`, `epoch=N`; root may
+ //!   write `epoch=N` or `time=YYYY-MM-DDTHH:MM:SSZ` (UTC) to set the RTC and
+ //!   the system clock
++//! - `/scheme/power/thermal`  `cpu_milli_c=N`, `critical_milli_c=N`, `guard_checks=N`
+ //! - `/scheme/power/poweroff` write `1` (root only) to power the board off
+ //!
+ //! File contents are generated when a handle is opened and regenerated on
+@@ -27,6 +28,7 @@ use crate::charger::DcCharger;
+ use crate::cw2015::Cw2015;
+ use crate::i2c::I2c;
+ use crate::rk808::Rk808;
++use crate::thermal::{self, Tsadc};
+ 
+ const REFRESH: Duration = Duration::from_secs(1);
+ 
+@@ -65,6 +67,10 @@ pub struct Hw {
+     pub pmic: Option<Pmic>,
+     pub gauge: Option<Gauge>,
+     pub dc: Option<DcCharger>,
++    pub tsadc: Option<Tsadc>,
++    overheat_count: u32,
++    /// Number of periodic over-temperature checks (visible in `thermal`).
++    guard_checks: u64,
+     battery: Cached,
+     rtc: Cached,
+     soc_warned: bool,
+@@ -74,9 +80,17 @@ pub struct Hw {
+ }
+ 
+ impl Hw {
+-    pub fn new(pmic: Option<Pmic>, gauge: Option<Gauge>, dc: Option<DcCharger>) -> Self {
++    pub fn new(
++        pmic: Option<Pmic>,
++        gauge: Option<Gauge>,
++        dc: Option<DcCharger>,
++        tsadc: Option<Tsadc>,
++    ) -> Self {
+         Self {
+             pmic,
++            tsadc,
++            overheat_count: 0,
++            guard_checks: 0,
+             gauge,
+             dc,
+             battery: Cached::default(),
+@@ -142,6 +156,52 @@ impl Hw {
+         })
+     }
+ 
++    fn thermal_text(&mut self) -> Result<String> {
++        let Some(tsadc) = self.tsadc.as_ref() else {
++            return Err(Error::new(ENODEV));
++        };
++        let cpu = match tsadc.cpu_milli_c() {
++            Some(t) => t.to_string(),
++            None => "unknown".to_string(),
++        };
++        Ok(format!(
++            "cpu_milli_c={cpu}\ncritical_milli_c={}\nguard_checks={}\n",
++            thermal::CRITICAL_MILLI_C,
++            self.guard_checks
++        ))
++    }
++
++    /// Power off if the CPU is at the critical temperature twice in a row.
++    fn thermal_check(&mut self) {
++        let Some(tsadc) = self.tsadc.as_ref() else {
++            return;
++        };
++        self.guard_checks += 1;
++        let Some(t) = tsadc.cpu_milli_c() else {
++            return;
++        };
++        if t < thermal::CRITICAL_MILLI_C {
++            if self.overheat_count > 0 {
++                info!("CPU temperature back to {} mC", t);
++            }
++            self.overheat_count = 0;
++            return;
++        }
++        self.overheat_count += 1;
++        error!(
++            "CPU temperature {} mC at or above the critical {} mC ({} reading(s))",
++            t,
++            thermal::CRITICAL_MILLI_C,
++            self.overheat_count
++        );
++        if self.overheat_count >= 2 {
++            error!("powering off to protect the hardware");
++            if let Err(err) = self.power_off() {
++                error!("power off failed: {err}");
++            }
++        }
++    }
++
+     fn rtc_text(&mut self) -> Result<String> {
+         let Some(pmic) = self.pmic.as_ref() else {
+             return Err(Error::new(ENODEV));
+@@ -221,6 +281,7 @@ enum Kind {
+     Battery,
+     Ac,
+     Rtc,
++    Thermal,
+     Poweroff,
+ }
+ 
+@@ -229,6 +290,7 @@ const FILES: &[(&str, Kind)] = &[
+     ("battery", Kind::Battery),
+     ("poweroff", Kind::Poweroff),
+     ("rtc", Kind::Rtc),
++    ("thermal", Kind::Thermal),
+ ];
+ 
+ struct Handle {
+@@ -257,11 +319,20 @@ impl PowerScheme {
+             Kind::Battery => self.hw.battery_text()?,
+             Kind::Ac => self.hw.ac_text()?,
+             Kind::Rtc => self.hw.rtc_text()?,
++            Kind::Thermal => self.hw.thermal_text()?,
+             Kind::Root | Kind::Poweroff => String::new(),
+         };
+         Ok(text.into_bytes())
+     }
+ 
++    pub fn has_thermal(&self) -> bool {
++        self.hw.tsadc.is_some()
++    }
++
++    pub fn thermal_check(&mut self) {
++        self.hw.thermal_check();
++    }
++
+     pub fn can_power_off(&self) -> bool {
+         self.hw.pmic.is_some()
+     }
+@@ -276,12 +347,13 @@ impl PowerScheme {
+     /// Log a summary of what is available (once at startup).
+     pub fn log_summary(&mut self) {
+         info!(
+-            "power scheme: rtc {}, battery {}, ac {}",
++            "power scheme: rtc {}, battery {}, ac {}, thermal {}",
+             if self.hw.pmic.is_some() { "yes" } else { "no" },
+             if self.hw.gauge.is_some() { "yes" } else { "no" },
+             if self.hw.dc.is_some() { "yes" } else { "no" },
++            if self.hw.tsadc.is_some() { "yes" } else { "no" },
+         );
+-        for kind in [Kind::Battery, Kind::Ac] {
++        for kind in [Kind::Battery, Kind::Ac, Kind::Thermal] {
+             if let Ok(data) = self.generate(kind) {
+                 info!(
+                     "{kind:?}: {}",
+diff --git a/drivers/power/rk3399-powerd/src/thermal.rs b/drivers/power/rk3399-powerd/src/thermal.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..9c920de7722e3fe258600102868e65fd05c19d29
+--- /dev/null
++++ b/drivers/power/rk3399-powerd/src/thermal.rs
+@@ -0,0 +1,210 @@
++//! RK3399 TSADC: CPU temperature, and a software over-temperature guard.
++//!
++//! Reference: Linux drivers/thermal/rockchip_thermal.c (rk3399_tsadc_data,
++//! rk_tsadcv3_initialize) and drivers/clk/rockchip/clk-rk3399.c.
++//!
++//! U-Boot leaves the TSADC unconfigured, so there is no hardware thermal
++//! shutdown. Linux runs the TSADC in auto mode, which also arms the
++//! hardware TSHUT, but auto mode samples the GPU sensor too. With the GPU
++//! power domain off (no GPU driver), a GPU conversion never completes and
++//! wedges the controller until it is reset. So the CPU sensor (channel 0) is
++//! converted on demand in user mode, and powerd polls it and powers the
++//! board off at [`CRITICAL_MILLI_C`].
++
++use std::thread;
++use std::time::{Duration, Instant};
++
++use log::warn;
++
++use crate::mmio::{hiword_update, Mmio};
++
++pub const TSADC_DEFAULT_BASE: usize = 0xff26_0000;
++
++const USER_CON: usize = 0x00;
++const AUTO_CON: usize = 0x04;
++const INT_EN: usize = 0x08;
++const INT_PD: usize = 0x0c;
++const DATA0: usize = 0x20;
++
++/// Power-up wait of 8 TSADC clocks (the reset value of inter_pd_soc).
++const USER_CON_INTER_PD: u32 = 8 << 6;
++const USER_CON_POWER_UP: u32 = 1 << 3;
++const USER_CON_START: u32 = 1 << 5;
++const INT_PD_USER_EOC: u32 = 1 << 16;
++const DATA_MASK: u32 = 0x3ff;
++const CPU_CHANNEL: u32 = 0;
++
++// GRF test bits (offsets from the GRF base).
++const GRF_SARADC_TESTBIT: usize = 0xe644;
++const GRF_TSADC_TESTBIT_L: usize = 0xe648;
++const GRF_TSADC_TESTBIT_H: usize = 0xe64c;
++const GRF_SARADC_TESTBIT_ON: u32 = 0x10001 << 2;
++const GRF_TSADC_TESTBIT_H_ON: u32 = 0x10001 << 2;
++const GRF_TSADC_VCM_EN: u32 = 0x10001 << 7;
++
++// CRU: clk_tsadc = xin24m / 32 = 750 kHz; gates; SRST_TSADC (id 232).
++const CRU_CLKSEL_CON27: usize = 0x100 + 27 * 4;
++const CRU_CLKGATE_CON9: usize = 0x300 + 9 * 4;
++const CRU_CLKGATE_CON22: usize = 0x300 + 22 * 4;
++const CRU_SOFTRST_CON14: usize = 0x400 + 14 * 4;
++const CLK_TSADC_GATE_BIT: u32 = 10;
++const PCLK_TSADC_GATE_BIT: u32 = 13;
++const SRST_TSADC_BIT: u32 = 8;
++const CLK_TSADC_DIV: u32 = 31;
++
++/// Linux's critical trip for the Pinebook Pro CPU zone.
++pub const CRITICAL_MILLI_C: i32 = 95_000;
++
++/// rk3399_code_table: (ADC code, millidegrees Celsius), increasing. The
++/// code is the inverted conversion result (1024 - q, what auto mode reports
++/// with Q_SEL).
++const TABLE: [(u32, i32); 34] = [
++    (402, -40_000),
++    (410, -35_000),
++    (419, -30_000),
++    (427, -25_000),
++    (436, -20_000),
++    (444, -15_000),
++    (453, -10_000),
++    (461, -5_000),
++    (470, 0),
++    (478, 5_000),
++    (487, 10_000),
++    (496, 15_000),
++    (504, 20_000),
++    (513, 25_000),
++    (521, 30_000),
++    (530, 35_000),
++    (538, 40_000),
++    (547, 45_000),
++    (555, 50_000),
++    (564, 55_000),
++    (573, 60_000),
++    (581, 65_000),
++    (590, 70_000),
++    (599, 75_000),
++    (607, 80_000),
++    (616, 85_000),
++    (624, 90_000),
++    (633, 95_000),
++    (642, 100_000),
++    (650, 105_000),
++    (659, 110_000),
++    (668, 115_000),
++    (677, 120_000),
++    (685, 125_000),
++];
++
++/// Convert a code to millidegrees, interpolating linearly like Linux.
++fn code_to_milli_c(code: u32) -> Option<i32> {
++    let first = TABLE[0];
++    let last = TABLE[TABLE.len() - 1];
++    if code < first.0 {
++        return None;
++    }
++    if code > last.0 {
++        // Implausible (a zero conversion result would read as 125 C).
++        return None;
++    }
++    TABLE.windows(2).find(|w| code <= w[1].0).map(|w| {
++        let ((c0, t0), (c1, t1)) = (w[0], w[1]);
++        t0 + ((code - c0) as i64 * (t1 - t0) as i64 / (c1 - c0) as i64) as i32
++    })
++}
++
++pub struct Tsadc {
++    regs: Mmio,
++    grf: Mmio,
++    cru: Mmio,
++}
++
++impl Tsadc {
++    pub fn new(cru_base: usize, grf_base: usize, base: usize) -> Result<Self, String> {
++        let tsadc = Self {
++            regs: Mmio::map(base, 0x100, true)?,
++            grf: Mmio::map(grf_base + GRF_SARADC_TESTBIT, 0x0c, true)?,
++            cru: Mmio::map(cru_base, 0x500, true)?,
++        };
++        tsadc.reset();
++        Ok(tsadc)
++    }
++
++    /// Clocks on, reset pulse, analog power-up sequence
++    /// (rk_tsadcv3_initialize): the GRF bits must go 0 -> 1 in order.
++    fn reset(&self) {
++        let cru = &self.cru;
++        cru.w32(CRU_CLKSEL_CON27, hiword_update(0, 1, 15) | hiword_update(CLK_TSADC_DIV, 0x3ff, 0));
++        cru.w32(CRU_CLKGATE_CON9, hiword_update(0, 1, CLK_TSADC_GATE_BIT));
++        cru.w32(CRU_CLKGATE_CON22, hiword_update(0, 1, PCLK_TSADC_GATE_BIT));
++
++        let grf = &self.grf;
++        let (sar, l, h) = (0, GRF_TSADC_TESTBIT_L - GRF_SARADC_TESTBIT, GRF_TSADC_TESTBIT_H - GRF_SARADC_TESTBIT);
++        grf.w32(sar, GRF_SARADC_TESTBIT_ON & 0xffff_0000);
++        grf.w32(l, GRF_TSADC_VCM_EN & 0xffff_0000);
++        grf.w32(h, (GRF_TSADC_VCM_EN | GRF_TSADC_TESTBIT_H_ON) & 0xffff_0000);
++
++        cru.w32(CRU_SOFTRST_CON14, hiword_update(1, 1, SRST_TSADC_BIT));
++        thread::sleep(Duration::from_micros(20));
++        cru.w32(CRU_SOFTRST_CON14, hiword_update(0, 1, SRST_TSADC_BIT));
++
++        grf.w32(l, GRF_TSADC_VCM_EN);
++        grf.w32(h, GRF_TSADC_VCM_EN);
++        thread::sleep(Duration::from_micros(100));
++        grf.w32(sar, GRF_SARADC_TESTBIT_ON);
++        grf.w32(h, GRF_TSADC_TESTBIT_H_ON);
++        thread::sleep(Duration::from_micros(200));
++
++        self.regs.w32(AUTO_CON, 0);
++        self.regs.w32(INT_EN, 0);
++        self.regs.w32(USER_CON, USER_CON_INTER_PD);
++    }
++
++    fn convert(&self, chn: u32) -> Option<u32> {
++        let regs = &self.regs;
++        regs.w32(INT_PD, u32::MAX);
++        regs.w32(USER_CON, USER_CON_INTER_PD | USER_CON_POWER_UP | chn);
++        regs.w32(USER_CON, USER_CON_INTER_PD | USER_CON_POWER_UP | USER_CON_START | chn);
++        let start = Instant::now();
++        let done = loop {
++            if regs.r32(INT_PD) & INT_PD_USER_EOC != 0 {
++                break true;
++            }
++            if start.elapsed() > Duration::from_millis(5) {
++                break false;
++            }
++            thread::sleep(Duration::from_micros(50));
++        };
++        let q = regs.r32(DATA0 + chn as usize * 4) & DATA_MASK;
++        regs.w32(USER_CON, USER_CON_INTER_PD);
++        regs.w32(INT_PD, u32::MAX);
++        done.then_some(q)
++    }
++
++    /// CPU temperature in millidegrees Celsius.
++    pub fn cpu_milli_c(&self) -> Option<i32> {
++        let q = match self.convert(CPU_CHANNEL) {
++            Some(q) => q,
++            None => {
++                warn!("TSADC: conversion timed out, resetting the controller");
++                self.reset();
++                self.convert(CPU_CHANNEL)?
++            }
++        };
++        code_to_milli_c(1024 - q)
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn conversion() {
++        assert_eq!(code_to_milli_c(470), Some(0));
++        assert_eq!(code_to_milli_c(633), Some(95_000));
++        assert_eq!(code_to_milli_c(401), None);
++        assert_eq!(code_to_milli_c(685), Some(125_000));
++        assert_eq!(code_to_milli_c(1024), None);
++        assert!(code_to_milli_c(474).is_some_and(|t| t > 0 && t < 5_000));
++    }
++}

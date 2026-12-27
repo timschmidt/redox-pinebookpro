@@ -1,0 +1,170 @@
+diff --git a/src/header/unistd/mod.rs b/src/header/unistd/mod.rs
+index f2ac608be39994e73933c2996a7ae1aa8f2a9afb..665f9b4f278cc3802f770c2503652beb903ea671 100644
+--- a/src/header/unistd/mod.rs
++++ b/src/header/unistd/mod.rs
+@@ -518,7 +518,12 @@ pub unsafe extern "C" fn fork() -> pid_t {
+     // would leave it locked in the child, for the child's own fork()).
+     // Code holding it only allocates.
+     unsafe { FORK_HOOKS.manual_lock() };
++    // The C library's own locks that the child may need before exec.
++    #[cfg(target_os = "redox")]
++    let locks = crate::platform::sys::ForkLocks::lock();
+     let pid = unsafe { Sys::fork() }.or_minus_one_errno();
++    #[cfg(target_os = "redox")]
++    locks.unlock(pid == 0);
+     unsafe { FORK_HOOKS.manual_unlock() };
+     if pid == 0 {
+         for child in &child_hooks {
+diff --git a/src/platform/redox/epoll.rs b/src/platform/redox/epoll.rs
+index 69ddf9e49e2d48ce61e11c7b4d4ecb251b6016b4..21160c166c59d9396528ae44bae10a943baa8de4 100644
+--- a/src/platform/redox/epoll.rs
++++ b/src/platform/redox/epoll.rs
+@@ -34,16 +34,18 @@ static LEVEL_USED: AtomicBool = AtomicBool::new(false);
+ 
+ /// A child forked while another thread held LEVEL (a wait re-arming its
+ /// files) would find it locked for good: its next close() hung, as
+-/// CPython's subprocess children close fds before exec. fork() now takes
+-/// the lock first and both sides release it.
+-fn protect_level_across_fork() {
+-    extern "C" fn prepare() {
+-        unsafe { LEVEL.manual_lock() };
+-    }
+-    extern "C" fn release() {
+-        unsafe { LEVEL.manual_unlock() };
+-    }
+-    crate::header::pthread::pthread_atfork(Some(prepare), Some(release), Some(release));
++/// CPython's subprocess children close fds before exec. fork() takes the
++/// lock first and both sides release it. (Not a pthread_atfork() handler
++/// registered at the first epoll_ctl() any more: those ran only when the
++/// registering thread forked, and before the application's own prepare
++/// handlers, whose close() then waited for good.)
++pub(crate) fn lock_level_for_fork() {
++    unsafe { LEVEL.manual_lock() };
++}
++
++/// Releases [`lock_level_for_fork`], in the parent and in the child.
++pub(crate) fn unlock_level_after_fork() {
++    unsafe { LEVEL.manual_unlock() };
+ }
+ 
+ /// Forgets the level-triggered registrations of `fd`, as an epoll file or
+@@ -178,9 +180,7 @@ impl Sys {
+                         data: event.data.into(),
+                     },
+                 )?;
+-                if !LEVEL_USED.swap(true, Ordering::Relaxed) {
+-                    protect_level_across_fork();
+-                }
++                LEVEL_USED.store(true, Ordering::Relaxed);
+                 LEVEL.lock().insert(
+                     (epfd, fd),
+                     Level {
+diff --git a/src/platform/redox/mod.rs b/src/platform/redox/mod.rs
+index 82f2afe22ba138419d78b749fd589b8de9a50b5d..9cac01843079b102c8e1d5ff600e51eee128a308 100644
+--- a/src/platform/redox/mod.rs
++++ b/src/platform/redox/mod.rs
+@@ -10,7 +10,7 @@ use redox_path::{RedoxReference, RedoxStr};
+ use redox_protocols::protocol::{Rlimit, WaitFlags, wifstopped};
+ use redox_rt::{
+     RtTcb,
+-    signal::tmp_disable_signals,
++    signal::{TmpDisableSignalsGuard, tmp_disable_signals},
+     sys::{Resugid, WaitpidTarget},
+ };
+ use syscall::{
+@@ -134,6 +134,34 @@ fn cvt_uid(id: uid_t) -> Result<Option<u32>> {
+ 
+ static CLONE_LOCK: RwLock<()> = RwLock::new(());
+ 
++/// The C library's own locks that fork() takes after the pthread_atfork()
++/// prepare handlers (which may call close() or chdir()) and holds while the
++/// address space is copied, so that the child does not get them held by a
++/// thread it does not have. Their order: code holding the working directory
++/// lock opens files but never touches the epoll table; both come before
++/// the fd table and heap locks taken around the copy, which their holders
++/// take. Signals are held off meanwhile, as everywhere these locks are held
++/// (a handler's close() or chdir() would wait for this thread).
++pub(crate) struct ForkLocks {
++    _siglock: TmpDisableSignalsGuard,
++}
++
++impl ForkLocks {
++    pub(crate) fn lock() -> Self {
++        let siglock = tmp_disable_signals();
++        path::lock_cwd_for_fork();
++        epoll::lock_level_for_fork();
++        Self { _siglock: siglock }
++    }
++
++    /// `child`: in the forked child (or `false` in the parent, also when
++    /// fork() failed).
++    pub(crate) fn unlock(self, child: bool) {
++        epoll::unlock_level_after_fork();
++        path::unlock_cwd_after_fork(child);
++    }
++}
++
+ // TODO: close on thread exit?
+ #[thread_local]
+ static CACHED_RANDOM_FD: Cell<Option<[usize; 2]>> = Cell::new(None);
+diff --git a/src/platform/redox/path.rs b/src/platform/redox/path.rs
+index 1a7565d7be2e1e41c471a65485ef6a1b70252033..790d1f4a5f2e0653ad195b1469497c03eea0e1e2 100644
+--- a/src/platform/redox/path.rs
++++ b/src/platform/redox/path.rs
+@@ -184,6 +184,26 @@ pub fn set_cwd_manual(path: CwdPath, fd: FdGuardUpper) -> Result<()> {
+     Ok(())
+ }
+ 
++/// fork(): no chdir() may be changing the working directory while the
++/// address space is copied. A read lock, not a write lock: a thread blocked
++/// in an open() of a relative path (a FIFO waiting for its writer, which
++/// may be the child) holds a read lock, and fork() must not wait for it.
++/// The child still got the other threads' read locks, which made its
++/// chdir() (Go's children with a working directory set) wait for good; it
++/// resets the lock.
++pub(crate) fn lock_cwd_for_fork() {
++    CWD.read_lock_for_fork();
++}
++
++/// Releases [`lock_cwd_for_fork`]; `child`: in the forked child.
++pub(crate) fn unlock_cwd_after_fork(child: bool) {
++    if child {
++        CWD.reset_in_fork_child();
++    } else {
++        CWD.read_unlock_for_fork();
++    }
++}
++
+ pub fn clone_cwd() -> Option<CwdPath> {
+     let _siglock = tmp_disable_signals();
+     CWD.read().as_ref().map(|cwd| cwd.path)
+diff --git a/src/sync/rwlock.rs b/src/sync/rwlock.rs
+index 24bf760998a61553aa967955b72f020b5d89f93d..c0f9f5efec92263d38c426400560e7d756c4c038 100644
+--- a/src/sync/rwlock.rs
++++ b/src/sync/rwlock.rs
+@@ -236,6 +236,25 @@ impl<T: ?Sized> RwLock<T> {
+             None
+         }
+     }
++
++    /// fork(): a read lock without a guard, so that no writer is in the
++    /// middle of a change when the address space is copied. Released by
++    /// [`Self::read_unlock_for_fork`] in the parent and
++    /// [`Self::reset_in_fork_child`] in the child.
++    pub(crate) fn read_lock_for_fork(&self) {
++        let _ = self.inner.acquire_read_lock(None);
++    }
++
++    /// Releases [`Self::read_lock_for_fork`] in the parent.
++    pub(crate) fn read_unlock_for_fork(&self) {
++        self.inner.unlock();
++    }
++
++    /// In a forked child: unlocked. The reader counts of the parent's other
++    /// threads were copied too, and the child does not have those threads.
++    pub(crate) fn reset_in_fork_child(&self) {
++        self.inner.state.store(0, Ordering::Release);
++    }
+ }
+ 
+ pub struct ReadGuard<'a, T: ?Sized + 'a> {

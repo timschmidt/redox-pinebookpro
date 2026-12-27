@@ -1,0 +1,767 @@
+diff --git a/src/s_ccoshl.c b/src/s_ccoshl.c
+index 0233d192aa9802571813e2c84f3ce8fdb9f6f3c1..a591b662c3b9f9689c3f36595216643a10a8e28d 100644
+--- a/src/s_ccoshl.c
++++ b/src/s_ccoshl.c
+@@ -1,59 +1,21 @@
+-/*	$OpenBSD: s_ccoshl.c,v 1.2 2011/07/20 19:28:33 martynas Exp $	*/
+-
+ /*
+- * Copyright (c) 2008 Stephen L. Moshier <steve@moshier.net>
+- *
+- * Permission to use, copy, modify, and distribute this software for any
+- * purpose with or without fee is hereby granted, provided that the above
+- * copyright notice and this permission notice appear in all copies.
+- *
+- * THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+- * WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+- * MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+- * ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+- * WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+- * ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+- * OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+- */
+-
+-/*							ccoshl
+- *
+- *	Complex hyperbolic cosine
+- *
+- *
+- *
+- * SYNOPSIS:
+- *
+- * long double complex ccoshl();
+- * long double complex z, w;
+- *
+- * w = ccoshl (z);
+- *
+- *
+- *
+- * DESCRIPTION:
+- *
+- * ccosh(z) = cosh x  cos y + i sinh x sin y .
+- *
+- * ACCURACY:
+- *
+- *                      Relative error:
+- * arithmetic   domain     # trials      peak         rms
+- *    IEEE      -10,+10     30000       2.9e-16     8.1e-17
+- *
++ * ccoshl: cosh x cos y + i sinh x sin y.  Arguments that are not finite take the double function,
++ * which has the special values of C Annex G; their results are built from
++ * infinities, NaNs, zeros and the signs of trigonometric functions.
+  */
+ 
++#include <float.h>
+ #include <openlibm_complex.h>
+ #include <openlibm_math.h>
+ 
++#include "math_private.h"
++
+ long double complex
+ ccoshl(long double complex z)
+ {
+-	long double complex w;
+-	long double x, y;
++	long double x = creall(z), y = cimagl(z);
+ 
+-	x = creall(z);
+-	y = cimagl(z);
+-	w = coshl(x) * cosl(y) + (sinhl(x) * sinl(y)) * I;
+-	return (w);
++	if (!isfinite(x) || !isfinite(y))
++		return ((long double complex)ccosh((double complex)z));
++	return (CMPLXL(coshl(x) * cosl(y), sinhl(x) * sinl(y)));
+ }
+diff --git a/src/s_ccosl.c b/src/s_ccosl.c
+index 0d5048369f21deb8a502962e1153a1b8cdada249..58218d96b33064ae5f15158b20da34ea6d4e5f83 100644
+--- a/src/s_ccosl.c
++++ b/src/s_ccosl.c
+@@ -1,82 +1,17 @@
+-/*	$OpenBSD: s_ccosl.c,v 1.2 2011/07/20 19:28:33 martynas Exp $	*/
+-
+ /*
+- * Copyright (c) 2008 Stephen L. Moshier <steve@moshier.net>
+- *
+- * Permission to use, copy, modify, and distribute this software for any
+- * purpose with or without fee is hereby granted, provided that the above
+- * copyright notice and this permission notice appear in all copies.
+- *
+- * THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+- * WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+- * MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+- * ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+- * WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+- * ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+- * OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+- */
+-
+-/*							ccosl()
+- *
+- *	Complex circular cosine
+- *
+- *
+- *
+- * SYNOPSIS:
+- *
+- * long double complex ccosl();
+- * long double complex z, w;
+- *
+- * w = ccosl( z );
+- *
+- *
+- *
+- * DESCRIPTION:
+- *
+- * If
+- *     z = x + iy,
+- *
+- * then
+- *
+- *     w = cos x  cosh y  -  i sin x sinh y.
+- *
+- *
+- *
+- * ACCURACY:
+- *
+- *                      Relative error:
+- * arithmetic   domain     # trials      peak         rms
+- *    DEC       -10,+10      8400       4.5e-17     1.3e-17
+- *    IEEE      -10,+10     30000       3.8e-16     1.0e-16
++ * ccosl: ccosh(iz).  Arguments that are not finite take the double function,
++ * which has the special values of C Annex G; their results are built from
++ * infinities, NaNs, zeros and the signs of trigonometric functions.
+  */
+ 
++#include <float.h>
+ #include <openlibm_complex.h>
+ #include <openlibm_math.h>
+ 
+-static void
+-cchshl(long double x, long double *c, long double *s)
+-{
+-	long double e, ei;
+-
+-	if(fabsl(x) <= 0.5L) {
+-		*c = coshl(x);
+-		*s = sinhl(x);
+-	} else {
+-		e = expl(x);
+-		ei = 0.5L/e;
+-		e = 0.5L * e;
+-		*s = e - ei;
+-		*c = e + ei;
+-	}
+-}
++#include "math_private.h"
+ 
+ long double complex
+ ccosl(long double complex z)
+ {
+-	long double complex w;
+-	long double ch, sh;
+-
+-	cchshl(cimagl(z), &ch, &sh);
+-	w = cosl(creall(z)) * ch + (-sinl(creall(z)) * sh) * I;
+-	return (w);
++	return (ccoshl(CMPLXL(-cimagl(z), creall(z))));
+ }
+diff --git a/src/s_cexpl.c b/src/s_cexpl.c
+index f143d88e50e3dec99c230210dba0afe842afccc6..cc8a38b609a2450628b98564fa17e350d1239647 100644
+--- a/src/s_cexpl.c
++++ b/src/s_cexpl.c
+@@ -1,69 +1,24 @@
+-/*	$OpenBSD: s_cexpl.c,v 1.2 2011/07/20 19:28:33 martynas Exp $	*/
+-
+ /*
+- * Copyright (c) 2008 Stephen L. Moshier <steve@moshier.net>
+- *
+- * Permission to use, copy, modify, and distribute this software for any
+- * purpose with or without fee is hereby granted, provided that the above
+- * copyright notice and this permission notice appear in all copies.
+- *
+- * THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+- * WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+- * MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+- * ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+- * WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+- * ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+- * OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+- */
+-
+-/*							cexpl()
+- *
+- *	Complex exponential function
+- *
+- *
+- *
+- * SYNOPSIS:
+- *
+- * long double complex cexpl();
+- * long double complex z, w;
+- *
+- * w = cexpl( z );
+- *
+- *
+- *
+- * DESCRIPTION:
+- *
+- * Returns the exponential of the complex argument z
+- * into the complex result w.
+- *
+- * If
+- *     z = x + iy,
+- *     r = exp(x),
+- *
+- * then
+- *
+- *     w = r cos y + i r sin y.
+- *
+- *
+- * ACCURACY:
+- *
+- *                      Relative error:
+- * arithmetic   domain     # trials      peak         rms
+- *    DEC       -10,+10      8700       3.7e-17     1.1e-17
+- *    IEEE      -10,+10     30000       3.0e-16     8.7e-17
+- *
++ * cexpl: e^x (cos y + i sin y).  Arguments that are not finite take the double function,
++ * which has the special values of C Annex G; their results are built from
++ * infinities, NaNs, zeros and the signs of trigonometric functions.
+  */
+ 
++#include <float.h>
+ #include <openlibm_complex.h>
+ #include <openlibm_math.h>
+ 
++#include "math_private.h"
++
+ long double complex
+ cexpl(long double complex z)
+ {
+-	long double complex w;
+-	long double r;
++	long double x = creall(z), y = cimagl(z), r;
+ 
+-	r = expl(creall(z));
+-	w = r * cosl(cimagl(z)) + (r * sinl(cimagl(z))) * I;
+-	return (w);
++	if (!isfinite(x) || !isfinite(y))
++		return ((long double complex)cexp((double complex)z));
++	r = expl(x);
++	if (y == 0)
++		return (CMPLXL(r, y));
++	return (CMPLXL(r * cosl(y), r * sinl(y)));
+ }
+diff --git a/src/s_clog.c b/src/s_clog.c
+index 6412df78f33f7929a22d7ee89b4a1c3c261443d0..7477a24db49cca68e1573607273cac579ef3f738 100644
+--- a/src/s_clog.c
++++ b/src/s_clog.c
+@@ -63,17 +63,26 @@
+ double complex
+ clog(double complex z)
+ {
+-	double complex w;
+-	double p, rr;
++	double x = creal(z), y = cimag(z);
++	double ax = fabs(x), ay = fabs(y), h, t, re;
+ 
+-	/*rr = sqrt( z->r * z->r  +  z->i * z->i );*/
+-	rr = cabs(z);
+-	p = log(rr);
+-	rr = atan2 (cimag (z), creal (z));
+-	w = p + rr * I;
+-	return (w);
++	h = hypot(x, y);
++	/* Near |z| = 1, log|z| = log1p((ax - 1)(ax + 1) + ay^2) / 2 with
++	 * ax >= ay (ax - 1 is exact there): log(h) lost its precision. */
++	if (ax < ay) {
++		t = ax;
++		ax = ay;
++		ay = t;
++	}
++	if (h > (double)0.75 && h < (double)1.4)
++		re = log1p((ax - 1) * (ax + 1) + ay * ay) * (double)0.5;
++	else
++		re = log(h);
++	/* re + atan2 * I made a NaN of re when the angle is NaN. */
++	return (CMPLX(re, atan2(y, x)));
+ }
+ 
++
+ #if	LDBL_MANT_DIG == DBL_MANT_DIG
+ openlibm_strong_reference(clog, clogl);
+ #endif	/* LDBL_MANT_DIG == DBL_MANT_DIG */
+diff --git a/src/s_clogl.c b/src/s_clogl.c
+index c337103c777078d45b73598e96ce72becda2ec27..96b369c8d364e7dbebce327f554f0698a5871aff 100644
+--- a/src/s_clogl.c
++++ b/src/s_clogl.c
+@@ -61,13 +61,22 @@
+ long double complex
+ clogl(long double complex z)
+ {
+-	long double complex w;
+-	long double p, rr;
++	long double x = creall(z), y = cimagl(z);
++	long double ax = fabsl(x), ay = fabsl(y), h, t, re;
+ 
+-	/*rr = sqrt(z->r * z->r  +  z->i * z->i);*/
+-	p = cabsl(z);
+-	p = logl(p);
+-	rr = atan2l(cimagl(z), creall(z));
+-	w = p + rr * I;
+-	return (w);
++	h = hypotl(x, y);
++	/* Near |z| = 1, log|z| = log1p((ax - 1)(ax + 1) + ay^2) / 2 with
++	 * ax >= ay (ax - 1 is exact there): log(h) lost its precision. */
++	if (ax < ay) {
++		t = ax;
++		ax = ay;
++		ay = t;
++	}
++	if (h > (long double)0.75 && h < (long double)1.4)
++		re = log1pl((ax - 1) * (ax + 1) + ay * ay) * (long double)0.5;
++	else
++		re = logl(h);
++	/* re + atan2 * I made a NaN of re when the angle is NaN. */
++	return (CMPLXL(re, atan2l(y, x)));
+ }
++
+diff --git a/src/s_csinhl.c b/src/s_csinhl.c
+index 57b577ff4138de59ca0e71122bb46653a6370df1..7601702130188d50f4ec6ff83709173d6deb0818 100644
+--- a/src/s_csinhl.c
++++ b/src/s_csinhl.c
+@@ -1,58 +1,23 @@
+-/*	$OpenBSD: s_csinhl.c,v 1.2 2011/07/20 19:28:33 martynas Exp $	*/
+-
+ /*
+- * Copyright (c) 2008 Stephen L. Moshier <steve@moshier.net>
+- *
+- * Permission to use, copy, modify, and distribute this software for any
+- * purpose with or without fee is hereby granted, provided that the above
+- * copyright notice and this permission notice appear in all copies.
+- *
+- * THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+- * WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+- * MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+- * ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+- * WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+- * ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+- * OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+- */
+-
+-/*							csinhl
+- *
+- *	Complex hyperbolic sine
+- *
+- *
+- *
+- * SYNOPSIS:
+- *
+- * long double complex csinhl();
+- * long double complex z, w;
+- *
+- * w = csinhl (z);
+- *
+- * DESCRIPTION:
+- *
+- * csinh z = (cexp(z) - cexp(-z))/2
+- *         = sinh x * cos y  +  i cosh x * sin y .
+- *
+- * ACCURACY:
+- *
+- *                      Relative error:
+- * arithmetic   domain     # trials      peak         rms
+- *    IEEE      -10,+10     30000       3.1e-16     8.2e-17
+- *
++ * csinhl: sinh x cos y + i cosh x sin y.  Arguments that are not finite take the double function,
++ * which has the special values of C Annex G; their results are built from
++ * infinities, NaNs, zeros and the signs of trigonometric functions.
+  */
+ 
++#include <float.h>
+ #include <openlibm_complex.h>
+ #include <openlibm_math.h>
+ 
++#include "math_private.h"
++
+ long double complex
+ csinhl(long double complex z)
+ {
+-	long double complex w;
+-	long double x, y;
++	long double x = creall(z), y = cimagl(z);
+ 
+-	x = creall(z);
+-	y = cimagl(z);
+-	w = sinhl(x) * cosl(y) + (coshl(x) * sinl(y)) * I;
+-	return (w);
++	if (!isfinite(x) || !isfinite(y))
++		return ((long double complex)csinh((double complex)z));
++	if (y == 0)
++		return (CMPLXL(sinhl(x), y));
++	return (CMPLXL(sinhl(x) * cosl(y), coshl(x) * sinl(y)));
+ }
+diff --git a/src/s_csinl.c b/src/s_csinl.c
+index 3470ac5fd4d943f4e84062098aa1795a4d026cbe..c1f16d3cdbef6f3214ca2902d0a6eab7dcb47bd1 100644
+--- a/src/s_csinl.c
++++ b/src/s_csinl.c
+@@ -1,84 +1,19 @@
+-/*	$OpenBSD: s_csinl.c,v 1.2 2011/07/20 19:28:33 martynas Exp $	*/
+-
+ /*
+- * Copyright (c) 2008 Stephen L. Moshier <steve@moshier.net>
+- *
+- * Permission to use, copy, modify, and distribute this software for any
+- * purpose with or without fee is hereby granted, provided that the above
+- * copyright notice and this permission notice appear in all copies.
+- *
+- * THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+- * WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+- * MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+- * ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+- * WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+- * ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+- * OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+- */
+-
+-/*							csinl()
+- *
+- *	Complex circular sine
+- *
+- *
+- *
+- * SYNOPSIS:
+- *
+- * long double complex csinl();
+- * long double complex z, w;
+- *
+- * w = csinl( z );
+- *
+- *
+- *
+- * DESCRIPTION:
+- *
+- * If
+- *     z = x + iy,
+- *
+- * then
+- *
+- *     w = sin x  cosh y  +  i cos x sinh y.
+- *
+- *
+- *
+- * ACCURACY:
+- *
+- *                      Relative error:
+- * arithmetic   domain     # trials      peak         rms
+- *    DEC       -10,+10      8400       5.3e-17     1.3e-17
+- *    IEEE      -10,+10     30000       3.8e-16     1.0e-16
+- * Also tested by csin(casin(z)) = z.
+- *
++ * csinl: -i csinh(iz).  Arguments that are not finite take the double function,
++ * which has the special values of C Annex G; their results are built from
++ * infinities, NaNs, zeros and the signs of trigonometric functions.
+  */
+ 
++#include <float.h>
+ #include <openlibm_complex.h>
+ #include <openlibm_math.h>
+ 
+-static void
+-cchshl(long double x, long double *c, long double *s)
+-{
+-	long double e, ei;
+-
+-	if(fabsl(x) <= 0.5L) {
+-		*c = coshl(x);
+-		*s = sinhl(x);
+-	} else {
+-		e = expl(x);
+-		ei = 0.5L/e;
+-		e = 0.5L * e;
+-		*s = e - ei;
+-		*c = e + ei;
+-	}
+-}
++#include "math_private.h"
+ 
+ long double complex
+ csinl(long double complex z)
+ {
+-	long double complex w;
+-	long double ch, sh;
++	long double complex w = csinhl(CMPLXL(-cimagl(z), creall(z)));
+ 
+-	cchshl(cimagl(z), &ch, &sh);
+-	w = sinl(creall(z)) * ch + (cosl(creall(z)) * sh) * I;
+-	return (w);
++	return (CMPLXL(cimagl(w), -creall(w)));
+ }
+diff --git a/src/s_ctanh.c b/src/s_ctanh.c
+index 8d452ee2277a55116e04615289bf3b63fc325819..eaa0b526c5e7b9108ccac2c8c5c8523229e517ec 100644
+--- a/src/s_ctanh.c
++++ b/src/s_ctanh.c
+@@ -112,7 +112,8 @@ ctanh(double complex z)
+ 	 * ctanh(x +- i Inf) = NaN + i NaN
+ 	 */
+ 	if (!isfinite(y))
+-		return (CMPLX(y - y, y - y));
++		/* ctanh(+-0 + i Inf) = +-0 + i NaN (C11), else NaN + i NaN. */
++		return (CMPLX(x == 0 ? x : y - y, y - y));
+ 
+ 	/*
+ 	 * ctanh(+-huge + i +-y) ~= +-1 +- i 2sin(2y)/exp(2x), using the
+diff --git a/src/s_ctanhl.c b/src/s_ctanhl.c
+index 6d996d4c8403d2053196a655904b39780c6d3f9a..d3e5b358c8d350069ca5f3f33fbe77140be334b6 100644
+--- a/src/s_ctanhl.c
++++ b/src/s_ctanhl.c
+@@ -1,60 +1,32 @@
+-/*	$OpenBSD: s_ctanhl.c,v 1.2 2011/07/20 19:28:33 martynas Exp $	*/
+-
+ /*
+- * Copyright (c) 2008 Stephen L. Moshier <steve@moshier.net>
+- *
+- * Permission to use, copy, modify, and distribute this software for any
+- * purpose with or without fee is hereby granted, provided that the above
+- * copyright notice and this permission notice appear in all copies.
+- *
+- * THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+- * WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+- * MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+- * ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+- * WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+- * ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+- * OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+- */
+-
+-/*							ctanhl
+- *
+- *	Complex hyperbolic tangent
+- *
+- *
+- *
+- * SYNOPSIS:
+- *
+- * long double complex ctanhl();
+- * long double complex z, w;
+- *
+- * w = ctanhl (z);
+- *
+- *
+- *
+- * DESCRIPTION:
+- *
+- * tanh z = (sinh 2x  +  i sin 2y) / (cosh 2x + cos 2y) .
+- *
+- * ACCURACY:
+- *
+- *                      Relative error:
+- * arithmetic   domain     # trials      peak         rms
+- *    IEEE      -10,+10     30000       1.7e-14     2.4e-16
+- *
++ * ctanhl: Kahan's formula, in tan y and sinh x.  Arguments that are not finite take the double function,
++ * which has the special values of C Annex G; their results are built from
++ * infinities, NaNs, zeros and the signs of trigonometric functions.
+  */
+ 
++#include <float.h>
+ #include <openlibm_complex.h>
+ #include <openlibm_math.h>
+ 
++#include "math_private.h"
++
+ long double complex
+ ctanhl(long double complex z)
+ {
+-	long double complex w;
+-	long double x, y, d;
++	long double x = creall(z), y = cimagl(z);
++	long double t, beta, s, rho, denom;
+ 
+-	x = creall(z);
+-	y = cimagl(z);
+-	d = coshl(2.0L * x) + cosl(2.0L * y);
+-	w = sinhl(2.0L * x) / d + (sinl(2.0L * y) / d) * I;
+-	return (w);
++	if (!isfinite(x) || !isfinite(y))
++		return ((long double complex)ctanh((double complex)z));
++	/* tanh(x) rounds to +-1: +-1 + i 4 sin y cos y e^(-2|x|). */
++	if (fabsl(x) >= 40) {
++		long double e = expl(-fabsl(x));
++		return (CMPLXL(copysignl(1, x), 4 * sinl(y) * cosl(y) * e * e));
++	}
++	t = tanl(y);
++	beta = 1 + t * t;
++	s = sinhl(x);
++	rho = sqrtl(1 + s * s);
++	denom = 1 + beta * s * s;
++	return (CMPLXL((beta * rho * s) / denom, t / denom));
+ }
+diff --git a/src/s_ctanl.c b/src/s_ctanl.c
+index cf33cedd7046108953393f21ec7b332e2c961b24..10d1e581d735a0ef452c38578d9841f75d338f9c 100644
+--- a/src/s_ctanl.c
++++ b/src/s_ctanl.c
+@@ -1,157 +1,19 @@
+-/*	$OpenBSD: s_ctanl.c,v 1.3 2011/07/20 21:02:51 martynas Exp $	*/
+-
+ /*
+- * Copyright (c) 2008 Stephen L. Moshier <steve@moshier.net>
+- *
+- * Permission to use, copy, modify, and distribute this software for any
+- * purpose with or without fee is hereby granted, provided that the above
+- * copyright notice and this permission notice appear in all copies.
+- *
+- * THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+- * WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+- * MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+- * ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+- * WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+- * ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+- * OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+- */
+-
+-/*							ctanl()
+- *
+- *	Complex circular tangent
+- *
+- *
+- *
+- * SYNOPSIS:
+- *
+- * long double complex ctanl();
+- * long double complex z, w;
+- *
+- * w = ctanl( z );
+- *
+- *
+- *
+- * DESCRIPTION:
+- *
+- * If
+- *     z = x + iy,
+- *
+- * then
+- *
+- *           sin 2x  +  i sinh 2y
+- *     w  =  --------------------.
+- *            cos 2x  +  cosh 2y
+- *
+- * On the real axis the denominator is zero at odd multiples
+- * of PI/2.  The denominator is evaluated by its Taylor
+- * series near these points.
+- *
+- *
+- * ACCURACY:
+- *
+- *                      Relative error:
+- * arithmetic   domain     # trials      peak         rms
+- *    DEC       -10,+10      5200       7.1e-17     1.6e-17
+- *    IEEE      -10,+10     30000       7.2e-16     1.2e-16
+- * Also tested by ctan * ccot = 1 and catan(ctan(z))  =  z.
++ * ctanl: -i ctanh(iz).  Arguments that are not finite take the double function,
++ * which has the special values of C Annex G; their results are built from
++ * infinities, NaNs, zeros and the signs of trigonometric functions.
+  */
+ 
+ #include <float.h>
+ #include <openlibm_complex.h>
+ #include <openlibm_math.h>
+ 
+-#if	LDBL_MANT_DIG == 64
+-static const long double MACHEPL= 5.42101086242752217003726400434970855712890625E-20L;
+-#elif	LDBL_MANT_DIG == 113
+-static const long double MACHEPL = 9.629649721936179265279889712924636592690508e-35L;
+-#endif
+-
+-static const long double PIL = 3.141592653589793238462643383279502884197169L;
+-static const long double DP1 = 3.14159265358979323829596852490908531763125L;
+-static const long double DP2 = 1.6667485837041756656403424829301998703007e-19L;
+-static const long double DP3 = 1.8830410776607851167459095484560349402753e-39L;
+-
+-static long double
+-redupil(long double x)
+-{
+-	long double t;
+-	long i;
+-
+-	t = x / PIL;
+-	if (t >= 0.0L)
+-		t += 0.5L;
+-	else
+-		t -= 0.5L;
+-
+-	i = t;	/* the multiple */
+-	t = i;
+-	t = ((x - t * DP1) - t * DP2) - t * DP3;
+-	return (t);
+-}
+-
+-static long double
+-ctansl(long double complex z)
+-{
+-	long double f, x, x2, y, y2, rn, t;
+-	long double d;
+-
+-	x = fabsl(2.0L * creall(z));
+-	y = fabsl(2.0L * cimagl(z));
+-
+-	x = redupil(x);
+-
+-	x = x * x;
+-	y = y * y;
+-	x2 = 1.0L;
+-	y2 = 1.0L;
+-	f = 1.0L;
+-	rn = 0.0L;
+-	d = 0.0L;
+-	do {
+-		rn += 1.0L;
+-		f *= rn;
+-		rn += 1.0L;
+-		f *= rn;
+-		x2 *= x;
+-		y2 *= y;
+-		t = y2 + x2;
+-		t /= f;
+-		d += t;
+-
+-		rn += 1.0L;
+-		f *= rn;
+-		rn += 1.0L;
+-		f *= rn;
+-		x2 *= x;
+-		y2 *= y;
+-		t = y2 - x2;
+-		t /= f;
+-		d += t;
+-	}
+-	while (fabsl(t/d) > MACHEPL);
+-	return(d);
+-}
++#include "math_private.h"
+ 
+ long double complex
+ ctanl(long double complex z)
+ {
+-	long double complex w;
+-	long double d, x, y;
+-
+-	x = creall(z);
+-	y = cimagl(z);
+-	d = cosl(2.0L * x) + coshl(2.0L * y);
+-
+-	if (fabsl(d) < 0.25L) {
+-		d = fabsl(d);
+-		d = ctansl(z);
+-	}
+-	if (d == 0.0L) {
+-		/*mtherr( "ctan", OVERFLOW );*/
+-		w = LDBL_MAX + LDBL_MAX * I;
+-		return (w);
+-	}
++	long double complex w = ctanhl(CMPLXL(-cimagl(z), creall(z)));
+ 
+-	w = sinl(2.0L * x) / d + (sinhl(2.0L * y) / d) * I;
+-	return (w);
++	return (CMPLXL(cimagl(w), -creall(w)));
+ }

@@ -1,0 +1,432 @@
+diff --git a/drivers/storage/rk3399-mmcd/src/cru.rs b/drivers/storage/rk3399-mmcd/src/cru.rs
+index edcd10ad75daae8d7189c8d3317a7be7877945dc..6c385db050e00fddf294e4637d449f820ae98916 100644
+--- a/drivers/storage/rk3399-mmcd/src/cru.rs
++++ b/drivers/storage/rk3399-mmcd/src/cru.rs
+@@ -1,10 +1,13 @@
+-//! Read-only inspection of the RK3399 clock and reset unit (CRU).
++//! The RK3399 clock and reset unit (CRU), as far as the MMC controllers
++//! need it.
+ //!
+ //! The firmware (U-Boot) has already configured the clocks feeding the SD
+-//! and eMMC controllers. We never modify the CRU; we only read back the
+-//! mux/divider settings and the PLL configuration so we can compute the
+-//! controller input clock and program the controller-internal card clock
+-//! divider correctly.
++//! and eMMC controllers. For the eMMC we only read back the mux/divider
++//! settings and the PLL configuration, to compute the controller input
++//! clock. For the SD card the driver sets clk_sdmmc and the sample/drive
++//! phases itself (`set_clk_sdmmc`, `set_sdmmc_phases`), as Linux does:
++//! U-Boot leaves clk_sdmmc at GPLL/15 (a 19.8 MHz card clock) and a 180°
++//! drive phase.
+ //!
+ //! Register layout (Linux drivers/clk/rockchip/clk-rk3399.c, clk-pll.c and
+ //! U-Boot drivers/clk/rockchip/clk_rk3399.c):
+@@ -20,10 +23,12 @@
+ //!     div [6:0] (+1)
+ //! - CLKGATE_CON(n) = CRU + 0x300 + 4*n; CON6 bit 1 = clk_sdmmc gate,
+ //!   bit 14 = clk_emmc gate (1 = gated).
++//! - SDMMC_CON0/1 = CRU + 0x580/0x584: drive/sample phase, degrees/90 in
++//!   bits [2:1], fine delay [10:3], delay select bit 11 (clk-mmc-phase.c).
+ 
+ use log::{info, warn};
+ 
+-use crate::hw::Mmio;
++use crate::hw::{hiword_update, Mmio};
+ 
+ const OSC_HZ: u64 = 24_000_000;
+ /// USB PHY 480 MHz output ("upll"); not a CRU PLL, assumed nominal.
+@@ -35,6 +40,9 @@ pub const PMUCRU_DEFAULT_BASE: usize = 0xff75_0000;
+ const CLKSEL_CON16: usize = 0x100 + 4 * 16;
+ const CLKSEL_CON22: usize = 0x100 + 4 * 22;
+ const CLKGATE_CON6: usize = 0x300 + 4 * 6;
++const SDMMC_CON0: usize = 0x580;
++const SDMMC_CON1: usize = 0x584;
++const CLK_SDMMC_MUX_GPLL: u32 = 1;
+ 
+ #[derive(Clone, Copy, Debug)]
+ enum Src {
+@@ -52,8 +60,13 @@ pub struct Cru {
+ }
+ 
+ impl Cru {
+-    pub fn new(cru_base: usize, pmucru_base: Option<usize>) -> Result<Self, String> {
+-        let cru = Mmio::map(cru_base, 0x1000, false)?;
++    /// `writable` allows `set_clk_sdmmc` and `set_sdmmc_phases`.
++    pub fn new(
++        cru_base: usize,
++        pmucru_base: Option<usize>,
++        writable: bool,
++    ) -> Result<Self, String> {
++        let cru = Mmio::map(cru_base, 0x1000, writable)?;
+         let pmucru = match pmucru_base {
+             Some(base) => match Mmio::map(base, 0x100, false) {
+                 Ok(m) => Some(m),
+@@ -174,4 +187,32 @@ impl Cru {
+         );
+         Some(rate)
+     }
++
++    /// Set clk_sdmmc from GPLL to at most `max_hz` and ungate it. Returns
++    /// the new rate.
++    pub fn set_clk_sdmmc(&self, max_hz: u64) -> Option<u64> {
++        let gpll = self.src_rate(Src::Gpll)?;
++        let div = gpll.div_ceil(max_hz).clamp(1, 128);
++        let before = self.cru.r32(CLKSEL_CON16);
++        self.cru.w32(
++            CLKSEL_CON16,
++            hiword_update(CLK_SDMMC_MUX_GPLL, 7, 8) | hiword_update((div - 1) as u32, 0x7f, 0),
++        );
++        self.cru.w32(CLKGATE_CON6, hiword_update(0, 1, 1));
++        let rate = gpll / div;
++        info!(
++            "rk3399-mmcd: clk_sdmmc = GPLL ({gpll} Hz) / {div} = {rate} Hz (CLKSEL_CON16 {before:#010x} -> {:#010x})",
++            self.cru.r32(CLKSEL_CON16)
++        );
++        Some(rate)
++    }
++
++    /// Drive and sample clock phases of the SD controller, in multiples of
++    /// 90 degrees, without fine delay.
++    pub fn set_sdmmc_phases(&self, drive_deg: u32, sample_deg: u32) {
++        self.cru
++            .w32(SDMMC_CON0, hiword_update(drive_deg / 90 % 4, 0x7ff, 1));
++        self.cru
++            .w32(SDMMC_CON1, hiword_update(sample_deg / 90 % 4, 0x7ff, 1));
++    }
+ }
+diff --git a/drivers/storage/rk3399-mmcd/src/dt.rs b/drivers/storage/rk3399-mmcd/src/dt.rs
+index 92bf1a5ab00cb64f28067908200812e95cae2df8..8279e888c0ef436c46a279f82a6e0c01ff9e7c90 100644
+--- a/drivers/storage/rk3399-mmcd/src/dt.rs
++++ b/drivers/storage/rk3399-mmcd/src/dt.rs
+@@ -111,8 +111,8 @@ pub fn find_emmc_phy(fdt: &Fdt<'_>) -> Option<usize> {
+         .all_compatible(&["rockchip,rk3399-emmc-phy"])
+         .find(is_okay)?;
+     let offset = first_reg(&node).map_or(RK3399_EMMC_PHY_OFFSET, |r| r.0);
+-    let grf_base = find_reg_by_compatible(fdt, "rockchip,rk3399-grf")
+-        .map_or(RK3399_GRF_BASE, |r| r.0);
++    let grf_base =
++        find_reg_by_compatible(fdt, "rockchip,rk3399-grf").map_or(RK3399_GRF_BASE, |r| r.0);
+     if offset >= 0x10000 {
+         log::warn!("rk3399-mmcd: unexpected eMMC PHY reg {offset:#x}, using default");
+         return Some(RK3399_GRF_BASE + RK3399_EMMC_PHY_OFFSET);
+diff --git a/drivers/storage/rk3399-mmcd/src/dwmmc.rs b/drivers/storage/rk3399-mmcd/src/dwmmc.rs
+index ec1b0efe9e4ddc103ac4123ca7edd3e30e6573f8..b1f76b31d53278aa56f44d6c5fa139ea4804eb03 100644
+--- a/drivers/storage/rk3399-mmcd/src/dwmmc.rs
++++ b/drivers/storage/rk3399-mmcd/src/dwmmc.rs
+@@ -98,7 +98,7 @@ const BMOD_SWRESET: u32 = 1 << 0;
+ 
+ const ID_CLOCK_HZ: u32 = 400_000;
+ const DS_CLOCK_HZ: u32 = 25_000_000;
+-const HS_CLOCK_HZ: u32 = 50_000_000;
++pub const HS_CLOCK_HZ: u32 = 50_000_000;
+ /// Used when the CIU clock rate cannot be determined: assuming a higher
+ /// rate than the real one only makes the card clock slower than intended.
+ pub const CIU_HZ_FALLBACK: u64 = 200_000_000;
+@@ -267,8 +267,7 @@ impl DwMmc {
+         self.regs.w32(RINTSTS, 0xffff_ffff);
+         self.regs.w32(TMOUT, 0xffff_ffff);
+         let half = ((self.fifo_depth / 2) as u32).max(1);
+-        self.regs
+-            .w32(FIFOTH, (2 << 28) | ((half - 1) << 16) | half);
++        self.regs.w32(FIFOTH, (2 << 28) | ((half - 1) << 16) | half);
+         self.regs.w32(CTYPE, 0);
+ 
+         let uhs = self.regs.r32(UHS_REG);
+@@ -456,7 +455,10 @@ impl DwMmc {
+     ) -> CmdResult<u32> {
+         let bytes = blksz * blocks;
+         if !self.wait_not_busy(Duration::from_millis(500)) {
+-            warn!("{}: card still busy before CMD{idx}, trying anyway", self.name);
++            warn!(
++                "{}: card still busy before CMD{idx}, trying anyway",
++                self.name
++            );
+         }
+         self.regs.w32(RINTSTS, 0xffff_ffff);
+         self.regs.w32(BLKSIZ, blksz as u32);
+@@ -537,10 +539,13 @@ impl DwMmc {
+                     }
+                 }
+                 let mut ints = 0;
+-                let ok = poll_until(Duration::from_millis(2000 + 4 * (bytes / 1024) as u64), || {
+-                    ints = self.regs.r32(RINTSTS);
+-                    ints & (INT_DTO | INT_DATA_ERR) != 0
+-                });
++                let ok = poll_until(
++                    Duration::from_millis(2000 + 4 * (bytes / 1024) as u64),
++                    || {
++                        ints = self.regs.r32(RINTSTS);
++                        ints & (INT_DTO | INT_DATA_ERR) != 0
++                    },
++                );
+                 if ints & INT_DATA_ERR != 0 {
+                     return Err(CmdError::Data(ints));
+                 }
+@@ -863,7 +868,10 @@ impl Disk for DwMmc {
+         while done < len {
+             let chunk = (len - done).min(MAX_BLOCKS_PER_CMD * BLOCK_SIZE);
+             let lba = block + (done / BLOCK_SIZE) as u64;
+-            if self.read_blocks(lba, &mut buffer[done..done + chunk]).is_err() {
++            if self
++                .read_blocks(lba, &mut buffer[done..done + chunk])
++                .is_err()
++            {
+                 // One retry after recovery.
+                 self.read_blocks(lba, &mut buffer[done..done + chunk])
+                     .map_err(|_| Error::new(EIO))?;
+diff --git a/drivers/storage/rk3399-mmcd/src/hw.rs b/drivers/storage/rk3399-mmcd/src/hw.rs
+index 23330df7d0a0544350669f43146269c9e6ddf1d2..96744973f7d2f40a3b0145a8352f0fdc1da95617 100644
+--- a/drivers/storage/rk3399-mmcd/src/hw.rs
++++ b/drivers/storage/rk3399-mmcd/src/hw.rs
+@@ -1,8 +1,7 @@
+ //! Small MMIO and timing helpers shared by both host controller drivers.
+ 
+-use std::ptr;
+-use std::thread;
+ use std::time::{Duration, Instant};
++use std::{ptr, thread};
+ 
+ const PAGE_SIZE: usize = 4096;
+ 
+@@ -30,10 +29,9 @@ impl Mmio {
+         } else {
+             common::Prot::RO
+         };
+-        let virt = unsafe {
+-            common::physmap(page_base, map_len, prot, common::MemoryType::DeviceMemory)
+-        }
+-        .map_err(|err| format!("failed to map {phys:#x}+{len:#x}: {err}"))?;
++        let virt =
++            unsafe { common::physmap(page_base, map_len, prot, common::MemoryType::DeviceMemory) }
++                .map_err(|err| format!("failed to map {phys:#x}+{len:#x}: {err}"))?;
+         Ok(Self {
+             base: unsafe { (virt as *mut u8).add(offset) },
+             len,
+diff --git a/drivers/storage/rk3399-mmcd/src/main.rs b/drivers/storage/rk3399-mmcd/src/main.rs
+index 6929c2a4f7cf114c2a9a9c996f4347ce523c7911..acffe43ee790052098087e3aa8c5f99f10706afc 100644
+--- a/drivers/storage/rk3399-mmcd/src/main.rs
++++ b/drivers/storage/rk3399-mmcd/src/main.rs
+@@ -1,6 +1,7 @@
+ //! Rockchip RK3399 block storage driver.
+ //!
+-//! `rk3399-mmcd sd [--high-speed] [--max-khz N] [--bus-width 1|4]`
++//! `rk3399-mmcd sd [--no-high-speed] [--max-khz N] [--bus-width 1|4]`
++//!     (`--max-khz` replaces the device tree's `max-frequency`)
+ //!     Drives the SD card slot (Synopsys DesignWare MSHC, compatible
+ //!     "rockchip,rk3399-dw-mshc"/"rockchip,rk3288-dw-mshc"), read/write,
+ //!     and registers the `disk.sdmmc` scheme.
+@@ -17,8 +18,8 @@
+ use std::process;
+ 
+ use driver_block::{Disk, DiskScheme, ExecutorTrait, TrivialExecutor};
+-use event::{EventFlags, RawEventQueue};
+ use dt::Fdt;
++use event::{EventFlags, RawEventQueue};
+ use log::{error, info, warn};
+ 
+ mod card;
+@@ -56,7 +57,7 @@ fn parse_args() -> Result<Args, String> {
+     };
+     let mut args = Args {
+         mode,
+-        high_speed: false,
++        high_speed: true,
+         max_hz: None,
+         bus_width: None,
+         no_phy: false,
+@@ -64,6 +65,7 @@ fn parse_args() -> Result<Args, String> {
+     while let Some(arg) = it.next() {
+         match arg.as_str() {
+             "--high-speed" => args.high_speed = true,
++            "--no-high-speed" => args.high_speed = false,
+             "--no-phy" => args.no_phy = true,
+             "--max-khz" => {
+                 let v: u32 = it
+@@ -139,7 +141,8 @@ fn daemon_main(daemon: daemon::Daemon) -> ! {
+             .map_or(cru::CRU_DEFAULT_BASE, |r| r.0);
+         let pmucru_base = dt::find_reg_by_compatible(&fdt, "rockchip,rk3399-pmucru")
+             .map_or(cru::PMUCRU_DEFAULT_BASE, |r| r.0);
+-        match cru::Cru::new(cru_base, Some(pmucru_base)) {
++        // Only the SD driver changes clocks; the eMMC side stays read-only.
++        match cru::Cru::new(cru_base, Some(pmucru_base), args.mode == Mode::Sd) {
+             Ok(c) => Some(c),
+             Err(err) => {
+                 warn!("{logname}: cannot map CRU: {err}");
+@@ -170,6 +173,13 @@ fn daemon_main(daemon: daemon::Daemon) -> ! {
+                     info!("{logname}: skipping non-removable controller {desc}");
+                     continue;
+                 }
++                // Like Linux: clk_sdmmc at twice the fastest card clock
++                // (the controller divides it by two internally), 90° drive
++                // and 0° sample phase for default and high speed.
++                if let Some(c) = cru.as_ref().filter(|_| node.reg_addr == RK3399_SDMMC_BASE) {
++                    c.set_clk_sdmmc(2 * u64::from(dwmmc::HS_CLOCK_HZ));
++                    c.set_sdmmc_phases(90, 0);
++                }
+                 let ciu_hz = match cru.as_ref() {
+                     Some(c) if node.reg_addr == RK3399_SDMMC_BASE => match c.clk_sdmmc_hz() {
+                         // dw_mshc on Rockchip divides clk_sdmmc by 2
+@@ -189,12 +199,17 @@ fn daemon_main(daemon: daemon::Daemon) -> ! {
+                         dwmmc::CIU_HZ_FALLBACK
+                     );
+                 }
++                info!(
++                    "{logname}: {desc}: device tree max-frequency {:?}, --max-khz {:?}",
++                    node.max_frequency,
++                    args.max_hz.map(|hz| hz / 1000)
++                );
+                 let opts = dwmmc::Options {
+                     high_speed: args.high_speed,
+-                    max_hz: match (args.max_hz, node.max_frequency) {
+-                        (Some(a), Some(b)) => Some(a.min(b)),
+-                        (a, b) => a.or(b),
+-                    },
++                    // An explicit --max-khz overrides the device tree: U-Boot's
++                    // tree for the Pinebook Pro caps the slot at 20 MHz, below
++                    // high speed, while Linux's allows 150 MHz.
++                    max_hz: args.max_hz.or(node.max_frequency),
+                     bus_width: args.bus_width.unwrap_or(node.bus_width.unwrap_or(4)).min(4),
+                     fifo_depth: node.fifo_depth,
+                 };
+@@ -268,7 +283,12 @@ fn daemon_main(daemon: daemon::Daemon) -> ! {
+     }
+ }
+ 
+-fn run_scheme<T: Disk>(daemon: daemon::Daemon, scheme_name: &str, disks: Vec<T>, logname: &str) -> ! {
++fn run_scheme<T: Disk>(
++    daemon: daemon::Daemon,
++    scheme_name: &str,
++    disks: Vec<T>,
++    logname: &str,
++) -> ! {
+     if disks.is_empty() {
+         info!("{logname}: no usable devices, exiting");
+         exit_quietly(daemon);
+diff --git a/drivers/storage/rk3399-mmcd/src/sdhci.rs b/drivers/storage/rk3399-mmcd/src/sdhci.rs
+index c3af4bfa2382edfdb0a5a2f51b6bfa753aaa0fa8..6b192fa6505d15013f5316dc4ef857bbbbadee0f 100644
+--- a/drivers/storage/rk3399-mmcd/src/sdhci.rs
++++ b/drivers/storage/rk3399-mmcd/src/sdhci.rs
+@@ -198,7 +198,8 @@ impl EmmcPhy {
+ 
+     fn power_off(&mut self) {
+         self.regs.w32(PHY_CON6, hiword_update(0, 1, PHY_PDB_SHIFT));
+-        self.regs.w32(PHY_CON6, hiword_update(0, 1, PHY_ENDLL_SHIFT));
++        self.regs
++            .w32(PHY_CON6, hiword_update(0, 1, PHY_ENDLL_SHIFT));
+         self.is_on = false;
+     }
+ 
+@@ -211,7 +212,8 @@ impl EmmcPhy {
+             .w32(PHY_CON0, hiword_update(1, 1, PHY_OTAPDLYENA_SHIFT));
+         self.regs
+             .w32(PHY_CON0, hiword_update(4, 0xf, PHY_OTAPDLYSEL_SHIFT));
+-        self.regs.w32(PHY_CON2, hiword_update(0, 1, PHY_REN_STRB_SHIFT));
++        self.regs
++            .w32(PHY_CON2, hiword_update(0, 1, PHY_REN_STRB_SHIFT));
+ 
+         // Keep PDB and ENDLL low to initialize the CALIO state machine.
+         self.power_off();
+@@ -231,7 +233,8 @@ impl EmmcPhy {
+         };
+         self.regs
+             .w32(PHY_CON0, hiword_update(freqsel, 3, PHY_FREQSEL_SHIFT));
+-        self.regs.w32(PHY_CON6, hiword_update(1, 1, PHY_ENDLL_SHIFT));
++        self.regs
++            .w32(PHY_CON6, hiword_update(1, 1, PHY_ENDLL_SHIFT));
+         self.is_on = true;
+         if rate == 0 {
+             return true;
+@@ -241,7 +244,10 @@ impl EmmcPhy {
+         }) {
+             // Linux treats this as an error too; at legacy speeds data
+             // transfer timing does not depend on the DLL, so continue.
+-            warn!("emmc phy: DLL did not lock at {rate} Hz (STATUS {:#x})", self.regs.r32(PHY_STATUS));
++            warn!(
++                "emmc phy: DLL did not lock at {rate} Hz (STATUS {:#x})",
++                self.regs.r32(PHY_STATUS)
++            );
+             return false;
+         }
+         info!("emmc phy: powered on, freqsel {freqsel}, DLL locked at {rate} Hz");
+@@ -366,8 +372,8 @@ impl Sdhci {
+         // Legacy timing, no presets, no tuning; keep the signalling
+         // voltage bit as configured by firmware (eMMC I/O is 1.8 V here).
+         let ctrl2 = self.regs.r16(HOST_CONTROL2);
+-        let new2 =
+-            ctrl2 & !(CTRL2_UHS_MASK | CTRL2_EXEC_TUNING | CTRL2_TUNED_CLK | CTRL2_PRESET_VAL_ENABLE);
++        let new2 = ctrl2
++            & !(CTRL2_UHS_MASK | CTRL2_EXEC_TUNING | CTRL2_TUNED_CLK | CTRL2_PRESET_VAL_ENABLE);
+         if new2 != ctrl2 {
+             self.regs.w16(HOST_CONTROL2, new2);
+         }
+@@ -390,7 +396,10 @@ impl Sdhci {
+             } else {
+                 POWER_180
+             };
+-            warn!("{name}: bus power was off, enabling ({:#x})", volt | POWER_ON);
++            warn!(
++                "{name}: bus power was off, enabling ({:#x})",
++                volt | POWER_ON
++            );
+             self.regs.w8(POWER_CONTROL, volt);
+             self.regs.w8(POWER_CONTROL, volt | POWER_ON);
+             sleep_ms(10);
+@@ -422,7 +431,10 @@ impl Sdhci {
+             while div < 256 && self.base_hz / div > target64 {
+                 div *= 2;
+             }
+-            ((((div / 2) & 0xff) << 8) as u16, (self.base_hz / div) as u32)
++            (
++                (((div / 2) & 0xff) << 8) as u16,
++                (self.base_hz / div) as u32,
++            )
+         };
+         let clk = field | CLOCK_INT_EN;
+         self.regs.w16(CLOCK_CONTROL, clk);
+@@ -607,7 +619,9 @@ impl Sdhci {
+         assert!(buf.len() >= blksz * blocks && blksz.is_multiple_of(4));
+         let r = self.send_cmd(idx, arg, Resp::R1, Some((blksz, blocks)))?;
+         let words_per_block = blksz / 4;
+-        let deadline = Deadline::new(Duration::from_millis(2000 + 4 * ((blksz * blocks) / 1024) as u64));
++        let deadline = Deadline::new(Duration::from_millis(
++            2000 + 4 * ((blksz * blocks) / 1024) as u64,
++        ));
+         let mut word = 0;
+         for _ in 0..blocks {
+             loop {
+@@ -827,7 +841,9 @@ impl Sdhci {
+                 continue;
+             }
+             if w == 8 && caps & (1 << 18) == 0 {
+-                warn!("{name}: CAPS does not advertise 8-bit support, trying anyway (verified below)");
++                warn!(
++                    "{name}: CAPS does not advertise 8-bit support, trying anyway (verified below)"
++                );
+             }
+             let Some(reference) = ext.as_ref() else {
+                 break;
+@@ -945,7 +961,10 @@ impl Disk for Sdhci {
+         while done < len {
+             let chunk = (len - done).min(MAX_BLOCKS_PER_CMD * BLOCK_SIZE);
+             let lba = block + (done / BLOCK_SIZE) as u64;
+-            if self.read_blocks(lba, &mut buffer[done..done + chunk]).is_err() {
++            if self
++                .read_blocks(lba, &mut buffer[done..done + chunk])
++                .is_err()
++            {
+                 self.read_blocks(lba, &mut buffer[done..done + chunk])
+                     .map_err(|_| Error::new(EIO))?;
+             }
+diff --git a/init.initfs.d/40_rk3399-sdmmc.service b/init.initfs.d/40_rk3399-sdmmc.service
+index d62d6e4a117a89e555e2bd453ae5ae995ec6e542..1d1e825ad06b0da38c9418a4fda697661e3e0993 100644
+--- a/init.initfs.d/40_rk3399-sdmmc.service
++++ b/init.initfs.d/40_rk3399-sdmmc.service
+@@ -5,5 +5,7 @@ condition_architecture = ["aarch64"]
+ 
+ [service]
+ cmd = "rk3399-mmcd"
+-args = ["sd"]
++# U-Boot's device tree limits the slot to 20 MHz (Linux's: 150 MHz); run
++# the card at high speed (50 MHz) like Linux.
++args = ["sd", "--max-khz", "50000"]
+ type = "notify"

@@ -1,0 +1,263 @@
+--- a/src/mount/redox/scheme.rs
++++ b/src/mount/redox/scheme.rs
+@@ -148,14 +148,19 @@
+         node: TreeData<Node>,
+         nodes: &mut SmallVec<[(TreeData<Node>, String); 16]>,
+     ) -> Result<ResolveResult<'a, RedoxReference<'a>>> {
++        // Links followed here and by path_nodes share one budget (40, as
++        // on Linux), so a loop ends in ELOOP.
++        let _follow = SymlinkFollow::enter()?;
+         let atime = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+         // symbolic link is relative to this part of the url
+         let mut working_dir = full_path.dirname();
+         // node of the link
+         let mut node = node;
+ 
+-        for _ in 0..64 {
+-            // XXX What should the limit be?
++        loop {
++            if !SymlinkFollow::follow() {
++                return Err(Error::new(ELOOP));
++            }
+             assert!(node.data().is_symlink());
+             let mut buf = [0; 4096];
+             let count = block_on(tx.read_node(
+@@ -177,7 +182,7 @@
+                         // The remaining path will get appended by `path_nodes`
+                         return Ok(ResolveResult::External(redox_path.into_owned()));
+                     }
+-                    redox_path.to_reference()
++                    local_reference(&redox_path)?
+                 }
+                 RedoxStr::Relative(redox_reference) => {
+                     working_dir.join_checked(redox_reference).canonical()
+@@ -209,7 +214,6 @@
+                 }
+             }
+         }
+-        Err(Error::new(ELOOP))
+     }
+ 
+     fn open(
+@@ -594,62 +598,115 @@
+         gid: u32,
+         nodes: &mut SmallVec<[(TreeData<Node>, String); 16]>,
+     ) -> Result<ResolveResult<'a, Option<(TreeData<Node>, String)>>> {
+-        let mut parts = path
+-            .as_ref()
+-            .split('/')
+-            .filter(|part| !part.is_empty() && *part != ".")
+-            .peekable();
+-        let mut part_opt: Option<&str> = None;
+-        let mut node_ptr = start_ptr;
+-        let mut node_name = String::new();
+-        loop {
+-            let node_res = match part_opt {
+-                None => block_on(tx.read_tree(node_ptr)),
+-                Some(part) => {
+-                    node_name = part.to_string();
+-                    block_on(tx.find_node(node_ptr, part))
+-                }
+-            };
++        let _follow = SymlinkFollow::enter()?;
++        // A symlink in the middle of the path is followed by splicing its
++        // target into the rest of the path and walking again, not by a
++        // nested lookup: every nested level took over 128 KiB of the 1 MiB
++        // stack, and a link through itself (linkX -> linkX/inside)
++        // overflowed it and killed the file system.
++        let mut spliced: Option<RedoxReference<'static>> = None;
++        let mut walk_start = start_ptr;
++        'walk: loop {
++            let current: &RedoxReference = spliced.as_ref().unwrap_or(path);
++            let mut parts = current
++                .as_ref()
++                .split('/')
++                .filter(|part| !part.is_empty() && *part != ".")
++                .peekable();
++            let mut part_opt: Option<&str> = None;
++            let mut node_ptr = walk_start;
++            let mut node_name = String::new();
++            loop {
++                let node_res = match part_opt {
++                    None => block_on(tx.read_tree(node_ptr)),
++                    Some(part) => {
++                        node_name = part.to_string();
++                        block_on(tx.find_node(node_ptr, part))
++                    }
++                };
+ 
+-            part_opt = parts.next();
+-            if let Some(part) = part_opt {
+-                let node = node_res?;
+-                if !node.data().permission(uid, gid, Node::MODE_EXEC) {
+-                    return Err(Error::new(EACCES));
+-                }
+-                if node.data().is_symlink() {
+-                    let mut url = String::new();
+-                    for (_parent, parent_name) in nodes.iter() {
+-                        if !url.is_empty() {
+-                            url.push('/');
+-                        }
+-                        url.push_str(&parent_name);
++                part_opt = parts.next();
++                if let Some(part) = part_opt {
++                    let node = node_res?;
++                    if !node.data().permission(uid, gid, Node::MODE_EXEC) {
++                        return Err(Error::new(EACCES));
+                     }
+-                    let url = RedoxReference::new(url).ok_or(Error::new(EINVAL))?;
+-                    if let ResolveResult::External(mut path) =
+-                        Self::resolve_symlink(scheme_name, tx, uid, gid, url, node, nodes)?
+-                    {
+-                        path = path.join(part).ok_or(Error::new(EINVAL))?;
+-                        while let Some(part) = parts.next() {
+-                            path = path.join(part).ok_or(Error::new(EINVAL))?;
++                    if node.data().is_symlink() {
++                        if !SymlinkFollow::follow() {
++                            return Err(Error::new(ELOOP));
++                        }
++                        // The link's own path (relative to where the walk
++                        // started): `nodes` holds each directory with the
++                        // name of the component found in it.
++                        let mut url = String::new();
++                        for (_parent, parent_name) in nodes.iter() {
++                            if !url.is_empty() {
++                                url.push('/');
++                            }
++                            url.push_str(parent_name);
++                        }
++                        let url = RedoxReference::new(url).ok_or(Error::new(EINVAL))?;
++
++                        let atime = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
++                        let mut buf = [0; 4096];
++                        let count = block_on(tx.read_node(
++                            node.ptr(),
++                            0,
++                            &mut buf,
++                            atime.as_secs(),
++                            atime.subsec_nanos(),
++                        ))?;
++                        let target = str::from_utf8(&buf[..count]).or(Err(Error::new(EINVAL)))?;
++                        let target = RedoxStr::new(target).ok_or(Error::new(EINVAL))?;
++
++                        let mut rest = String::from(part);
++                        for part in parts.by_ref() {
++                            rest.push('/');
++                            rest.push_str(part);
+                         }
+-                        return Ok(ResolveResult::External(path));
++
++                        let base = match target {
++                            RedoxStr::Absolute(redox_path) => {
++                                if redox_path
++                                    .get_scheme()
++                                    .is_some_and(|s| s.as_ref() != scheme_name.as_ref())
++                                {
++                                    let mut path = redox_path.into_owned();
++                                    for part in rest.split('/') {
++                                        path = path.join(part).ok_or(Error::new(EINVAL))?;
++                                    }
++                                    return Ok(ResolveResult::External(path.into_owned()));
++                                }
++                                walk_start = TreePtr::root();
++                                local_reference(&redox_path)?
++                            }
++                            RedoxStr::Relative(redox_reference) => {
++                                url.dirname().join_checked(redox_reference).into_owned()
++                            }
++                        };
++                        let next = base
++                            .join(rest)
++                            .ok_or(Error::new(EINVAL))?
++                            .canonical()
++                            .into_owned();
++                        spliced = Some(next);
++                        nodes.clear();
++                        continue 'walk;
++                    } else if !node.data().is_dir() {
++                        return Err(Error::new(ENOTDIR));
++                    } else {
++                        node_ptr = node.ptr();
++                        nodes.push((node, part.to_string()));
+                     }
+-                    node_ptr = nodes.last().unwrap().0.ptr();
+-                } else if !node.data().is_dir() {
+-                    return Err(Error::new(ENOTDIR));
+                 } else {
+-                    node_ptr = node.ptr();
+-                    nodes.push((node, part.to_string()));
++                    return Ok(ResolveResult::Normal(match node_res {
++                        Ok(node) => Some((node, node_name)),
++                        Err(err) => match err.errno {
++                            ENOENT => None,
++                            _ => return Err(err),
++                        },
++                    }));
+                 }
+-            } else {
+-                return Ok(ResolveResult::Normal(match node_res {
+-                    Ok(node) => Some((node, node_name)),
+-                    Err(err) => match err.errno {
+-                        ENOENT => None,
+-                        _ => return Err(err),
+-                    },
+-                }));
+             }
+         }
+     }
+@@ -1376,3 +1433,55 @@
+ 
+     Ok(u32::from_le_bytes(bytes))
+ }
++
++/// The path inside this file system of an absolute symlink target on it:
++/// `/scheme/NAME/a/b` is `a/b` (walking the whole string looked for a
++/// directory named `scheme`), and `/a/b` is `a/b`.
++fn local_reference(redox_path: &RedoxPath) -> Result<RedoxReference<'static>> {
++    redox_path
++        .as_parts()
++        .map(|(_scheme, reference)| reference.into_owned())
++        .ok_or(Error::new(EINVAL))
++}
++
++/// Symlinks followed by the current lookup (see `resolve_symlink`).
++struct SymlinkFollow;
++
++const MAX_SYMLINK_FOLLOWS: u32 = 40;
++const MAX_SYMLINK_NESTING: u32 = 8;
++
++thread_local! {
++    /// (nesting depth of resolve_symlink, links followed since depth 0)
++    static SYMLINK_FOLLOW: core::cell::Cell<(u32, u32)> = const { core::cell::Cell::new((0, 0)) };
++}
++
++impl SymlinkFollow {
++    fn enter() -> Result<Self> {
++        SYMLINK_FOLLOW.with(|c| {
++            let (depth, followed) = c.get();
++            if depth >= MAX_SYMLINK_NESTING {
++                return Err(Error::new(ELOOP));
++            }
++            c.set((depth + 1, if depth == 0 { 0 } else { followed }));
++            Ok(SymlinkFollow)
++        })
++    }
++
++    /// Count one more link; false once the limit is passed.
++    fn follow() -> bool {
++        SYMLINK_FOLLOW.with(|c| {
++            let (depth, followed) = c.get();
++            c.set((depth, followed + 1));
++            followed < MAX_SYMLINK_FOLLOWS
++        })
++    }
++}
++
++impl Drop for SymlinkFollow {
++    fn drop(&mut self) {
++        SYMLINK_FOLLOW.with(|c| {
++            let (depth, followed) = c.get();
++            c.set((depth.saturating_sub(1), followed));
++        });
++    }
++}

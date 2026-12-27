@@ -1,0 +1,40 @@
+diff --git a/ptyd/src/ptname.rs b/ptyd/src/ptname.rs
+index f21d13d9ef17df30d1832b61a385ef0cb3b0abff..f69aa1d0c8a685af37f85ad12d526c44f0777314 100644
+--- a/ptyd/src/ptname.rs
++++ b/ptyd/src/ptname.rs
+@@ -3,7 +3,7 @@
+ use std::cell::RefCell;
+ use std::rc::Weak;
+ 
+-use syscall::error::{Error, Result, EBADF, EINVAL, EIO, EPIPE};
++use syscall::error::{Error, Result, EBADF, EINVAL, EPIPE};
+ use syscall::flag::{EventFlags, F_GETFL, F_SETFL, O_ACCMODE};
+ 
+ use crate::pty::Pty;
+@@ -40,17 +40,16 @@ impl Resource for PtsName {
+ 
+     fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+         if let Some(pty_lock) = self.pty.upgrade() {
++            // The name is available while the pty is still locked (before
++            // unlockpt), as on other systems: programs often call ptsname
++            // first. The lock only keeps the slave from being opened.
+             let pty = pty_lock.borrow();
+-            if pty.locked {
+-                Err(Error::new(EIO))
+-            } else {
+-                let id_buf = buf
+-                    .get_mut(..4)
+-                    .and_then(|b| <&mut [u8; 4]>::try_from(b).ok())
+-                    .ok_or(Error::new(EBADF))?;
+-                *id_buf = (pty.id as u32).to_ne_bytes();
+-                Ok(4)
+-            }
++            let id_buf = buf
++                .get_mut(..4)
++                .and_then(|b| <&mut [u8; 4]>::try_from(b).ok())
++                .ok_or(Error::new(EBADF))?;
++            *id_buf = (pty.id as u32).to_ne_bytes();
++            Ok(4)
+         } else {
+             Err(Error::new(EPIPE))
+         }

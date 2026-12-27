@@ -1,0 +1,20 @@
+diff --git a/src/log.rs b/src/log.rs
+index d0380256241419bb752a0bcfab99fc64012d1a9a..1b6938d3aae4cc93fce5de037549746f97aa7bfe 100644
+--- a/src/log.rs
++++ b/src/log.rs
+@@ -12,9 +12,12 @@ pub fn init() {
+ 
+ /// Starts the persistent copy of the log with what was logged so far.
+ pub fn init_persistent() {
+-    let log = LOG.lock();
+-    let early = log.as_ref().map_or((&[][..], &[][..]), |log| log.read());
+-    crate::plog::init(early);
++    // Copied out first: plog::init logs, which takes LOG.
++    let early = LOG.lock().as_ref().map_or_else(alloc::vec::Vec::new, |log| {
++        let (a, b) = log.read();
++        [a, b].concat()
++    });
++    crate::plog::init((&early, &[]));
+ }
+ 
+ pub struct Log {

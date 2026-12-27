@@ -1,0 +1,35 @@
+--- a/src/transaction.rs
++++ b/src/transaction.rs
+@@ -1251,6 +1251,7 @@
+             // Update the parent with the DirList block, ignoring the fake htree_root
+             level_data_mut(&mut parent)?.level0[1] = htree_root.data().ptrs[0].ptr;
+         }
++        dir_changed(&mut parent);
+         self.sync_trees(&[parent, node]).await?;
+         Ok(())
+     }
+@@ -1453,6 +1454,7 @@
+             level_data_mut(&mut parent)?.level0[1] = unsafe { dir_list_block_ptr.cast() };
+         }
+ 
++        dir_changed(&mut parent);
+         if remove_node {
+             self.sync_tree(parent).await?;
+             self.release_node(node.ptr()).await?;
+@@ -2379,3 +2381,16 @@
+         Ok(buf.len())
+     }
+ }
++
++/// A directory gained or lost an entry: its mtime becomes now, as POSIX
++/// has it for link, unlink, rename, mkdir and rmdir. It never changed, so
++/// programs that poll a directory's mtime missed new files (CPython's
++/// Maildir: test_mailbox test_reread).
++fn dir_changed(dir: &mut TreeData<Node>) {
++    #[cfg(feature = "std")]
++    if let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
++        dir.data_mut().set_mtime(now.as_secs(), now.subsec_nanos());
++    }
++    #[cfg(not(feature = "std"))]
++    let _ = dir;
++}

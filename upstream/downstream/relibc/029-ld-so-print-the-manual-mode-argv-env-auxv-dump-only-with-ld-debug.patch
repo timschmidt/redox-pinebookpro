@@ -1,0 +1,21 @@
+diff --git a/src/ld_so/start.rs b/src/ld_so/start.rs
+index 94677cedc0c8b5fdbc6eebd0e0a8211478a7ded6..963e72c2dc679c6f5c347e678e1e89d45d23233b 100644
+--- a/src/ld_so/start.rs
++++ b/src/ld_so/start.rs
+@@ -454,9 +454,13 @@ fn stage2(
+ 
+     let name_or_path = if is_manual {
+         // ld.so is run directly by user and not via execve() or similar systemcall
+-        println!("argv: {:#?}", argv);
+-        println!("envs: {:#?}", envs);
+-        println!("auxv: {:#x?}", auxv);
++        // (the dump goes to stderr and only with LD_DEBUG set: on stdout it
++        // was mixed into the program's own output)
++        if envs.contains_key("LD_DEBUG") {
++            eprintln!("argv: {:#?}", argv);
++            eprintln!("envs: {:#?}", envs);
++            eprintln!("auxv: {:#x?}", auxv);
++        }
+ 
+         if sp.argc() < 2 {
+             eprintln!("ld.so [executable] [arguments...]");

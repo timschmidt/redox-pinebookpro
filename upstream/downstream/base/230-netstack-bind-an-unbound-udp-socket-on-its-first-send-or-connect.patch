@@ -1,0 +1,65 @@
+diff --git a/netstack/src/scheme/socket.rs b/netstack/src/scheme/socket.rs
+index 3c7feab9fd3a6f3b925a193eeba017ad600bd34e..04fb884d08630f5040a40b92639644a9f5d8a58d 100644
+--- a/netstack/src/scheme/socket.rs
++++ b/netstack/src/scheme/socket.rs
+@@ -222,6 +222,10 @@ where
+ 
+     const BASE_PATH: &'static str;
+ 
++    /// Whether a send or connect binds an unbound socket to a port of its
++    /// own (UDP).
++    const AUTOBIND: bool = false;
++
+     fn new_scheme_data() -> Self::SchemeDataT;
+ 
+     fn can_send(&self) -> bool;
+@@ -1090,9 +1094,20 @@ where
+ 
+                     SocketT::validate_dup(path)?;
+ 
++                    // A send to an address (or a connect) on a socket that
++                    // is not bound: bind it to a port of its own first, as
++                    // other systems do. Opening a new socket for the path
++                    // sent each datagram from a new port with nothing
++                    // there to receive the replies.
++                    let autobind = SocketT::AUTOBIND
++                        && !path.is_empty()
++                        && !path.starts_with('/')
++                        && path != "disconnect";
++                    let open_path = if autobind { "/" } else { path };
++
+                     // dup from empty path to a new path
+                     let result =
+-                        self.open_inner(path, flags, uid, gid, read_enabled, write_enabled)?;
++                        self.open_inner(open_path, flags, uid, gid, read_enabled, write_enabled)?;
+                     if let OpenResult::ThisScheme { number, .. } = result {
+                         if let Ok(Handle::File(SchemeFile::Socket(file))) =
+                             self.handles.get_mut(number)
+@@ -1107,6 +1122,14 @@ where
+                                     .set_hop_limit(hop_limit);
+                             }
+                         }
++                        if autobind {
++                            // The bound socket takes the place of the
++                            // unbound one, then the dup goes to it.
++                            if let Some(bound) = self.handles.remove(number) {
++                                self.handles.insert_at(fd, bound);
++                            }
++                            return self.dup(fd, buf, _ctx);
++                        }
+                     }
+                     return Ok(result);
+                 }
+diff --git a/netstack/src/scheme/udp.rs b/netstack/src/scheme/udp.rs
+index d8a550d166c0cdab40c76589481ea400b0d503a7..324b4ff5c6d8051dbf1133649bdddf686d065111 100644
+--- a/netstack/src/scheme/udp.rs
++++ b/netstack/src/scheme/udp.rs
+@@ -26,6 +26,8 @@ impl<'a> SchemeSocket for UdpSocket<'a> {
+ 
+     const BASE_PATH: &'static str = "/scheme/udp/";
+ 
++    const AUTOBIND: bool = true;
++
+     fn new_scheme_data() -> Self::SchemeDataT {
+         PortSet::new(49_152u16, 65_535u16).expect("Wrong UDP port numbers")
+     }

@@ -1,0 +1,65 @@
+diff --git a/redox-rt/src/proc.rs b/redox-rt/src/proc.rs
+index 22e3a055c76cc436e8dceff94fbf7d9fde862794..667b2c3dd6ce209fdf187903befa6d93b0f5eaa0 100644
+--- a/redox-rt/src/proc.rs
++++ b/redox-rt/src/proc.rs
+@@ -1049,6 +1049,7 @@ pub fn create_set_addr_space_buf_for_fork(
+ /// descriptors are reobtained through `fmap`. Other mappings are kept but duplicated using CoW.
+ pub fn fork_impl(args: &ForkArgs<'_>) -> Result<usize> {
+     let old_mask = crate::signal::get_sigmask()?;
++    let depth = crate::signal::tmp_disable_signals_depth();
+     let pid = unsafe {
+         Error::demux(__relibc_internal_fork_wrapper(
+             core::ptr::from_ref::<ForkArgs>(args) as usize,
+@@ -1056,6 +1057,7 @@ pub fn fork_impl(args: &ForkArgs<'_>) -> Result<usize> {
+     };
+ 
+     if pid == 0 {
++        unsafe { crate::signal::reset_signals_in_fork_child(depth) };
+         crate::signal::set_sigmask(Some(old_mask), None)?;
+     }
+     Ok(pid)
+diff --git a/redox-rt/src/signal.rs b/redox-rt/src/signal.rs
+index d4ea54916affa3832dcfdddc17fc94b8b31d6dce..65e78ee577cce5d24399d25f5b088a2d657fd33a 100644
+--- a/redox-rt/src/signal.rs
++++ b/redox-rt/src/signal.rs
+@@ -757,6 +757,40 @@ fn current_sigctl() -> &'static Sigcontrol {
+ pub struct TmpDisableSignalsGuard {
+     active: bool,
+ }
++/// How many tmp_disable_signals() guards this thread holds.
++pub fn tmp_disable_signals_depth() -> u64 {
++    if !crate::TLS_ACTIVATED.load(Ordering::Relaxed) {
++        return 0;
++    }
++    unsafe { (*Tcb::current().unwrap().os_specific.arch.get()).disable_signals_depth }
++}
++/// In a forked child, before it runs anything else. Its thread control
++/// block was copied during a syscall made under tmp_disable_signals(), and
++/// the guard is dropped only in the parent: the child kept INHIBIT_DELIVERY
++/// for good, so a signal pending in it made every blocking call fail with
++/// EINTR without ever running the handler (epoll_wait spun in forked
++/// servers). `depth` is the caller's depth before fork. The signals pending
++/// for the parent's thread are not the child's either (POSIX: the child
++/// starts with none pending).
++pub unsafe fn reset_signals_in_fork_child(depth: u64) {
++    if !crate::TLS_ACTIVATED.load(Ordering::Relaxed) {
++        return;
++    }
++    let tcb = unsafe { &Tcb::current().unwrap().os_specific };
++    for word in &tcb.control.word {
++        word.fetch_and(0xffff_ffff_0000_0000, Ordering::Relaxed);
++    }
++    unsafe {
++        (*tcb.arch.get()).disable_signals_depth = depth;
++    }
++    if depth == 0 {
++        let ctl = &tcb.control.control_flags;
++        ctl.store(
++            ctl.load(Ordering::Relaxed) & !syscall::flag::INHIBIT_DELIVERY.bits(),
++            Ordering::Release,
++        );
++    }
++}
+ #[unsafe(no_mangle)]
+ #[cold]
+ pub unsafe extern "C" fn __redox_rt_debug_clear_tmp_disable_signals() {

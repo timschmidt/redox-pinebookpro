@@ -1,0 +1,28 @@
+diff --git a/drivers/power/rk3399-powerd/src/scheme.rs b/drivers/power/rk3399-powerd/src/scheme.rs
+index 01e7d54e83176548ace7d3303c40441c07ed93a8..a5f35c1d0401c132fe698e0634ed2e82233a27cc 100644
+--- a/drivers/power/rk3399-powerd/src/scheme.rs
++++ b/drivers/power/rk3399-powerd/src/scheme.rs
+@@ -4,7 +4,7 @@
+ //! - `/scheme/power/ac`       `online=0|1`
+ //! - `/scheme/power/rtc`      `time=YYYY-MM-DDTHH:MM:SSZ`, `epoch=N`; root may
+ //!   write `epoch=N` or `time=YYYY-MM-DDTHH:MM:SSZ` (UTC) to set the RTC and
+-//!   the system clock
++//!   the system clock (kept when it is already in that second)
+ //! - `/scheme/power/thermal`  `cpu_milli_c=N`, `critical_milli_c=N`, `guard_checks=N`
+ //! - `/scheme/power/backlight` `brightness=0..100`; root may write a percentage
+ //! - `/scheme/power/poweroff` write `1` (root only) to power the board off
+@@ -259,7 +259,13 @@ impl Hw {
+             })
+         })?;
+         self.rtc = Cached::default();
+-        crate::set_system_time(epoch);
++        // Keep a clock already in that second (just set by ntpdate, say):
++        // setting it to the whole second would lose the fraction.
++        let in_second = crate::clock_ns(libc::CLOCK_REALTIME)
++            .is_some_and(|t| i64::try_from(t / 1_000_000_000) == Ok(epoch));
++        if !in_second {
++            crate::set_system_time(epoch);
++        }
+         Ok(())
+     }
+ 

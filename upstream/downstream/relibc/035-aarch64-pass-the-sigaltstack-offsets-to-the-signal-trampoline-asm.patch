@@ -1,0 +1,13 @@
+diff --git a/redox-rt/src/arch/aarch64.rs b/redox-rt/src/arch/aarch64.rs
+index fb0d148d3910a7371451cc21ff148a385ef5bdd1..84b57442a1ed656a7f578f15c16f2b3698236740 100644
+--- a/redox-rt/src/arch/aarch64.rs
++++ b/redox-rt/src/arch/aarch64.rs
+@@ -475,6 +475,8 @@ asmfunction!(__relibc_internal_sigentry: ["
+     proc_fd = sym PROC_FD,
+     inner = sym inner_c,
+     proc_call = sym PROC_CALL,
++    sa_altstack_top = const offset_of!(SigArea, altstack_top),
++    sa_altstack_bottom = const offset_of!(SigArea, altstack_bottom),
+ 
+     SA_ONSTACK_BIT = const 58, // (1 << 58) >> 32 = 0x0400_0000
+ 

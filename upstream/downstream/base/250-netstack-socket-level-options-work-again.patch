@@ -1,0 +1,20 @@
+diff --git a/netstack/src/scheme/socket.rs b/netstack/src/scheme/socket.rs
+index 8836bffc535d174eff8e1faca5115b7f51484d28..52aebee76d0aace208edd7a1df19b508b5f42320 100644
+--- a/netstack/src/scheme/socket.rs
++++ b/netstack/src/scheme/socket.rs
+@@ -52,10 +52,13 @@ pub const TCP_NODELAY_BIT: u32 = 1 << 31;
+ fn opt_bit(metadata: &[u64]) -> Result<Option<u32>, SyscallError> {
+     const IPPROTO_TCP: u64 = 6;
+     const TCP_NODELAY: u64 = 1;
++    // The metadata can come padded with zero words: only a TCP level is
++    // a level of its own (any other read as SOL_SOCKET made every
++    // SO_REUSEADDR fail with ENOPROTOOPT).
+     match metadata.get(2) {
+-        None => Ok(bool_opt_bit(metadata[1] as usize)),
+         Some(&IPPROTO_TCP) if metadata[1] == TCP_NODELAY => Ok(Some(TCP_NODELAY_BIT)),
+-        Some(_) => Err(SyscallError::new(syscall::ENOPROTOOPT)),
++        Some(&IPPROTO_TCP) => Err(SyscallError::new(syscall::ENOPROTOOPT)),
++        _ => Ok(bool_opt_bit(metadata[1] as usize)),
+     }
+ }
+ 

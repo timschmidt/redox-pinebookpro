@@ -1,0 +1,45 @@
+diff --git a/drivers/power/rk3399-powerd/src/main.rs b/drivers/power/rk3399-powerd/src/main.rs
+index 90ca258c5e6aa4208c6ea2a3ff373d296983b479..4ebaf6b9d0f25404b05f5ccaa4098a066f386970 100644
+--- a/drivers/power/rk3399-powerd/src/main.rs
++++ b/drivers/power/rk3399-powerd/src/main.rs
+@@ -210,6 +210,18 @@ fn daemon_main(daemon: daemon::Daemon) -> ! {
+     info!("rk3399-powerd: registered scheme power");
+     daemon.ready();
+ 
++    // Keep a handle for setting the clock from the scheme (RTC writes) after
++    // leaving the namespace.
++    match std::fs::OpenOptions::new()
++        .write(true)
++        .open("/scheme/sys/update_time_offset")
++    {
++        Ok(file) => {
++            let _ = TIME_OFFSET.set(file);
++        }
++        Err(err) => warn!("cannot open /scheme/sys/update_time_offset: {err}"),
++    }
++
+     if let Err(err) = libredox::call::setrens(0, 0) {
+         warn!("rk3399-powerd: failed to enter null namespace: {err}");
+     }
+@@ -323,6 +335,8 @@ fn clock_ns(clock: libc::clockid_t) -> Option<u128> {
+ /// Set the realtime clock. The kernel computes realtime as
+ /// `START + monotonic`, and `/scheme/sys/update_time_offset` sets START
+ /// (nanoseconds since the epoch at monotonic time zero).
++static TIME_OFFSET: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
++
+ pub(crate) fn set_system_time(epoch: i64) {
+     let Ok(epoch) = u128::try_from(epoch) else {
+         warn!("refusing to set a negative time");
+@@ -334,7 +348,11 @@ pub(crate) fn set_system_time(epoch: i64) {
+     };
+     let before = clock_ns(libc::CLOCK_REALTIME);
+     let start = (epoch * 1_000_000_000).saturating_sub(mono);
+-    match std::fs::write("/scheme/sys/update_time_offset", start.to_ne_bytes()) {
++    let res = match TIME_OFFSET.get() {
++        Some(file) => std::os::unix::fs::FileExt::write_all_at(file, &start.to_ne_bytes(), 0),
++        None => std::fs::write("/scheme/sys/update_time_offset", start.to_ne_bytes()),
++    };
++    match res {
+         Ok(()) => {
+             let after = clock_ns(libc::CLOCK_REALTIME);
+             info!(

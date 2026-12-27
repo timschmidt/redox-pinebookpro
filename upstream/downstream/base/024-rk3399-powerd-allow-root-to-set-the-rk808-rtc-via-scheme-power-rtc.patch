@@ -1,0 +1,237 @@
+diff --git a/drivers/power/rk3399-powerd/src/main.rs b/drivers/power/rk3399-powerd/src/main.rs
+index 93ce39f44bfcb48f83bde903c7fd90217b3bc784..90ca258c5e6aa4208c6ea2a3ff373d296983b479 100644
+--- a/drivers/power/rk3399-powerd/src/main.rs
++++ b/drivers/power/rk3399-powerd/src/main.rs
+@@ -323,7 +323,7 @@ fn clock_ns(clock: libc::clockid_t) -> Option<u128> {
+ /// Set the realtime clock. The kernel computes realtime as
+ /// `START + monotonic`, and `/scheme/sys/update_time_offset` sets START
+ /// (nanoseconds since the epoch at monotonic time zero).
+-fn set_system_time(epoch: i64) {
++pub(crate) fn set_system_time(epoch: i64) {
+     let Ok(epoch) = u128::try_from(epoch) else {
+         warn!("refusing to set a negative time");
+         return;
+@@ -338,7 +338,7 @@ fn set_system_time(epoch: i64) {
+         Ok(()) => {
+             let after = clock_ns(libc::CLOCK_REALTIME);
+             info!(
+-                "system clock set from RTC: realtime {} s -> {} s",
++                "system clock set: realtime {} s -> {} s",
+                 before.map_or("?".to_string(), |t| (t / 1_000_000_000).to_string()),
+                 after.map_or("?".to_string(), |t| (t / 1_000_000_000).to_string()),
+             );
+diff --git a/drivers/power/rk3399-powerd/src/rk808.rs b/drivers/power/rk3399-powerd/src/rk808.rs
+index 68bea0f213b4dc0d6fffd608d4b4f13b83d968aa..24619ba90e76a1443b9fec8f61a024aab509687f 100644
+--- a/drivers/power/rk3399-powerd/src/rk808.rs
++++ b/drivers/power/rk3399-powerd/src/rk808.rs
+@@ -5,6 +5,8 @@
+ //! - RTC_CTRL (0x10): the GET_TIME bit (to latch the shadow time registers)
+ //!   and the READSEL bit (cleared, to read the latched copy, as Linux does
+ //!   at probe); all other bits are written back unchanged;
++//! - SECONDS..WEEKS (0x00-0x06) and the STOP bit of RTC_CTRL, only from
++//!   [`Rk808::set_time`] (an explicit request by root);
+ //! - DEVCTRL (0x4b): DEV_OFF_RST, only from [`Rk808::power_off`].
+ //!
+ //! Reference: Linux drivers/rtc/rtc-rk808.c, drivers/mfd/rk8xx-core.c,
+@@ -77,6 +79,27 @@ fn nov2dec_transitions(year: i64, month: u32) -> i64 {
+     year - 2016 + i64::from(month > 11)
+ }
+ 
++fn to_bcd(v: u32) -> u8 {
++    (((v / 10) << 4) | (v % 10)) as u8
++}
++
++/// The RK808 calendar date for a Unix time: the inverse of the Nov 31
++/// compensation in [`Rk808::read_time`] (rtc-rk808.c, gregorian_to_rockchip).
++fn rockchip_date(epoch: i64) -> DateTime {
++    let real = DateTime::from_epoch(epoch);
++    let extra = nov2dec_transitions(real.year, real.month);
++    let mut dt = DateTime::from_epoch(epoch - extra * 86400);
++    // Going back over the RTC's Nov 31 needs one day less.
++    if nov2dec_transitions(dt.year, dt.month) < extra {
++        if dt.month == 11 {
++            dt.day += 1; // may yield Nov 31
++        } else {
++            dt = DateTime::from_epoch(epoch - (extra - 1) * 86400);
++        }
++    }
++    dt
++}
++
+ impl Rk808 {
+     pub fn new(addr: u8) -> Self {
+         Self { addr }
+@@ -143,6 +166,35 @@ impl Rk808 {
+         Ok((DateTime::from_epoch(epoch), epoch))
+     }
+ 
++    /// Set the RTC to a Unix time (UTC), 2020..=2099.
++    pub fn set_time(&self, i2c: &I2c, epoch: i64) -> Result<(), RtcError> {
++        let dt = rockchip_date(epoch);
++        if !(MIN_PLAUSIBLE_YEAR..=2099).contains(&dt.year) {
++            return Err(RtcError::Invalid(format!("{dt}: year out of range")));
++        }
++        // 1970-01-01 was a Thursday; the RK808 counts weekdays 0 = Sunday.
++        let wday = (epoch.div_euclid(86400) + 4).rem_euclid(7) as u32;
++        let regs = [
++            REG_SECONDS,
++            to_bcd(dt.sec),
++            to_bcd(dt.min),
++            to_bcd(dt.hour),
++            to_bcd(dt.day),
++            to_bcd(dt.month),
++            to_bcd((dt.year - 2000) as u32),
++            to_bcd(wday),
++        ];
++        let ctrl = i2c.read_reg(self.addr, REG_RTC_CTRL)?;
++        let base = ctrl & !(RTC_CTRL_GET_TIME | RTC_CTRL_READSEL | RTC_CTRL_STOP);
++        info!("RK808: setting RTC to {dt} (RTC calendar) for epoch {epoch}");
++        // Stop the clock while the registers are written, as Linux does.
++        i2c.write_reg(self.addr, REG_RTC_CTRL, base | RTC_CTRL_STOP)?;
++        let res = i2c.write(self.addr, &regs);
++        i2c.write_reg(self.addr, REG_RTC_CTRL, base)?;
++        res?;
++        Ok(())
++    }
++
+     /// Log the RTC control/status registers (read-only).
+     pub fn log_state(&self, i2c: &I2c) {
+         match (
+@@ -182,4 +234,20 @@ mod tests {
+         assert_eq!(nov2dec_transitions(2016, 12), 1);
+         assert_eq!(nov2dec_transitions(2026, 6), 10);
+     }
++
++    /// Converting to the RTC calendar and back (as read_time does) is the
++    /// identity, including around the bogus Nov 31.
++    #[test]
++    fn rockchip_roundtrip() {
++        let start = civil_to_epoch(2020, 1, 1);
++        for day in 0..(366 * 8) {
++            let epoch = start + day * 86400 + 12 * 3600 + 34 * 60 + 56;
++            let dt = rockchip_date(epoch);
++            let naive = civil_to_epoch(dt.year, dt.month, dt.day)
++                + i64::from(dt.hour) * 3600
++                + i64::from(dt.min) * 60
++                + i64::from(dt.sec);
++            assert_eq!(naive + nov2dec_transitions(dt.year, dt.month) * 86400, epoch, "{dt}");
++        }
++    }
+ }
+diff --git a/drivers/power/rk3399-powerd/src/scheme.rs b/drivers/power/rk3399-powerd/src/scheme.rs
+index 4022d7319d5cba00572910f40c26c9acd44d0ca3..05425e1aa4790730e5a51efa444851de675ba5c2 100644
+--- a/drivers/power/rk3399-powerd/src/scheme.rs
++++ b/drivers/power/rk3399-powerd/src/scheme.rs
+@@ -2,7 +2,9 @@
+ //!
+ //! - `/scheme/power/battery`  `capacity=NN`, `voltage_uv=N`, `status=...`, ...
+ //! - `/scheme/power/ac`       `online=0|1`
+-//! - `/scheme/power/rtc`      `time=YYYY-MM-DDTHH:MM:SSZ`, `epoch=N`
++//! - `/scheme/power/rtc`      `time=YYYY-MM-DDTHH:MM:SSZ`, `epoch=N`; root may
++//!   write `epoch=N` or `time=YYYY-MM-DDTHH:MM:SSZ` (UTC) to set the RTC and
++//!   the system clock
+ //! - `/scheme/power/poweroff` write `1` (root only) to power the board off
+ //!
+ //! File contents are generated when a handle is opened and regenerated on
+@@ -142,6 +144,22 @@ impl Hw {
+         })
+     }
+ 
++    fn set_rtc(&mut self, epoch: i64) -> Result<()> {
++        let Some(pmic) = self.pmic.as_ref() else {
++            return Err(Error::new(ENODEV));
++        };
++        pmic.chip.set_time(&pmic.i2c, epoch).map_err(|err| {
++            warn!("rtc: setting time failed: {err}");
++            Error::new(match err {
++                crate::rk808::RtcError::Invalid(_) => EINVAL,
++                _ => EIO,
++            })
++        })?;
++        self.rtc = Cached::default();
++        crate::set_system_time(epoch);
++        Ok(())
++    }
++
+     fn power_off(&mut self) -> Result<()> {
+         let Some(pmic) = self.pmic.as_ref() else {
+             return Err(Error::new(ENODEV));
+@@ -164,6 +182,29 @@ impl Hw {
+     }
+ }
+ 
++/// Parse `epoch=N`, a bare `N`, or `[time=]YYYY-MM-DDTHH:MM:SS[Z]` (UTC).
++fn parse_time(text: &str) -> Option<i64> {
++    if let Some(n) = text.strip_prefix("epoch=").or(Some(text)).and_then(|t| t.parse().ok()) {
++        return Some(n);
++    }
++    let t = text.strip_prefix("time=").unwrap_or(text);
++    let t = t.strip_suffix('Z').unwrap_or(t);
++    let (date, clock) = t.split_once(['T', ' '])?;
++    let mut d = date.splitn(3, '-').map(|p| p.parse::<u32>().ok());
++    let (y, mo, da) = (d.next()??, d.next()??, d.next()??);
++    let mut c = clock.splitn(3, ':').map(|p| p.parse::<u32>().ok());
++    let (h, mi, se) = (c.next()??, c.next()??, c.next()??);
++    if !(1..=12).contains(&mo) || !(1..=31).contains(&da) || h > 23 || mi > 59 || se > 59 {
++        return None;
++    }
++    Some(
++        crate::time::civil_to_epoch(i64::from(y), mo, da)
++            + i64::from(h) * 3600
++            + i64::from(mi) * 60
++            + i64::from(se),
++    )
++}
++
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ enum Kind {
+     Root,
+@@ -283,6 +324,11 @@ impl SchemeSync for PowerScheme {
+                         return Err(Error::new(EACCES));
+                     }
+                 }
++                Kind::Rtc if accmode != O_RDONLY => {
++                    if ctx.uid != 0 {
++                        return Err(Error::new(EACCES));
++                    }
++                }
+                 _ => {
+                     if accmode != O_RDONLY {
+                         return Err(Error::new(EACCES));
+@@ -290,7 +336,7 @@ impl SchemeSync for PowerScheme {
+                 }
+             }
+         }
+-        let data = if stat {
++        let data = if stat || flags & O_ACCMODE == O_WRONLY {
+             Vec::new()
+         } else {
+             self.generate(kind)?
+@@ -344,12 +390,18 @@ impl SchemeSync for PowerScheme {
+         ctx: &CallerCtx,
+     ) -> Result<usize> {
+         let h = self.handles.get(id)?;
+-        if h.kind != Kind::Poweroff || h.stat {
++        if h.stat || !matches!(h.kind, Kind::Poweroff | Kind::Rtc) {
+             return Err(Error::new(EBADF));
+         }
+         if ctx.uid != 0 {
+             return Err(Error::new(EACCES));
+         }
++        if h.kind == Kind::Rtc {
++            let text = std::str::from_utf8(buf).map_err(|_| Error::new(EINVAL))?;
++            let epoch = parse_time(text.trim()).ok_or(Error::new(EINVAL))?;
++            self.hw.set_rtc(epoch)?;
++            return Ok(buf.len());
++        }
+         if buf.trim_ascii() != b"1" {
+             return Err(Error::new(EINVAL));
+         }
+@@ -366,6 +418,7 @@ impl SchemeSync for PowerScheme {
+         match h.kind {
+             Kind::Root => stat.st_mode = MODE_DIR | 0o555,
+             Kind::Poweroff => stat.st_mode = MODE_FILE | 0o200,
++            Kind::Rtc => stat.st_mode = MODE_FILE | 0o644,
+             _ => stat.st_mode = MODE_FILE | 0o444,
+         }
+         stat.st_size = h.data.len() as u64;

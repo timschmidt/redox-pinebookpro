@@ -1,0 +1,259 @@
+diff --git a/drivers/usb/xhcid/src/xhci/transfer/irq_reactor.rs b/drivers/usb/xhcid/src/xhci/transfer/irq_reactor.rs
+index 2e7488467d4be8e99663ae5ab2e2adb5f49b0a10..e97c4ecabc58326e14c607e7cb429922c2fd3114 100644
+--- a/drivers/usb/xhcid/src/xhci/transfer/irq_reactor.rs
++++ b/drivers/usb/xhcid/src/xhci/transfer/irq_reactor.rs
+@@ -103,17 +103,60 @@ pub struct IrqReactor<const N: usize> {
+ pub type NewPendingTrb = State;
+ 
+ const IRQ_EVENT: usize = 0;
+-const TIMER_EVENT: usize = 1;
+-/// How often the event ring is checked without an interrupt while transfers
+-/// are outstanding.
+-const SAFETY_NET_PERIOD: std::time::Duration = std::time::Duration::from_millis(50);
+-
+-unsafe fn plain_bytes<T>(t: &T) -> &[u8] {
+-    unsafe { std::slice::from_raw_parts(t as *const T as *const u8, std::mem::size_of::<T>()) }
++const KICK_EVENT: usize = 1;
++/// How often (ms) the event ring is checked without an interrupt while
++/// transfers are outstanding.
++const SAFETY_NET_MS: usize = 50;
++
++/// Set while the reactor waits with nothing outstanding, and so without its
++/// safety net: a request registered then must wake it (see `kick_reactor`).
++static REACTOR_IDLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++static KICK: std::sync::OnceLock<std::io::PipeWriter> = std::sync::OnceLock::new();
++
++/// Wakes the reactor if it waits without a timeout. Otherwise a transfer
++/// submitted then would depend on its interrupt alone, and one missed
++/// interrupt stalled the controller for good (a USB Ethernet adapter under
++/// TCP traffic: every transfer waited, the reactor slept).
++fn kick_reactor() {
++    if REACTOR_IDLE.swap(false, std::sync::atomic::Ordering::SeqCst) {
++        if let Some(kick) = KICK.get() {
++            let _ = (&*kick).write(&[0]);
++        }
++    }
+ }
+ 
+-unsafe fn plain_bytes_mut<T>(t: &mut T) -> &mut [u8] {
+-    unsafe { std::slice::from_raw_parts_mut(t as *mut T as *mut u8, std::mem::size_of::<T>()) }
++/// An event queue whose wait can time out. (`RawEventQueue` cannot: the
++/// kernel takes the timeout as an event written to the queue.)
++struct EventQueue(std::fs::File);
++
++impl EventQueue {
++    fn new() -> std::io::Result<Self> {
++        std::fs::OpenOptions::new()
++            .read(true)
++            .write(true)
++            .create(true)
++            .open("/scheme/event")
++            .map(Self)
++    }
++    fn write(&self, event: &syscall::Event) -> std::io::Result<()> {
++        (&self.0).write_all(event)
++    }
++    fn subscribe(&self, fd: usize, data: usize) -> std::io::Result<()> {
++        self.write(&syscall::Event { id: fd, flags: syscall::EVENT_READ, data })
++    }
++    /// The next event, or `None` after `timeout_ms`.
++    fn next(&self, timeout_ms: Option<usize>) -> std::io::Result<Option<syscall::Event>> {
++        if let Some(ms) = timeout_ms {
++            self.write(&syscall::Event {
++                id: syscall::EVENT_TIMEOUT_ID,
++                flags: syscall::EVENT_READ,
++                data: ms,
++            })?;
++        }
++        let mut event = syscall::Event::default();
++        (&self.0).read_exact(&mut event)?;
++        Ok((event.id != syscall::EVENT_TIMEOUT_ID).then_some(event))
++    }
+ }
+ 
+ enum EventProcessResult {
+@@ -208,45 +251,28 @@ impl<const N: usize> IrqReactor<N> {
+         self.set_interrupt_enable(true);
+     }
+ 
+-    /// Arms the safety-net timer used while transfers are outstanding.
+-    fn arm_timer(timer: &mut std::fs::File, after: std::time::Duration) -> bool {
+-        let mut now = syscall::TimeSpec::default();
+-        if timer.read(unsafe { plain_bytes_mut(&mut now) }).is_err() {
+-            return false;
+-        }
+-        let deadline = std::time::Duration::new(now.tv_sec as u64, now.tv_nsec as u32) + after;
+-        let deadline = syscall::TimeSpec {
+-            tv_sec: deadline.as_secs() as i64,
+-            tv_nsec: deadline.subsec_nanos() as i32,
+-        };
+-        timer.write(unsafe { plain_bytes(&deadline) }).is_ok()
+-    }
+-
+     fn run_with_irq_file(mut self) -> ! {
+         debug!("Running IRQ reactor with IRQ file and event queue");
+ 
+         let hci_clone = Arc::clone(&self.hci);
+         let event_queue =
+-            RawEventQueue::new().expect("xhcid irq_reactor: failed to create IRQ event queue");
++            EventQueue::new().expect("xhcid irq_reactor: failed to create IRQ event queue");
+         let irq_fd = self.irq_file.as_ref().unwrap().irq_handle().as_raw_fd();
+         event_queue
+-            .subscribe(irq_fd as usize, IRQ_EVENT, event::EventFlags::READ)
+-            .unwrap();
++            .subscribe(irq_fd as usize, IRQ_EVENT)
++            .expect("xhcid irq_reactor: failed to subscribe to the IRQ");
+ 
+         // A missed interrupt would stall every transfer, so while transfers
+-        // are outstanding the event ring is also checked on a timer.
+-        let mut timer = std::fs::OpenOptions::new()
+-            .read(true)
+-            .write(true)
+-            .open(format!("/scheme/time/{}", syscall::CLOCK_MONOTONIC))
+-            .inspect_err(|err| warn!("no safety-net timer: {err}"))
+-            .ok();
+-        if let Some(timer) = &timer {
+-            event_queue
+-                .subscribe(timer.as_raw_fd() as usize, TIMER_EVENT, event::EventFlags::READ)
+-                .unwrap();
+-        }
+-        let mut timer_armed = false;
++        // are outstanding the wait for one times out and the event ring is
++        // checked anyway. Requests registered while the reactor waits without
++        // a timeout wake it through this pipe.
++        let (mut kick_rx, kick_tx) =
++            std::io::pipe().expect("xhcid irq_reactor: failed to create a pipe");
++        let _ = syscall::fcntl(kick_rx.as_raw_fd() as usize, syscall::F_SETFL, syscall::O_NONBLOCK);
++        let _ = KICK.set(kick_tx);
++        event_queue
++            .subscribe(kick_rx.as_raw_fd() as usize, KICK_EVENT)
++            .expect("xhcid irq_reactor: failed to subscribe to the wake pipe");
+         let mut missed = 0usize;
+ 
+         trace!("IRQ Reactor has created its event queue.");
+@@ -261,16 +287,44 @@ impl<const N: usize> IrqReactor<N> {
+ 
+         trace!("IRQ reactor has grabbed the next index in the event ring.");
+         'trb_loop: loop {
+-            if !timer_armed && (!self.states.is_empty() || !self.irq_receiver.is_empty()) {
+-                if let Some(timer) = timer.as_mut() {
+-                    timer_armed = Self::arm_timer(timer, SAFETY_NET_PERIOD);
++            let mut waiting = !self.states.is_empty() || !self.irq_receiver.is_empty();
++            if !waiting {
++                REACTOR_IDLE.store(true, std::sync::atomic::Ordering::SeqCst);
++                // A request sent before the flag was set did not kick.
++                if !self.irq_receiver.is_empty() {
++                    REACTOR_IDLE.store(false, std::sync::atomic::Ordering::SeqCst);
++                    waiting = true;
+                 }
+             }
+-            let event = event_queue.next_event().unwrap();
++            let event = event_queue
++                .next(waiting.then_some(SAFETY_NET_MS))
++                .expect("xhcid irq_reactor: failed to read the event queue");
++            REACTOR_IDLE.store(false, std::sync::atomic::Ordering::SeqCst);
++            if event.as_ref().is_some_and(|event| event.data == KICK_EVENT) {
++                let mut drain = [0u8; 64];
++                let _ = kick_rx.read(&mut drain);
++                continue 'trb_loop;
++            }
+             trace!("IRQ event queue notified");
+ 
+-            if event.user_data == TIMER_EVENT {
+-                timer_armed = false;
++            if event.is_none() {
++                // An interrupt may be pending that the reactor has not taken
++                // yet: take it as the interrupt path does (clear IMAN.IP,
++                // acknowledge the line) before handling its events here.
++                let mut irq_token = [0u8; 8];
++                let irq_pending = self
++                    .irq_file
++                    .as_mut()
++                    .unwrap()
++                    .irq_handle()
++                    .read(&mut irq_token)
++                    .unwrap_or(0)
++                    == irq_token.len();
++                // Clears IMAN.IP, so the controller can interrupt again.
++                let ip_was_set = self.hci.received_irq();
++                if irq_pending {
++                    let _ = self.irq_file.as_mut().unwrap().irq_handle().write(&irq_token);
++                }
+                 let mut event_ring = hci_clone.primary_event_ring.lock().unwrap();
+                 let mut found = 0;
+                 loop {
+@@ -280,22 +334,17 @@ impl<const N: usize> IrqReactor<N> {
+                         EventProcessResult::RegularEvent => found += 1,
+                     }
+                 }
++                if found > 0 {
++                    self.hci.event_handler_finished();
++                }
+                 drop(event_ring);
+                 if found > 0 {
+                     missed += 1;
+                     if missed.is_power_of_two() {
+-                        let iman = self.hci.run.lock().unwrap().ints[0].iman.read();
+-                        let mut count = [0u8; 8];
+-                        let pending = self
+-                            .irq_file
+-                            .as_mut()
+-                            .unwrap()
+-                            .irq_handle()
+-                            .read(&mut count)
+-                            .unwrap_or(0);
+-                        warn!(
+-                            "missed interrupt #{missed}: found {found} event(s) on the timer, IMAN {iman:#x}, unacknowledged IRQ {}",
+-                            if pending == count.len() { "yes" } else { "no" },
++                        debug!(
++                            "missed interrupt #{missed}: found {found} event(s) on the timer, IMAN.IP {}, unacknowledged IRQ {}",
++                            u8::from(ip_was_set),
++                            if irq_pending { "yes" } else { "no" },
+                         );
+                     }
+                 }
+@@ -354,6 +403,7 @@ impl<const N: usize> IrqReactor<N> {
+                                 | EventProcessResult::RegularEvent => {}
+                             }
+                         }
++                        self.hci.event_handler_finished();
+ 
+                         continue 'trb_loop;
+                     }
+@@ -419,7 +469,6 @@ impl<const N: usize> IrqReactor<N> {
+         event_trb.reserved(false);
+ 
+         self.update_erdp(&*event_ring);
+-        self.hci.event_handler_finished();
+ 
+         *event_trb_index = event_ring.ring.next_index();
+ 
+@@ -484,12 +533,14 @@ impl<const N: usize> IrqReactor<N> {
+ 
+         trace!("Updated ERDP to {:#0x}", dequeue_pointer);
+ 
+-        self.hci.run.lock().unwrap().ints[0]
+-            .erdp_low
+-            .write(dequeue_pointer as u32);
+-        self.hci.run.lock().unwrap().ints[0]
+-            .erdp_high
+-            .write((dequeue_pointer >> 32) as u32);
++        // Event Handler Busy (bit 3) is cleared once the batch is done
++        // (`event_handler_finished`), as Linux does. Clearing it with every
++        // event, while the controller kept adding events, made it skip most
++        // interrupts under steady traffic: a USB Ethernet adapter ran on the
++        // 50 ms safety net at 5 Mbit/s, and at 18 Mbit/s with this order.
++        let mut run = self.hci.run.lock().unwrap();
++        run.ints[0].erdp_high.write((dequeue_pointer >> 32) as u32);
++        run.ints[0].erdp_low.write(dequeue_pointer as u32);
+     }
+     fn handle_requests(&mut self) {
+         self.states.extend(
+@@ -730,6 +781,7 @@ impl Future for EventTrbFuture {
+                             waker: context.waker().clone(),
+                         })
+                         .expect("IRQ reactor thread unexpectedly stopped");
++                    kick_reactor();
+ 
+                     // Doorbell must be rung after sending state
+                     if let Some(doorbell) = doorbell_opt.take() {

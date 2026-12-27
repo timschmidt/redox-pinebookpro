@@ -1,0 +1,19 @@
+diff --git a/netstack/src/scheme/socket.rs b/netstack/src/scheme/socket.rs
+index 92bd9d8ed4994e955244076b2eb7da561d95a518..76adc8c990edd9ddf47f1a3c87142641d33796ec 100644
+--- a/netstack/src/scheme/socket.rs
++++ b/netstack/src/scheme/socket.rs
+@@ -63,8 +63,12 @@ fn opt_bit(metadata: &[u64]) -> Result<Option<u32>, SyscallError> {
+ }
+ 
+ /// Connections a listening socket keeps for accept() at most. Past this,
+-/// further connections are refused until one is accepted.
+-const MAX_BACKLOG: usize = 8;
++/// further connections are refused until one is accepted (Linux drops
++/// their SYNs and the clients retry; smoltcp answers with a reset). 8 was
++/// too few: asyncio test_ssl connects 10 clients at once to a server with
++/// backlog 1, and Linux takes them all. Each waiting connection holds
++/// about 320 KiB of buffers.
++const MAX_BACKLOG: usize = 64;
+ 
+ /// Whether the backlog of the listening socket `listener` holds a
+ /// connection that accept() can take.

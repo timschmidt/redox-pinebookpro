@@ -1,0 +1,31 @@
+diff --git a/redox-slot/src/main.rs b/redox-slot/src/main.rs
+index 7afbc0e330d4ccf01513b6d95407d0435ee319ef..9bbb91562b87a66d0590a2330e6dcf4c0d66014c 100644
+--- a/redox-slot/src/main.rs
++++ b/redox-slot/src/main.rs
+@@ -423,6 +423,7 @@ fn mark_good(disk: Option<PathBuf>) -> Result<()> {
+     let sd = slot_disk(disk)?;
+     let mut state = sd.state()?;
+     if state.try_slot != Some(running) {
++        confirm_to_kernel();
+         return Ok(());
+     }
+     state.default = running;
+@@ -430,10 +431,18 @@ fn mark_good(disk: Option<PathBuf>) -> Result<()> {
+     state.tries = 0;
+     state.failed = None;
+     sd.store(&state)?;
++    confirm_to_kernel();
+     say!("redox-slot: slot {running} confirmed, it is the default now");
+     Ok(())
+ }
+ 
++/// A trial boot resets the board (watchdog) unless it is confirmed in
++/// time: tell the kernel this one made it. Kernels without the deadline
++/// have no such file.
++fn confirm_to_kernel() {
++    let _ = fs::write("/scheme/sys/trial_ok", b"1");
++}
++
+ /// The RedoxFS in an image file: a file system image, or a disk image with
+ /// a partition that holds one.
+ fn open_image(path: &Path) -> Result<Part> {

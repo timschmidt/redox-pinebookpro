@@ -1,0 +1,97 @@
+diff --git a/src/header/search/cbindgen.toml b/src/header/search/cbindgen.toml
+index 50acb7f2e413a3c95064d4f7bc013be34d6a2c1a..db60d57f52fdc3d24d271dfe78a10460d1989ee9 100644
+--- a/src/header/search/cbindgen.toml
++++ b/src/header/search/cbindgen.toml
+@@ -5,7 +5,19 @@
+ sys_includes = ["sys/types.h"]
+ include_guard = "_RELIBC_SEARCH_H"
+ language = "C"
+-style = "Both"
++style = "Tag"
++after_includes = """
++typedef struct entry {
++  char *key;
++  void *data;
++} ENTRY;
++
++typedef enum { FIND, ENTER } ACTION;
++
++typedef enum { preorder, postorder, endorder, leaf } VISIT;
++
++typedef void posix_tnode;
++"""
+ no_includes = true
+ cpp_compat = true
+ 
+@@ -13,4 +25,4 @@ cpp_compat = true
+ prefix_with_name = false
+ 
+ [export]
+-include = ["entry", "ENTRY", "ACTION", "VISIT", "posix_tnode", "qelem"]
++exclude = ["entry", "ENTRY", "ACTION", "VISIT", "posix_tnode"]
+diff --git a/src/header/search/mod.rs b/src/header/search/mod.rs
+index 93e99ececa9035d103a2ad5aa70b37be4b6f320c..1b9e8faba042495096ec2f9a8cb4753e2895d0f9 100644
+--- a/src/header/search/mod.rs
++++ b/src/header/search/mod.rs
+@@ -48,15 +48,7 @@ pub enum VISIT {
+ /// A tsearch tree node: a pointer to one points to the key.
+ pub type posix_tnode = c_void;
+ 
+-/// An element of an insque/remque queue (GNU; the functions take void *).
+-#[repr(C)]
+-pub struct qelem {
+-    pub q_forw: *mut qelem,
+-    pub q_back: *mut qelem,
+-    pub q_data: [c_char; 1],
+-}
+-
+-type Compare = Option<unsafe extern "C" fn(*const c_void, *const c_void) -> c_int>;
++// (These types are declared in cbindgen.toml, as POSIX names them.)
+ 
+ // hcreate, hsearch, hdestroy: one table, open addressing.
+ 
+@@ -206,7 +198,7 @@ pub unsafe extern "C" fn lfind(
+     base: *const c_void,
+     nelp: *mut size_t,
+     width: size_t,
+-    compar: Compare,
++    compar: Option<unsafe extern "C" fn(*const c_void, *const c_void) -> c_int>,
+ ) -> *mut c_void {
+     let compar = compar.expect("lfind: no comparison function");
+     let n = unsafe { *nelp };
+@@ -226,7 +218,7 @@ pub unsafe extern "C" fn lsearch(
+     base: *mut c_void,
+     nelp: *mut size_t,
+     width: size_t,
+-    compar: Compare,
++    compar: Option<unsafe extern "C" fn(*const c_void, *const c_void) -> c_int>,
+ ) -> *mut c_void {
+     let found = unsafe { lfind(key, base, nelp, width, compar) };
+     if !found.is_null() {
+@@ -397,7 +389,7 @@ unsafe fn remove(
+ pub unsafe extern "C" fn tsearch(
+     key: *const c_void,
+     rootp: *mut *mut posix_tnode,
+-    compar: Compare,
++    compar: Option<unsafe extern "C" fn(*const c_void, *const c_void) -> c_int>,
+ ) -> *mut posix_tnode {
+     let (Some(compar), false) = (compar, rootp.is_null()) else {
+         return ptr::null_mut();
+@@ -415,7 +407,7 @@ pub unsafe extern "C" fn tsearch(
+ pub unsafe extern "C" fn tfind(
+     key: *const c_void,
+     rootp: *const *mut posix_tnode,
+-    compar: Compare,
++    compar: Option<unsafe extern "C" fn(*const c_void, *const c_void) -> c_int>,
+ ) -> *mut posix_tnode {
+     let (Some(compar), false) = (compar, rootp.is_null()) else {
+         return ptr::null_mut();
+@@ -441,7 +433,7 @@ pub unsafe extern "C" fn tfind(
+ pub unsafe extern "C" fn tdelete(
+     key: *const c_void,
+     rootp: *mut *mut posix_tnode,
+-    compar: Compare,
++    compar: Option<unsafe extern "C" fn(*const c_void, *const c_void) -> c_int>,
+ ) -> *mut c_void {
+     let (Some(compar), false) = (compar, rootp.is_null()) else {
+         return ptr::null_mut();

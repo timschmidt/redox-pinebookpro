@@ -1,0 +1,311 @@
+diff --git a/drivers/storage/rk3399-mmcd/src/main.rs b/drivers/storage/rk3399-mmcd/src/main.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..6929c2a4f7cf114c2a9a9c996f4347ce523c7911
+--- /dev/null
++++ b/drivers/storage/rk3399-mmcd/src/main.rs
+@@ -0,0 +1,305 @@
++//! Rockchip RK3399 block storage driver.
++//!
++//! `rk3399-mmcd sd [--high-speed] [--max-khz N] [--bus-width 1|4]`
++//!     Drives the SD card slot (Synopsys DesignWare MSHC, compatible
++//!     "rockchip,rk3399-dw-mshc"/"rockchip,rk3288-dw-mshc"), read/write,
++//!     and registers the `disk.sdmmc` scheme.
++//!
++//! `rk3399-mmcd emmc [--max-khz N] [--bus-width 1|4|8] [--no-phy]`
++//!     Drives the eMMC (Arasan SDHCI 5.1, compatible
++//!     "rockchip,rk3399-sdhci-5.1"), strictly READ-ONLY, and registers the
++//!     `disk.emmc` scheme.
++//!
++//! Controllers are found in the device tree from `/scheme/kernel.dtb`.
++//! If no matching enabled controller (or no card) is found, the daemon
++//! signals readiness and exits with status 0.
++
++use std::process;
++
++use driver_block::{Disk, DiskScheme, ExecutorTrait, TrivialExecutor};
++use event::{EventFlags, RawEventQueue};
++use dt::Fdt;
++use log::{error, info, warn};
++
++mod card;
++mod cru;
++mod dt;
++mod dwmmc;
++mod hw;
++mod sdhci;
++
++const SD_COMPATIBLE: &[&str] = &["rockchip,rk3399-dw-mshc", "rockchip,rk3288-dw-mshc"];
++const EMMC_COMPATIBLE: &[&str] = &["rockchip,rk3399-sdhci-5.1"];
++/// The RK3399 SD card slot controller; its CIU clock is clk_sdmmc.
++const RK3399_SDMMC_BASE: usize = 0xfe32_0000;
++
++#[derive(Clone, Copy, PartialEq, Eq)]
++enum Mode {
++    Sd,
++    Emmc,
++}
++
++struct Args {
++    mode: Mode,
++    high_speed: bool,
++    max_hz: Option<u32>,
++    bus_width: Option<u32>,
++    no_phy: bool,
++}
++
++fn parse_args() -> Result<Args, String> {
++    let mut it = std::env::args().skip(1);
++    let mode = match it.next().as_deref() {
++        Some("sd") => Mode::Sd,
++        Some("emmc") => Mode::Emmc,
++        other => return Err(format!("expected 'sd' or 'emmc', got {other:?}")),
++    };
++    let mut args = Args {
++        mode,
++        high_speed: false,
++        max_hz: None,
++        bus_width: None,
++        no_phy: false,
++    };
++    while let Some(arg) = it.next() {
++        match arg.as_str() {
++            "--high-speed" => args.high_speed = true,
++            "--no-phy" => args.no_phy = true,
++            "--max-khz" => {
++                let v: u32 = it
++                    .next()
++                    .and_then(|v| v.parse().ok())
++                    .ok_or("--max-khz needs a number")?;
++                args.max_hz = Some(v.saturating_mul(1000).max(100_000));
++            }
++            "--bus-width" => {
++                let v: u32 = it
++                    .next()
++                    .and_then(|v| v.parse().ok())
++                    .ok_or("--bus-width needs 1, 4 or 8")?;
++                if ![1, 4, 8].contains(&v) {
++                    return Err("--bus-width needs 1, 4 or 8".to_string());
++                }
++                args.bus_width = Some(v);
++            }
++            other => return Err(format!("unknown argument {other}")),
++        }
++    }
++    Ok(args)
++}
++
++fn main() {
++    daemon::Daemon::new(daemon_main);
++}
++
++fn exit_quietly(daemon: daemon::Daemon) -> ! {
++    daemon.ready();
++    process::exit(0);
++}
++
++fn daemon_main(daemon: daemon::Daemon) -> ! {
++    let args = match parse_args() {
++        Ok(args) => args,
++        Err(err) => {
++            eprintln!("rk3399-mmcd: {err}");
++            exit_quietly(daemon);
++        }
++    };
++    let logname = match args.mode {
++        Mode::Sd => "rk3399-sdmmc",
++        Mode::Emmc => "rk3399-emmc",
++    };
++    common::setup_logging(
++        "disk",
++        "mmc",
++        logname,
++        common::output_level(),
++        common::file_level(),
++    );
++    common::init();
++
++    let Some(dtb) = dt::read_dtb() else {
++        info!("{logname}: no device tree, exiting");
++        exit_quietly(daemon);
++    };
++    let fdt = match Fdt::new_unaligned(&dtb) {
++        Ok(fdt) => fdt,
++        Err(err) => {
++            error!("{logname}: failed to parse device tree: {err}");
++            exit_quietly(daemon);
++        }
++    };
++
++    let cru = if fdt
++        .all_compatible(&["rockchip,rk3399-cru"])
++        .next()
++        .is_some()
++    {
++        let cru_base = dt::find_reg_by_compatible(&fdt, "rockchip,rk3399-cru")
++            .map_or(cru::CRU_DEFAULT_BASE, |r| r.0);
++        let pmucru_base = dt::find_reg_by_compatible(&fdt, "rockchip,rk3399-pmucru")
++            .map_or(cru::PMUCRU_DEFAULT_BASE, |r| r.0);
++        match cru::Cru::new(cru_base, Some(pmucru_base)) {
++            Ok(c) => Some(c),
++            Err(err) => {
++                warn!("{logname}: cannot map CRU: {err}");
++                None
++            }
++        }
++    } else {
++        warn!("{logname}: no rockchip,rk3399-cru in device tree, controller clock rates unknown");
++        None
++    };
++
++    match args.mode {
++        Mode::Sd => {
++            let mut disks = Vec::new();
++            for node in dt::find_mmc_nodes(&fdt, SD_COMPATIBLE) {
++                let desc = format!("{} ({:#x})", node.path_name, node.reg_addr);
++                if !node.okay {
++                    info!("{logname}: skipping disabled controller {desc}");
++                    continue;
++                }
++                if node.sdio {
++                    info!("{logname}: skipping SDIO controller {desc}");
++                    continue;
++                }
++                if node.non_removable {
++                    // Never touch an embedded device (eMMC) with the
++                    // read/write SD driver.
++                    info!("{logname}: skipping non-removable controller {desc}");
++                    continue;
++                }
++                let ciu_hz = match cru.as_ref() {
++                    Some(c) if node.reg_addr == RK3399_SDMMC_BASE => match c.clk_sdmmc_hz() {
++                        // dw_mshc on Rockchip divides clk_sdmmc by 2
++                        // internally (Linux RK3288_CLKGEN_DIV).
++                        Some(hz) if (200_000..=400_000_000).contains(&(hz / 2)) => hz / 2,
++                        Some(hz) => {
++                            warn!("{logname}: implausible clk_sdmmc {hz} Hz, assuming worst case");
++                            dwmmc::CIU_HZ_FALLBACK
++                        }
++                        None => dwmmc::CIU_HZ_FALLBACK,
++                    },
++                    _ => dwmmc::CIU_HZ_FALLBACK,
++                };
++                if ciu_hz == dwmmc::CIU_HZ_FALLBACK {
++                    warn!(
++                        "{logname}: {desc}: CIU clock unknown, assuming {} Hz (card clock may end up slower than intended)",
++                        dwmmc::CIU_HZ_FALLBACK
++                    );
++                }
++                let opts = dwmmc::Options {
++                    high_speed: args.high_speed,
++                    max_hz: match (args.max_hz, node.max_frequency) {
++                        (Some(a), Some(b)) => Some(a.min(b)),
++                        (a, b) => a.or(b),
++                    },
++                    bus_width: args.bus_width.unwrap_or(node.bus_width.unwrap_or(4)).min(4),
++                    fifo_depth: node.fifo_depth,
++                };
++                let name = format!("sdmmc{}", disks.len());
++                match dwmmc::DwMmc::new(node.reg_addr, node.reg_size, ciu_hz, &opts, name.clone()) {
++                    Ok(host) => {
++                        info!(
++                            "{logname}: {desc}: SD card ready as disk.sdmmc/{}: {} ({} bytes), clock {} Hz",
++                            disks.len(),
++                            card::size_string(host.size() / card::BLOCK_SIZE as u64),
++                            host.size(),
++                            host.clock_hz()
++                        );
++                        disks.push(host);
++                    }
++                    Err(err) => error!("{logname}: {desc}: initialization failed: {err}"),
++                }
++            }
++            run_scheme(daemon, "disk.sdmmc", disks, logname);
++        }
++        Mode::Emmc => {
++            let mut disks = Vec::new();
++            for node in dt::find_mmc_nodes(&fdt, EMMC_COMPATIBLE) {
++                let desc = format!("{} ({:#x})", node.path_name, node.reg_addr);
++                if !node.okay {
++                    info!("{logname}: skipping disabled controller {desc}");
++                    continue;
++                }
++                let base_hz = cru.as_ref().and_then(|c| c.clk_emmc_hz());
++                let phy = if args.no_phy || !node.has_phys {
++                    info!("{logname}: not managing the eMMC PHY");
++                    None
++                } else {
++                    match dt::find_emmc_phy(&fdt) {
++                        Some(addr) => match sdhci::EmmcPhy::new(addr) {
++                            Ok(phy) => Some(phy),
++                            Err(err) => {
++                                warn!("{logname}: cannot map eMMC PHY: {err}");
++                                None
++                            }
++                        },
++                        None => {
++                            warn!("{logname}: no rockchip,rk3399-emmc-phy node found");
++                            None
++                        }
++                    }
++                };
++                let opts = sdhci::Options {
++                    bus_width: args.bus_width.unwrap_or(node.bus_width.unwrap_or(1)),
++                    max_hz: match (args.max_hz, node.max_frequency) {
++                        (Some(a), Some(b)) => Some(a.min(b)),
++                        (a, b) => a.or(b),
++                    },
++                };
++                let name = format!("emmc{}", disks.len());
++                match sdhci::Sdhci::new(node.reg_addr, node.reg_size, base_hz, phy, &opts, name) {
++                    Ok(host) => {
++                        info!(
++                            "{logname}: {desc}: eMMC ready (read-only) as disk.emmc/{}: {} ({} bytes)",
++                            disks.len(),
++                            card::size_string(host.size() / card::BLOCK_SIZE as u64),
++                            host.size()
++                        );
++                        disks.push(host);
++                    }
++                    Err(err) => error!("{logname}: {desc}: initialization failed: {err}"),
++                }
++            }
++            run_scheme(daemon, "disk.emmc", disks, logname);
++        }
++    }
++}
++
++fn run_scheme<T: Disk>(daemon: daemon::Daemon, scheme_name: &str, disks: Vec<T>, logname: &str) -> ! {
++    if disks.is_empty() {
++        info!("{logname}: no usable devices, exiting");
++        exit_quietly(daemon);
++    }
++
++    let mut scheme = DiskScheme::new(
++        Some(daemon),
++        scheme_name.to_string(),
++        disks
++            .into_iter()
++            .enumerate()
++            .map(|(i, disk)| (i as u32, disk))
++            .collect(),
++        &TrivialExecutor,
++    );
++    info!("{logname}: registered {scheme_name}");
++
++    let event_queue = RawEventQueue::new().expect("rk3399-mmcd: failed to open event queue");
++    event_queue
++        .subscribe(scheme.event_handle().raw(), 0, EventFlags::READ)
++        .expect("rk3399-mmcd: failed to subscribe to scheme events");
++
++    libredox::call::setrens(0, 0).expect("rk3399-mmcd: failed to enter null namespace");
++
++    for event in event_queue {
++        let event = event.expect("rk3399-mmcd: event queue error");
++        if event.fd == scheme.event_handle().raw() {
++            if let Err(err) = TrivialExecutor.block_on(scheme.tick()) {
++                error!("{logname}: scheme error: {err}");
++            }
++        }
++    }
++    process::exit(0);
++}

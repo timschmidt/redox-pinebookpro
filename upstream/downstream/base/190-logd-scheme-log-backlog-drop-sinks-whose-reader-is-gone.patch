@@ -1,0 +1,169 @@
+diff --git a/logd/src/scheme.rs b/logd/src/scheme.rs
+index 785c85cade588fbcfe5ea18ad8128af01439ca8e..5a840fda93ba9f45aa4ddd5af591000694fab9b6 100644
+--- a/logd/src/scheme.rs
++++ b/logd/src/scheme.rs
+@@ -5,11 +5,16 @@ use std::mem;
+ use std::os::fd::{FromRawFd, RawFd};
+ use std::rc::Rc;
+ use std::sync::mpsc::{self, Sender};
++use std::sync::{Arc, Mutex};
+ 
+ use redox_scheme::{CallerCtx, SendFdRequest, Socket};
+ use scheme_utils::{resource_scheme, FpathWriter, ResourceOpenResult, ResourceSync};
+ use syscall::error::*;
+ use syscall::schemev2::NewFdFlags;
++use syscall::{Stat, MODE_FILE};
++
++/// Lines kept for new sinks and for /scheme/log/backlog.
++const BACKLOG_LINES: usize = 2000;
+ 
+ resource_scheme! {
+    pub(crate) LogScheme<>;
+@@ -18,6 +23,7 @@ resource_scheme! {
+    pub(crate) enum LogResource {
+        SchemeRoot(SchemeRoot),
+        AddSink(AddSink),
++       Backlog(Backlog),
+        Log(Log),
+    }
+ }
+@@ -26,6 +32,7 @@ pub struct LogSchemeData {
+     socket: Rc<Socket>,
+     kernel_debug: File,
+     output_tx: Sender<OutputCmd>,
++    backlog: Arc<Mutex<VecDeque<Vec<u8>>>>,
+ }
+ 
+ enum OutputCmd {
+@@ -43,31 +50,36 @@ impl LogSchemeData {
+         let mut kernel_sys_log = std::fs::File::open("/scheme/sys/log").unwrap();
+ 
+         let (output_tx, output_rx) = mpsc::channel::<OutputCmd>();
++        let backlog = Arc::new(Mutex::new(VecDeque::new()));
++        let logs = Arc::clone(&backlog);
+ 
+         std::thread::spawn(move || {
+             let mut files: Vec<File> = vec![];
+-            let mut logs = VecDeque::new();
+             for cmd in output_rx {
+                 match cmd {
+                     OutputCmd::Log(line) => {
+-                        for file in &mut files {
+-                            let _ = file.write(&line);
+-                            let _ = file.flush();
+-                        }
++                        // A sink whose reader is gone (EPIPE) is dropped;
++                        // it used to stay and be written to forever.
++                        files.retain_mut(|file| {
++                            !matches!(file.write(&line), Err(e) if e.raw_os_error() == Some(EPIPE))
++                        });
++                        let mut logs = logs.lock().unwrap();
+                         logs.push_back(line);
+                         // Keep a limited amount of logs for backfilling to bound memory usage
+-                        while logs.len() > 1000 {
++                        while logs.len() > BACKLOG_LINES {
+                             logs.pop_front();
+                         }
+                     }
+                     OutputCmd::AddSink(log_fd) => {
+                         let mut file = unsafe { File::from_raw_fd(log_fd as RawFd) };
+-                        for line in &logs {
+-                            let _ = file.write(line);
+-                            let _ = file.flush();
++                        let ok = logs
++                            .lock()
++                            .unwrap()
++                            .iter()
++                            .all(|line| file.write(line).is_ok());
++                        if ok {
++                            files.push(file)
+                         }
+-
+-                        files.push(file)
+                     }
+                 }
+             }
+@@ -92,6 +104,7 @@ impl LogSchemeData {
+             socket,
+             kernel_debug,
+             output_tx,
++            backlog,
+         }
+     }
+ 
+@@ -143,7 +156,7 @@ impl ResourceSync for SchemeRoot {
+ 
+     fn openat<'a>(
+         &mut self,
+-        _scheme_data: &mut Self::SchemeData,
++        scheme_data: &mut Self::SchemeData,
+         path: &str,
+         _flags: usize,
+         _fcntl_flags: u32,
+@@ -151,6 +164,18 @@ impl ResourceSync for SchemeRoot {
+     ) -> Result<ResourceOpenResult<Self::ResourceEnum>> {
+         let data = if path == "add_sink" {
+             LogResource::AddSink(AddSink)
++        } else if path == "backlog" {
++            // A snapshot of the kept lines, with Unix line ends.
++            let mut text = Vec::new();
++            for line in scheme_data.backlog.lock().unwrap().iter() {
++                let line = line.strip_suffix(b"\r\n").unwrap_or(line);
++                text.extend_from_slice(line);
++                text.push(b'\n');
++            }
++            return Ok(ResourceOpenResult::ThisScheme {
++                data: LogResource::Backlog(Backlog(text)),
++                flags: NewFdFlags::POSITIONED,
++            });
+         } else {
+             LogResource::Log(Log {
+                 context: path.to_string().into_boxed_str(),
+@@ -199,6 +224,47 @@ impl ResourceSync for AddSink {
+     }
+ }
+ 
++/// /scheme/log/backlog: the lines logd keeps (the boot log, daemon and
++/// syslog messages, kernel messages), read-only, for dmesg.
++struct Backlog(Vec<u8>);
++
++impl std::fmt::Debug for Backlog {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        write!(f, "Backlog({} bytes)", self.0.len())
++    }
++}
++
++impl ResourceSync for Backlog {
++    type ResourceEnum = LogResource;
++    type SchemeData = LogSchemeData;
++
++    fn read(
++        &mut self,
++        _scheme_data: &mut Self::SchemeData,
++        buf: &mut [u8],
++        offset: u64,
++        _fcntl_flags: u32,
++    ) -> Result<usize> {
++        let start = usize::try_from(offset)
++            .unwrap_or(usize::MAX)
++            .min(self.0.len());
++        let n = buf.len().min(self.0.len() - start);
++        buf[..n].copy_from_slice(&self.0[start..start + n]);
++        Ok(n)
++    }
++
++    fn fstat(&mut self, _scheme_data: &mut Self::SchemeData, stat: &mut Stat) -> Result<()> {
++        stat.st_mode = MODE_FILE | 0o444;
++        stat.st_size = self.0.len() as u64;
++        Ok(())
++    }
++
++    fn fpath(&mut self, _scheme_data: &mut Self::SchemeData, w: &mut FpathWriter) -> Result<()> {
++        w.push_str("backlog");
++        Ok(())
++    }
++}
++
+ #[derive(Debug)]
+ struct Log {
+     context: Box<str>,

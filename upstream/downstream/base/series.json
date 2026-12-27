@@ -1,0 +1,1820 @@
+{
+  "base": "9aa20b1a39cdbc55b7db23a798ef16e97ea1a198",
+  "tree": "b052f696914617ae6e19ccbfa1f8871867d46747",
+  "patches": [
+    {
+      "file": "001-hwd-only-start-pcid-when-the-device-tree-has-an-ecam-pci-host.patch",
+      "source": [
+        "9a83ab5b4f9910346c16223a308ef969504f29dd",
+        "d60405e1850b604def6d296ea5429645fd5edbf3"
+      ]
+    },
+    {
+      "file": "002-rk3399-sd-and-emmc-driver-drivers-storage-rk3399-mmcd-src-dwmmc-rs.patch",
+      "source": [
+        "ff936a9797fd595314f3866473e7f6ea23713c4e",
+        "eeb828030245fe6089dc9f83431be74cee7275eb",
+        "ef5d154f448ee33ee22f5451d4c17dd322d5d432",
+        "dae86c24518dad5212528536d67e5207210b1a32"
+      ]
+    },
+    {
+      "file": "003-rk3399-sd-and-emmc-driver-drivers-storage-rk3399-mmcd-src-main-rs.patch",
+      "source": [
+        "ff936a9797fd595314f3866473e7f6ea23713c4e",
+        "eeb828030245fe6089dc9f83431be74cee7275eb",
+        "ef5d154f448ee33ee22f5451d4c17dd322d5d432",
+        "dae86c24518dad5212528536d67e5207210b1a32"
+      ]
+    },
+    {
+      "file": "004-rk3399-sd-and-emmc-driver-drivers-storage-rk3399-mmcd-src-sdhci-rs.patch",
+      "source": [
+        "ff936a9797fd595314f3866473e7f6ea23713c4e",
+        "eeb828030245fe6089dc9f83431be74cee7275eb",
+        "ef5d154f448ee33ee22f5451d4c17dd322d5d432",
+        "dae86c24518dad5212528536d67e5207210b1a32"
+      ]
+    },
+    {
+      "file": "005-rk3399-sd-and-emmc-driver.patch",
+      "source": [
+        "ff936a9797fd595314f3866473e7f6ea23713c4e",
+        "eeb828030245fe6089dc9f83431be74cee7275eb",
+        "ef5d154f448ee33ee22f5451d4c17dd322d5d432",
+        "dae86c24518dad5212528536d67e5207210b1a32"
+      ]
+    },
+    {
+      "file": "006-ohci-host-controller-drivers-usb-ohcid-src-hc-rs.patch",
+      "source": [
+        "8dabffc5664be59e3958f31837999644680c5706",
+        "972a22e101a87a5827a0c151e78e28e6a40b235d",
+        "659278e138219e6ecca2c128faeda5c2936c12fc",
+        "310927106a8c5279bb9ca7cddba8e2a432ccac91"
+      ]
+    },
+    {
+      "file": "007-ohci-host-controller-drivers-usb-ohcid-src-main-rs.patch",
+      "source": [
+        "8dabffc5664be59e3958f31837999644680c5706",
+        "972a22e101a87a5827a0c151e78e28e6a40b235d",
+        "659278e138219e6ecca2c128faeda5c2936c12fc",
+        "310927106a8c5279bb9ca7cddba8e2a432ccac91"
+      ]
+    },
+    {
+      "file": "008-ohci-host-controller-drivers-usb-ohcid-src-ohci-rs.patch",
+      "source": [
+        "8dabffc5664be59e3958f31837999644680c5706",
+        "972a22e101a87a5827a0c151e78e28e6a40b235d",
+        "659278e138219e6ecca2c128faeda5c2936c12fc",
+        "310927106a8c5279bb9ca7cddba8e2a432ccac91"
+      ]
+    },
+    {
+      "file": "009-ohci-host-controller-drivers-usb-ohcid-src-scheme-rs.patch",
+      "source": [
+        "8dabffc5664be59e3958f31837999644680c5706",
+        "972a22e101a87a5827a0c151e78e28e6a40b235d",
+        "659278e138219e6ecca2c128faeda5c2936c12fc",
+        "310927106a8c5279bb9ca7cddba8e2a432ccac91"
+      ]
+    },
+    {
+      "file": "010-ohci-host-controller.patch",
+      "source": [
+        "8dabffc5664be59e3958f31837999644680c5706",
+        "972a22e101a87a5827a0c151e78e28e6a40b235d",
+        "659278e138219e6ecca2c128faeda5c2936c12fc",
+        "310927106a8c5279bb9ca7cddba8e2a432ccac91"
+      ]
+    },
+    {
+      "file": "011-ohcid-resume-rk3399-usb2-phy-host-port-before-touching-the-control.patch",
+      "source": [
+        "8ee872725e5136a5d91a1d887bfc00787f8975aa"
+      ]
+    },
+    {
+      "file": "012-init-development-overlay-service-order-ohcid-after-it.patch",
+      "source": [
+        "2d80892ede77dfecf09f76008d34def138e59b4a"
+      ]
+    },
+    {
+      "file": "013-rk3399-power-and-rtc-service-drivers-power-rk3399-powerd-src-i2c-r.patch",
+      "source": [
+        "2ad146b78281dd55dc95aff367aa26bc1648447e"
+      ]
+    },
+    {
+      "file": "014-rk3399-power-and-rtc-service-drivers-power-rk3399-powerd-src-main.patch",
+      "source": [
+        "2ad146b78281dd55dc95aff367aa26bc1648447e"
+      ]
+    },
+    {
+      "file": "015-rk3399-power-and-rtc-service-drivers-power-rk3399-powerd-src-schem.patch",
+      "source": [
+        "2ad146b78281dd55dc95aff367aa26bc1648447e"
+      ]
+    },
+    {
+      "file": "016-rk3399-power-and-rtc-service-drivers-power-rk3399-powerd-src-soc-r.patch",
+      "source": [
+        "2ad146b78281dd55dc95aff367aa26bc1648447e"
+      ]
+    },
+    {
+      "file": "017-rk3399-power-and-rtc-service.patch",
+      "source": [
+        "2ad146b78281dd55dc95aff367aa26bc1648447e"
+      ]
+    },
+    {
+      "file": "018-rk3399-powerd-start-after-dev-overlay.patch",
+      "source": [
+        "62e26ce6a5af0c65225d88a76bab5265dcd3c950"
+      ]
+    },
+    {
+      "file": "019-devmem-physical-register-peek-poke-tool-for-hardware-bring-up-aarc.patch",
+      "source": [
+        "2df7a2ec58b1c35f085c451fae1fd811013b0ff3"
+      ]
+    },
+    {
+      "file": "020-common-driver-disable-bootloader-env-switch-honor-it-in-ohcid-and.patch",
+      "source": [
+        "01b8f5250d76e638e2840905c4c7d921c0d1fa36"
+      ]
+    },
+    {
+      "file": "021-devmem-initialize-common.patch",
+      "source": [
+        "5baf4ccc3462bb7c3a8d3191674e3e2854787053"
+      ]
+    },
+    {
+      "file": "022-ohcid-ungate-the-rk3399-usb2-phy-reference-clock-before-using-the.patch",
+      "source": [
+        "0d109eac18c631ffd718e8b424c785ac2144e685"
+      ]
+    },
+    {
+      "file": "023-usbhidd-ignore-keyboard-usage-0-no-event-instead-of-warning.patch",
+      "source": [
+        "529d914474f265951ee573291f0749bd223c647e"
+      ]
+    },
+    {
+      "file": "024-rk3399-powerd-allow-root-to-set-the-rk808-rtc-via-scheme-power-rtc.patch",
+      "source": [
+        "a5fa6a7778cd39f6bcfd9e054f0c116400439283"
+      ]
+    },
+    {
+      "file": "025-rk3399-powerd-keep-update-time-offset-open-across-setrens.patch",
+      "source": [
+        "5015bdd66074ccf7f1ccf8e9a161c6223f55813d"
+      ]
+    },
+    {
+      "file": "026-rk3399-powerd-keep-the-last-valid-battery-soc-instead-of-reporting.patch",
+      "source": [
+        "d509226ee29d3ad8f77fcec233cfb569b74f9729"
+      ]
+    },
+    {
+      "file": "027-rk3399-powerd-power-off-through-the-rk808-on-kernel-shutdown.patch",
+      "source": [
+        "9721835429dd661fffd1f5a98b42bd60faceea9e"
+      ]
+    },
+    {
+      "file": "028-rk3399-powerd-cpu-temperature-and-over-temperature-power-off.patch",
+      "source": [
+        "9fff8e12fc9d2288a72a33eaf8158e0f11c6a437"
+      ]
+    },
+    {
+      "file": "029-rk3399-powerd-cpu-frequency-scaling-with-thermal-limits.patch",
+      "source": [
+        "0cce0cf8250d3750b86cee6272cd9810b22d9ae7"
+      ]
+    },
+    {
+      "file": "030-rk3399-powerd-panel-backlight-brightness-via-scheme-power-backligh.patch",
+      "source": [
+        "e2a09981a604b589d49445e628e94729d7037cd2"
+      ]
+    },
+    {
+      "file": "031-usb-dwc3-xhci-on-device-tree-platforms-fix-large-xhci-transfers-en.patch",
+      "source": [
+        "0799198b07c406f2eb23d3fa48181d0938545051"
+      ]
+    },
+    {
+      "file": "032-xhcid-bring-up-the-rk3399-type-c-phy-for-usb-3-superspeed.patch",
+      "source": [
+        "6fd3fb5d0d6f958d22f894da8555491cc7528a79"
+      ]
+    },
+    {
+      "file": "033-xhcid-endpoint-stall-recovery-wrapping-tds-ctl-deadlock.patch",
+      "source": [
+        "bfa589a46512dba23ccef110ec0940863a634cfc"
+      ]
+    },
+    {
+      "file": "034-usbscsid-read-10-write-10-stall-recovery-retries.patch",
+      "source": [
+        "f8383690da38a237c715415b0ddb7712c8c8500f"
+      ]
+    },
+    {
+      "file": "035-usbscsid-1-mib-transfers-for-superspeed-devices.patch",
+      "source": [
+        "32c8e70793d9085b29b75cd0b1652e624e4b5116"
+      ]
+    },
+    {
+      "file": "036-xhcid-retry-usb3-phy-power-on-on-rk3399.patch",
+      "source": [
+        "86dcba31366faa9718b129e2f7f56d8dfcde5321"
+      ]
+    },
+    {
+      "file": "037-rk3399-powerd-enable-always-on-rk808-ldos-from-the-device-tree.patch",
+      "source": [
+        "6f98b34758957967c1de8abe92f4c3ea22259f6b"
+      ]
+    },
+    {
+      "file": "038-rk3399-audiod-drivers-audio-rk3399-audiod-src-hw-rs.patch",
+      "source": [
+        "756a565dc3077a5d6dfd0071faf089df8d2959f7"
+      ]
+    },
+    {
+      "file": "039-rk3399-audiod-drivers-audio-rk3399-audiod-src-main-rs.patch",
+      "source": [
+        "756a565dc3077a5d6dfd0071faf089df8d2959f7"
+      ]
+    },
+    {
+      "file": "040-rk3399-audiod-pinebook-pro-audio-es8316-over-i2s1.patch",
+      "source": [
+        "756a565dc3077a5d6dfd0071faf089df8d2959f7"
+      ]
+    },
+    {
+      "file": "041-rk3399-powerd-power-key-and-lid-switch-rk808-load-switches.patch",
+      "source": [
+        "7c7dca4870a821220a0caf9f79b1ca85b8ae793f"
+      ]
+    },
+    {
+      "file": "042-ohcid-completion-interrupts-from-the-device-tree.patch",
+      "source": [
+        "93cd745a361f8ca90af0072bf1522fafe07e8528"
+      ]
+    },
+    {
+      "file": "043-rk3399-wifid-drivers-net-rk3399-wifid-src-board-rs.patch",
+      "source": [
+        "c4d610886e3edb5e33029800c65929e6aae90908"
+      ]
+    },
+    {
+      "file": "044-rk3399-wifid-drivers-net-rk3399-wifid-src-sdio-rs.patch",
+      "source": [
+        "c4d610886e3edb5e33029800c65929e6aae90908"
+      ]
+    },
+    {
+      "file": "045-rk3399-wifid-sdio-bring-up-of-the-pinebook-pro-bcm43456-powerd-rk8.patch",
+      "source": [
+        "c4d610886e3edb5e33029800c65929e6aae90908"
+      ]
+    },
+    {
+      "file": "046-rk3399-wifid-drivers-net-rk3399-wifid-src-bus-rs.patch",
+      "source": [
+        "6197c6f27cb03fc722ce003fef30217d4515fe75"
+      ]
+    },
+    {
+      "file": "047-rk3399-wifid-drivers-net-rk3399-wifid-src-chip-rs.patch",
+      "source": [
+        "6197c6f27cb03fc722ce003fef30217d4515fe75"
+      ]
+    },
+    {
+      "file": "048-rk3399-wifid-download-and-boot-the-bcm43456-firmware-sdpcm-bcdc-bu.patch",
+      "source": [
+        "6197c6f27cb03fc722ce003fef30217d4515fe75"
+      ]
+    },
+    {
+      "file": "049-rk3399-wifid-drivers-net-rk3399-wifid-src-main-rs.patch",
+      "source": [
+        "e2b8033b217d3d84b54dcfa949720db203b44a76"
+      ]
+    },
+    {
+      "file": "050-rk3399-wifid-drivers-net-rk3399-wifid-src-wl-rs.patch",
+      "source": [
+        "e2b8033b217d3d84b54dcfa949720db203b44a76"
+      ]
+    },
+    {
+      "file": "051-rk3399-wifid-wpa2-station-mode-and-network-wifi-adapter.patch",
+      "source": [
+        "e2b8033b217d3d84b54dcfa949720db203b44a76"
+      ]
+    },
+    {
+      "file": "052-netstack-answer-icmp-echo-requests-256-kib-tcp-receive-buffers.patch",
+      "source": [
+        "62e67cf9ccd7aa756732a5a3d7d948849fd3a581"
+      ]
+    },
+    {
+      "file": "053-rk3399-mmcd-sd-card-at-50-mhz-high-speed.patch",
+      "source": [
+        "71b4393c398f8d8bc47c9e66d247e0405fe135cc"
+      ]
+    },
+    {
+      "file": "054-rk3399-mmcd-sd-block-transfers-through-the-idmac.patch",
+      "source": [
+        "50f493836980423a2bafee88dc4e637015dc1f33"
+      ]
+    },
+    {
+      "file": "055-ohcid-drivers-usb-ohcid-src-ehci-rs.patch",
+      "source": [
+        "077228859c45086d0de5c7c8f03c9996cc0e9c11"
+      ]
+    },
+    {
+      "file": "056-ohcid-ehci-backend-for-usb-2-0-high-speed.patch",
+      "source": [
+        "077228859c45086d0de5c7c8f03c9996cc0e9c11"
+      ]
+    },
+    {
+      "file": "057-init-d-ohcid-also-drives-ehci.patch",
+      "source": [
+        "1587dcce44395a4d87f8fb216637545c54cbaa18"
+      ]
+    },
+    {
+      "file": "058-rk3399-mmcd-interrupt-driven-sd-dma-sleeping-busy-waits.patch",
+      "source": [
+        "6d64e42b4331654820a632cbf9191217d53b37f1"
+      ]
+    },
+    {
+      "file": "059-xhcid-use-the-device-tree-interrupt-for-dwc3-controllers.patch",
+      "source": [
+        "cb309d03338541cc1fd6354aecadd51ecface49f"
+      ]
+    },
+    {
+      "file": "060-xhcid-debounce-root-port-connects-and-retry-failed-attaches.patch",
+      "source": [
+        "6590e5e764ca42783c615c5b08cafbf5cc7a9b1a"
+      ]
+    },
+    {
+      "file": "061-usbhubd-enumerate-hub-ports-one-at-a-time-survive-failed-attaches.patch",
+      "source": [
+        "7da308466da8ba84bbe270c8efdd19b9055766e2"
+      ]
+    },
+    {
+      "file": "062-xhcid-warm-reset-usb-3-ports-stuck-in-ss-inactive-or-compliance.patch",
+      "source": [
+        "6d9474a0dc0673bcaffd27a4cdc2f59a3d6d8307"
+      ]
+    },
+    {
+      "file": "063-rk3399-mmcd-emmc-read-write-with-adma2-interrupts-and-high-speed.patch",
+      "source": [
+        "697a6e2de58cc3eac06b49149d181daf7efe99fd"
+      ]
+    },
+    {
+      "file": "064-rk3399-btd-drivers-bluetooth-rk3399-btd-src-board-rs.patch",
+      "source": [
+        "5b7eaaca84a62d5957d9b085bdb5bc5c010463cf"
+      ]
+    },
+    {
+      "file": "065-rk3399-btd-drivers-bluetooth-rk3399-btd-src-hci-rs.patch",
+      "source": [
+        "5b7eaaca84a62d5957d9b085bdb5bc5c010463cf"
+      ]
+    },
+    {
+      "file": "066-rk3399-btd-drivers-bluetooth-rk3399-btd-src-scheme-rs.patch",
+      "source": [
+        "5b7eaaca84a62d5957d9b085bdb5bc5c010463cf"
+      ]
+    },
+    {
+      "file": "067-rk3399-btd-pinebook-pro-bluetooth-bcm4345c5-on-uart0.patch",
+      "source": [
+        "5b7eaaca84a62d5957d9b085bdb5bc5c010463cf"
+      ]
+    },
+    {
+      "file": "068-rk3399-mmcd-1-mib-emmc-commands-29-34-mb-s-reads.patch",
+      "source": [
+        "4ee9420bb26385346ca2356069158ee3613919b8"
+      ]
+    },
+    {
+      "file": "069-rk3399-audiod-microphone-capture.patch",
+      "source": [
+        "18d6eb2127bf4b995fabb7b479beef1c8f940db4"
+      ]
+    },
+    {
+      "file": "070-audiod-record-handle-drop-handles-on-close.patch",
+      "source": [
+        "0a8fc438fb59164a9f8febbee576cd3e8958115f"
+      ]
+    },
+    {
+      "file": "071-audiod-fstat-and-fpath-rk3399-audiod-deliver-capture-in-blocks.patch",
+      "source": [
+        "a60e2156e4a917b018742b5534c05adfbd49d8eb"
+      ]
+    },
+    {
+      "file": "072-rk3399-mmcd-sd-card-hot-plug.patch",
+      "source": [
+        "8ea8666d49a3c6cc6d8a9fdd8e8095df19e3d972"
+      ]
+    },
+    {
+      "file": "073-driver-block-stat-only-opens-partition-rescan-i-o-bounds.patch",
+      "source": [
+        "c396b1525853a59b11a395229f50aaed1f8d39e7"
+      ]
+    },
+    {
+      "file": "074-mountd-fsd-fsd-src-exfat-disk-rs.patch",
+      "source": [
+        "76e5795c7e112ea9becc566e03780f70379d8a6c"
+      ]
+    },
+    {
+      "file": "075-mountd-fsd-fsd-src-exfat-mod-rs.patch",
+      "source": [
+        "76e5795c7e112ea9becc566e03780f70379d8a6c"
+      ]
+    },
+    {
+      "file": "076-mountd-fsd-fsd-src-exfat-tests-rs.patch",
+      "source": [
+        "76e5795c7e112ea9becc566e03780f70379d8a6c"
+      ]
+    },
+    {
+      "file": "077-mountd-fsd-fsd-src-exfat-volume-rs.patch",
+      "source": [
+        "76e5795c7e112ea9becc566e03780f70379d8a6c"
+      ]
+    },
+    {
+      "file": "078-mountd-fsd-fsd-src-fat-rs.patch",
+      "source": [
+        "76e5795c7e112ea9becc566e03780f70379d8a6c"
+      ]
+    },
+    {
+      "file": "079-mountd-fsd-fsd-src-scheme-rs.patch",
+      "source": [
+        "76e5795c7e112ea9becc566e03780f70379d8a6c"
+      ]
+    },
+    {
+      "file": "080-mountd-fsd-mountd-src-main-rs.patch",
+      "source": [
+        "76e5795c7e112ea9becc566e03780f70379d8a6c"
+      ]
+    },
+    {
+      "file": "081-mountd-fsd-removable-media-mounted-only-on-request.patch",
+      "source": [
+        "76e5795c7e112ea9becc566e03780f70379d8a6c"
+      ]
+    },
+    {
+      "file": "082-initnsmgr-resolve-namespace-wildcards-live.patch",
+      "source": [
+        "f62f1938bccb04d186efff06804bf002ca5cf9b0"
+      ]
+    },
+    {
+      "file": "083-xhcid-acknowledge-port-changes-retry-missed-connections.patch",
+      "source": [
+        "eef62e05f5aa49cfac819db1319c71cb0a6fbdf0"
+      ]
+    },
+    {
+      "file": "084-udsd-implement-shutdown-2-on-stream-sockets.patch",
+      "source": [
+        "83dc0dffaee176c809717139ebf3ba49481fab4d"
+      ]
+    },
+    {
+      "file": "085-udsd-accept-so-rcvbuf-on-stream-sockets-like-so-sndbuf.patch",
+      "source": [
+        "ba80a524332ecca1206b40fa22c41945e9b65498"
+      ]
+    },
+    {
+      "file": "086-procmgr-always-deliver-sigchld-to-the-parent-of-an-exiting-process.patch",
+      "source": [
+        "244be6755c085417929dff6090ce20004947198f"
+      ]
+    },
+    {
+      "file": "087-rk3399-wifid-scheme-wifi-for-scanning-and-choosing-the-network.patch",
+      "source": [
+        "e4d99f930cc8208f73982f61d9b56e1b6ee79a98"
+      ]
+    },
+    {
+      "file": "088-rk3399-mmcd-fall-back-to-25-mhz-when-a-card-fails-at-50-mhz.patch",
+      "source": [
+        "8e9a62fae224ecd36613171a8f16b181f707216c"
+      ]
+    },
+    {
+      "file": "089-redox-slot-redox-slot-cargo-lock.patch",
+      "source": [
+        "00ac7f17062a15b7745215aaeceeedc6f74c8eb9"
+      ]
+    },
+    {
+      "file": "090-redox-slot-redox-slot-src-main-rs.patch",
+      "source": [
+        "00ac7f17062a15b7745215aaeceeedc6f74c8eb9"
+      ]
+    },
+    {
+      "file": "091-redox-slot-a-b-system-slots.patch",
+      "source": [
+        "00ac7f17062a15b7745215aaeceeedc6f74c8eb9"
+      ]
+    },
+    {
+      "file": "092-redox-slot-work-in-the-initfs-and-on-real-disks.patch",
+      "source": [
+        "b33dcd33b612101b3f39645bf91b71d461294a2f"
+      ]
+    },
+    {
+      "file": "093-redox-slot-status-say-when-a-slot-is-mounted-and-when-a-trial-is-c.patch",
+      "source": [
+        "a19cb99328995613481e8bad526be9e23fd87b28"
+      ]
+    },
+    {
+      "file": "094-redox-slot-run-on-a-thread-with-a-64-mib-stack.patch",
+      "source": [
+        "0c5b2a13825a004d1e41d9270370a62640a5cba3"
+      ]
+    },
+    {
+      "file": "095-dhcpd-retry-until-the-link-comes-up.patch",
+      "source": [
+        "b775dfae13b1b9a41152c3143d0df8ee2fa6d167"
+      ]
+    },
+    {
+      "file": "096-randd-seed-from-the-rk3399-trng-pool-all-entropy-sources.patch",
+      "source": [
+        "25940fded0b33e37ff6e2b4ee295ee0e05eda3c0"
+      ]
+    },
+    {
+      "file": "097-ohcid-drivers-usb-ohcid-src-ehci-rs.patch",
+      "source": [
+        "9605aa02b9f7312fe8a0cf1a4f009c1c95479bf2"
+      ]
+    },
+    {
+      "file": "098-ohcid-drivers-usb-uvcd-src-main-rs.patch",
+      "source": [
+        "9605aa02b9f7312fe8a0cf1a4f009c1c95479bf2"
+      ]
+    },
+    {
+      "file": "099-ohcid-drivers-usb-uvcd-src-uvc-rs.patch",
+      "source": [
+        "9605aa02b9f7312fe8a0cf1a4f009c1c95479bf2"
+      ]
+    },
+    {
+      "file": "100-ohcid-ehci-isochronous-in-streams-uvcd-usb-video-class-driver.patch",
+      "source": [
+        "9605aa02b9f7312fe8a0cf1a4f009c1c95479bf2"
+      ]
+    },
+    {
+      "file": "101-ohcid-copy-isochronous-records-in-slices.patch",
+      "source": [
+        "98cb3c20bc886d5eb3dc8fe79709efda4aadb27d"
+      ]
+    },
+    {
+      "file": "102-uvcd-survive-interrupted-scheme-socket-reads.patch",
+      "source": [
+        "58db6af334b03749aac4e1d108cfb1be0d263d25"
+      ]
+    },
+    {
+      "file": "103-scheme-utils-blocking-retries-interrupted-socket-reads.patch",
+      "source": [
+        "5a2eea612c746b7cba4ebd721658ad0a94aa960b"
+      ]
+    },
+    {
+      "file": "104-initnsmgr-let-a-restarted-daemon-take-over-its-scheme-name.patch",
+      "source": [
+        "74bca4c47d390db5960e53a1f9167eb277858502"
+      ]
+    },
+    {
+      "file": "105-initnsmgr-probe-a-scheme-s-provider-with-fstat.patch",
+      "source": [
+        "570caf41a3406083275d4c40970778142393d01e"
+      ]
+    },
+    {
+      "file": "106-rk3399-mmcd-hs200-with-hardware-tuning-on-the-emmc.patch",
+      "source": [
+        "a796087960ad44962cc9cb9c6a8c0e6c1b2b5d6e"
+      ]
+    },
+    {
+      "file": "107-rk3399-btd-drivers-bluetooth-rk3399-btd-src-gatt-rs.patch",
+      "source": [
+        "b8dab32107cace1cba971243cd2c16884a9a143f"
+      ]
+    },
+    {
+      "file": "108-rk3399-btd-drivers-bluetooth-rk3399-btd-src-le-rs.patch",
+      "source": [
+        "b8dab32107cace1cba971243cd2c16884a9a143f"
+      ]
+    },
+    {
+      "file": "109-rk3399-btd-drivers-bluetooth-rk3399-btd-src-smp-rs.patch",
+      "source": [
+        "b8dab32107cace1cba971243cd2c16884a9a143f"
+      ]
+    },
+    {
+      "file": "110-rk3399-btd-bluetooth-le-hid-host-pairing-bonding-hogp.patch",
+      "source": [
+        "b8dab32107cace1cba971243cd2c16884a9a143f"
+      ]
+    },
+    {
+      "file": "111-redox-slot-do-not-carry-the-image-being-installed-over-into-the-ne.patch",
+      "source": [
+        "588acf79ccd0006e704a5fe6c4ea4231ed638ad7"
+      ]
+    },
+    {
+      "file": "112-redox-slot-keep-bluetooth-bonds-across-updates.patch",
+      "source": [
+        "53f0c77e3ff82a04bee29918ac7818c5424f15cf"
+      ]
+    },
+    {
+      "file": "113-inputd-don-t-log-opens-of-the-scheme-root.patch",
+      "source": [
+        "f93ae3e1feb37e56ab30555c001d52e9dca55951"
+      ]
+    },
+    {
+      "file": "114-rk3399-powerd-ondemand-cpu-frequency-governor.patch",
+      "source": [
+        "71c439433dcf8387bd0ec772249733e2094eedb0"
+      ]
+    },
+    {
+      "file": "115-rk3399-powerd-sample-cpu-load-every-20-ms-jump-to-top-speed-at-60.patch",
+      "source": [
+        "d8738315a46563e0ee16e6200fad8bd3b50eebf3"
+      ]
+    },
+    {
+      "file": "116-rk3399-btd-drivers-bluetooth-rk3399-btd-src-bredr-rs.patch",
+      "source": [
+        "d6014c7e4b0cd24ea571c0aebc9d33ea960f38d8"
+      ]
+    },
+    {
+      "file": "117-rk3399-btd-classic-br-edr-hid-host.patch",
+      "source": [
+        "d6014c7e4b0cd24ea571c0aebc9d33ea960f38d8"
+      ]
+    },
+    {
+      "file": "118-rk3399-btd-drivers-bluetooth-rk3399-btd-src-a2dp-rs.patch",
+      "source": [
+        "27e708c9db6296c91571b2b4714e62258ac76713"
+      ]
+    },
+    {
+      "file": "119-rk3399-btd-a2dp-source-bluetooth-headphones-and-speakers.patch",
+      "source": [
+        "27e708c9db6296c91571b2b4714e62258ac76713"
+      ]
+    },
+    {
+      "file": "120-rk3399-mmcd-re-initialize-the-emmc-after-a-system-suspend.patch",
+      "source": [
+        "8e3c8617db3417e1ca57b603d36455035af83205"
+      ]
+    },
+    {
+      "file": "121-rk3399-powerd-suspend-file-and-rk808-sleep-state-preparation.patch",
+      "source": [
+        "2fd4febf06cdc31a6b5f92ed40be3c6133a64921"
+      ]
+    },
+    {
+      "file": "122-rk3399-wifid-restart-the-chip-after-a-system-suspend.patch",
+      "source": [
+        "f305a35cb943c19b4378fed1799feb42dac4da7a"
+      ]
+    },
+    {
+      "file": "123-ohcid-restart-ohci-ehci-controllers-after-a-system-suspend.patch",
+      "source": [
+        "ff8ddecd3c73cf44bdfddc72c058847a9b2dcd1c"
+      ]
+    },
+    {
+      "file": "124-rk3399-audiod-restart-codec-i2s-and-dma-after-a-system-suspend.patch",
+      "source": [
+        "8c70b2ce3c5c1eb4ec5879ee073b7d61367aa368"
+      ]
+    },
+    {
+      "file": "125-rk3399-powerd-restore-the-panel-and-arm-the-power-key-around-suspe.patch",
+      "source": [
+        "90b831dccdaf084347f0c8ab04073208a1d47b6f"
+      ]
+    },
+    {
+      "file": "126-rk3399-powerd-power-key-wake-modes-level-low-without-debounce-by-d.patch",
+      "source": [
+        "48b4e33c874541edd9ba0251aaced945a4884115"
+      ]
+    },
+    {
+      "file": "127-rk3399-powerd-suspend-with-a-single-write.patch",
+      "source": [
+        "d16607024b0e970aa8274d063d381044779f6515"
+      ]
+    },
+    {
+      "file": "128-rk3399-powerd-hold-the-gpio0-interrupt-so-the-power-key-can-wake-v.patch",
+      "source": [
+        "4262dcde64312c37f884026111d329228dbb271a"
+      ]
+    },
+    {
+      "file": "129-rk3399-powerd-open-the-gpio0-interrupt-with-o-creat.patch",
+      "source": [
+        "e9b62cc170102207435184d74c8c75539f699169"
+      ]
+    },
+    {
+      "file": "130-rk3399-btd-restart-the-controller-after-a-system-suspend-powerd-ra.patch",
+      "source": [
+        "9ac2fbf08f0fce28a9859231db177db19860bd4d"
+      ]
+    },
+    {
+      "file": "131-usbhidd-volume-media-and-brightness-keys.patch",
+      "source": [
+        "60fce5561e5bb45442d6970caa8462218913e638"
+      ]
+    },
+    {
+      "file": "132-pcid-rk3399-pcie-root-complex-nvmed-fixes-for-intx-and-small-queue.patch",
+      "source": [
+        "9b10b1cfc466aa213b8f531ee0153e7b815da846"
+      ]
+    },
+    {
+      "file": "133-rk3399-pcie-probe-late-from-the-rootfs-skip-a-device-that-stalled.patch",
+      "source": [
+        "e5e684edcfb8f1a386757a22faac005ecdcf68d7"
+      ]
+    },
+    {
+      "file": "134-driver-block-honour-byte-offsets-in-the-ring-disk-scheme-nvmed.patch",
+      "source": [
+        "b28036bd8b1b8286efc306f23d5d7baf2f02c810"
+      ]
+    },
+    {
+      "file": "135-pcid-hold-perst-500-ms-on-the-rk3399-nvmed-mark-a-panicked-probe.patch",
+      "source": [
+        "6000b5941932c1931dbfeb1666d011c05556a31c"
+      ]
+    },
+    {
+      "file": "136-rk3399-powerd-usb-c-port-fusb302-attach-detection-vbus-switch.patch",
+      "source": [
+        "00edacef4cf5c39a9f7ccb82468ad67614625e6c"
+      ]
+    },
+    {
+      "file": "137-xhcid-superspeed-on-the-pinebook-pro-usb-c-port.patch",
+      "source": [
+        "a38689ba76edb66cd25eabb5894e41bf34674041"
+      ]
+    },
+    {
+      "file": "138-xhcid-serve-the-scheme-from-several-threads.patch",
+      "source": [
+        "9514109a952bdb85d07c2b7d89b9de1401a54440"
+      ]
+    },
+    {
+      "file": "139-usbnetd-usb-ethernet-cdc-ecm.patch",
+      "source": [
+        "1d56eb6e595350f6b359ecb99f2dfd077be58f3b"
+      ]
+    },
+    {
+      "file": "140-redox-slot-carry-var-lib-pcid-into-the-new-slot.patch",
+      "source": [
+        "6c9d08b32a38dc464f021946332753232979e2b5"
+      ]
+    },
+    {
+      "file": "141-rk3399-powerd-write-replug-to-scheme-power-typec.patch",
+      "source": [
+        "03a0c554d08225385866574f585efdf2d4bf598e"
+      ]
+    },
+    {
+      "file": "142-xhcid-re-enumerate-a-replugged-device-no-locks-held-across-command.patch",
+      "source": [
+        "f4ed4583a734b736c4a3b4316d1df26e3f2aed2e"
+      ]
+    },
+    {
+      "file": "143-xhcid-superspeed-for-usb-c-devices-plugged-in-after-boot.patch",
+      "source": [
+        "1510bdbf52048f0cdfaca13e01397d36ce0f8446"
+      ]
+    },
+    {
+      "file": "144-rk3399-btd-avrcp-target-media-keys-and-a-discoverable-window.patch",
+      "source": [
+        "f1e1dd1d2fec92f550535a5dd28e3214f6751e8e"
+      ]
+    },
+    {
+      "file": "145-rk3399-spinord-spi-nor-flash-driver.patch",
+      "source": [
+        "edd8cf3b148782906ceae548b730314f24259e48"
+      ]
+    },
+    {
+      "file": "146-caps-lock-inputd-applies-it-to-letters-usbhidd-lights-the-led.patch",
+      "source": [
+        "36affeffbc119014e478702410b8e58413c1938d"
+      ]
+    },
+    {
+      "file": "147-rk3399-btd-drivers-bluetooth-rk3399-btd-src-hfp-rs.patch",
+      "source": [
+        "d3c8155f089a18de7773a462a0d8719966efed16"
+      ]
+    },
+    {
+      "file": "148-rk3399-btd-hands-free-profile-audio-gateway-rfcomm-at-sco-voice.patch",
+      "source": [
+        "d3c8155f089a18de7773a462a0d8719966efed16"
+      ]
+    },
+    {
+      "file": "149-usbnetd-cdc-ncm.patch",
+      "source": [
+        "d7bed0245c4008abceb93708b0639aa0df67543b"
+      ]
+    },
+    {
+      "file": "150-netstack-give-smoltcp-a-running-clock.patch",
+      "source": [
+        "24148983e12f294960a68ed81a113409cf634a54"
+      ]
+    },
+    {
+      "file": "151-rk3399-btd-give-the-radio-back-to-wi-fi-when-bluetooth-is-idle.patch",
+      "source": [
+        "6edb3c4ad1ea6cf140b68425ae91937e998add9b"
+      ]
+    },
+    {
+      "file": "152-rk3399-gpud-mali-t860-bring-up-first-gpu-jobs.patch",
+      "source": [
+        "ea880d07a17786912d72f5ed3fe4742aaa8e32e7"
+      ]
+    },
+    {
+      "file": "153-rk3399-gpud-first-gpu-rendering-a-fragment-job-clears-a-render-tar.patch",
+      "source": [
+        "7188809b469bfa4d1ab2f2ee69b68a918f7735c9"
+      ]
+    },
+    {
+      "file": "154-rk3399-gpud-keep-the-gpu-powered-down-while-unused.patch",
+      "source": [
+        "4848150ec52f5178eae9dc6c278357852c37b8fb"
+      ]
+    },
+    {
+      "file": "155-rk3399-gpud-drivers-graphics-rk3399-gpud-src-drm-rs.patch",
+      "source": [
+        "3112738c292a92bf56ab24645ffbe13ecc647933"
+      ]
+    },
+    {
+      "file": "156-rk3399-gpud-panfrost-compatible-drm-render-node.patch",
+      "source": [
+        "3112738c292a92bf56ab24645ffbe13ecc647933"
+      ]
+    },
+    {
+      "file": "157-cargo-lock-rk3399-gpud-scheme-dependencies.patch",
+      "source": [
+        "3403d9b62a14994a9afd56d9badfaac927f3167d"
+      ]
+    },
+    {
+      "file": "158-rk3399-gpud-t860-quirk-registers-gltri-gles-test.patch",
+      "source": [
+        "ec556cca3821d9c210ad4090eebe507925903739"
+      ]
+    },
+    {
+      "file": "159-rk3399-gpud-spin-before-sleeping-when-polling-the-gpu.patch",
+      "source": [
+        "7359635d4b9348eed97cfc90232274f9b27134dc"
+      ]
+    },
+    {
+      "file": "160-rk3399-gpud-glwin-test-gles2-in-an-orbital-window-via-egl.patch",
+      "source": [
+        "c70ddbbc33f7b1ebc123bb443fcc9c6982385652"
+      ]
+    },
+    {
+      "file": "161-rk3399-gpud-sdlgl-test-legacy-gl-through-sdl2-s-orbital-backend.patch",
+      "source": [
+        "f56bd7d310e35932109c0511dc46ba8e44a34daa"
+      ]
+    },
+    {
+      "file": "162-rk3399-gpud-read-thread-tls-alloc-and-afbc-features-from-the-gpu.patch",
+      "source": [
+        "fd5c9fae6e4d27599f0a4d5b9025b7ccb01d931d"
+      ]
+    },
+    {
+      "file": "163-rk3399-gpud-don-t-misreport-a-gpu-domain-power-up-as-failed.patch",
+      "source": [
+        "0ed1874d8a2797567b04c32a1d4d385054ae47b3"
+      ]
+    },
+    {
+      "file": "164-redox-slot-do-not-panic-when-stdout-is-closed.patch",
+      "source": [
+        "7317bdd3c51e37cc8a95fabfca0ae6ea2e33ec8e"
+      ]
+    },
+    {
+      "file": "165-netstack-don-t-hand-out-a-tcp-connection-before-its-handshake-comp.patch",
+      "source": [
+        "c5cf5cfce28633d86b8005fb3997ad9afe2d79c9"
+      ]
+    },
+    {
+      "file": "166-netstack-close-accepted-tcp-connections-properly-and-stop-leaking.patch",
+      "source": [
+        "b5d3cf67ca44c30140e85564874f678928912628"
+      ]
+    },
+    {
+      "file": "167-netstack-a-connected-dup-waits-for-a-tcp-handshake.patch",
+      "source": [
+        "97f0f28fcbbea6425fd7455d4de212c4a9be12aa"
+      ]
+    },
+    {
+      "file": "168-xhcid-interrupts-under-load-reactor-never-sleeps-through-a-request.patch",
+      "source": [
+        "53d072d5d221b9a6033c91bdb8eb436f623a23fe"
+      ]
+    },
+    {
+      "file": "169-usbnetd-prefer-ecm-over-ncm-traffic-counters.patch",
+      "source": [
+        "12c22cee7e4ac52e4ea93033fd8642663ba6bf38"
+      ]
+    },
+    {
+      "file": "170-netstack-several-network-adapters-added-and-removed-while-running.patch",
+      "source": [
+        "01121455541ef080c892dd7edffb5044f94b7716"
+      ]
+    },
+    {
+      "file": "171-dhcpd-watch-every-interface-resend-discover-claim-the-interface.patch",
+      "source": [
+        "563740c45636406f5ea0d7ebb54bee59f4187d71"
+      ]
+    },
+    {
+      "file": "172-netstack-drop-an-adapter-whose-driver-went-away.patch",
+      "source": [
+        "949ddeb3eed52b1fc576c9fe6f1d37fafaa8295c"
+      ]
+    },
+    {
+      "file": "173-netstack-refresh-arp-entries-in-use-before-they-expire.patch",
+      "source": [
+        "f13ee3be8da67e4794194c51fdecec581f2367d8"
+      ]
+    },
+    {
+      "file": "174-rk3399-audiod-poll-once-a-second-when-idle.patch",
+      "source": [
+        "ab8e87dcedde0615b0cb371ebbf528147b604d2c"
+      ]
+    },
+    {
+      "file": "175-audiod-stop-feeding-the-driver-while-nothing-plays.patch",
+      "source": [
+        "7ce7fcba207411c6af8f6ac52ded8ff59d575713"
+      ]
+    },
+    {
+      "file": "176-audiod-keep-mixing-while-a-record-handle-is-open.patch",
+      "source": [
+        "110e4a80182dbb57182600c792a49bb2074dc299"
+      ]
+    },
+    {
+      "file": "177-procmgr-end-the-process-when-a-thread-dies-of-a-cpu-exception.patch",
+      "source": [
+        "9426c265eb90c750963f9ab1934ac179609e976e"
+      ]
+    },
+    {
+      "file": "178-ptyd-report-the-pty-number-while-the-pty-is-still-locked.patch",
+      "source": [
+        "0ec320ed0fcbbe64618c66fcdc571f0bcb109181"
+      ]
+    },
+    {
+      "file": "179-udsd-give-the-second-socket-of-a-dgram-socketpair-a-send-buffer.patch",
+      "source": [
+        "b07d39731d63b504f5ecc55924d3192911e8dbd8"
+      ]
+    },
+    {
+      "file": "180-nvmed-honor-mdts-and-use-prp-lists-instead-of-8-kib-commands.patch",
+      "source": [
+        "ac1dd157acffd557d33a42051a12c30447781353"
+      ]
+    },
+    {
+      "file": "181-rk3399-wifid-read-frames-the-card-never-announced.patch",
+      "source": [
+        "74cacb060d70997987d1d3272af7d57db0eee4eb"
+      ]
+    },
+    {
+      "file": "182-zerod-dev-null-and-dev-zero-poll-as-ready-null-s-fpath-says-null.patch",
+      "source": [
+        "a42582086643809a9f65e3b041296da4bc0f6a60"
+      ]
+    },
+    {
+      "file": "183-makefile-dev-fd-scheme-libc-fd.patch",
+      "source": [
+        "5021632fd7ba1aa779f28a673b74cececff62586"
+      ]
+    },
+    {
+      "file": "184-mountd-mount-umount-and-lsblk-commands.patch",
+      "source": [
+        "f3fd3c303066a4dcf9db043a63e0dfbb3eb838e1"
+      ]
+    },
+    {
+      "file": "185-xhcid-ohcid-list-directories-with-getdents.patch",
+      "source": [
+        "91b364fc9587c3c99ff7e321e2b5e72d7965502c"
+      ]
+    },
+    {
+      "file": "186-lsusb-list-usb-devices.patch",
+      "source": [
+        "3f08f9d97e033f94ec4f9a1351a41ff0a8f6de02"
+      ]
+    },
+    {
+      "file": "187-pcid-read-only-config-file-per-device-lspci.patch",
+      "source": [
+        "2260a2760a4340a46eaf824485980e626357885c"
+      ]
+    },
+    {
+      "file": "188-netstack-netcfg-directories-answer-getdents-enoent-for-missing-nod.patch",
+      "source": [
+        "e3ec8839cb440f5055a70110adc54e25cc32bc82"
+      ]
+    },
+    {
+      "file": "189-ip-iproute2-style-network-configuration-command.patch",
+      "source": [
+        "4fe0d4a5727ec96d19308590820ea49266c07f25"
+      ]
+    },
+    {
+      "file": "190-logd-scheme-log-backlog-drop-sinks-whose-reader-is-gone.patch",
+      "source": [
+        "832177c34ef8aa77c6946bf95e8b28422825ed4c"
+      ]
+    },
+    {
+      "file": "191-netstack-netcfg-sockets-list-netstat-and-ss.patch",
+      "source": [
+        "cbebd36707d9f343c42f6fd007403da45ef34e91"
+      ]
+    },
+    {
+      "file": "192-netstack-released-ports-come-back-icmp-errors-for-a-udp-port.patch",
+      "source": [
+        "f1a15429ade7869d7ffc0dc0b62c0059ff6dba66"
+      ]
+    },
+    {
+      "file": "193-netstack-settings-of-unbound-sockets-eagain-on-socket-timeouts.patch",
+      "source": [
+        "082381bc54b0d96ae2f1b5c4363fe32e513d6293"
+      ]
+    },
+    {
+      "file": "194-init-clear-the-login-records-var-run-utmp-at-boot.patch",
+      "source": [
+        "527b0184de928ebab765f469d3c74d6b3dcc7380"
+      ]
+    },
+    {
+      "file": "195-procmgr-root-only-fds-pid-and-fds-pid-n.patch",
+      "source": [
+        "df9b34e56859ee761e76ac9659361f01dc0408a0"
+      ]
+    },
+    {
+      "file": "196-init-reap-all-children-waitpid-1-not-only-its-process-group.patch",
+      "source": [
+        "f50b4318c9a82baf3b07e77884d7c6f8eac11447"
+      ]
+    },
+    {
+      "file": "197-procmgr-give-init-the-exiting-process-s-pending-child-statuses.patch",
+      "source": [
+        "5281f6453f34f09fb70b89bba9941ad44f9b16fa"
+      ]
+    },
+    {
+      "file": "198-procmgr-accept-fcntl-and-fsync-on-the-ps-and-fds-text-files.patch",
+      "source": [
+        "0782d5ff6e88eaf578bc0dc12c9402d5003de3b1"
+      ]
+    },
+    {
+      "file": "199-procmgr-answer-fstat-and-fsync-std-fs-calls-on-the-ps-and-fds-file.patch",
+      "source": [
+        "48ab61371d645e30e3edcde26bb912d92f3123b8"
+      ]
+    },
+    {
+      "file": "200-ptyd-send-sigwinch-to-the-foreground-group-when-the-window-size-ch.patch",
+      "source": [
+        "a42850ec80d91643b61fc42bc877488f26c74d3a"
+      ]
+    },
+    {
+      "file": "201-ptyd-signal-the-tcsetpgrp-foreground-group-first.patch",
+      "source": [
+        "6b3ffa7132612150d057cece64f14333e9937985"
+      ]
+    },
+    {
+      "file": "202-redox-slot-keep-the-ssh-host-keys-and-the-sshd-switch-across-insta.patch",
+      "source": [
+        "881a33ecbccd90d70ac315531c6908c45f584824"
+      ]
+    },
+    {
+      "file": "203-redox-slot-keep-the-ml-dsa-ssh-host-key-too.patch",
+      "source": [
+        "ec885751345bd721af8257b285e9c8000730a88d"
+      ]
+    },
+    {
+      "file": "204-ptyd-terminals-have-a-mode-and-owner-fchmod-fchown.patch",
+      "source": [
+        "95af3df21363b6097e871c0521c16182705d8392"
+      ]
+    },
+    {
+      "file": "205-netstack-a-tcp-handle-keeps-its-port-release-it-from-there.patch",
+      "source": [
+        "5f560222d6ecbc046b124fb6058fbb22cffcb43c"
+      ]
+    },
+    {
+      "file": "206-netstack-listen-again-on-a-port-that-only-old-connections-hold.patch",
+      "source": [
+        "3edb169a7e37319c3282e3eeb31cab0a2016f681"
+      ]
+    },
+    {
+      "file": "207-procmgr-scheme-proc-trace-pid-a-trace-handle-of-the-main-thread.patch",
+      "source": [
+        "dc0a2fcf3b65b2780c602e2f74acfeb15e4fb58b"
+      ]
+    },
+    {
+      "file": "208-procmgr-trace-pid-regs-int-regs-float-and-debug-regs-for-debuggers.patch",
+      "source": [
+        "c18608a459c644ee55dfab5a8402aaf43628fbb4"
+      ]
+    },
+    {
+      "file": "209-redox-slot-mark-good-tell-the-kernel-the-trial-boot-made-it.patch",
+      "source": [
+        "b0b70fa3a2ce80b3f08f563bf209ecc71ea4f700"
+      ]
+    },
+    {
+      "file": "210-redox-slot-put-copy-a-file-into-the-slot-that-is-not-running.patch",
+      "source": [
+        "d964191bc22feb1419399f7b91cf839b37b3c227"
+      ]
+    },
+    {
+      "file": "211-redox-slot-boot-ls-boot-get-and-boot-put-for-the-boot-partition.patch",
+      "source": [
+        "58687d77a1199a769e8db4fc338050fe7f7de0ea"
+      ]
+    },
+    {
+      "file": "212-initfs-strip-the-binaries.patch",
+      "source": [
+        "ff87238d664d626b57a86e22da86867b736df178"
+      ]
+    },
+    {
+      "file": "213-rk3399-audiod-record-and-play-through-a-bluetooth-hands-free-heads.patch",
+      "source": [
+        "d4731811a9684e3e842cd4ea0d41d58e4d84ceec"
+      ]
+    },
+    {
+      "file": "214-rk3399-audiod-poll-timer-for-one-deadline-per-timer-handle.patch",
+      "source": [
+        "27cec167485cb0aebea70a105280efb1a943f21e"
+      ]
+    },
+    {
+      "file": "215-ipcd-example-arm-the-timer-s-next-deadline-after-each-event.patch",
+      "source": [
+        "d6d487fd03c0106c3c9570bb2110bd55425638c8"
+      ]
+    },
+    {
+      "file": "216-procmgr-fence-between-a-process-signal-s-pending-bit-and-the-threa.patch",
+      "source": [
+        "5723e58b523ce7241926225af42d9c6f53f738d5"
+      ]
+    },
+    {
+      "file": "217-init-d-keep-the-last-four-boots-kernel-logs-in-var-log-kernel.patch",
+      "source": [
+        "6362c72a3fbdb06a00900540ff1b2485490932c6"
+      ]
+    },
+    {
+      "file": "218-ptyd-make-packet-mode-tiocpkt-switchable-for-plain-data-masters.patch",
+      "source": [
+        "560e4c6188efaff06d6ef7a0cc370bf7f117c12c"
+      ]
+    },
+    {
+      "file": "219-ptyd-fix-the-build-of-the-master-read-s-plain-data-branch.patch",
+      "source": [
+        "9cbdc0969b11f94dc4c520d3e396964578596a55"
+      ]
+    },
+    {
+      "file": "220-netstack-fstat-on-sockets-reports-s-ifsock.patch",
+      "source": [
+        "7213d86bd4a3b98b202dc40f4e4725cb73a145f9"
+      ]
+    },
+    {
+      "file": "221-procmgr-kill-1-leaves-out-init-and-the-caller.patch",
+      "source": [
+        "5adf40b9fb7252250f46ec82ec5b8bc0a0d45f04"
+      ]
+    },
+    {
+      "file": "222-udsd-bound-stream-socket-buffers-256-kib.patch",
+      "source": [
+        "a63d5a3c7ce987993f84263d44d9e5c618fd554e"
+      ]
+    },
+    {
+      "file": "223-udsd-bound-datagram-socket-queues-256-kib.patch",
+      "source": [
+        "137db10a6173381925da48f762000af42a96389a"
+      ]
+    },
+    {
+      "file": "224-udsd-accept-so-reuseaddr-so-reuseport-so-keepalive-so-sndbuf-floor.patch",
+      "source": [
+        "ad84efae5963f28a0b4f03458354f4f559c9aad0"
+      ]
+    },
+    {
+      "file": "225-ptyd-master-reports-hang-up-eio-readable-when-the-slaves-close.patch",
+      "source": [
+        "c1483af4773c6ea03febefe550575772835e466c"
+      ]
+    },
+    {
+      "file": "226-netstack-a-listening-tcp-socket-is-readable-only-with-a-connection.patch",
+      "source": [
+        "f6270fd3d275b51cd96cf3fd6049a30e5eadb832"
+      ]
+    },
+    {
+      "file": "227-netstack-tcp-listen-backlog.patch",
+      "source": [
+        "db7587226f0b26027c45a3defbdd8fbd2756b1e9"
+      ]
+    },
+    {
+      "file": "228-netstack-keep-so-reuseaddr-and-other-on-off-socket-options.patch",
+      "source": [
+        "c467cff2c0c4e7a6bae875e3d566f1c75120d571"
+      ]
+    },
+    {
+      "file": "229-netstack-enotconn-for-i-o-and-getpeername-on-an-unconnected-socket.patch",
+      "source": [
+        "a7a744f5cece184d5f1a9c7b0c8985bee4854685"
+      ]
+    },
+    {
+      "file": "230-netstack-bind-an-unbound-udp-socket-on-its-first-send-or-connect.patch",
+      "source": [
+        "c8b37e830bb6c85123cd59eaa29fd31588961848"
+      ]
+    },
+    {
+      "file": "231-netstack-an-event-reports-all-the-readiness-of-the-socket.patch",
+      "source": [
+        "e51e8c151cd598473d19698a7bece01d22148a00"
+      ]
+    },
+    {
+      "file": "232-netstack-refill-tcp-listeners-between-the-packets-of-a-poll.patch",
+      "source": [
+        "14232ca920c247fedb4c0b0719ad42392244977c"
+      ]
+    },
+    {
+      "file": "233-netstack-a-write-that-leaves-room-is-no-new-event-write-edge.patch",
+      "source": [
+        "175c0ea0dc8f915d0244dd649508d61d82eec530"
+      ]
+    },
+    {
+      "file": "234-udsd-send-a-datagram-to-an-address-two-fd-sendmsg.patch",
+      "source": [
+        "f5a83c94944295a239f9da3f288bcb7288cd33f4"
+      ]
+    },
+    {
+      "file": "235-netstack-connect-on-a-bound-tcp-socket-connects-from-its-port.patch",
+      "source": [
+        "c427499c6ed09e800d62b70d699218331fbe5a09"
+      ]
+    },
+    {
+      "file": "236-netstack-tcp-recvmsg-returns-an-empty-message-at-end-of-stream.patch",
+      "source": [
+        "66812d8ea333008a964b87820dc8b8bb2284b18c"
+      ]
+    },
+    {
+      "file": "237-netstack-no-panics-on-short-udp-buffers-or-failed-sends-msg-peek.patch",
+      "source": [
+        "64a299a20e90e533962420cabfdf5222f92162c3"
+      ]
+    },
+    {
+      "file": "238-udsd-a-stream-connect-completes-once-queued-at-the-listener.patch",
+      "source": [
+        "47f211589b5d2986409b368934ab98c425987952"
+      ]
+    },
+    {
+      "file": "239-netstack-reset-a-tcp-connection-closed-with-unread-data.patch",
+      "source": [
+        "87d15944fcbc807b7daa4d80e7a2c4438b1861d9"
+      ]
+    },
+    {
+      "file": "240-netstack-udp-recvmsg-reports-the-datagram-s-length-msg-trunc.patch",
+      "source": [
+        "43265a01226d53fbf0e0a51c0e0839380df4a1ce"
+      ]
+    },
+    {
+      "file": "241-udsd-getpeername-reports-a-peer-that-has-closed.patch",
+      "source": [
+        "a9da5d8f485f455e191261419af100e7976aa67b"
+      ]
+    },
+    {
+      "file": "242-udsd-keep-a-stream-connection-whose-client-closed-before-accept.patch",
+      "source": [
+        "e5e18a1f01c64559fb7be8db40ef4f66d2057f19"
+      ]
+    },
+    {
+      "file": "243-udsd-msg-peek-on-stream-sockets-repeat-connect-gives-eisconn.patch",
+      "source": [
+        "222242dd621bcddb95aec98ff8455e8ebb752a39"
+      ]
+    },
+    {
+      "file": "244-udsd-sendmsg-and-fd-passing-before-accept-park-with-the-client.patch",
+      "source": [
+        "462fd26af7b120908d4743accac5fc64f3ac75bd"
+      ]
+    },
+    {
+      "file": "245-udsd-a-stream-send-takes-only-what-fits-under-the-send-limit.patch",
+      "source": [
+        "93527357206c56ec8ace087ad0fb792a49b1bda6"
+      ]
+    },
+    {
+      "file": "246-procmgr-keep-pending-signals-across-exec.patch",
+      "source": [
+        "f9d0dcf6fc25256e02496acbd714ed06e9feeb36"
+      ]
+    },
+    {
+      "file": "247-netstack-tcp-nodelay.patch",
+      "source": [
+        "24bc27eb362c654740b2c58c1656ee5453681cb8"
+      ]
+    },
+    {
+      "file": "248-netstack-report-tcp-resets-like-other-systems.patch",
+      "source": [
+        "c063a4f4321ef22ad51d87ebea8683d7fae892fb"
+      ]
+    },
+    {
+      "file": "249-procmgr-a-forked-child-starts-with-no-pending-signals.patch",
+      "source": [
+        "3df1c77a7c203e7802cd5cb05838014c0ba57c99"
+      ]
+    },
+    {
+      "file": "250-netstack-socket-level-options-work-again.patch",
+      "source": [
+        "141af683b1bf1ec486d2aa93b4797b0f62f8d636"
+      ]
+    },
+    {
+      "file": "251-udsd-do-not-notify-the-listener-of-data-sent-before-accept.patch",
+      "source": [
+        "f46bb43613ca596f9ea11b764037e82c9dc176b8"
+      ]
+    },
+    {
+      "file": "252-netstack-an-unbound-socket-can-be-watched-and-is-writable.patch",
+      "source": [
+        "6d7ffccf03a5a6f57afb1d016586883417169cbf"
+      ]
+    },
+    {
+      "file": "253-netstack-fragment-and-reassemble-ipv4-datagrams.patch",
+      "source": [
+        "dd1511d2188cc1f3198906e1b77e291ee97c444e"
+      ]
+    },
+    {
+      "file": "254-netstack-receive-full-size-ethernet-frames-mtu-1500.patch",
+      "source": [
+        "49ee89b79941ec6a89a09cc752d8db737fcac165"
+      ]
+    },
+    {
+      "file": "255-netstack-keep-up-to-64-connections-waiting-for-accept.patch",
+      "source": [
+        "28533447563a697cb6e99310862ed6c9553a023a"
+      ]
+    },
+    {
+      "file": "256-netstack-wake-up-for-every-socket-deadline-not-only-after-a-time-e.patch",
+      "source": [
+        "3dadb3aa197826f44685f0da37852ec65b7dfd97"
+      ]
+    },
+    {
+      "file": "257-netstack-track-the-one-armed-time-event-not-a-set-of-them.patch",
+      "source": [
+        "3f4316b9dc0be0a0770544ad15344249575ecb2d"
+      ]
+    },
+    {
+      "file": "258-procmgr-trace-pid-n-names-thread-n-of-a-process.patch",
+      "source": [
+        "ee9271c18b82bbd17c0e813546a737595b628c1a"
+      ]
+    },
+    {
+      "file": "259-ipcd-an-unlinked-shm-object-no-longer-answers-to-its-name.patch",
+      "source": [
+        "019f4ddf29a31e84adbba738b3789e8563c2df45"
+      ]
+    },
+    {
+      "file": "260-udsd-unbind-a-stream-socket-that-bind-already-set-listening.patch",
+      "source": [
+        "9082e8c2a87a69f093fe3d6891fabb89184febd4"
+      ]
+    },
+    {
+      "file": "261-udsd-refuse-connections-to-a-closed-unix-socket.patch",
+      "source": [
+        "2f709013f11dbd5b393c7feefd398b572fd14ac7"
+      ]
+    },
+    {
+      "file": "262-netstack-a-tcp-connect-fails-with-etimedout-after-127-s-without-an.patch",
+      "source": [
+        "b0dc8db1b082365d421f8cccdb4052a0eb564c01"
+      ]
+    },
+    {
+      "file": "263-netstack-a-bound-tcp-socket-takes-connections-only-after-listen.patch",
+      "source": [
+        "f7ec1d6b5f6e1c28803be8352a34604d2fb03828"
+      ]
+    },
+    {
+      "file": "264-netstack-tcp-getpeername-is-enotconn-without-a-peer.patch",
+      "source": [
+        "df9a215d10334afbfe7b3a0f8572fc0dedfbd42c"
+      ]
+    },
+    {
+      "file": "265-netstack-connected-udp-sockets-take-the-route-s-source-address.patch",
+      "source": [
+        "d613362687a243856d492c38af68e12fde307c50"
+      ]
+    },
+    {
+      "file": "266-procmgr-waitpid-skips-stop-continue-statuses-it-was-not-asked-for.patch",
+      "source": [
+        "67bec31ff23cdab5f0f32b8401864114f9e2330c"
+      ]
+    },
+    {
+      "file": "267-procmgr-waitid-s-wnowait-and-waiting-without-terminated-children.patch",
+      "source": [
+        "da9f3cb91c0c40f2c081270f7646893ee922fd1b"
+      ]
+    },
+    {
+      "file": "268-netstack-recvmsg-after-shutdown-shut-rd-is-end-of-file.patch",
+      "source": [
+        "a930e6201f44674e60fed9ebc0c17338d36a8b1c"
+      ]
+    },
+    {
+      "file": "269-udsd-posix-errors-and-readiness-for-unix-stream-sockets.patch",
+      "source": [
+        "bc8ece541540564fa050d54f8e32d0f8fb2d5d16"
+      ]
+    },
+    {
+      "file": "270-ptyd-procmgr-controlling-terminals-belong-to-sessions.patch",
+      "source": [
+        "d7704fc0d602297df11ef9461676a686b006bb63"
+      ]
+    },
+    {
+      "file": "271-getty-make-the-terminal-the-login-session-s-controlling-terminal.patch",
+      "source": [
+        "60478d4f1971338860d3d7683c664a1f68c82daa"
+      ]
+    },
+    {
+      "file": "272-netstack-bind-twice-is-einval-bind-to-another-host-s-address-is-ea.patch",
+      "source": [
+        "1a84bcc8f1296686c2159f3b2fae7e896be7fd48"
+      ]
+    },
+    {
+      "file": "273-netstack-errors-of-a-udp-socket-without-a-peer-as-on-linux.patch",
+      "source": [
+        "0f75027a8220fe59f3c402430f6ba70d600e1a5a"
+      ]
+    },
+    {
+      "file": "274--dev-console-the-kernel-s-debug-console.patch",
+      "source": [
+        "c787aa0f4752ee9dd24be70a972f991165a805d2"
+      ]
+    },
+    {
+      "file": "275-udsd-a-hung-up-stream-socket-is-not-writable.patch",
+      "source": [
+        "cf347e588b4e746a607c773dea9c8f1d074e9dad"
+      ]
+    },
+    {
+      "file": "276-procmgr-priorities-of-process-groups-and-users.patch",
+      "source": [
+        "12c04c265eac02c9e9e532cc8533c49f48039432"
+      ]
+    },
+    {
+      "file": "277-netstack-a-subnet-s-broadcast-address-is-bindable.patch",
+      "source": [
+        "0b91359460bd5cd5a721a6b2680aceaf0b2a17fc"
+      ]
+    },
+    {
+      "file": "278-ipcd-system-v-shared-memory-scheme-sysvshm.patch",
+      "source": [
+        "b2df0d1faedbeee9b4e73218813b3ebb89da4778"
+      ]
+    },
+    {
+      "file": "279-ipcd-ipcd-src-sysvmsg-rs.patch",
+      "source": [
+        "4d0e09206bc3ca6149882a8065d54b2f040df338",
+        "d60c4494079df0eb4e43ac3540020e7f432fb688"
+      ]
+    },
+    {
+      "file": "280-ipcd-ipcd-src-sysvsem-rs.patch",
+      "source": [
+        "4d0e09206bc3ca6149882a8065d54b2f040df338",
+        "d60c4494079df0eb4e43ac3540020e7f432fb688"
+      ]
+    },
+    {
+      "file": "281-ipcd-system-v-message-queues-sysvmsg-and-semaphores-sysvsem.patch",
+      "source": [
+        "4d0e09206bc3ca6149882a8065d54b2f040df338",
+        "d60c4494079df0eb4e43ac3540020e7f432fb688"
+      ]
+    },
+    {
+      "file": "282-ipcd-posix-message-queues-mqueue.patch",
+      "source": [
+        "20e096e7d4e1743df1f04684480c6afe7234514d"
+      ]
+    },
+    {
+      "file": "283-ipcd-mqueue-the-attr-handle-reads-from-the-start.patch",
+      "source": [
+        "34be99d6645f61264b382f80f73a5a4d5d17bc49"
+      ]
+    },
+    {
+      "file": "284-procmgr-queue-the-information-of-standard-signals-sent-by-sigqueue.patch",
+      "source": [
+        "904fcfcec32089b119e35fe43f4e0c5a94a27844"
+      ]
+    },
+    {
+      "file": "285-netstack-econnrefused-after-a-udp-datagram-to-a-closed-local-port.patch",
+      "source": [
+        "20149a6a54511feb1b496099b6c40759aaa0b68b"
+      ]
+    },
+    {
+      "file": "286-netstack-pollerr-while-a-socket-error-is-pending-pollin-after-shut.patch",
+      "source": [
+        "f7c4ce673d8c1e0ba9191915b37489cf73ed6336"
+      ]
+    },
+    {
+      "file": "287-netstack-name-event-err-itself-and-keep-it-in-fevent-s-answer.patch",
+      "source": [
+        "c38b6d0c1096f400a2f647d69fd8b80d647040a3"
+      ]
+    },
+    {
+      "file": "288-netstack-deliver-packets-to-the-host-s-own-addresses-through-loopb.patch",
+      "source": [
+        "6014a2a50fd4f8aa08095b73f08a78dfc92c668b"
+      ]
+    },
+    {
+      "file": "289-netstack-udp-peer-0-0-0-0-peers-on-port-0-and-reconnecting.patch",
+      "source": [
+        "7673e5f726fb6e171912071ee8b2e4963479790e"
+      ]
+    },
+    {
+      "file": "290-netstack-udp-sockets-that-all-set-so-reuseaddr-share-a-port.patch",
+      "source": [
+        "15231eb0d68de93de3c5dfed78ff48b759a3d286"
+      ]
+    },
+    {
+      "file": "291-netstack-getpeername-of-a-udp-socket-whose-peer-port-is-0-is-enotc.patch",
+      "source": [
+        "ddb3a42728132824dddf3f1ef9e96f43535fce9b"
+      ]
+    },
+    {
+      "file": "292-netstack-a-udp-socket-connected-to-a-broadcast-address-gets-a-sour.patch",
+      "source": [
+        "154071a32a1ed475e9fc17459ed9933d6c14df39"
+      ]
+    },
+    {
+      "file": "293-rk3399-mmcd-pick-the-sd-sample-phase-that-works-at-50-mhz.patch",
+      "source": [
+        "4159a4e36f65df7b2a99c42cf18044f7f2da28b2"
+      ]
+    },
+    {
+      "file": "294-rk3399-powerd-setting-the-rtc-keeps-a-system-clock-already-in-that.patch",
+      "source": [
+        "783aa6b50a5e68c02b335b8b05f9f8860ab5dddf"
+      ]
+    },
+    {
+      "file": "295-udsd-recvmsg-on-a-client-that-is-not-accepted-yet-waits-as-read-do.patch",
+      "source": [
+        "2c43175d342d4b9365e5993ba2da8236d9039ca9"
+      ]
+    },
+    {
+      "file": "296-procmgr-rlimit-nofile-starts-at-1024-hard-limit-65536.patch",
+      "source": [
+        "0b3d4634aa4d618dcb716cbad933245e806ce8d1"
+      ]
+    },
+    {
+      "file": "297-procmgr-sigkill-a-child-that-was-never-started.patch",
+      "source": [
+        "4c297598a9b6290233a2693b12583655d36ece7c",
+        "2d0356c47d558f1ac3301b6a3ca091cd6ee85170"
+      ]
+    }
+  ]
+}

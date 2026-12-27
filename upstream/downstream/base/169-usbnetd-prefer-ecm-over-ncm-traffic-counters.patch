@@ -1,0 +1,125 @@
+diff --git a/drivers/net/usbnetd/src/main.rs b/drivers/net/usbnetd/src/main.rs
+index fa531dca9917062913c7355530d5c32fd3241efd..f3432e84c9c1c3f772138b815fe267309b9c9fcc 100644
+--- a/drivers/net/usbnetd/src/main.rs
++++ b/drivers/net/usbnetd/src/main.rs
+@@ -72,14 +72,21 @@ struct Function {
+ 
+ impl Function {
+     fn find(confs: &[ConfDesc], control_if: u8) -> Option<Self> {
+-        let conf = confs.iter().find(|c| {
+-            c.interface_descs.iter().any(|i| {
+-                i.number == control_if
+-                    && i.alternate_setting == 0
+-                    && i.class == CLASS_CDC
+-                    && (i.sub_class == SUBCLASS_ECM || i.sub_class == ncm::SUBCLASS_NCM)
++        let with_control = |sub_class: u8| {
++            confs.iter().find(|c| {
++                c.interface_descs.iter().any(|i| {
++                    i.number == control_if
++                        && i.alternate_setting == 0
++                        && i.class == CLASS_CDC
++                        && i.sub_class == sub_class
++                })
+             })
+-        })?;
++        };
++        // ECM when the device has both: the RTL8156 receives in its NCM
++        // configuration but nothing it sends reaches the wire (with
++        // blocks that follow the specification), while ECM works both
++        // ways. Devices with only NCM use NCM.
++        let conf = with_control(SUBCLASS_ECM).or_else(|| with_control(ncm::SUBCLASS_NCM))?;
+         let ctl = conf
+             .interface_descs
+             .iter()
+@@ -210,8 +217,48 @@ impl NetworkAdapter for Adapter {
+     }
+ }
+ 
++/// Traffic counters, logged every minute while they change (see stats_thread).
++mod stats {
++    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
++    pub static RX_TRANSFERS: AtomicU64 = AtomicU64::new(0);
++    pub static RX_FRAMES: AtomicU64 = AtomicU64::new(0);
++    /// Receive transfers with data but no frame in them.
++    pub static RX_UNPARSED: AtomicU64 = AtomicU64::new(0);
++    pub static TX_TRANSFERS: AtomicU64 = AtomicU64::new(0);
++    pub static TX_FRAMES: AtomicU64 = AtomicU64::new(0);
++    pub static ERRORS: AtomicU64 = AtomicU64::new(0);
++
++    pub fn add(counter: &AtomicU64, n: u64) -> u64 {
++        counter.fetch_add(n, Relaxed) + n
++    }
++    pub fn snapshot() -> [u64; 6] {
++        [&RX_TRANSFERS, &RX_FRAMES, &RX_UNPARSED, &TX_TRANSFERS, &TX_FRAMES, &ERRORS]
++            .map(|c| c.load(Relaxed))
++    }
++}
++
++fn hex_head(data: &[u8]) -> String {
++    data.iter().take(32).map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" ")
++}
++
++fn stats_thread() {
++    let mut last = stats::snapshot();
++    loop {
++        thread::sleep(Duration::from_secs(60));
++        let now = stats::snapshot();
++        if now != last {
++            let [rx_t, rx_f, rx_u, tx_t, tx_f, err] = now;
++            info!(
++                "usbnetd: received {rx_f} frames in {rx_t} transfers ({rx_u} without frames), sent {tx_f} frames in {tx_t} transfers, {err} transfer errors"
++            );
++            last = now;
++        }
++    }
++}
++
+ /// Transfer errors other than a stall mean the device is gone.
+ fn recover(ep: &mut XhciEndpHandle, what: &str, kind: PortTransferStatusKind) {
++    stats::add(&stats::ERRORS, 1);
+     warn!("usbnetd: {what}: {kind:?}, resetting the endpoint");
+     if let Err(err) = ep.reset(false) {
+         fail(format!("{what}: endpoint reset failed: {err}"));
+@@ -246,9 +293,14 @@ fn rx_thread(
+         } else {
+             Vec::new()
+         };
++        stats::add(&stats::RX_TRANSFERS, 1);
+         if frames.is_empty() {
++            if n > 0 && stats::add(&stats::RX_UNPARSED, 1) <= 3 {
++                info!("usbnetd: {n} bytes received without a frame: {}", hex_head(&buf[..n]));
++            }
+             continue;
+         }
++        stats::add(&stats::RX_FRAMES, frames.len() as u64);
+         let was_empty = {
+             let mut s = shared.lock().unwrap();
+             let was_empty = s.rx.is_empty();
+@@ -305,6 +357,10 @@ fn ncm_tx_thread(mut ep: XhciEndpHandle, mps: usize, params: NtbParams, frames:
+         drop(batch);
+         seq = seq.wrapping_add(1);
+         queued.drain(..n);
++        stats::add(&stats::TX_FRAMES, n as u64);
++        if stats::add(&stats::TX_TRANSFERS, 1) <= 2 {
++            info!("usbnetd: sending {} bytes, {n} frames: {}", ntb.len(), hex_head(&ntb));
++        }
+         send(&mut ep, &ntb);
+     }
+ }
+@@ -316,6 +372,8 @@ fn tx_thread(mut ep: XhciEndpHandle, mps: usize, frames: Receiver<Vec<u8>>) {
+         if frame.len() % mps == 0 {
+             frame.push(0);
+         }
++        stats::add(&stats::TX_FRAMES, 1);
++        stats::add(&stats::TX_TRANSFERS, 1);
+         send(&mut ep, &frame);
+     }
+ }
+@@ -469,6 +527,7 @@ fn main() {
+         let ep = open(num);
+         thread::spawn(move || notify_thread(ep));
+     }
++    thread::spawn(stats_thread);
+ 
+     let name = format!("network.{}.{}", scheme.trim_start_matches("usb."), port);
+     let mut net = NetworkScheme::new_unmanaged(

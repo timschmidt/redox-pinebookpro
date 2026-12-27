@@ -1,0 +1,53 @@
+diff --git a/audiod/src/main.rs b/audiod/src/main.rs
+index c402685796402702a09af1806fa093fd9e9fbd98..fbcf2c635e5ac9d77961afdd7955ffb6e95102d6 100644
+--- a/audiod/src/main.rs
++++ b/audiod/src/main.rs
+@@ -51,7 +51,8 @@ fn uring_thread(inner_mutex: Arc<Mutex<AudioSchemeInner>>, pid: usize, shm_fd: F
+ /// With `may_idle` (the driver plays silence on an underrun) it waits while
+ /// no handle has samples: writing silence nonstop kept this thread and the
+ /// driver (which follows the DMA closely while blocks are queued) awake for
+-/// nothing. Other drivers loop their last blocks on an underrun, so they
++/// nothing. It keeps running while recording: each pass wakes the scheme
++/// thread, which retries pending record reads. Other drivers loop their last blocks on an underrun, so they
+ /// are always fed, with silence when nothing plays.
+ fn scheme_thread(
+     inner_mutex: Arc<Mutex<AudioSchemeInner>>,
+@@ -66,7 +67,9 @@ fn scheme_thread(
+             loop {
+                 match inner.buffer() {
+                     Some(buffer) => break buffer,
+-                    None if may_idle => inner = queued.wait(inner).unwrap(),
++                    None if may_idle && !inner.recording() => {
++                        inner = queued.wait(inner).unwrap()
++                    }
+                     None => break [(0, 0); audiod::HW_BUFFER_SIZE],
+                 }
+             }
+diff --git a/audiod/src/scheme.rs b/audiod/src/scheme.rs
+index 43bb3edcef65b722156ecb64cb79a1854053a496..dc1bb00f09ab1ca0a35f58f1e6d1ccad99102900 100644
+--- a/audiod/src/scheme.rs
++++ b/audiod/src/scheme.rs
+@@ -33,6 +33,14 @@ impl AudioSchemeInner {
+         }
+     }
+ 
++    /// Whether a record handle is open. Its reads are retried when the
++    /// mixing thread wakes this one, so that thread must keep running.
++    pub fn recording(&self) -> bool {
++        self.handles
++            .iter()
++            .any(|(_, handle)| matches!(handle, Handle::Record(_)))
++    }
++
+     /// Mix the next hardware block from every handle's queue, or `None`
+     /// when no handle has samples: then nothing needs to reach the
+     /// hardware, which plays silence once its ring runs empty.
+@@ -121,6 +129,8 @@ impl SchemeSync for AudioScheme {
+                         0,
+                     )
+                     .map_err(|err| Error::new(err.errno()))?;
++                // Keep the mixing thread running to retry its reads.
++                self.queued.notify_one();
+                 (Handle::Record(fd), NewFdFlags::empty())
+             }
+             _ => return Err(Error::new(ENOENT)),

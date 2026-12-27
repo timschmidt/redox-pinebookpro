@@ -1,0 +1,41 @@
+diff --git a/src/arch/aarch64/device/generic_timer.rs b/src/arch/aarch64/device/generic_timer.rs
+index 8684ce9d3484a9dcad8af18d005d81ab7ac58efe..6504e6d9a7582047dd8b0aad900accae5317045a 100644
+--- a/src/arch/aarch64/device/generic_timer.rs
++++ b/src/arch/aarch64/device/generic_timer.rs
+@@ -99,6 +99,22 @@ pub(crate) fn timer_registered(wake: u128) {
+     }
+ }
+ 
++/// Interrupt this CPU shortly (interrupts masked), so its next switch comes
++/// soon: used when a sleeper's timer could not be registered yet.
++pub(crate) fn retry_soon() {
++    let Some(config) = TIMER.get() else {
++        return;
++    };
++    let cpu = crate::cpu_id().get() as usize;
++    if NEXT_TICK[cpu].load(Ordering::Relaxed) == 0 {
++        return;
++    }
++    let soon = counter() + (config.reload_count as u64 / 200).max(1);
++    if soon < ARMED[cpu].load(Ordering::Relaxed) {
++        arm(config, cpu, soon);
++    }
++}
++
+ pub(crate) fn ready() -> bool {
+     TIMER.get().is_some()
+ }
+diff --git a/src/context/switch.rs b/src/context/switch.rs
+index b5bdd8290536185c959796692260efdb79a9bd23..6412bc6d4fbf0062be8b7f1c5d0f42f49b91e7ed 100644
+--- a/src/context/switch.rs
++++ b/src/context/switch.rs
+@@ -350,6 +350,9 @@ fn register_timer_or_defer(
+         .deferred_timers
+         .borrow_mut()
+         .push(context);
++    // Retried at this CPU's next switch: make that come soon, not at the next tick.
++    #[cfg(target_arch = "aarch64")]
++    crate::arch::device::generic_timer::retry_soon();
+ }
+ 
+ enum ScheduleResult {

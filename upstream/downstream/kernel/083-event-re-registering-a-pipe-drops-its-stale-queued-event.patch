@@ -1,0 +1,23 @@
+diff --git a/src/event.rs b/src/event.rs
+index 8ef7c4e6ddd4a5622eff9efb558e86b58213b465..589615466c81b74a472078a30ed4ae82d6dd53ec 100644
+--- a/src/event.rs
++++ b/src/event.rs
+@@ -158,8 +158,16 @@ impl EventQueue {
+                 token,
+             );
+ 
+-            if event.flags.is_empty() {
+-                // Unregistered: what was queued for it is no longer wanted.
++            // Unregistered: what was queued for it is no longer wanted.
++            // Registering a pipe again (relibc does it to emulate
++            // level-triggered epoll) reports its current state below, so an
++            // event still queued from before is stale: a pipe written twice,
++            // then drained by one read, would otherwise be reported readable
++            // while empty (CPython's forkserver read its SIGCHLD pipe on that
++            // and died of EAGAIN). Drop it before asking, so that an event
++            // raised meanwhile is not lost. Other schemes' fevent may report
++            // less than their true state, so their events are kept.
++            if event.flags.is_empty() || scheme == GlobalSchemes::Pipe.scheme_id() {
+                 self.queue.retain(|queued| queued.id != event.id, token);
+             }
+ 

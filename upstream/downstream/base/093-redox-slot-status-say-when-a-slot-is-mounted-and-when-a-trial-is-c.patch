@@ -1,0 +1,26 @@
+diff --git a/redox-slot/src/main.rs b/redox-slot/src/main.rs
+index ea813277364e26a7cd7506103237a48a6320b432..9060e03531ffbc944516e21402762c6ed1d3d101 100644
+--- a/redox-slot/src/main.rs
++++ b/redox-slot/src/main.rs
+@@ -302,7 +302,11 @@ fn status(disk: Option<PathBuf>) -> Result<()> {
+     match running {
+         Some(s) => println!(
+             "running: slot {s}{}",
+-            if trial { " (trial boot, not confirmed yet)" } else { "" }
++            match (trial, state.try_slot == Some(s)) {
++                (true, true) => " (trial boot, not confirmed yet)",
++                (true, false) => " (trial boot, confirmed)",
++                (false, _) => "",
++            }
+         ),
+         None => println!("running: not booted from a slot"),
+     }
+@@ -327,6 +331,8 @@ fn status(disk: Option<PathBuf>) -> Result<()> {
+                     ),
+                     None => format!("no system ({} partition)", gib(part.len())),
+                 },
++                // The disk driver gives each partition to one user.
++                Err(e) if e.raw_os_error() == Some(syscall::ENOLCK) => "in use (mounted)".to_string(),
+                 Err(e) => format!("cannot open: {e}"),
+             }
+         };

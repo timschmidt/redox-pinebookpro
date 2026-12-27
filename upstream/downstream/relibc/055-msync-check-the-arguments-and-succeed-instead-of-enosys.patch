@@ -1,0 +1,42 @@
+diff --git a/src/platform/redox/mod.rs b/src/platform/redox/mod.rs
+index 127a3ee09ac0972ac811d05f5f751100f79986b4..133b8fb6bcea42b08e8c355f54bcf3af4652c1e5 100644
+--- a/src/platform/redox/mod.rs
++++ b/src/platform/redox/mod.rs
+@@ -1050,21 +1050,22 @@ impl Pal for Sys {
+     }
+ 
+     unsafe fn msync(addr: *mut c_void, len: usize, flags: c_int) -> Result<()> {
+-        todo_skip!(
+-            0,
+-            "msync({:p}, 0x{:x}, 0x{:x}): not implemented",
+-            addr,
+-            len,
+-            flags
+-        );
+-        Err(Errno(ENOSYS))
+-        /* TODO
+-        syscall::msync(
+-            addr as usize,
+-            round_up_to_page_size(len),
+-            flags
+-        )?;
+-        */
++        use crate::header::sys_mman::{MS_ASYNC, MS_INVALIDATE, MS_SYNC};
++        let _ = len;
++        if !(addr as usize).is_multiple_of(Self::getpagesize())
++            || flags & !(MS_ASYNC | MS_INVALIDATE | MS_SYNC) != 0
++            || flags & (MS_ASYNC | MS_SYNC) == (MS_ASYNC | MS_SYNC)
++        {
++            return Err(Errno(EINVAL));
++        }
++        // There is no msync in the kernel or the scheme protocol yet
++        // (Opcode::Msync is a TODO). A MAP_SHARED file mapping maps the
++        // scheme's own pages, so its writes are already what read() and
++        // other mappings of the file see (MS_ASYNC, MS_INVALIDATE); the
++        // scheme writes them to storage when they are unmapped (munmap,
++        // exit), not yet at MS_SYNC. Failing with ENOSYS made every caller
++        // fail outright (Python's mmap.flush(), databases).
++        Ok(())
+     }
+ 
+     #[expect(unused_variables, reason = "Redox never swaps")]

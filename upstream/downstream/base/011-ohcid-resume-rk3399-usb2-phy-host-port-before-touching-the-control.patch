@@ -1,0 +1,105 @@
+diff --git a/drivers/usb/ohcid/src/main.rs b/drivers/usb/ohcid/src/main.rs
+index 226813fa11959a73d23e841049e8cde1ac79758f..ec7aeed05b5974ecfa2e5ecf527719f53d3d620c 100644
+--- a/drivers/usb/ohcid/src/main.rs
++++ b/drivers/usb/ohcid/src/main.rs
+@@ -44,6 +44,61 @@ const TRANSFER_POLL_INTERVAL: Duration = Duration::from_millis(1);
+ struct Controller {
+     phys: usize,
+     size: usize,
++    /// RK3399: GRF offset of the companion USB2 PHY host port's suspend
++    /// control (`phy_sus`), if this controller needs it powered.
++    rk3399_phy_sus: Option<usize>,
++}
++
++/// RK3399 GRF, which holds the USB2 PHY control registers.
++const RK3399_GRF: usize = 0xff77_0000;
++
++/// Map an RK3399 USB host controller to its USB2 PHY host-port suspend
++/// register (Linux phy-rockchip-inno-usb2.c, rk3399_phy_cfgs).
++fn rk3399_phy_sus_for(phys: usize) -> Option<usize> {
++    match phys {
++        // usb_host0_ehci / usb_host0_ohci -> u2phy0 host port
++        0xfe38_0000 | 0xfe3a_0000 => Some(0xe458),
++        // usb_host1_ehci / usb_host1_ohci -> u2phy1 host port
++        0xfe3c_0000 | 0xfe3e_0000 => Some(0xe468),
++        _ => None,
++    }
++}
++
++/// Take the RK3399 USB2 PHY host port out of suspend.
++///
++/// U-Boot suspends the PHY when it stops USB at ExitBootServices. The host
++/// controller is clocked from the PHY's UTMI clock, and touching its
++/// registers with the PHY suspended stalls the CPU on the bus.
++fn rk3399_phy_power_on(grf_offset: usize) {
++    let page = grf_offset & !0xfff;
++    let base = match unsafe {
++        common::physmap(
++            RK3399_GRF + page,
++            0x1000,
++            common::Prot::RW,
++            common::MemoryType::DeviceMemory,
++        )
++    } {
++        Ok(base) => base as *mut u8,
++        Err(err) => {
++            error!("failed to map RK3399 GRF for USB2 PHY: {}", err);
++            return;
++        }
++    };
++    let reg = unsafe { base.add(grf_offset - page) } as *mut u32;
++    unsafe {
++        let before = reg.read_volatile();
++        // phy_sus is bits [1:0]: 1 = suspend, 2 = normal. GRF registers take a
++        // write-enable mask in the upper half-word.
++        reg.write_volatile((0x3 << 16) | 0x2);
++        let after = reg.read_volatile();
++        info!(
++            "RK3399 USB2 PHY GRF+{:#x}: {:#010x} -> {:#010x} (host port resumed)",
++            grf_offset, before, after
++        );
++    }
++    // Linux waits 1.5 ms for the UTMI clock to become stable.
++    std::thread::sleep(Duration::from_millis(2));
+ }
+ 
+ fn find_controllers() -> Result<Vec<Controller>, String> {
+@@ -51,6 +106,11 @@ fn find_controllers() -> Result<Vec<Controller>, String> {
+         .or_else(|_| std::fs::read("kernel.dtb:"))
+         .map_err(|err| format!("failed to read device tree: {}", err))?;
+     let fdt = Fdt::new_unaligned(&dtb).map_err(|err| format!("failed to parse device tree: {}", err))?;
++    let rk3399 = fdt
++        .root()
++        .compatible()
++        .all()
++        .any(|c| c == "rockchip,rk3399");
+ 
+     let mut controllers = Vec::new();
+     for node in fdt.all_compatible(&["generic-ohci"]) {
+@@ -88,6 +148,7 @@ fn find_controllers() -> Result<Vec<Controller>, String> {
+             controllers.push(Controller {
+                 phys,
+                 size: entry.len,
++                rk3399_phy_sus: if rk3399 { rk3399_phy_sus_for(phys) } else { None },
+             });
+         }
+     }
+@@ -129,6 +190,7 @@ fn daemon_main(daemon: daemon::Daemon) -> ! {
+                     Controller {
+                         phys,
+                         size: MMIO_MAP_SIZE,
++                        rk3399_phy_sus: None,
+                     }
+                 }
+             }
+@@ -173,6 +235,10 @@ fn run(daemon: daemon::Daemon, controller: Controller) -> ! {
+         controller.phys, controller.size
+     );
+ 
++    if let Some(grf_offset) = controller.rk3399_phy_sus {
++        rk3399_phy_power_on(grf_offset);
++    }
++
+     let map_size = controller.size.clamp(0x100, MMIO_MAP_SIZE);
+     let base = match unsafe {
+         common::physmap(

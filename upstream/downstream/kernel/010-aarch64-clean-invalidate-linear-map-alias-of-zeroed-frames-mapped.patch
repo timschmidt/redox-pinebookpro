@@ -1,0 +1,64 @@
+diff --git a/src/context/memory.rs b/src/context/memory.rs
+index 0ed6fe528cb8d93e8dbdfa5e749bcf8492f71dac..698b37f0e915c13495419826971f027fac29d2b5 100644
+--- a/src/context/memory.rs
++++ b/src/context/memory.rs
+@@ -1357,6 +1357,8 @@ impl Grant {
+                 .ok_or(Enomem)?,
+         );
+ 
++        sync_frames_for_mapping(base, span.count, flags);
++
+         for (i, page) in span.pages().enumerate() {
+             let frame = base.next_by(i);
+ 
+@@ -2520,6 +2522,34 @@ fn cow(
+     })
+ }
+ 
++/// Frames are zeroed (or copied) through the kernel's write-back linear mapping. If the frame is
++/// then mapped with a non-cacheable memory type (aarch64 drivers map DMA buffers uncached), dirty
++/// lines of the linear alias may be evicted later and overwrite data written through the uncached
++/// mapping, by the CPU or by a device. Clean and invalidate them before handing the frame out.
++#[inline]
++fn sync_frames_for_mapping(base: Frame, count: usize, flags: PageFlags<RmmA>) {
++    #[cfg(target_arch = "aarch64")]
++    {
++        // AttrIndx lives in bits [4:2]; index 0 is normal write-back memory.
++        if (flags.data() >> 2) & 0b111 == 0 {
++            return;
++        }
++        let ctr: u64;
++        unsafe { core::arch::asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack)) };
++        let line = 4usize << ((ctr >> 16) & 0xf);
++        let start = unsafe { RmmA::phys_to_virt(base.base()) }.data();
++        let end = start + count * PAGE_SIZE;
++        let mut addr = start & !(line - 1);
++        while addr < end {
++            unsafe { core::arch::asm!("dc civac, {}", in(reg) addr, options(nostack)) };
++            addr += line;
++        }
++        unsafe { core::arch::asm!("dsb sy", options(nostack)) };
++    }
++    #[cfg(not(target_arch = "aarch64"))]
++    let _ = (base, count, flags);
++}
++
+ fn map_zeroed(
+     mapper: &mut PageMapper,
+     page: Page,
+@@ -2528,6 +2558,7 @@ fn map_zeroed(
+ ) -> Result<Frame, PfError> {
+     let must_be_zero = true;
+     let new_frame = init_frame(RefCount::One, must_be_zero)?;
++    sync_frames_for_mapping(new_frame, 1, page_flags);
+ 
+     unsafe {
+         mapper
+@@ -2644,6 +2675,7 @@ fn correct_inner<'l>(
+                         let result = cow(frame, info, RefKind::Cow)?;
+                         if let Some(old_frame) = result.old_frame {
+                             flusher.queue(old_frame, None, TlbShootdownActions::FREE);
++                            sync_frames_for_mapping(result.new_frame, 1, grant_flags);
+                         }
+                         result.new_frame
+                     }

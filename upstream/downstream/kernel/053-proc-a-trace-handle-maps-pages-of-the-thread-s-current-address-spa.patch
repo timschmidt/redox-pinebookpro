@@ -1,0 +1,24 @@
+diff --git a/src/scheme/proc.rs b/src/scheme/proc.rs
+index 6f05862c73ffc030a6061e147579869e21f3e2e7..fa99340e1c44ad387364a3a7085842d60a69cd8e 100644
+--- a/src/scheme/proc.rs
++++ b/src/scheme/proc.rs
+@@ -549,6 +549,19 @@ impl KernelScheme for ProcScheme {
+             .clone();
+         let Handle { kind, ref context } = handle;
+ 
++        // A trace handle maps pages of the thread's current address space
++        // (which exec replaces), for a tracer to read syscall arguments.
++        let kind = match kind {
++            ContextHandle::Trace(_) => {
++                if consume {
++                    return Err(Error::new(EINVAL));
++                }
++                let addrspace = Arc::clone(context.read(token.token()).addr_space()?);
++                ContextHandle::AddrSpace { addrspace }
++            }
++            other => other,
++        };
++
+         match kind {
+             ContextHandle::AddrSpace { ref addrspace } => {
+                 if Arc::ptr_eq(addrspace, dst_addr_space) {

@@ -1,0 +1,17 @@
+--- a/src/mount/redox/mod.rs
++++ b/src/mount/redox/mod.rs
+@@ -61,6 +61,14 @@
+                         continue;
+                     }
+                     RequestKind::OnClose { id } => {
++                        // Locks owned by this open file description
++                        // (F_OFD_SETLK, flock) end with it. SchemeState's
++                        // on_close forgets them, so they stayed forever;
++                        // on_detach drops them (and a pid that no process
++                        // has, so no process-owned lock is touched).
++                        if let Ok(inode) = scheme.inode(id) {
++                            state.on_detach(id, inode, usize::MAX);
++                        }
+                         scheme.on_close(id);
+                         state.on_close(id);
+                         continue;

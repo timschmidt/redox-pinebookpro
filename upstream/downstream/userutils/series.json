@@ -1,0 +1,24 @@
+{
+  "base": "0296a68c2336582ff602ce30f7e09323df94cf0f",
+  "tree": "d6bcf6cd9e904daa6886883281d88955b59af469",
+  "patches": [
+    {
+      "file": "001-login-login-records-utmpx.patch",
+      "source": [
+        "0611e89f32b32e4f62d8ea884cc3d05dd2707ee6"
+      ]
+    },
+    {
+      "file": "002-chsh-new-utility-sudo-daemon-chsh-endpoint.patch",
+      "source": [
+        "0ce9ee0f32d032c17fe684b4d12d072dfeae3bf3"
+      ]
+    },
+    {
+      "file": "003-login-su-don-t-hold-etc-passwd-and-etc-shadow-during-the-session.patch",
+      "source": [
+        "b9c06ac9eb7e89a4cdaa23868c60c3461dfa3b86"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,81 @@
+diff --git a/redox-rt/src/proc.rs b/redox-rt/src/proc.rs
+index 36bcf592d4cc545e85bc27f143c833a8be892469..79084665226f1cf914ae43552de1647d4b6f6ccb 100644
+--- a/redox-rt/src/proc.rs
++++ b/redox-rt/src/proc.rs
+@@ -271,24 +271,66 @@ pub fn fexec_impl(
+                         (header.e_phoff - segment.p_offset + segment.p_vaddr) as usize + base_addr;
+                 }
+ 
+-                // TODO: Attempt to mmap with MAP_PRIVATE directly from the image file instead.
++                #[cfg(target_pointer_width = "64")]
++                let segment_p_offset = segment.p_offset;
++                #[cfg(target_pointer_width = "32")]
++                let segment_p_offset = u64::from(segment.p_offset);
++
++                // Map the pages the file covers completely straight from the
++                // file (MAP_PRIVATE, so writes are copied), over the anonymous
++                // mapping: processes then share a program's text with the file
++                // system's cache, where each exec used to read the whole
++                // segment into new memory (10 MB for every uutils command).
++                // The last, partial page is copied, as it continues with zeros
++                // (.bss) that must not be written into the cache's page.
++                // Schemes that can't map files leave the anonymous mapping.
++                let mut from_file = 0;
++                if filesz > 0 && segment_p_offset as usize % PAGE_SIZE == voff {
++                    let whole = (voff + filesz) / PAGE_SIZE * PAGE_SIZE;
++                    if whole > 0 {
++                        match mmap_remote(
++                            &grants_fd,
++                            &image_file,
++                            segment_p_offset as usize - voff,
++                            base_addr + vaddr,
++                            whole,
++                            flags | MapFlags::MAP_FIXED | MapFlags::MAP_PRIVATE,
++                        ) {
++                            Ok(_) => from_file = whole,
++                            // Rarely (about 1 in 100 under 40 concurrent
++                            // execs) the file system's map fails with EIO.
++                            // A failed MAP_FIXED may have removed the
++                            // anonymous pages: map them again and copy.
++                            Err(_) => {
++                                mmap_anon_remote(
++                                    &grants_fd,
++                                    0,
++                                    base_addr + vaddr,
++                                    total_page_count * PAGE_SIZE,
++                                    flags | MapFlags::MAP_FIXED,
++                                )?;
++                            }
++                        }
++                    }
++                }
+ 
+-                if filesz > 0 {
++                // Bytes of the segment not mapped from the file: (from page
++                // `from_file` on) read them into the anonymous pages.
++                let copy_start = from_file.max(voff); // offset from vaddr
++                let copy_end = voff + filesz;
++                if copy_end > copy_start {
++                    let page_start = copy_start / PAGE_SIZE * PAGE_SIZE;
+                     let (_guard, dst_memory) = unsafe {
+                         MmapGuard::map_mut_anywhere(
+                             &grants_fd,
+-                            base_addr + vaddr,                           // offset
+-                            (voff + filesz).next_multiple_of(PAGE_SIZE), // size
++                            base_addr + vaddr + page_start, // offset
++                            (copy_end - page_start).next_multiple_of(PAGE_SIZE), // size
+                         )?
+                     };
+-                    #[cfg(target_pointer_width = "64")]
+-                    let segment_p_offset = segment.p_offset;
+-                    #[cfg(target_pointer_width = "32")]
+-                    let segment_p_offset = u64::from(segment.p_offset);
+                     pread_all(
+                         &image_file,
+-                        segment_p_offset,
+-                        &mut dst_memory[voff..voff + filesz],
++                        segment_p_offset + (copy_start - voff) as u64,
++                        &mut dst_memory[copy_start - page_start..copy_end - page_start],
+                     )?;
+                 }
+             }

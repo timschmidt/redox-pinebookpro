@@ -1,0 +1,22 @@
+diff --git a/src/platform/redox/mod.rs b/src/platform/redox/mod.rs
+index 34cadb97ca87f6e2e4674bddf5a91bf46160eb8b..8a49a0fa1670ab52478398e52602aa1229ce6d4a 100644
+--- a/src/platform/redox/mod.rs
++++ b/src/platform/redox/mod.rs
+@@ -1733,6 +1733,17 @@ impl Pal for Sys {
+         if let Some(attr) = fat {
+             let flags = Flags::from_bits(attr.flags).ok_or(Errno(EINVAL))?;
+ 
++            // The child becomes the leader of a new session (and process
++            // group), as setsid() in the child would; before SETPGROUP, as
++            // glibc orders them. procmgr acts on the process behind the fd.
++            if flags.contains(Flags::POSIX_SPAWN_SETSID) {
++                redox_rt::sys::sys_call(
++                    proc_fd.as_raw_fd(),
++                    syscall::CallFlags::empty(),
++                    &[redox_protocols::protocol::ProcCall::Setsid as u64],
++                )?;
++            }
++
+             // pgroup 0 puts the child in a new group of its own.
+             if flags.contains(Flags::POSIX_SPAWN_SETPGROUP) {
+                 let pgroup = match attr.pgroup {

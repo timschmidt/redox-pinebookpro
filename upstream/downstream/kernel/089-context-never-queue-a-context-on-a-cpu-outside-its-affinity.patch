@@ -1,0 +1,144 @@
+diff --git a/src/context/mod.rs b/src/context/mod.rs
+index f7be23f2d3053b28286b90e2b776828d51fad313..6d06b04b9c98d33639316b659e22ac8f752034ee 100644
+--- a/src/context/mod.rs
++++ b/src/context/mod.rs
+@@ -191,16 +191,27 @@ pub fn cpu_capacity(percpu: &PercpuBlock) -> u32 {
+ /// otherwise stayed where they started: with work stealing taking only
+ /// queued contexts, a busy process kept a little core while the big ones
+ /// idled (CPython ran two to three times slower than it could).
++///
++/// A CPU outside the affinity is never returned (unless no CPU in it is
++/// online): its scheduler skips the context, which then waited there for
++/// good (a thread that pinned itself elsewhere never ran again).
+ pub(crate) fn wake_cpu(prev: LogicalCpuId, affinity: &LogicalCpuSet) -> LogicalCpuId {
+-    let Some(prev_block) = get_percpu_block(prev) else {
+-        return prev;
++    let prev_allowed = affinity.contains(prev);
++    let prev_capacity = match get_percpu_block(prev) {
++        Some(block) if prev_allowed => cpu_capacity(block),
++        _ => 0,
+     };
+-    let prev_capacity = cpu_capacity(prev_block);
+     let mut best = prev;
+     let mut best_capacity = prev_capacity;
++    // Without prev: the first allowed CPU, unless an idle one is found.
++    let mut fallback = None;
+     for block in percpu::all_percpu_blocks() {
++        if !affinity.contains(block.cpu_id) {
++            continue;
++        }
++        fallback.get_or_insert(block.cpu_id);
+         let capacity = cpu_capacity(block);
+-        if capacity <= best_capacity || !affinity.contains(block.cpu_id) {
++        if capacity <= best_capacity {
+             continue;
+         }
+         // Not its queue length: blocked contexts stay queued until that
+@@ -210,6 +221,9 @@ pub(crate) fn wake_cpu(prev: LogicalCpuId, affinity: &LogicalCpuSet) -> LogicalC
+             best_capacity = capacity;
+         }
+     }
++    if best == prev && !prev_allowed {
++        return fallback.unwrap_or(prev);
++    }
+     best
+ }
+ 
+diff --git a/src/context/switch.rs b/src/context/switch.rs
+index 54e200a116955da9c908bb29ce04221fbf42ad08..04f0e5921ab40bf31076c0e0af33fb64a54e385d 100644
+--- a/src/context/switch.rs
++++ b/src/context/switch.rs
+@@ -189,11 +189,20 @@ fn hand_over_migrating() {
+     let Some((context_ref, target)) = percpu.switch_internals.migrating.take() else {
+         return;
+     };
++    migrate_stat(MIG_HANDED_OVER);
++    queue_on(context_ref, target);
++}
++
++/// Queues a runnable context on another CPU, like a cross-CPU wakeup.
++fn queue_on(context_ref: WeakContextRef, target: LogicalCpuId) {
+     let Some(target_percpu) = get_percpu_block(target) else {
+-        percpu.switch_internals.local_wakeup_list.borrow_mut().push(context_ref);
++        PercpuBlock::current()
++            .switch_internals
++            .local_wakeup_list
++            .borrow_mut()
++            .push(context_ref);
+         return;
+     };
+-    migrate_stat(MIG_HANDED_OVER);
+     let mut token = unsafe { CleanLockToken::new() };
+     target_percpu
+         .switch_internals
+@@ -485,6 +494,7 @@ fn schedule(
+             wakeups.extend(local_wake.drain(..).map(|ctx| (None, ctx)));
+         }
+ 
++        let mut forwards: SmallVec<[(WeakContextRef, LogicalCpuId); 4]> = SmallVec::new();
+         if !wakeups.is_empty() {
+             let mut run_queue = percpu.switch_internals.run_queue.lock();
+             for (wake_opt, context_ref) in wakeups.drain(..) {
+@@ -530,6 +540,17 @@ fn schedule(
+                     continue;
+                 }
+ 
++                // Woken here (a timer, or its affinity changed since) but
++                // not allowed to run here: queue it on a CPU it may use.
++                if !guard.sched_affinity.contains(percpu.cpu_id) && !guard.running {
++                    let target = context::wake_cpu(percpu.cpu_id, &guard.sched_affinity);
++                    if target != percpu.cpu_id {
++                        drop(guard);
++                        forwards.push((context_ref, target));
++                        continue;
++                    }
++                }
++
+                 // Nor should runnable contexts, except when it was runnable only because it was
+                 // directly-switched to temporarily, from a different sched context.
+                 if guard.running
+@@ -585,6 +606,9 @@ fn schedule(
+                     .store(run_queue.queue.len(), Ordering::Relaxed);
+             }
+         }
++        for (context_ref, target) in forwards {
++            queue_on(context_ref, target);
++        }
+     }
+ 
+     /* // uncomment to debug contexts count
+@@ -720,14 +744,18 @@ fn select_next_context(
+             migrate_stat(MIG_NOT_CURRENT);
+         }
+     }
++    // Its affinity no longer includes this CPU (set while it ran here).
++    let misplaced = prev_runnable && !prev_context_guard.sched_affinity.contains(cpu_id);
+     if prev_runnable
+-        && !was_idle
+-        && prev_context_guard.userspace
+-        // Running since it was picked for at least a tick interval: the
+-        // time since the last schedule on this CPU is no measure, as
+-        // sleepers' timers and interrupts reschedule far more often.
+-        && schedule_time.saturating_sub(prev_context_guard.schedule_time)
+-            >= TICK_INTERVAL as u128 * NANOS_PER_TICK
++        && (misplaced
++            || (!was_idle
++                && prev_context_guard.userspace
++                // Running since it was picked for at least a tick interval:
++                // the time since the last schedule on this CPU is no
++                // measure, as sleepers' timers and interrupts reschedule
++                // far more often.
++                && schedule_time.saturating_sub(prev_context_guard.schedule_time)
++                    >= TICK_INTERVAL as u128 * NANOS_PER_TICK))
+         && context::is_current(&prev_context_lock)
+     {
+         let target = context::wake_cpu(cpu_id, &prev_context_guard.sched_affinity);
+@@ -1043,7 +1071,7 @@ fn select_next_context(
+                     {
+                         continue;
+                     }
+-                    if leave > 0 {
++                    if leave > 0 && guard.sched_affinity.contains(target_percpu.cpu_id) {
+                         leave -= 1;
+                         continue;
+                     }

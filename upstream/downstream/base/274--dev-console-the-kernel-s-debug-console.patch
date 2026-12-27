@@ -1,0 +1,9 @@
+diff --git a/Makefile b/Makefile
+index 5c2cf9fd117fa6b421a81461c4a2dbef27d33af3..8b5e00e2a1c7432ac673f382ef62f71820513207 100644
+--- a/Makefile
++++ b/Makefile
+@@ -227,3 +227,4 @@ install-base: base $(SYSROOT)/bin/redoxfs
+ 	ln -sf /scheme/libc/stdout $(DESTDIR)/dev/stdout
+ 	ln -sf /scheme/libc/stderr $(DESTDIR)/dev/stderr
+ 	ln -sf /scheme/libc/fd $(DESTDIR)/dev/fd
++	ln -sf /scheme/debug $(DESTDIR)/dev/console

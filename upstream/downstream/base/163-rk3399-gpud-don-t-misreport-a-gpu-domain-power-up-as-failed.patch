@@ -1,0 +1,27 @@
+diff --git a/drivers/graphics/rk3399-gpud/src/main.rs b/drivers/graphics/rk3399-gpud/src/main.rs
+index 1189b5470e6f338c0e016bc36e630c8568cdbe5f..617a0c8905ac4f5e5e6da6d53a2fdab54508aec5 100644
+--- a/drivers/graphics/rk3399-gpud/src/main.rs
++++ b/drivers/graphics/rk3399-gpud/src/main.rs
+@@ -123,14 +123,20 @@ fn pll_hz(cru: &Mmio, con0: usize) -> u64 {
+ }
+ 
+ fn wait_bits(pmu: &Mmio, off: usize, mask: u32, want: u32) -> bool {
++    // Linux allows 10 ms. A sleep can overrun that on a busy system, so
++    // allow more and always look at the register once after the deadline
++    // (a domain that was up in time was reported as failed otherwise).
+     let start = std::time::Instant::now();
+-    while start.elapsed() < Duration::from_millis(10) {
++    loop {
++        let timed_out = start.elapsed() >= Duration::from_millis(100);
+         if pmu.r32(off) & mask == want {
+             return true;
+         }
++        if timed_out {
++            return false;
++        }
+         std::thread::sleep(Duration::from_micros(20));
+     }
+-    false
+ }
+ 
+ /// Whether the GPU power domain is on and its bus not idled.

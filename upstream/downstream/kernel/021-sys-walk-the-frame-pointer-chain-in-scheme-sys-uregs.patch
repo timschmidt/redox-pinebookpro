@@ -1,0 +1,102 @@
+diff --git a/src/scheme/sys/context.rs b/src/scheme/sys/context.rs
+index a2008eaa0638e07851de2dac3e1a1bc4d491799a..cae75321dee158c2c8985d280e5adb0c98bea4ec 100644
+--- a/src/scheme/sys/context.rs
++++ b/src/scheme/sys/context.rs
+@@ -207,35 +207,70 @@ fn format_bytes_inner(memory: usize, divisor: usize, suffix: &'static str) -> St
+ }
+ 
+ /// One line per userspace context: its user PC, LR and SP as saved at its
+-/// last entry into the kernel. For a context spinning in userspace this
+-/// samples where it spins (each timer interrupt saves a new frame).
++/// last entry into the kernel, followed by return addresses found by walking
++/// its frame-pointer chain. For a context spinning in userspace this samples
++/// where it spins (each timer interrupt saves a new frame).
+ #[cfg(all(feature = "sys_uregs", target_arch = "aarch64"))]
+ pub fn uregs(token: &mut CleanLockToken) -> Result<Vec<u8>> {
+-    let mut string = String::from("ID     PID   STAT  PC               LR               SP               NAME\n");
+-    let mut contexts = contexts(token.downgrade());
+-    let (contexts, mut token) = contexts.token_split();
+-    for context_ref in contexts.iter() {
+-        let context = context_ref.read(token.token());
+-        let Some(regs) = context.regs() else {
+-            continue;
+-        };
+-        let status = match context.status {
+-            context::Status::Runnable => 'R',
+-            context::Status::Blocked | context::Status::HardBlocked { .. } => 'B',
+-            context::Status::Dead { .. } => 'Z',
+-        };
+-        let _ = writeln!(
+-            string,
+-            "{:<7}{:<6}{}{}    {:016x} {:016x} {:016x} {}",
+-            context.debug_id,
+-            context.pid,
+-            status,
+-            if context.running { '+' } else { ' ' },
+-            { regs.iret.elr_el1 },
+-            { regs.preserved.x30 },
+-            { regs.iret.sp_el0 },
+-            context.name,
+-        );
++    use crate::memory::{RmmA, RmmArch, VirtualAddress};
++
++    let mut string = String::from("ID     PID   STAT  PC               LR               SP               NAME FRAMES\n");
++    let mut rows = Vec::new();
++    {
++        let mut contexts = contexts(token.downgrade());
++        let (contexts, mut token) = contexts.token_split();
++        for context_ref in contexts.iter() {
++            let context = context_ref.read(token.token());
++            let Some(regs) = context.regs() else {
++                continue;
++            };
++            let status = match context.status {
++                context::Status::Runnable => 'R',
++                context::Status::Blocked | context::Status::HardBlocked { .. } => 'B',
++                context::Status::Dead { .. } => 'Z',
++            };
++            let mut line = String::new();
++            let _ = write!(
++                line,
++                "{:<7}{:<6}{}{}    {:016x} {:016x} {:016x} {}",
++                context.debug_id,
++                context.pid,
++                status,
++                if context.running { '+' } else { ' ' },
++                { regs.iret.elr_el1 },
++                { regs.preserved.x30 },
++                { regs.iret.sp_el0 },
++                context.name,
++            );
++            rows.push((line, context.addr_space().ok().cloned(), { regs.preserved.x29 }));
++        }
++    }
++    for (line, addr_space, mut fp) in rows {
++        string.push_str(&line);
++        if let Some(addr_space) = addr_space {
++            let guard = addr_space.acquire_read(token.downgrade());
++            for _ in 0..12 {
++                if fp == 0 || fp >= crate::USER_END_OFFSET || !fp.is_multiple_of(16) {
++                    break;
++                }
++                // A 16-byte aligned frame record cannot cross a page.
++                let Some((frame, flags)) = guard.table.utable.translate(VirtualAddress::new(fp))
++                else {
++                    break;
++                };
++                if !flags.has_user() {
++                    break;
++                }
++                let [next_fp, ret] =
++                    unsafe { ((RmmA::phys_to_virt(frame).data() + (fp & 0xfff)) as *const [usize; 2]).read() };
++                let _ = write!(string, " {ret:x}");
++                if next_fp <= fp {
++                    break;
++                }
++                fp = next_fp;
++            }
++        }
++        string.push('\n');
+     }
+     Ok(string.into_bytes())
+ }

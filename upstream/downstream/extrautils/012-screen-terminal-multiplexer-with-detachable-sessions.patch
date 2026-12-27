@@ -1,0 +1,99 @@
+diff --git a/Cargo.lock b/Cargo.lock
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -35,6 +35,12 @@ dependencies = [
+  "memchr",
+ ]
+ 
++[[package]]
++name = "arrayvec"
++version = "0.7.9"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
++
+ [[package]]
+ name = "assert_cmd"
+ version = "1.0.8"
+@@ -320,6 +326,7 @@ dependencies = [
+  "tar",
+  "tempfile",
+  "termion",
++ "vt100",
+  "zip",
+ ]
+ 
+@@ -472,6 +479,12 @@ dependencies = [
+  "either",
+ ]
+ 
++[[package]]
++name = "itoa"
++version = "1.0.19"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
++
+ [[package]]
+ name = "js-sys"
+ version = "0.3.107"
+@@ -970,12 +983,39 @@ version = "1.0.27"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
+ 
++[[package]]
++name = "unicode-width"
++version = "0.2.3"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "ca718471876992059f251e33aafc334346ada08042b7661dd1fe313a9bced557"
++
+ [[package]]
+ name = "vcpkg"
+ version = "0.2.15"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
+ 
++[[package]]
++name = "vt100"
++version = "0.16.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "054ff75fb8fa83e609e685106df4faeffdf3a735d3c74ebce97ec557d5d36fd9"
++dependencies = [
++ "itoa",
++ "unicode-width",
++ "vte",
++]
++
++[[package]]
++name = "vte"
++version = "0.15.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "a5924018406ce0063cd67f8e008104968b74b563ee1b85dde3ed1f7cb87d3dbd"
++dependencies = [
++ "arrayvec",
++ "memchr",
++]
++
+ [[package]]
+ name = "wait-timeout"
+ version = "0.2.1"
+diff --git a/Cargo.toml b/Cargo.toml
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -71,6 +71,10 @@ path = "src/bin/rem.rs"
+ name = "resize"
+ path = "src/bin/resize.rs"
+ 
++[[bin]]
++name = "screen"
++path = "src/bin/screen.rs"
++
+ [[bin]]
+ name = "screenfetch"
+ path = "src/bin/screenfetch.rs"
+@@ -100,6 +104,7 @@ bzip2 = "0.3"
+ zip = { version = "9.9", default-features = false, features = ["aes-crypto", "bzip2", "deflate-flate2-zlib-rs", "deflate64", "lzma", "time", "xz"] }
+ libc = "0.2"
+ fancy-regex = "0.19"
++vt100 = "0.16"
+ 
+ [features]
+ default = []

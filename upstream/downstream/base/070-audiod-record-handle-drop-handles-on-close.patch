@@ -1,0 +1,111 @@
+diff --git a/audiod/src/main.rs b/audiod/src/main.rs
+index 9d2539993e0112df9d3ff4bcdc10b148eeda1978..6423d3428914deb2c0ff95a1fbe739307c0e3252 100644
+--- a/audiod/src/main.rs
++++ b/audiod/src/main.rs
+@@ -79,10 +79,13 @@ fn daemon(daemon: SchemeDaemon) -> anyhow::Result<()> {
+     let pid = libredox::call::getpid()?;
+ 
+     let hw_file = Fd::open("/scheme/audiohw", flag::O_WRONLY | flag::O_CLOEXEC, 0)?;
++    // For opening the driver's capture file later; drivers without one
++    // fail that open, and recording then reports the error.
++    let hw_dir = Fd::open("/scheme/audiohw", flag::O_RDONLY | flag::O_CLOEXEC, 0).ok();
+ 
+     let socket = Socket::create().context("failed to create scheme")?;
+ 
+-    let mut scheme = AudioScheme::new();
++    let mut scheme = AudioScheme::new(hw_dir);
+ 
+     daemon.ready_sync_scheme(&socket, &mut scheme).unwrap();
+ 
+diff --git a/audiod/src/scheme.rs b/audiod/src/scheme.rs
+index a358032743f06c0b7a736fec11e49fc57fee1cfb..0f17c669daa3d14165584f854066da4fe118a085 100644
+--- a/audiod/src/scheme.rs
++++ b/audiod/src/scheme.rs
+@@ -6,7 +6,7 @@ use audiod::{AudioChunk, HANDLE_BUFFER_SIZE, HW_BUFFER_SIZE};
+ use redox_scheme::scheme::SchemeSync;
+ use redox_scheme::{CallerCtx, OpenResult};
+ use scheme_utils::HandleMap;
+-use syscall::error::{Error, Result, EACCES, EBADF, EINVAL, ENOENT, EWOULDBLOCK};
++use syscall::error::{Error, Result, EACCES, EAGAIN, EBADF, EINVAL, ENODEV, ENOENT, EWOULDBLOCK};
+ use syscall::schemev2::NewFdFlags;
+ 
+ enum Handle {
+@@ -14,6 +14,9 @@ enum Handle {
+     // TODO: move volume to audiohw:?
+     // TODO: Use SYS_CALL to handle this better?
+     Volume,
++    /// Microphone input: the driver's `capture` file, opened non-blocking.
++    /// Reads give 16-bit stereo at 44.1 kHz from the moment of opening.
++    Record(libredox::Fd),
+     SchemeRoot,
+ }
+ 
+@@ -59,12 +62,16 @@ impl AudioSchemeInner {
+ 
+ pub struct AudioScheme {
+     pub inner: Arc<Mutex<AudioSchemeInner>>,
++    /// The hardware driver's scheme root, for opening its `capture` file
++    /// (audiod cannot open paths once it has entered its namespace).
++    hw_dir: Option<libredox::Fd>,
+ }
+ 
+ impl AudioScheme {
+-    pub fn new() -> Self {
++    pub fn new(hw_dir: Option<libredox::Fd>) -> Self {
+         Self {
+             inner: Arc::new(Mutex::new(AudioSchemeInner::new())),
++            hw_dir,
+         }
+     }
+ }
+@@ -96,6 +103,17 @@ impl SchemeSync for AudioScheme {
+                 NewFdFlags::empty(),
+             ),
+             "volume" => (Handle::Volume, NewFdFlags::POSITIONED),
++            "record" => {
++                let hw_dir = self.hw_dir.as_ref().ok_or(Error::new(ENODEV))?;
++                let fd = hw_dir
++                    .openat(
++                        "capture",
++                        libredox::flag::O_RDONLY | libredox::flag::O_NONBLOCK | libredox::flag::O_CLOEXEC,
++                        0,
++                    )
++                    .map_err(|err| Error::new(err.errno()))?;
++                (Handle::Record(fd), NewFdFlags::empty())
++            }
+             _ => return Err(Error::new(ENOENT)),
+         };
+ 
+@@ -116,10 +134,14 @@ impl SchemeSync for AudioScheme {
+ 
+         //TODO: check flags for readable
+         match inner.handles.get_mut(id)? {
+-            Handle::Audio { buffer: _ } => {
+-                //TODO: audio input?
+-                Err(Error::new(EBADF))
+-            }
++            Handle::Audio { buffer: _ } => Err(Error::new(EBADF)),
++            Handle::Record(fd) => match fd.read(buf) {
++                Ok(n) => Ok(n),
++                Err(err) if err.errno() == EAGAIN || err.errno() == EWOULDBLOCK => {
++                    Err(Error::new(EWOULDBLOCK))
++                }
++                Err(err) => Err(Error::new(err.errno())),
++            },
+             Handle::Volume => {
+                 let Ok(off) = usize::try_from(off) else {
+                     return Ok(0);
+@@ -184,7 +206,12 @@ impl SchemeSync for AudioScheme {
+                     Ok(0)
+                 }
+             }
+-            Handle::SchemeRoot => Err(Error::new(EBADF)),
++            Handle::Record(_) | Handle::SchemeRoot => Err(Error::new(EBADF)),
+         }
+     }
++
++    fn on_close(&mut self, id: usize) {
++        // Dropping a Record handle closes the driver's capture file.
++        let _ = self.inner.lock().unwrap().handles.remove(id);
++    }
+ }

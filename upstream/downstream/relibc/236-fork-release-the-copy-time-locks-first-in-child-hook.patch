@@ -1,0 +1,81 @@
+diff --git a/redox-rt/src/arch/aarch64.rs b/redox-rt/src/arch/aarch64.rs
+index 66f0fd3979b1e127111526724b0f8c5595e353eb..0e6da17bc2f2bd7eb4eb438ff4b2a90c03e833c4 100644
+--- a/redox-rt/src/arch/aarch64.rs
++++ b/redox-rt/src/arch/aarch64.rs
+@@ -103,6 +103,8 @@ unsafe extern "C" fn fork_impl(args: &ForkArgs, initial_rsp: *mut usize) -> usiz
+ 
+ unsafe extern "C" fn child_hook(scratchpad: &ForkScratchpad) {
+     //let _ = syscall::write(1, alloc::format!("CUR{cur_filetable_fd}PROC{new_proc_fd}THR{new_thr_fd}\n").as_bytes());
++    // First: the fd table and heap locks are held in this copy.
++    crate::sys::release_fork_copy_locks_in_child();
+     let _ = crate::sys::close(scratchpad.cur_filetable_fd);
+     unsafe {
+         crate::child_hook_common(crate::ChildHookCommonArgs {
+diff --git a/redox-rt/src/arch/i686.rs b/redox-rt/src/arch/i686.rs
+index b507fbf8e79ac4f721a7859f5ca2f48b91ca8640..4c24e3c5b095e579449eb1f75a43a67dcf4be3ba 100644
+--- a/redox-rt/src/arch/i686.rs
++++ b/redox-rt/src/arch/i686.rs
+@@ -89,6 +89,8 @@ unsafe extern "fastcall" fn fork_impl(args: &ForkArgs, initial_rsp: *mut usize)
+ 
+ // TODO: duplicate code with x86_64
+ unsafe extern "cdecl" fn child_hook(scratchpad: ForkScratchpad) {
++    // First: the fd table and heap locks are held in this copy.
++    crate::sys::release_fork_copy_locks_in_child();
+     let _ = crate::sys::close(scratchpad.cur_filetable_fd);
+     unsafe {
+         crate::child_hook_common(crate::ChildHookCommonArgs {
+diff --git a/redox-rt/src/arch/riscv64.rs b/redox-rt/src/arch/riscv64.rs
+index a92ed6d354f21936719f63147f729ca38a5c959e..ae5f0ae01f3384dc7030e14c51d33341ab3c03c6 100644
+--- a/redox-rt/src/arch/riscv64.rs
++++ b/redox-rt/src/arch/riscv64.rs
+@@ -73,6 +73,8 @@ unsafe extern "C" fn fork_impl(args: &ForkArgs, initial_rsp: *mut usize) -> usiz
+ }
+ 
+ unsafe extern "C" fn child_hook(scratchpad: &ForkScratchpad) {
++    // First: the fd table and heap locks are held in this copy.
++    crate::sys::release_fork_copy_locks_in_child();
+     let _ = crate::sys::close(scratchpad.cur_filetable_fd);
+     unsafe {
+         crate::child_hook_common(crate::ChildHookCommonArgs {
+diff --git a/redox-rt/src/arch/x86_64.rs b/redox-rt/src/arch/x86_64.rs
+index 5e27ba62adbda5adfd62128ddb9966b0e0b0f5b5..778e66d8abc69eaae1bdde46d7209f490c1ca465 100644
+--- a/redox-rt/src/arch/x86_64.rs
++++ b/redox-rt/src/arch/x86_64.rs
+@@ -115,6 +115,8 @@ unsafe extern "sysv64" fn fork_impl(args: &ForkArgs, initial_rsp: *mut usize) ->
+ 
+ #[allow(unsafe_op_in_unsafe_fn)]
+ unsafe extern "sysv64" fn child_hook(scratchpad: &ForkScratchpad) {
++    // First: the fd table and heap locks are held in this copy.
++    crate::sys::release_fork_copy_locks_in_child();
+     let _ = crate::sys::close(scratchpad.cur_filetable_fd);
+     crate::child_hook_common(crate::ChildHookCommonArgs {
+         new_thr_fd: FdGuard::new(scratchpad.new_thr_fd),
+diff --git a/redox-rt/src/proc.rs b/redox-rt/src/proc.rs
+index a5ab66326563ff7540fa1a6f8710d8ff9c19ece3..c8e240175bc8886221774faedf11b88493113476 100644
+--- a/redox-rt/src/proc.rs
++++ b/redox-rt/src/proc.rs
+@@ -1059,7 +1059,6 @@ pub fn fork_impl(args: &ForkArgs<'_>) -> Result<usize> {
+     };
+ 
+     if pid == 0 {
+-        crate::sys::release_fork_copy_locks_in_child();
+         crate::sys::close_clofork_fds();
+         unsafe { crate::signal::reset_signals_in_fork_child(depth) };
+         crate::signal::set_sigmask(Some(old_mask), None)?;
+diff --git a/redox-rt/src/sys.rs b/redox-rt/src/sys.rs
+index 950809f16657d7c4f5875d5f7f3b5e00dfc7a1d5..46a990580df490174e9dcf604bfbab14f7389df6 100644
+--- a/redox-rt/src/sys.rs
++++ b/redox-rt/src/sys.rs
+@@ -1105,8 +1105,10 @@ pub fn dup_into_upper_for_fork_copy(fd: usize, buf: &[u8]) -> Result<usize> {
+     Ok(out)
+ }
+ 
+-/// In a forked child, first thing: releases the locks that
+-/// [`dup_into_upper_for_fork_copy`] held while the address space was copied.
++/// In a forked child, first thing (the arch `child_hook`, which runs
++/// before `fork_impl` returns there and closes a file at once): releases
++/// the locks that [`dup_into_upper_for_fork_copy`] held while the address
++/// space was copied.
+ pub fn release_fork_copy_locks_in_child() {
+     let fdtbl = current_filetable();
+     fdtbl.fd.lockword.store(crate::sync::Mutex::<()>::UNLOCKED, Ordering::Release);

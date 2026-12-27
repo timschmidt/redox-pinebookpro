@@ -1,0 +1,12 @@
+diff --git a/init.d/05_rk3399-powerd.service b/init.d/05_rk3399-powerd.service
+index 196ec9c3e225b181f28cd00ab9556c34cb730fcd..77b4f2d9cbaab927ff5d35f9ee0f5bb704a7f235 100644
+--- a/init.d/05_rk3399-powerd.service
++++ b/init.d/05_rk3399-powerd.service
+@@ -5,6 +5,7 @@
+ [unit]
+ description = "RK3399 power daemon (RK808 RTC, CW2015 fuel gauge, DC-in)"
+ condition_architecture = ["aarch64"]
++requires_weak = ["00_devoverlay.service"]
+ 
+ [service]
+ cmd = "/usr/lib/drivers/rk3399-powerd"

@@ -1,0 +1,142 @@
+diff --git a/drivers/audio/rk3399-audiod/src/main.rs b/drivers/audio/rk3399-audiod/src/main.rs
+index be23954f777a109ee5b05bc39b34f204a83a508f..e6dda1a7e66ac5798598561769e8ec7a8bc2cb5f 100644
+--- a/drivers/audio/rk3399-audiod/src/main.rs
++++ b/drivers/audio/rk3399-audiod/src/main.rs
+@@ -5,7 +5,8 @@
+ //! `audiod::SUB_BUFF_SIZE` bytes (512 frames of 16-bit stereo at 44.1 kHz).
+ //! The DMA loops over a ring of `BLOCKS` such blocks; a write blocks while
+ //! the ring is full. Played blocks are zeroed, so an underrun is silence.
+-//! There is no interrupt: a 5 ms timer polls the DMA position.
++//! There is no interrupt: a 5 ms timer polls the DMA position while audio
++//! is active; when idle the timer slows to 1 s (headphone detection).
+ //!
+ //! Capture: a second PL330 channel loops the I2S1 receive FIFO into
+ //! another ring. Each handle opened on `capture` reads the microphone as
+@@ -15,6 +16,7 @@
+ //! capture handle is open.
+ 
+ use std::process;
++use std::time::Duration;
+ 
+ use event::{EventFlags, RawEventQueue};
+ use log::{error, info, warn};
+@@ -48,7 +50,10 @@ const BLOCK: usize = audiod::SUB_BUFF_SIZE;
+ const BLOCKS: usize = 8;
+ const RING: usize = BLOCK * BLOCKS;
+ 
+-const POLL_NS: i32 = 5_000_000;
++/// Poll period while playing or capturing.
++const POLL_ACTIVE: Duration = Duration::from_millis(5);
++/// Poll period when idle: only the headphone jack and resume are watched.
++const POLL_IDLE: Duration = Duration::from_secs(1);
+ 
+ struct Audio {
+     hw: hw::Hw,
+@@ -241,6 +246,12 @@ impl Audio {
+         self.last_play = play;
+     }
+ 
++    /// Whether the DMA position must be followed closely: something is
++    /// queued or audible, or a Bluetooth or capture stream is open.
++    fn active(&self) -> bool {
++        self.outputs_on || self.queued > 0 || self.bt.is_some() || !self.capture_handles.is_empty()
++    }
++
+     fn write_block(&mut self, buf: &[u8]) -> Result<usize> {
+         if buf.len() > BLOCK {
+             return Err(Error::new(EINVAL));
+@@ -544,18 +555,8 @@ fn daemon(daemon: daemon::Daemon) -> ! {
+     event_queue
+         .subscribe(timer.raw(), 1, EventFlags::READ)
+         .expect("rk3399-audiod: subscribe timer");
+-    let arm = |fd: &libredox::Fd| {
+-        let mut t = syscall::data::TimeSpec::default();
+-        if fd.read(&mut t).is_ok() {
+-            t.tv_nsec += POLL_NS;
+-            if t.tv_nsec >= 1_000_000_000 {
+-                t.tv_sec += 1;
+-                t.tv_nsec -= 1_000_000_000;
+-            }
+-            let _ = fd.write(&t);
+-        }
+-    };
+-    arm(&timer);
++    let mut ticker = Ticker::default();
++    ticker.arm(&timer, POLL_ACTIVE);
+ 
+     daemon.ready();
+     info!("rk3399-audiod: serving /scheme/audiohw");
+@@ -573,7 +574,7 @@ fn daemon(daemon: daemon::Daemon) -> ! {
+             }
+         };
+         if event.user_data == 1 {
+-            arm(&timer);
++            ticker.fired(&timer);
+             if resume.as_mut().is_some_and(|r| r.resumed() > 0) {
+                 audio.restart_after_resume();
+             }
+@@ -588,7 +589,7 @@ fn daemon(daemon: daemon::Daemon) -> ! {
+                 audio.outputs_on = false;
+             }
+             ticks += 1;
+-            if ticks % 200 == 0 {
++            if ticks % 200 == 0 || !audio.active() {
+                 audio.hw.update_outputs();
+             }
+         } else if let Err(err) = readiness.read_and_process_requests(&mut audio) {
+@@ -603,10 +604,55 @@ fn daemon(daemon: daemon::Daemon) -> ! {
+             error!("rk3399-audiod: scheme: {err}");
+             process::exit(1);
+         }
++        ticker.arm(&timer, if audio.active() { POLL_ACTIVE } else { POLL_IDLE });
+     }
+     process::exit(0)
+ }
+ 
++/// The poll timer. Each write to a Redox timer adds a timeout, so this keeps
++/// the deadlines not yet fired and arms a new one only when none of them is
++/// soon enough: switching between the active and idle periods then keeps a
++/// single chain of timeouts going.
++#[derive(Default)]
++struct Ticker {
++    pending: Vec<Duration>,
++}
++
++impl Ticker {
++    fn now(fd: &libredox::Fd) -> Option<Duration> {
++        let mut t = syscall::data::TimeSpec::default();
++        fd.read(&mut t).ok()?;
++        Some(Duration::new(t.tv_sec as u64, t.tv_nsec as u32))
++    }
++
++    /// A timer event: the earliest deadline fired (events may also have
++    /// been merged, so drop every deadline that has passed).
++    fn fired(&mut self, fd: &libredox::Fd) {
++        if let Some(i) = (0..self.pending.len()).min_by_key(|&i| self.pending[i]) {
++            self.pending.swap_remove(i);
++        }
++        if let Some(now) = Self::now(fd) {
++            self.pending.retain(|d| *d > now);
++        }
++    }
++
++    /// Make sure a poll happens within `period`.
++    fn arm(&mut self, fd: &libredox::Fd, period: Duration) {
++        let Some(now) = Self::now(fd) else { return };
++        let deadline = now + period;
++        if self.pending.iter().any(|d| *d <= deadline) {
++            return;
++        }
++        let t = syscall::data::TimeSpec {
++            tv_sec: deadline.as_secs() as i64,
++            tv_nsec: deadline.subsec_nanos() as i32,
++        };
++        if fd.write(&t).is_ok() {
++            self.pending.push(deadline);
++        }
++    }
++}
++
+ fn main() {
+     common::init();
+     daemon::Daemon::new(daemon);

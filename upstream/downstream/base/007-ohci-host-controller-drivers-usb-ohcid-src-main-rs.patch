@@ -1,0 +1,338 @@
+diff --git a/drivers/usb/ohcid/src/main.rs b/drivers/usb/ohcid/src/main.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..226813fa11959a73d23e841049e8cde1ac79758f
+--- /dev/null
++++ b/drivers/usb/ohcid/src/main.rs
+@@ -0,0 +1,332 @@
++//! ohcid: OHCI (USB 1.1) host controller driver for device tree platforms (e.g. RK3399).
++//!
++//! Usage: `ohcid [<controller physical address in hex>]`
++//!
++//! Controllers are found in `/scheme/kernel.dtb` as nodes compatible with "generic-ohci" whose
++//! status is okay (or absent). With an address argument only that controller is driven. Without
++//! an argument, the first controller is driven by this process and one child `ohcid <address>`
++//! is started (and waited for until ready) for every further controller.
++//!
++//! Each controller gets a scheme `usb.<address>_ohci` speaking the xhcid protocol, so the class
++//! drivers (usbhidd, usbhubd, usbscsid) from xhcid's drivers.toml are spawned for enumerated
++//! devices and work unchanged.
++
++use std::env;
++use std::fs::{File, OpenOptions};
++use std::io::{Read, Write};
++use std::os::fd::AsRawFd;
++use std::os::unix::fs::OpenOptionsExt;
++use std::process;
++use std::time::{Duration, Instant};
++
++use event::{user_data, EventQueue};
++use fdt::Fdt;
++use log::{error, info, warn};
++use redox_scheme::scheme::register_sync_scheme;
++use redox_scheme::Socket;
++use scheme_utils::ReadinessBased;
++use syscall::TimeSpec;
++
++mod drivers;
++mod hc;
++mod ohci;
++mod regs;
++mod scheme;
++
++/// Only the operational registers (< 0x100) are used.
++const MMIO_MAP_SIZE: usize = 0x1000;
++/// Root hub ports are checked for connect/disconnect this often.
++const ROOT_POLL_INTERVAL: Duration = Duration::from_millis(250);
++/// Deferred (blocked) transfers are re-checked this often.
++const TRANSFER_POLL_INTERVAL: Duration = Duration::from_millis(1);
++
++#[derive(Clone, Copy, Debug)]
++struct Controller {
++    phys: usize,
++    size: usize,
++}
++
++fn find_controllers() -> Result<Vec<Controller>, String> {
++    let dtb = std::fs::read("/scheme/kernel.dtb")
++        .or_else(|_| std::fs::read("kernel.dtb:"))
++        .map_err(|err| format!("failed to read device tree: {}", err))?;
++    let fdt = Fdt::new_unaligned(&dtb).map_err(|err| format!("failed to parse device tree: {}", err))?;
++
++    let mut controllers = Vec::new();
++    for node in fdt.all_compatible(&["generic-ohci"]) {
++        let name = node.name();
++        let okay = node
++            .property::<fdt::properties::Status>()
++            .is_none_or(|status| status.is_okay());
++        let Some(reg) = node.reg() else {
++            eprintln!("ohcid: {:?} has no reg property", name);
++            continue;
++        };
++        let Some(Ok(entry)) = reg.iter::<usize, usize>().next() else {
++            eprintln!("ohcid: {:?} has an invalid reg property", name);
++            continue;
++        };
++        let mut phys = entry.address;
++        // Translate through the parent bus ranges, if any (not needed on RK3399).
++        if let Some(ranges) = node.parent().and_then(|parent| parent.ranges()) {
++            if let Some(range) = ranges
++                .iter::<usize, usize, usize>()
++                .filter_map(|r| r.ok())
++                .find(|r| r.child_bus_address <= phys && phys - r.child_bus_address < r.len)
++            {
++                phys = range.parent_bus_address + (phys - range.child_bus_address);
++            }
++        }
++        println!(
++            "ohcid: found {:?} at {:#x} (size {:#x}), {}",
++            name,
++            phys,
++            entry.len,
++            if okay { "enabled" } else { "disabled" }
++        );
++        if okay {
++            controllers.push(Controller {
++                phys,
++                size: entry.len,
++            });
++        }
++    }
++    Ok(controllers)
++}
++
++fn main() {
++    daemon::Daemon::new(daemon_main);
++}
++
++fn daemon_main(daemon: daemon::Daemon) -> ! {
++    common::init();
++
++    let arg = env::args().nth(1);
++    let controllers = match find_controllers() {
++        Ok(c) => c,
++        Err(err) => {
++            eprintln!("ohcid: {}", err);
++            Vec::new()
++        }
++    };
++
++    let controller = match arg {
++        Some(arg) => {
++            let phys = match usize::from_str_radix(arg.trim_start_matches("0x"), 16) {
++                Ok(phys) => phys,
++                Err(err) => {
++                    eprintln!("ohcid: invalid controller address {:?}: {}", arg, err);
++                    process::exit(1);
++                }
++            };
++            match controllers.iter().find(|c| c.phys == phys) {
++                Some(c) => *c,
++                None => {
++                    eprintln!(
++                        "ohcid: {:#x} is not an enabled generic-ohci node, using it anyway",
++                        phys
++                    );
++                    Controller {
++                        phys,
++                        size: MMIO_MAP_SIZE,
++                    }
++                }
++            }
++        }
++        None => {
++            let Some(first) = controllers.first().copied() else {
++                eprintln!("ohcid: no enabled generic-ohci controller in the device tree");
++                daemon.ready();
++                process::exit(0);
++            };
++            // One process per controller: start the others as children.
++            let exe = env::args()
++                .next()
++                .filter(|a| a.starts_with('/'))
++                .or_else(|| env::current_exe().ok().map(|p| p.display().to_string()))
++                .unwrap_or_else(|| "/usr/lib/drivers/ohcid".to_string());
++            for other in controllers.iter().skip(1) {
++                let mut cmd = process::Command::new(&exe);
++                cmd.arg(format!("{:x}", other.phys));
++                println!("ohcid: starting {:?}", cmd);
++                #[allow(deprecated, reason = "no other way to start a sibling daemon yet")]
++                daemon::Daemon::spawn(cmd);
++            }
++            first
++        }
++    };
++
++    run(daemon, controller)
++}
++
++fn run(daemon: daemon::Daemon, controller: Controller) -> ! {
++    let name = format!("{:x}_ohci", controller.phys);
++    common::setup_logging(
++        "usb",
++        "host",
++        &name,
++        common::output_level(),
++        common::file_level(),
++    );
++    info!(
++        "OHCI controller at {:#x} (reg size {:#x})",
++        controller.phys, controller.size
++    );
++
++    let map_size = controller.size.clamp(0x100, MMIO_MAP_SIZE);
++    let base = match unsafe {
++        common::physmap(
++            controller.phys,
++            map_size,
++            common::Prot::RW,
++            common::MemoryType::DeviceMemory,
++        )
++    } {
++        Ok(base) => base as *mut u8,
++        Err(err) => {
++            error!("failed to map registers at {:#x}: {}", controller.phys, err);
++            process::exit(1);
++        }
++    };
++    let regs = unsafe { regs::Regs::new(base) };
++
++    let mut hc = match hc::Hc::new(regs) {
++        Ok(hc) => hc,
++        Err(err) => {
++            error!("failed to allocate controller memory: {}", err);
++            process::exit(1);
++        }
++    };
++    if let Err(err) = hc.start() {
++        error!("failed to start controller: {}", err);
++        process::exit(1);
++    }
++
++    let scheme_name = format!("usb.{}", name);
++    let drivers_config = drivers::DriversConfig::load();
++    let ohci = ohci::Ohci::new(hc, scheme_name.clone(), drivers_config);
++    let mut scheme = scheme::OhciScheme::new(ohci);
++
++    let socket = Socket::nonblock().expect("ohcid: failed to create scheme socket");
++    let mut readiness = ReadinessBased::new(Box::new(socket), 16);
++    register_sync_scheme(readiness.socket(), &scheme_name, &mut scheme)
++        .expect("ohcid: failed to register scheme");
++    info!("registered scheme {}", scheme_name);
++
++    user_data! {
++        enum Source {
++            Scheme,
++            Timer,
++        }
++    }
++    let event_queue = EventQueue::<Source>::new().expect("ohcid: failed to create event queue");
++    event_queue
++        .subscribe(
++            readiness.socket().inner().raw(),
++            Source::Scheme,
++            event::EventFlags::READ,
++        )
++        .expect("ohcid: failed to watch scheme socket");
++    let mut timer = Timer::new();
++    event_queue
++        .subscribe(
++            timer.file.as_raw_fd() as usize,
++            Source::Timer,
++            event::EventFlags::READ,
++        )
++        .expect("ohcid: failed to watch timer");
++
++    daemon.ready();
++
++    let mut next_root_poll = Instant::now();
++    timer.arm(Duration::ZERO);
++    loop {
++        let event = event_queue
++            .next_event()
++            .expect("ohcid: failed to get next event");
++        if let Source::Timer = event.user_data {
++            timer.fired();
++        }
++        // The socket is non-blocking; read on every wake-up in case requests were left over
++        // from an earlier batch.
++        readiness
++            .read_and_process_requests(&mut scheme)
++            .expect("ohcid: failed to process scheme requests");
++
++        if Instant::now() >= next_root_poll {
++            scheme.ohci.poll_root_ports();
++            scheme.ohci.reap_drivers();
++            next_root_poll = Instant::now() + ROOT_POLL_INTERVAL;
++        }
++
++        // Retry deferred transfer requests; `would_block` is set again by every request that is
++        // still waiting for the controller.
++        scheme.ohci.would_block = false;
++        readiness
++            .poll_all_requests(&mut scheme)
++            .expect("ohcid: failed to poll requests");
++        readiness
++            .write_responses()
++            .expect("ohcid: failed to write scheme responses");
++
++        let delay = if scheme.ohci.would_block {
++            TRANSFER_POLL_INTERVAL
++        } else {
++            next_root_poll.saturating_duration_since(Instant::now())
++        };
++        timer.arm(delay);
++    }
++}
++
++/// A one-shot timer on `/scheme/time` (each write registers one wake-up event).
++struct Timer {
++    file: File,
++    armed: Option<Duration>,
++}
++
++impl Timer {
++    fn new() -> Self {
++        let file = OpenOptions::new()
++            .read(true)
++            .write(true)
++            .custom_flags(syscall::O_NONBLOCK as i32)
++            .open(format!("/scheme/time/{}", syscall::CLOCK_MONOTONIC))
++            .expect("ohcid: failed to open /scheme/time");
++        Self { file, armed: None }
++    }
++
++    fn now(&mut self) -> Duration {
++        let mut time = TimeSpec::default();
++        if let Err(err) = self.file.read(&mut time) {
++            warn!("failed to read time: {}", err);
++        }
++        Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
++    }
++
++    /// Makes sure a timer event fires no later than `delay` from now.
++    fn arm(&mut self, delay: Duration) {
++        let now = self.now();
++        let deadline = now + delay;
++        if let Some(armed) = self.armed {
++            if armed > now && armed <= deadline {
++                return;
++            }
++        }
++        let time = TimeSpec {
++            tv_sec: deadline.as_secs() as i64,
++            tv_nsec: deadline.subsec_nanos() as i32,
++        };
++        if let Err(err) = self.file.write(&time) {
++            error!("failed to arm timer: {}", err);
++            return;
++        }
++        self.armed = Some(deadline);
++    }
++
++    fn fired(&mut self) {
++        let now = self.now();
++        if self.armed.is_some_and(|armed| armed <= now) {
++            self.armed = None;
++        }
++    }
++}

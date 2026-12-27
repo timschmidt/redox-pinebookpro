@@ -1,0 +1,68 @@
+diff --git a/src/header/netdb/lookup.rs b/src/header/netdb/lookup.rs
+index 17dbfd865f9fe8db9589b9aea7f6d972886f436f..b75dcf6617f527cfdbe32e9b9779a4dffb37a09f 100644
+--- a/src/header/netdb/lookup.rs
++++ b/src/header/netdb/lookup.rs
+@@ -7,7 +7,9 @@ use core::cell::{Cell, RefCell};
+ 
+ use crate::{
+     error::Errno,
+-    header::{sys_select, sys_socket},
++    fs::File,
++    header::{fcntl::O_RDONLY, sys_select, sys_socket},
++    io::Read,
+     out::Out,
+     platform::{Pal, PalSocket, Sys},
+ };
+@@ -80,6 +82,24 @@ pub fn lookup_host(host: &str) -> Result<LookupHost, Errno> {
+         }
+     }
+ 
++    // Numeric addresses and /etc/hosts come before DNS. Only DNS was
++    // asked, so "localhost" depended on the network: a lost or failed
++    // reply made getaddrinfo("localhost") fail with EAI_FAIL (CPython's
++    // test_socket sends to ("localhost", port) many times), and without
++    // a network nothing resolved at all.
++    if let Some(addr) = parse_ipv4_string(host) {
++        return Ok(vec![in_addr { s_addr: addr }]);
++    }
++    if let Some(addrs) = hosts_file_lookup(host) {
++        return Ok(addrs);
++    }
++    if host.eq_ignore_ascii_case("localhost") || host.to_ascii_lowercase().ends_with(".localhost") {
++        // RFC 6761: always the loopback address.
++        return Ok(vec![in_addr {
++            s_addr: u32::from_ne_bytes([127, 0, 0, 1]),
++        }]);
++    }
++
+     let dns_addr = get_cached_dns_server()?;
+     match lookup_host_uncached(host, dns_addr) {
+         Ok((addrs, min_ttl)) => {
+@@ -349,6 +369,27 @@ fn parse_revdns_answer(data: &[u8]) -> Vec<u8> {
+     output
+ }
+ 
++/// The IPv4 addresses /etc/hosts gives `host` (names compared without case).
++fn hosts_file_lookup(host: &str) -> Option<LookupHost> {
++    let mut file = File::open(c"/etc/hosts".into(), O_RDONLY).ok()?;
++    let mut text = String::new();
++    file.read_to_string(&mut text).ok()?;
++    let mut addrs: LookupHost = Vec::new();
++    for line in text.lines() {
++        let line = line.split('#').next().unwrap_or("");
++        let mut fields = line.split_whitespace();
++        let Some(addr) = fields.next().and_then(parse_ipv4_string) else {
++            continue;
++        };
++        if fields.any(|name| name.eq_ignore_ascii_case(host))
++            && !addrs.iter().any(|a| a.s_addr == addr)
++        {
++            addrs.push(in_addr { s_addr: addr });
++        }
++    }
++    (!addrs.is_empty()).then_some(addrs)
++}
++
+ pub fn parse_ipv4_string(ip_string: &str) -> Option<u32> {
+     let addr: core::net::Ipv4Addr = ip_string.trim().parse().ok()?;
+     Some(u32::from_ne_bytes(addr.octets()))

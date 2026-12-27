@@ -1,0 +1,149 @@
+diff --git a/netstack/src/scheme/tcp.rs b/netstack/src/scheme/tcp.rs
+index eacce92967aa0b8fe99d70d3f8511f3888776a78..4addef601c498347a25bb142cbed30b59405a8c4 100644
+--- a/netstack/src/scheme/tcp.rs
++++ b/netstack/src/scheme/tcp.rs
+@@ -1,4 +1,5 @@
+ use std::str;
++use std::time::Instant;
+ 
+ use libredox::flag;
+ use scheme_utils::FpathWriter;
+@@ -16,6 +17,12 @@ use crate::port_set::PortSet;
+ /// is no longer limited to 64 KiB per round trip.
+ const TCP_RX_BUFFER_SIZE: usize = 256 * 1024;
+ 
++/// How long a connect waits for an answer before failing with ETIMEDOUT:
++/// Linux's, with its default 6 SYN retries (1+2+4+...+64 s). Without one a
++/// connect to a host that drops the SYN waited forever (CPython test_ssl
++/// test_connect_ex_error hung).
++const CONNECT_TIMEOUT: smoltcp::time::Duration = smoltcp::time::Duration::from_secs(127);
++
+ const SO_SNDBUF: usize = 7;
+ const SO_RCVBUF: usize = 8;
+ 
+@@ -31,6 +38,15 @@ fn handshake_done(socket: &TcpSocket) -> bool {
+     socket.is_active() && !handshake_in_progress(socket)
+ }
+ 
++/// The handshake completed: the connect timeout no longer applies (it
++/// would also abort a connection whose peer is silent for that long while
++/// data waits; Linux allows such a stall about 15 minutes).
++fn established(socket: &mut TcpSocket, data: &mut TcpData) {
++    if data.connecting_since.take().is_some() {
++        socket.set_timeout(None);
++    }
++}
++
+ /// What a TCP handle keeps besides its smoltcp socket: the endpoint it
+ /// listens on (listening handles only) and the local port it holds a
+ /// reference to in the PortSet. The port is kept here because smoltcp
+@@ -46,6 +62,9 @@ pub struct TcpData {
+     pub connected: bool,
+     /// ECONNRESET was returned once; later calls see EPIPE / end of stream.
+     pub reset_reported: bool,
++    /// When this handle started connecting, to tell a connect that timed
++    /// out (ETIMEDOUT) from one the peer refused.
++    pub connecting_since: Option<Instant>,
+ }
+ 
+ impl TcpData {
+@@ -55,9 +74,15 @@ impl TcpData {
+             port,
+             connected,
+             reset_reported: false,
++            connecting_since: None,
+         }
+     }
+ 
++    fn connect_timed_out(&self) -> bool {
++        self.connecting_since
++            .is_some_and(|since| since.elapsed() >= std::time::Duration::from(CONNECT_TIMEOUT))
++    }
++
+     /// The error for a read or write on a connection that is gone, or None
+     /// when it ended with our own FIN (reads then see end of stream). A
+     /// connection that went to CLOSED while we could still write was reset
+@@ -217,6 +242,7 @@ impl<'a> SchemeSocket for TcpSocket<'a> {
+                     local_endpoint,
+                 )
+                 .expect("Can't connect tcp socket ");
++            tcp_socket.set_timeout(Some(CONNECT_TIMEOUT));
+             None
+         } else {
+             trace!("Listening tcp {}", local_endpoint);
+@@ -226,10 +252,11 @@ impl<'a> SchemeSocket for TcpSocket<'a> {
+             Some(local_endpoint)
+         };
+ 
+-        Ok((
+-            socket_handle,
+-            TcpData::new(listen_enpoint, local_endpoint.port, false),
+-        ))
++        let mut data = TcpData::new(listen_enpoint, local_endpoint.port, false);
++        if listen_enpoint.is_none() {
++            data.connecting_since = Some(Instant::now());
++        }
++        Ok((socket_handle, data))
+     }
+ 
+     /// A bound TCP socket listens at once (listen() does not reach
+@@ -265,6 +292,8 @@ impl<'a> SchemeSocket for TcpSocket<'a> {
+             },
+         )
+         .map_err(|_| SyscallError::new(syscall::EINVAL))?;
++        self.set_timeout(Some(CONNECT_TIMEOUT));
++        data.connecting_since = Some(Instant::now());
+         data.listen = None;
+         port_set.remove_listener(data.port);
+         Ok(true)
+@@ -355,6 +384,7 @@ impl<'a> SchemeSocket for TcpSocket<'a> {
+     ) -> SyscallResult<usize> {
+         if file.data.listen.is_none() && handshake_done(self) {
+             file.data.connected = true;
++            established(self, &mut file.data);
+         }
+         if !file.write_enabled {
+             Err(SyscallError::new(syscall::EPIPE))
+@@ -380,6 +410,7 @@ impl<'a> SchemeSocket for TcpSocket<'a> {
+     ) -> SyscallResult<usize> {
+         if file.data.listen.is_none() && handshake_done(self) {
+             file.data.connected = true;
++            established(self, &mut file.data);
+         }
+         if !file.read_enabled {
+             Ok(0)
+@@ -475,7 +506,8 @@ impl<'a> SchemeSocket for TcpSocket<'a> {
+                 let SchemeFile::Socket(ref tcp_handle) = *file else {
+                     return Err(SyscallError::new(syscall::EBADF));
+                 };
+-                match socket_set.get::<TcpSocket>(socket_handle).state() {
++                let socket = socket_set.get_mut::<TcpSocket>(socket_handle);
++                match socket.state() {
+                     TcpState::SynSent | TcpState::SynReceived => {
+                         if tcp_handle.flags & syscall::O_NONBLOCK == syscall::O_NONBLOCK {
+                             return Err(SyscallError::new(syscall::EINPROGRESS));
+@@ -483,12 +515,20 @@ impl<'a> SchemeSocket for TcpSocket<'a> {
+                         // Retried as the socket changes state.
+                         return Ok(None);
+                     }
++                    // No answer within CONNECT_TIMEOUT.
++                    TcpState::Closed if tcp_handle.data.connect_timed_out() => {
++                        return Err(SyscallError::new(syscall::ETIMEDOUT));
++                    }
+                     // Reset by the peer (or never got anywhere).
+                     TcpState::Closed => return Err(SyscallError::new(syscall::ECONNREFUSED)),
+-                    _ => SchemeFile::Socket(tcp_handle.clone_with_data(TcpData {
+-                        connected: true,
+-                        ..tcp_handle.data
+-                    })),
++                    _ => {
++                        let mut data = TcpData {
++                            connected: true,
++                            ..tcp_handle.data
++                        };
++                        established(socket, &mut data);
++                        SchemeFile::Socket(tcp_handle.clone_with_data(data))
++                    }
+                 }
+             }
+             _ => {

@@ -1,0 +1,31 @@
+diff --git a/src/header/stdlib/mod.rs b/src/header/stdlib/mod.rs
+index 3dc070e71bd6e056927ed9428e56108dbe73f12d..b730652db77c14b3e7860916d1b17484ca65961c 100644
+--- a/src/header/stdlib/mod.rs
++++ b/src/header/stdlib/mod.rs
+@@ -115,7 +115,26 @@ pub unsafe extern "C" fn a64l(s: *const c_char) -> c_long {
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/abort.html>.
+ #[unsafe(no_mangle)]
+ pub unsafe extern "C" fn abort() -> ! {
++    use crate::header::{
++        bits_sigset_t::sigset_t,
++        signal::{SIG_UNBLOCK, SIGABRT, raise, sigaddset, sigemptyset, sigprocmask, signal},
++    };
++
+     log::error!("Abort");
++    // POSIX: abnormal termination by SIGABRT (so a parent sees
++    // WTERMSIG == SIGABRT), even if SIGABRT is blocked or ignored; only a
++    // handler that does not return prevents it.
++    let sig = SIGABRT as c_int;
++    let mut set: sigset_t = 0;
++    unsafe {
++        sigemptyset(&mut set);
++        sigaddset(&mut set, sig);
++        sigprocmask(SIG_UNBLOCK, &set, ptr::null_mut());
++    }
++    raise(sig);
++    // A handler returned, or SIGABRT is ignored: use the default action.
++    signal(sig, None);
++    raise(sig);
+     intrinsics::abort();
+ }
+ 

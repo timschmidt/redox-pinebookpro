@@ -1,0 +1,106 @@
+diff --git a/src/event.rs b/src/event.rs
+index 508b021bc29ef2a0ad53db7f20f79ebd004b6919..7a7566fcc4536cb1890d708f96b6dffbca9f4c49 100644
+--- a/src/event.rs
++++ b/src/event.rs
+@@ -151,9 +151,34 @@ impl EventQueue {
+                 token,
+             );
+ 
++            if event.flags.is_empty() {
++                // Unregistered: what was queued for it is no longer wanted.
++                self.queue.retain(|queued| queued.id != event.id, token);
++            }
++
++            // Tell the scheme the flags it now has to report, and report the
++            // current state to this registration only: other queues watching
++            // the same file already have their own.
+             let flags = sync(RegKey { scheme, number }, token)?;
+-            if !flags.is_empty() {
+-                trigger(scheme, number, flags, token);
++            let always_deliver = EventFlags::EVENT_HUP | EventFlags::EVENT_ERR;
++            let common_flags = flags & (event.flags | always_deliver);
++            if !event.flags.is_empty() && !common_flags.is_empty() {
++                self.queue.send_or_merge_locked(
++                    Event {
++                        id: event.id,
++                        flags: common_flags,
++                        data: event.data,
++                    },
++                    merge_event,
++                    token.token().downgrade(),
++                );
++                // Queues that watch this queue.
++                trigger(
++                    GlobalSchemes::Event.scheme_id(),
++                    self.id.into(),
++                    EventFlags::EVENT_READ,
++                    token,
++                );
+             }
+         }
+ 
+@@ -286,6 +311,17 @@ pub fn unregister_queue(queue: EventQueueId, token: &mut CleanLockToken) {
+ 
+ const MAX_EVENT: usize = 8;
+ 
++/// One queued event per registration: a new event for a registration that
++/// still has one queued adds its flags to it (and takes its data).
++fn merge_event(queued: &mut Event, new: &Event) -> bool {
++    if queued.id != new.id || queued.id == syscall::EVENT_TIMEOUT_ID {
++        return false;
++    }
++    queued.flags |= new.flags;
++    queued.data = new.data;
++    true
++}
++
+ #[must_use]
+ fn trigger_inner(
+     scheme: SchemeId,
+@@ -328,7 +364,9 @@ fn trigger_inner(
+         };
+ 
+         todo.push(queue_key.queue);
+-        queue.queue.send_locked(event, token.token());
++        queue
++            .queue
++            .send_or_merge_locked(event, merge_event, token.token());
+         if let Some(queue) = Arc::into_inner(queue) {
+             queue.into_drop(token.token());
+         }
+diff --git a/src/sync/wait_queue.rs b/src/sync/wait_queue.rs
+index b049ef7849948a050aadbf7f22a48e9a0e091a4e..999a46b00200a06af149f1c12a84f25619c8271e 100644
+--- a/src/sync/wait_queue.rs
++++ b/src/sync/wait_queue.rs
+@@ -76,6 +76,31 @@ impl<T> WaitQueue<T> {
+         self.send_locked(value, token.token().downgrade())
+     }
+ 
++    /// Like `send_locked`, but if `merge` folds `value` into an element that
++    /// is already queued, nothing new is queued. Waiters are notified either
++    /// way.
++    pub fn send_or_merge_locked(
++        &self,
++        value: T,
++        mut merge: impl FnMut(&mut T, &T) -> bool,
++        mut token: LockToken<'_, L1>,
++    ) -> usize {
++        let len = {
++            let mut inner = self.inner.lock(token.token());
++            if !inner.iter_mut().any(|queued| merge(queued, &value)) {
++                inner.push_back(value);
++            }
++            inner.len()
++        };
++        self.condition.notify_locked(token);
++        len
++    }
++
++    /// Drops the queued elements for which `keep` returns false.
++    pub fn retain(&self, keep: impl FnMut(&T) -> bool, token: &mut CleanLockToken) {
++        self.inner.lock(token.token()).retain(keep);
++    }
++
+     pub fn send_locked(&self, value: T, mut token: LockToken<'_, L1>) -> usize {
+         let len = {
+             let mut inner = self.inner.lock(token.token());

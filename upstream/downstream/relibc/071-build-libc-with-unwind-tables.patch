@@ -1,0 +1,16 @@
+diff --git a/Makefile b/Makefile
+index 4534cf829f1849c172731504566196d9d367ab78..ff85d66f08d4b5fe16b83c5d7c01aa38cab9bc6d 100644
+--- a/Makefile
++++ b/Makefile
+@@ -186,8 +186,10 @@ $(BUILD)/debug/ld_so.o: $(SRC)
+ 
+ # Release targets
+ 
++# Unwind tables (panic=abort leaves them out): debuggers and backtrace()
++# unwind through libc functions with them.
+ $(BUILD)/release/librelibc.a: $(SRC)
+-	$(CARGO) rustc --release $(CARGOFLAGS) $(FEATURE_MATH) -- --emit link=$@ $(RUSTCFLAGS)
++	$(CARGO) rustc --release $(CARGOFLAGS) $(FEATURE_MATH) -- --emit link=$@ -C force-unwind-tables=yes $(RUSTCFLAGS)
+ 	@# TODO: Better to only allow a certain whitelisted set of symbols? Perhaps
+ 	@# use some cbindgen hook, specify them manually, or grep for #[unsafe(no_mangle)].
+ 	./renamesyms.sh "$@" "$(BUILD)/release/deps/"

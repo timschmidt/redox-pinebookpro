@@ -1,0 +1,63 @@
+diff --git a/src/platform/redox/path.rs b/src/platform/redox/path.rs
+index aaab701b578519986053c7341d00afd8efaab363..1a7565d7be2e1e41c471a65485ef6a1b70252033 100644
+--- a/src/platform/redox/path.rs
++++ b/src/platform/redox/path.rs
+@@ -310,11 +310,7 @@ pub fn openat(dirfd: c_int, path: RedoxStr<'_>, flags: usize) -> Result<usize> {
+ 
+     match initial_res {
+         Ok(fd) => Ok(fd),
+-        Err(e) if e == Error::new(EXDEV) => {
+-            let link_path = read_interscheme_link_content(dirfd_cwd(dirfd), &path, true);
+-            let link_path = openat2_path(dirfd, link_path?, 0)?;
+-            resolve_interscheme_symlink(link_path, flags, false)
+-        }
++        Err(e) if e == Error::new(EXDEV) => openat_interscheme_link(dirfd, &path, flags),
+         // Schemes other than the file systems (the kernel's, drivers')
+         // resolve a path relative to a directory handle without knowing
+         // "." or "..": `cd /scheme/sys; ls .` was ENOENT (and so was
+@@ -326,21 +322,35 @@ pub fn openat(dirfd: c_int, path: RedoxStr<'_>, flags: usize) -> Result<usize> {
+                 && dirfd == fcntl::AT_FDCWD
+                 && path.split('/').any(|c| c == "." || c == "..") =>
+         {
+-            let Some(cwd) = clone_cwd() else {
+-                return Err(e);
+-            };
+-            let Some(absolute) = redox_path::canonicalize_using_cwd(Some(&cwd), &path) else {
+-                return Err(e);
+-            };
+-            let Some(absolute) = RedoxStr::new(absolute.into_owned()) else {
+-                return Err(e);
+-            };
+-            open(absolute, flags, false)
++            open_dotted_from_cwd(&path, flags).ok_or(e)?
+         }
+         Err(e) => Err(e),
+     }
+ }
+ 
++// The fallbacks of openat are apart, so that their path buffers take no
++// stack in the common case (exec, which opens, may run on a signal stack).
++
++#[cold]
++#[inline(never)]
++fn openat_interscheme_link(dirfd: c_int, path: &str, flags: usize) -> Result<usize> {
++    let link_path = read_interscheme_link_content(dirfd_cwd(dirfd), path, true);
++    let link_path = openat2_path(dirfd, link_path?, 0)?;
++    resolve_interscheme_symlink(link_path, flags, false)
++}
++
++/// `path` resolved against the working directory's path and opened, or None
++/// to keep the first error.
++#[cold]
++#[inline(never)]
++fn open_dotted_from_cwd(path: &str, flags: usize) -> Option<Result<usize>> {
++    let cwd = clone_cwd_vec();
++    let cwd = core::str::from_utf8(&cwd).ok().filter(|cwd| !cwd.is_empty())?;
++    let absolute = redox_path::canonicalize_using_cwd(Some(cwd), path)?;
++    let absolute = RedoxStr::new(absolute.into_owned())?;
++    Some(open(absolute, flags, false))
++}
++
+ fn dirfd_cwd(dirfd: i32) -> Option<usize> {
+     if dirfd == fcntl::AT_FDCWD {
+         None

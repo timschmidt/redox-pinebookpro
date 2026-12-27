@@ -1,0 +1,604 @@
+diff -ruN a/src/filesystem.rs b/src/filesystem.rs
+--- a/src/filesystem.rs	2026-12-17 13:02:03.462847659 -0500
++++ b/src/filesystem.rs	2026-12-18 11:09:17.921334540 -0500
+@@ -33,8 +33,14 @@
+     pub(crate) node_cache: NodeCache,
+     pub(crate) verified: VerifiedBlocks,
+     pub(crate) records: RecordCache,
++    /// A transaction left uncommitted by [`FileSystem::tx_deferred`] (and
++    /// continued by every request after it) until [`FileSystem::flush`].
++    pub(crate) pending: Option<crate::transaction::Pending>,
+ }
+ 
++/// A deferred transaction is committed once it holds this many bytes.
++pub const PENDING_MAX: usize = 4 * 1024 * 1024;
++
+ impl<D: Disk> FileSystem<D> {
+     /// Open a file system on a disk
+     pub async fn open(
+@@ -101,6 +107,7 @@
+                 cipher_opt,
+                 compress_cache: compress_cache(),
+                 node_usages: BTreeMap::new(),
++                pending: None,
+                 node_cache: NodeCache::default(),
+                 verified: VerifiedBlocks::default(),
+                 records: RecordCache::default(),
+@@ -187,6 +194,7 @@
+             cipher_opt,
+             compress_cache: compress_cache(),
+             node_usages: BTreeMap::new(),
++                pending: None,
+             node_cache: NodeCache::default(),
+             verified: VerifiedBlocks::default(),
+             records: RecordCache::default(),
+@@ -253,18 +261,90 @@
+     }
+ 
+     /// start a filesystem transaction, required for making any changes
++    ///
++    /// It runs as a step of the pending transaction, if there is one (see
++    /// [`FileSystem::tx_deferred`]): if it fails, only its own changes are
++    /// undone; if it succeeds having changed something, everything is
++    /// committed; if it changed nothing (it only read), nothing is
++    /// written and the pending transaction stays pending.
+     pub async fn tx<F: AsyncFnOnce(&mut Transaction<D>) -> Result<T>, T>(
+         &mut self,
+         f: F,
+     ) -> Result<T> {
++        self.step(f, false).await
++    }
++
++    /// Like [`FileSystem::tx`], but leave the changes uncommitted, for
++    /// later transactions to add to, unless they exceed [`PENDING_MAX`]
++    /// bytes. Committing each small file write on its own rewrote the
++    /// file's record, its node and the tree above it every time.
++    ///
++    /// The pending changes reach the disk at the next transaction that
++    /// changes anything else, at [`FileSystem::flush`] (the mount loop
++    /// flushes within about a second) or at unmount. A crash before then
++    /// loses them, leaving the file system as it was at the last commit.
++    pub async fn tx_deferred<F: AsyncFnOnce(&mut Transaction<D>) -> Result<T>, T>(
++        &mut self,
++        f: F,
++    ) -> Result<T> {
++        self.step(f, true).await
++    }
++
++    async fn step<F: AsyncFnOnce(&mut Transaction<D>) -> Result<T>, T>(
++        &mut self,
++        f: F,
++        defer: bool,
++    ) -> Result<T> {
++        // Space freed by pending changes is only reusable once committed.
++        if let Some(pending) = self.pending.as_ref() {
++            let free = self.allocator().free() * BLOCK_SIZE;
++            let reserve = 2 * pending.bytes() as u64 + 64 * 1024 * 1024;
++            if free < reserve {
++                self.flush().await?;
++            }
++        }
++
+         let mut tx = Transaction::new(self);
+-        let t = f(&mut tx).await?;
+-        tx.commit(false).await?;
+-        Ok(t)
++        let checkpoint = tx.checkpoint();
++        let header_before = tx.header;
++        match f(&mut tx).await {
++            Ok(t) => {
++                let changed = tx.changes != 0 || tx.header[..] != header_before[..];
++                if (defer || !changed) && tx.pending_bytes() < PENDING_MAX {
++                    tx.park();
++                } else {
++                    tx.commit(false).await?;
++                }
++                Ok(t)
++            }
++            Err(err) => {
++                if let Some(checkpoint) = checkpoint {
++                    tx.rollback(checkpoint);
++                    tx.park();
++                }
++                Err(err)
++            }
++        }
++    }
++
++    /// Commit the pending transaction, if there is one.
++    pub async fn flush(&mut self) -> Result<()> {
++        if self.pending.is_some() {
++            Transaction::new(self).commit(false).await?;
++        }
++        Ok(())
++    }
++
++    /// Whether changes are waiting to be committed.
++    pub fn has_pending(&self) -> bool {
++        self.pending.is_some()
+     }
+ 
+     pub fn allocator(&self) -> &Allocator {
+-        &self.allocator
++        self.pending
++            .as_ref()
++            .and_then(|p| p.allocator.as_ref())
++            .unwrap_or(&self.allocator)
+     }
+ 
+     /// Unsafe as it can corrupt the filesystem
+diff -ruN a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs	2026-12-17 13:02:03.400007701 -0500
++++ b/src/lib.rs	2026-12-18 11:09:17.921662657 -0500
+@@ -31,7 +31,7 @@
+ pub use self::clone::clone;
+ pub use self::dir::{DirEntry, DirList};
+ pub use self::disk::*;
+-pub use self::filesystem::FileSystem;
++pub use self::filesystem::{FileSystem, PENDING_MAX};
+ pub use self::header::{HEADER_RING, Header};
+ pub use self::key::{Key, KeySlot, Salt};
+ #[cfg(feature = "std")]
+diff -ruN a/src/mount/redox/mod.rs b/src/mount/redox/mod.rs
+--- a/src/mount/redox/mod.rs	2026-12-17 13:02:03.512579369 -0500
++++ b/src/mount/redox/mod.rs	2026-12-18 11:16:27.404656174 -0500
+@@ -4,7 +4,8 @@
+ };
+ use std::io;
+ use std::path::Path;
+-use std::sync::atomic::Ordering;
++use std::sync::atomic::{AtomicBool, Ordering};
++use std::time::{Duration, Instant};
+ 
+ use crate::{Disk, FileSystem, IS_UMT};
+ 
+@@ -39,7 +40,46 @@
+ 
+     let res = callback(Path::new(&mounted_path));
+ 
++    // File writes are committed in batches (FileSystem::tx_deferred): at
++    // the latest about FLUSH_AFTER after the first uncommitted one. A
++    // request is what lets the loop do that, so while changes are pending
++    // a helper thread makes one now and then: an fstat of a handle number
++    // that is never allocated (answered with EBADF). The fd is made from
++    // the socket since the daemon cannot open paths (null namespace).
++    const FLUSH_AFTER: Duration = Duration::from_secs(1);
++    static PENDING: AtomicBool = AtomicBool::new(false);
++    let mut pending_since: Option<Instant> = None;
++    let spawned = socket
++        .create_this_scheme_fd(0, usize::MAX, 0, 0)
++        .map_err(|err| io::Error::from_raw_os_error(err.errno))
++        .and_then(|wake_fd| {
++            std::thread::Builder::new()
++                .name("redoxfs-flush".into())
++                .spawn(move || loop {
++                    std::thread::sleep(FLUSH_AFTER / 2);
++                    if PENDING.load(Ordering::Relaxed) {
++                        let _ = libredox::call::fstat(wake_fd);
++                    }
++                })
++        });
++    if let Err(err) = spawned {
++        log::warn!("redoxfs: no flush thread ({err}): writes are committed by later requests");
++    }
++
+     while IS_UMT.load(Ordering::SeqCst) == 0 {
++        if scheme.fs.has_pending() {
++            let since = *pending_since.get_or_insert_with(Instant::now);
++            if since.elapsed() >= FLUSH_AFTER {
++                if let Err(err) = pollster::block_on(scheme.fs.flush()) {
++                    log::error!("redoxfs: committing deferred writes failed: {err}");
++                }
++            }
++        }
++        if !scheme.fs.has_pending() {
++            pending_since = None;
++        }
++        PENDING.store(scheme.fs.has_pending(), Ordering::Relaxed);
++
+         // Interruptible, so that SIGTERM (unmount) takes effect at once
+         // rather than when the next request happens to arrive.
+         let req = match socket.next_request(SignalBehavior::Interrupt) {
+diff -ruN a/src/mount/redox/scheme.rs b/src/mount/redox/scheme.rs
+--- a/src/mount/redox/scheme.rs	2026-12-17 13:02:03.492459473 -0500
++++ b/src/mount/redox/scheme.rs	2026-12-18 11:09:17.922206910 -0500
+@@ -992,7 +992,7 @@
+         let file = Handle::get_resource_mut(self.handles.get_mut(&id))?;
+         block_on(
+             self.fs
+-                .tx(async |tx| file.write(&mut self.fmap, buf, offset, tx)),
++                .tx_deferred(async |tx| file.write(&mut self.fmap, buf, offset, tx)),
+         )
+     }
+ 
+@@ -1141,7 +1141,9 @@
+         let file = Handle::get_resource_mut(self.handles.get_mut(&id))?;
+         let fmaps = &mut self.fmap;
+ 
+-        block_on(self.fs.tx(async |tx| file.sync(fmaps, tx)))
++        block_on(self.fs.tx(async |tx| file.sync(fmaps, tx)))?;
++        // Including other files' deferred writes (FileSystem::tx_deferred).
++        block_on(self.fs.flush())
+     }
+ 
+     fn ftruncate(&mut self, id: usize, len: u64, _ctx: &CallerCtx) -> Result<()> {
+diff -ruN a/src/tests.rs b/src/tests.rs
+--- a/src/tests.rs	2026-12-17 13:02:03.471763886 -0500
++++ b/src/tests.rs	2026-12-18 11:09:17.923741215 -0500
+@@ -1292,3 +1292,175 @@
+     })
+     .await;
+ }
++
++mod deferred {
++    use crate::{DiskFile, DiskSparse, FileSystem, Node, PENDING_MAX, TreePtr};
++    use std::fs;
++    use syscall::error::{EIO, Error};
++
++    fn pattern(seed: u64, len: usize) -> Vec<u8> {
++        let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
++        (0..len)
++            .map(|_| {
++                x ^= x << 13;
++                x ^= x >> 7;
++                x ^= x << 17;
++                x as u8
++            })
++            .collect()
++    }
++
++    async fn create(fs: &mut FileSystem<impl crate::Disk>, name: &str) -> TreePtr<Node> {
++        fs.tx(async |tx| {
++            tx.create_node(TreePtr::root(), name, Node::MODE_FILE | 0o644, 1, 0)
++                .await
++                .map(|n| n.ptr())
++        })
++        .await
++        .unwrap()
++    }
++
++    async fn write(fs: &mut FileSystem<impl crate::Disk>, node: TreePtr<Node>, off: u64, buf: &[u8]) {
++        let n = fs
++            .tx_deferred(async |tx| tx.write_node(node, off, buf, 2, 0).await)
++            .await
++            .unwrap();
++        assert_eq!(n, buf.len());
++    }
++
++    async fn read_all(fs: &mut FileSystem<impl crate::Disk>, node: TreePtr<Node>, len: usize) -> Vec<u8> {
++        let mut buf = vec![0; len + 4096];
++        let n = fs
++            .tx(async |tx| tx.read_node(node, 0, &mut buf, 0, 0).await)
++            .await
++            .unwrap();
++        buf.truncate(n);
++        buf
++    }
++
++    fn generation(fs: &FileSystem<impl crate::Disk>) -> u64 {
++        fs.header.generation()
++    }
++
++    /// Writes stay pending, reads see them, a flush commits them once, and
++    /// they survive reopening the image.
++    #[pollster::test]
++    async fn deferred_writes_commit_together() {
++        let path = "deferred0.bin";
++        let expected = pattern(1, 300 * 1024);
++        let node;
++        {
++            let disk = DiskSparse::create(path, 256 * 1024 * 1024).unwrap();
++            let mut fs = FileSystem::create(disk, None, 1, 0).await.unwrap();
++            node = create(&mut fs, "f").await;
++            let gen0 = generation(&fs);
++            for (i, chunk) in expected.chunks(8192).enumerate() {
++                write(&mut fs, node, (i * 8192) as u64, chunk).await;
++            }
++            assert!(fs.has_pending());
++            assert_eq!(generation(&fs), gen0, "deferred writes committed early");
++            assert_eq!(read_all(&mut fs, node, expected.len()).await, expected);
++            assert!(fs.has_pending(), "a read committed the pending writes");
++            fs.flush().await.unwrap();
++            assert!(!fs.has_pending());
++            assert_eq!(generation(&fs), gen0 + 1);
++        }
++        {
++            let disk = DiskFile::open(path).unwrap();
++            let mut fs = FileSystem::open(disk, None, None, false).await.unwrap();
++            assert_eq!(read_all(&mut fs, node, expected.len()).await, expected);
++        }
++        fs::remove_file(path).unwrap();
++    }
++
++    /// A failing step on top of pending writes is undone alone, even after
++    /// it replaced (and so freed at once) blocks the pending writes made.
++    #[pollster::test]
++    async fn failed_step_rolls_back_alone() {
++        let path = "deferred1.bin";
++        let first = pattern(2, 200 * 1024);
++        let node;
++        let free_before;
++        {
++            let disk = DiskSparse::create(path, 256 * 1024 * 1024).unwrap();
++            let mut fs = FileSystem::create(disk, None, 1, 0).await.unwrap();
++            node = create(&mut fs, "f").await;
++            for (i, chunk) in first.chunks(4096).enumerate() {
++                write(&mut fs, node, (i * 4096) as u64, chunk).await;
++            }
++            free_before = fs.allocator().free();
++            let junk = pattern(3, 64 * 1024);
++            let r: Result<(), Error> = fs
++                .tx_deferred(async |tx| {
++                    tx.write_node(node, 0, &junk, 3, 0).await?;
++                    tx.write_node(node, 100 * 1024, &junk, 3, 0).await?;
++                    tx.create_node(TreePtr::root(), "g", Node::MODE_FILE | 0o644, 1, 0)
++                        .await?;
++                    Err(Error::new(EIO))
++                })
++                .await;
++            assert!(r.is_err());
++            assert!(fs.has_pending());
++            assert_eq!(fs.allocator().free(), free_before, "rollback leaked or freed blocks");
++            assert_eq!(read_all(&mut fs, node, first.len()).await, first);
++            let g = fs
++                .tx(async |tx| tx.find_node(TreePtr::root(), "g").await.map(|_| ()))
++                .await;
++            assert!(g.is_err(), "the failed step's file exists");
++            // A committing step after the rollback.
++            create(&mut fs, "h").await;
++            assert!(!fs.has_pending());
++        }
++        {
++            let disk = DiskFile::open(path).unwrap();
++            let mut fs = FileSystem::open(disk, None, None, false).await.unwrap();
++            assert_eq!(read_all(&mut fs, node, first.len()).await, first);
++            let _ = free_before;
++        }
++        fs::remove_file(path).unwrap();
++    }
++
++    /// Many overwrites of the same region (each frees the pending version
++    /// of the blocks it replaces), interleaved with committing steps, and a
++    /// file larger than PENDING_MAX (committed along the way).
++    #[pollster::test]
++    async fn overwrites_and_large_file() {
++        let path = "deferred2.bin";
++        let mut small = pattern(4, 40 * 1024);
++        let big = pattern(5, PENDING_MAX * 3 + 12345);
++        let (a, b);
++        {
++            let disk = DiskSparse::create(path, 512 * 1024 * 1024).unwrap();
++            let mut fs = FileSystem::create(disk, None, 1, 0).await.unwrap();
++            let free0 = fs.allocator().free();
++            a = create(&mut fs, "a").await;
++            b = create(&mut fs, "b").await;
++            write(&mut fs, a, 0, &small).await;
++            for round in 0..50u64 {
++                let chunk = pattern(100 + round, 3000);
++                let off = (round * 777) as usize % (small.len() - chunk.len());
++                small[off..off + chunk.len()].copy_from_slice(&chunk);
++                write(&mut fs, a, off as u64, &chunk).await;
++                if round % 7 == 3 {
++                    create(&mut fs, &format!("x{round}")).await;
++                }
++            }
++            for (i, chunk) in big.chunks(8192).enumerate() {
++                write(&mut fs, b, (i * 8192) as u64, chunk).await;
++            }
++            assert_eq!(read_all(&mut fs, a, small.len()).await, small);
++            assert_eq!(read_all(&mut fs, b, big.len()).await, big);
++            fs.flush().await.unwrap();
++            let used = free0 - fs.allocator().free();
++            // The data (~12.1 MiB) plus metadata, nothing leaked per write.
++            assert!(used < 3300, "{used} blocks used");
++        }
++        {
++            let disk = DiskFile::open(path).unwrap();
++            let mut fs = FileSystem::open(disk, None, None, false).await.unwrap();
++            assert_eq!(read_all(&mut fs, a, small.len()).await, small);
++            assert_eq!(read_all(&mut fs, b, big.len()).await, big);
++        }
++        fs::remove_file(path).unwrap();
++    }
++}
+diff -ruN a/src/transaction.rs b/src/transaction.rs
+--- a/src/transaction.rs	2026-12-17 13:02:03.451666238 -0500
++++ b/src/transaction.rs	2026-12-18 11:09:17.925915995 -0500
+@@ -76,19 +76,160 @@
+     allocator_log: VecDeque<AllocEntry>,
+     deallocate: Vec<BlockAddr>,
+     pub(crate) write_cache: BTreeMap<BlockAddr, Vec<u8>>,
++    /// Blocks allocated, freed or written by the current step (see
++    /// [`FileSystem::tx`]); a step that changed nothing leaves the
++    /// transaction pending without committing it.
++    pub(crate) changes: u64,
++    /// While a step runs on top of earlier uncommitted steps: how to undo
++    /// its changes to `write_cache`, newest last (the previous contents of
++    /// a block, or None if it was not there).
++    undo: Option<Vec<(BlockAddr, Option<Vec<u8>>)>>,
++}
++
++/// The state of a transaction that was left uncommitted, so that later
++/// requests (file writes, mostly) add to it rather than each committing
++/// its own copy of the blocks it touches.
++pub(crate) struct Pending {
++    header: Header,
++    header_changed: bool,
++    pub(crate) allocator: Option<Allocator>,
++    allocator_log: VecDeque<AllocEntry>,
++    deallocate: Vec<BlockAddr>,
++    write_cache: BTreeMap<BlockAddr, Vec<u8>>,
++}
++
++impl Pending {
++    /// Bytes of blocks waiting to be written.
++    pub(crate) fn bytes(&self) -> usize {
++        self.write_cache.values().map(|raw| raw.len()).sum()
++    }
++}
++
++/// What a step needs to restore the pending transaction it started on
++/// if it fails: blocks freed early (allocated and freed again within the
++/// transaction) are released at once, so the earlier steps' tree must not
++/// keep a failed step's half-made changes.
++pub(crate) struct Checkpoint {
++    header: Header,
++    header_changed: bool,
++    allocator: Option<Allocator>,
++    allocator_log: VecDeque<AllocEntry>,
++    deallocate_len: usize,
+ }
+ 
+ impl<'a, D: Disk> Transaction<'a, D> {
++    /// A transaction on the file system, continuing its pending one if
++    /// there is one.
+     pub(crate) fn new(fs: &'a mut FileSystem<D>) -> Self {
+-        let header = fs.header;
+-        Self {
+-            fs,
+-            header,
+-            header_changed: false,
+-            allocator: None,
+-            allocator_log: VecDeque::new(),
+-            deallocate: Vec::new(),
+-            write_cache: BTreeMap::new(),
++        match fs.pending.take() {
++            Some(p) => Self {
++                fs,
++                header: p.header,
++                header_changed: p.header_changed,
++                allocator: p.allocator,
++                allocator_log: p.allocator_log,
++                deallocate: p.deallocate,
++                write_cache: p.write_cache,
++                changes: 0,
++                undo: None,
++            },
++            None => {
++                let header = fs.header;
++                Self {
++                    fs,
++                    header,
++                    header_changed: false,
++                    allocator: None,
++                    allocator_log: VecDeque::new(),
++                    deallocate: Vec::new(),
++                    write_cache: BTreeMap::new(),
++                    changes: 0,
++                    undo: None,
++                }
++            }
++        }
++    }
++
++    /// Whether the transaction holds no changes.
++    fn is_empty(&self) -> bool {
++        !self.header_changed
++            && self.write_cache.is_empty()
++            && self.allocator_log.is_empty()
++            && self.deallocate.is_empty()
++    }
++
++    /// Start a step. Returns how to undo it if the transaction already
++    /// holds earlier steps' changes (otherwise dropping the transaction
++    /// undoes it).
++    pub(crate) fn checkpoint(&mut self) -> Option<Checkpoint> {
++        self.changes = 0;
++        if self.is_empty() {
++            self.undo = None;
++            return None;
++        }
++        self.undo = Some(Vec::new());
++        Some(Checkpoint {
++            header: self.header,
++            header_changed: self.header_changed,
++            allocator: self.allocator.clone(),
++            allocator_log: self.allocator_log.clone(),
++            deallocate_len: self.deallocate.len(),
++        })
++    }
++
++    /// Undo the current step.
++    pub(crate) fn rollback(&mut self, checkpoint: Checkpoint) {
++        for (addr, old) in self.undo.take().unwrap_or_default().into_iter().rev() {
++            match old {
++                Some(raw) => {
++                    self.write_cache.insert(addr, raw);
++                }
++                None => {
++                    self.write_cache.remove(&addr);
++                }
++            }
++        }
++        self.header = checkpoint.header;
++        self.header_changed = checkpoint.header_changed;
++        self.allocator = checkpoint.allocator;
++        self.allocator_log = checkpoint.allocator_log;
++        self.deallocate.truncate(checkpoint.deallocate_len);
++        self.changes = 0;
++    }
++
++    /// Leave the transaction uncommitted, for the next one to continue.
++    pub(crate) fn park(self) {
++        if self.is_empty() {
++            return;
++        }
++        self.fs.pending = Some(Pending {
++            header: self.header,
++            header_changed: self.header_changed,
++            allocator: self.allocator,
++            allocator_log: self.allocator_log,
++            deallocate: self.deallocate,
++            write_cache: self.write_cache,
++        });
++    }
++
++    /// Bytes of blocks waiting to be written.
++    pub(crate) fn pending_bytes(&self) -> usize {
++        self.write_cache.values().map(|raw| raw.len()).sum()
++    }
++
++    fn cache_insert(&mut self, addr: BlockAddr, raw: Vec<u8>) {
++        self.changes += 1;
++        let old = self.write_cache.insert(addr, raw);
++        if let Some(undo) = self.undo.as_mut() {
++            undo.push((addr, old));
++        }
++    }
++
++    fn cache_remove(&mut self, addr: BlockAddr) {
++        if let Some(old) = self.write_cache.remove(&addr) {
++            if let Some(undo) = self.undo.as_mut() {
++                undo.push((addr, Some(old)));
++            }
+         }
+     }
+ 
+@@ -123,6 +264,7 @@
+         ctx: &mut dyn AllocCtx,
+         meta: BlockMeta,
+     ) -> Result<BlockAddr> {
++        self.changes += 1;
+         match self.allocator_mut().allocate(meta) {
+             Some(addr) => {
+                 self.allocator_log.push_back(AllocEntry::allocate(addr));
+@@ -141,7 +283,8 @@
+ 
+         // Remove from write_cache if it is there, since it no longer needs to be written
+         //TODO: for larger blocks do we need to check for sub-blocks in here?
+-        self.write_cache.remove(&addr);
++        self.changes += 1;
++        self.cache_remove(addr);
+ 
+         // Search and remove the last matching entry in allocator_log
+         let mut found = false;
+@@ -517,8 +660,7 @@
+             return Err(Error::new(ENOENT));
+         }
+ 
+-        self.write_cache
+-            .insert(block.addr(), block.data().deref().to_vec());
++        self.cache_insert(block.addr(), block.data().deref().to_vec());
+ 
+         Ok(block.create_ptr())
+     }

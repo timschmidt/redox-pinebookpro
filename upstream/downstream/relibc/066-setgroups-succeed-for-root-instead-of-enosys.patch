@@ -1,0 +1,29 @@
+diff --git a/src/platform/redox/mod.rs b/src/platform/redox/mod.rs
+index 3fdb9973cc180003297881297a2484f310146893..0cb972d3f7f84725a8db1b092f466c986a996f0a 100644
+--- a/src/platform/redox/mod.rs
++++ b/src/platform/redox/mod.rs
+@@ -1415,10 +1415,20 @@ impl Pal for Sys {
+         res
+     }
+ 
+-    unsafe fn setgroups(size: size_t, list: *const gid_t) -> Result<()> {
+-        // TODO
+-        todo_skip!(0, "setgroups({}, {:p}): not implemented", size, list);
+-        Err(Errno(ENOSYS))
++    unsafe fn setgroups(size: size_t, _list: *const gid_t) -> Result<()> {
++        // Redox keeps no supplementary group list per process: getgroups
++        // reads the effective user's groups from /etc/group. So after the
++        // usual setgroups + setuid sequence (login, sshd, su) the process
++        // has the groups of the user it became. Only check what POSIX
++        // asks for here; failing with ENOSYS made sshd and similar daemons
++        // abort before dropping privileges.
++        if Self::geteuid() != 0 {
++            return Err(Errno(EPERM));
++        }
++        if size > crate::header::limits::NGROUPS_MAX as size_t {
++            return Err(Errno(EINVAL));
++        }
++        Ok(())
+     }
+ 
+     fn setpgid(pid: pid_t, pgid: pid_t) -> Result<()> {

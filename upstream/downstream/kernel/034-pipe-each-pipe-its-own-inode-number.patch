@@ -1,0 +1,21 @@
+diff --git a/src/scheme/pipe.rs b/src/scheme/pipe.rs
+index 1119b4e62e743882e808f318e11634903765b771..3e80a6fd901056013c2a3eb99d45a2028bef02ba 100644
+--- a/src/scheme/pipe.rs
++++ b/src/scheme/pipe.rs
+@@ -400,9 +400,15 @@ impl KernelScheme for PipeScheme {
+         //TODO: construct useful path?
+         buf.copy_common_bytes_from_slice("/scheme/pipe/".as_bytes())
+     }
+-    fn kfstat(&self, _id: usize, buf: UserSliceWo, _token: &mut CleanLockToken) -> Result<()> {
++    fn kfstat(&self, id: usize, buf: UserSliceWo, _token: &mut CleanLockToken) -> Result<()> {
++        // Each pipe its own inode number, the same for both ends (as Linux):
++        // with one for all, any two pipes looked like the same file, and
++        // `diff <(a) <(b)` reported them identical without reading them.
++        let (_, key) = from_raw_id(id);
+         buf.copy_exactly(&Stat {
+             st_mode: MODE_FIFO | 0o666,
++            // Keys step by 2 from 0; inode 0 is often taken as "none".
++            st_ino: (key / 2 + 1) as u64,
+             ..Default::default()
+         })?;
+ 

@@ -1,0 +1,171 @@
+diff --git a/src/arch/aarch64/device/generic_timer.rs b/src/arch/aarch64/device/generic_timer.rs
+index 95b115df7ae11d4929b1e43d6d5909e16f3ccc86..8fe04d07bd1df3e6d693c15a118dd52a92f7e8cd 100644
+--- a/src/arch/aarch64/device/generic_timer.rs
++++ b/src/arch/aarch64/device/generic_timer.rs
+@@ -217,6 +217,7 @@ pub(crate) fn handle(hwirq: u32, raw_iar: u32, token: &mut CleanLockToken) -> bo
+     program_current(config);
+ 
+     if cpu_id == crate::cpu_set::LogicalCpuId::BSP {
++        super::watchdog::pet();
+         timeout::trigger(token);
+ 
+         if let Ok(irq) = u8::try_from(config.virq) {
+diff --git a/src/arch/aarch64/device/mod.rs b/src/arch/aarch64/device/mod.rs
+index d9305ffdbb4364464eb79169bbd3582d9dfbe0a6..a6f072fbc108f83f2657a9f077c5ad4651f9bc09 100644
+--- a/src/arch/aarch64/device/mod.rs
++++ b/src/arch/aarch64/device/mod.rs
+@@ -6,6 +6,7 @@ pub mod irqchip;
+ pub mod psci;
+ pub mod rtc;
+ pub mod serial;
++pub mod watchdog;
+ 
+ use crate::dtb::{irqchip::IRQ_CHIP, Fdt};
+ use fdt::properties::PHandle;
+@@ -54,6 +55,7 @@ pub unsafe fn init_devicetree(fdt: &Fdt) {
+         serial::init(fdt);
+         info!("RTC INIT");
+         rtc::init(fdt);
++        watchdog::init(fdt);
+     }
+ }
+ 
+diff --git a/src/arch/aarch64/device/watchdog.rs b/src/arch/aarch64/device/watchdog.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..a7efecbba13b4c3d9a1b7682497d2fdbe983b6db
+--- /dev/null
++++ b/src/arch/aarch64/device/watchdog.rs
+@@ -0,0 +1,54 @@
++//! DesignWare APB watchdog (RK3399 and others, "snps,dw-wdt").
++//!
++//! When present, the kernel arms it with the longest timeout and restarts it
++//! from the BSP timer interrupt. A kernel hang that stops BSP timer interrupts
++//! for longer than the timeout resets the board, which keeps unattended
++//! hardware testing recoverable.
++
++use core::ptr::{read_volatile, write_volatile};
++use core::sync::atomic::{AtomicUsize, Ordering};
++
++use crate::dtb::{get_mmio_address, Fdt};
++
++const WDT_CR: usize = 0x00;
++const WDT_TORR: usize = 0x04;
++const WDT_CRR: usize = 0x0c;
++const WDT_CRR_RESTART: u32 = 0x76;
++
++static BASE: AtomicUsize = AtomicUsize::new(0);
++
++pub unsafe fn init(fdt: &Fdt<'_>) {
++    let Some(node) = fdt.all_compatible(&["snps,dw-wdt"]).next() else {
++        return;
++    };
++    let Some(phys) = node
++        .reg()
++        .and_then(|iter| iter.iter::<usize, usize>().next())
++        .and_then(|region| region.ok())
++        .and_then(|region| get_mmio_address(fdt, &node, &region))
++    else {
++        warn!("Watchdog without usable registers");
++        return;
++    };
++    let virt =
++        unsafe { crate::memory::map_device_memory(rmm::PhysicalAddress::new(phys), 0x100) }.data();
++    unsafe {
++        // TOP_INIT = TOP = 15: 2^31 watchdog clock cycles (~20 s at 100 MHz).
++        write_volatile((virt + WDT_TORR) as *mut u32, 0xff);
++        write_volatile((virt + WDT_CRR) as *mut u32, WDT_CRR_RESTART);
++        // Enable, response mode 0: reset the system on the first timeout.
++        let cr = read_volatile((virt + WDT_CR) as *const u32);
++        write_volatile((virt + WDT_CR) as *mut u32, (cr & !0x2) | 0x1);
++        write_volatile((virt + WDT_CRR) as *mut u32, WDT_CRR_RESTART);
++    }
++    BASE.store(virt, Ordering::Release);
++    info!("Watchdog {:#x} armed, restarted from BSP timer tick", phys);
++}
++
++#[inline]
++pub fn pet() {
++    let base = BASE.load(Ordering::Relaxed);
++    if base != 0 {
++        unsafe { write_volatile((base + WDT_CRR) as *mut u32, WDT_CRR_RESTART) };
++    }
++}
+diff --git a/src/devices/serial.rs b/src/devices/serial.rs
+index a0cf638d2680f8264649c7944e23e0bf7efb16fb..6f01e91659b8ee281dcfd9f7db27eac2fa60329a 100644
+--- a/src/devices/serial.rs
++++ b/src/devices/serial.rs
+@@ -70,6 +70,11 @@ impl SerialKind {
+             }
+             Self::DwApb(inner) => {
+                 while let Some(c) = inner.receive() {
++                    if magic_key(c) {
++                        let mut buf = [0u8; 64];
++                        let msg = magic_report(&mut buf);
++                        inner.write(msg);
++                    }
+                     debug_input(c, token);
+                 }
+                 debug_notify(token);
+@@ -95,3 +100,62 @@ impl SerialKind {
+ 
+ // Required for use in static mutex
+ unsafe impl Send for SerialKind {}
++
++/// Serial "magic" keys for unattended hardware debugging, handled in the
++/// receive interrupt without taking any locks:
++/// - three Ctrl-\\ (0x1c) in a row: immediate firmware reset
++/// - three Ctrl-] (0x1d) in a row: print a liveness line with the CPU id
++fn magic_key(c: u8) -> bool {
++    use core::sync::atomic::{AtomicU8, Ordering};
++    static LAST: AtomicU8 = AtomicU8::new(0);
++    static COUNT: AtomicU8 = AtomicU8::new(0);
++    let count = if LAST.swap(c, Ordering::Relaxed) == c {
++        COUNT.fetch_add(1, Ordering::Relaxed) + 1
++    } else {
++        COUNT.store(1, Ordering::Relaxed);
++        1
++    };
++    if count < 3 {
++        return false;
++    }
++    match c {
++        0x1c => {
++            COUNT.store(0, Ordering::Relaxed);
++            #[cfg(target_arch = "aarch64")]
++            unsafe {
++                crate::arch::stop::emergency_reset();
++            }
++        }
++        0x1d => {
++            COUNT.store(0, Ordering::Relaxed);
++            return true;
++        }
++        _ => {}
++    }
++    false
++}
++
++fn magic_report(buf: &mut [u8; 64]) -> &[u8] {
++    use core::fmt::Write;
++    struct W<'a>(&'a mut [u8], usize);
++    impl Write for W<'_> {
++        fn write_str(&mut self, s: &str) -> core::fmt::Result {
++            for &b in s.as_bytes() {
++                if self.1 < self.0.len() {
++                    self.0[self.1] = b;
++                    self.1 += 1;
++                }
++            }
++            Ok(())
++        }
++    }
++    let mut w = W(buf, 0);
++    let _ = write!(
++        w,
++        "\r\n[magic] kernel alive: irq on cpu {} of {}\r\n",
++        crate::cpu_id().get(),
++        crate::cpu_count()
++    );
++    let n = w.1;
++    &buf[..n]
++}

@@ -1,0 +1,255 @@
+diff --git a/drivers/storage/rk3399-mmcd/src/sdhci.rs b/drivers/storage/rk3399-mmcd/src/sdhci.rs
+index 4f32d09c31462c9bc38f2c9df0c84aa0a2880cc7..36bff6be46c6d2bab0751ca67cad4ee34d04f833 100644
+--- a/drivers/storage/rk3399-mmcd/src/sdhci.rs
++++ b/drivers/storage/rk3399-mmcd/src/sdhci.rs
+@@ -10,8 +10,10 @@
+ //! CID/CSD programming commands are never sent; CMD6 SWITCH is limited to
+ //! the volatile BUS_WIDTH and HS_TIMING bytes.
+ //!
+-//! Speed: High Speed SDR at 52 MHz when the device supports it (legacy
+-//! timing at <= 26 MHz otherwise), 8/4/1-bit. No HS200/HS400, no tuning.
++//! Speed: HS200 (SDR at the 198 MHz base clock, 1.8 V, with hardware
++//! tuning) when the device supports it and `--max-khz` allows it; else High
++//! Speed SDR at 52 MHz (legacy timing at <= 26 MHz otherwise), 8/4/1-bit.
++//! No HS400.
+ //!
+ //! Reset strategy: we never use SOFTWARE_RESET_ALL, which would reset the
+ //! clock/power configuration done by firmware; only the CMD and DAT line
+@@ -87,6 +89,8 @@ const CTRL_8BITBUS: u8 = 0x20;
+ 
+ // HOST_CONTROL2
+ const CTRL2_UHS_MASK: u16 = 0x0007;
++/// UHS mode SDR104, which is also the HS200 setting (Linux sdhci_set_uhs_signaling).
++const CTRL2_UHS_SDR104: u16 = 0x0003;
+ const CTRL2_VDD_180: u16 = 0x0008;
+ const CTRL2_EXEC_TUNING: u16 = 0x0040;
+ const CTRL2_TUNED_CLK: u16 = 0x0080;
+@@ -203,6 +207,12 @@ const EXT_CSD_SEC_COUNT: usize = 212;
+ const ID_CLOCK_HZ: u32 = 400_000;
+ const LEGACY_CLOCK_HZ: u32 = 26_000_000;
+ const HS_CLOCK_HZ: u32 = 52_000_000;
++const HS200_CLOCK_HZ: u32 = 200_000_000;
++/// EXT_CSD CARD_TYPE: HS200 SDR at 1.8 V.
++const CARD_TYPE_HS200_18V: u8 = 0x10;
++/// SEND_TUNING_BLOCK_HS200; Linux tries up to 40 tuning blocks.
++const CMD_SEND_TUNING_BLOCK_HS200: u32 = 21;
++const MAX_TUNING_LOOP: usize = 40;
+ const EXT_CSD_HS_TIMING: u32 = 185;
+ /// Clocks at or below this are "too slow" for the PHY DLL (Linux
+ /// PHY_CLK_TOO_SLOW_HZ).
+@@ -359,6 +369,10 @@ pub struct Sdhci {
+     writable: bool,
+     adma: Option<Adma>,
+     irq: Option<IrqWaiter>,
++    /// Running at HS200: re-tune after transfer errors. The bus width, for the tuning block
++    /// size.
++    hs200: bool,
++    bus_width: u32,
+ }
+ 
+ impl Sdhci {
+@@ -436,6 +450,8 @@ impl Sdhci {
+             writable: opts.writable,
+             adma: None,
+             irq: None,
++            hs200: false,
++            bus_width: 1,
+         };
+         if !opts.pio && caps & (1 << 19) != 0 {
+             match Adma::new() {
+@@ -516,11 +532,16 @@ impl Sdhci {
+         self.regs.w16(CLOCK_CONTROL, 0);
+         let target64 = u64::from(target);
+         let (field, actual) = if self.spec_v3 {
+-            // 10-bit divider N: f = base / (2N). N = 0 (undivided) is
+-            // avoided (SDHCI_QUIRK2_CLOCK_DIV_ZERO_BROKEN on RK3399).
+-            let n = self.base_hz.div_ceil(2 * target64).clamp(1, 1023);
+-            let field = (((n & 0xff) << 8) | (((n >> 8) & 3) << 6)) as u16;
+-            (field, (self.base_hz / (2 * n)) as u32)
++            // 10-bit divider N: f = base / (2N), N = 0 is the undivided
++            // base clock (HS200). (Linux's CLOCK_DIV_ZERO_BROKEN quirk only
++            // applies to base clocks up to 25 MHz.)
++            if target64 >= self.base_hz {
++                (0, self.base_hz as u32)
++            } else {
++                let n = self.base_hz.div_ceil(2 * target64).clamp(1, 1023);
++                let field = (((n & 0xff) << 8) | (((n >> 8) & 3) << 6)) as u16;
++                (field, (self.base_hz / (2 * n)) as u32)
++            }
+         } else {
+             // 8-bit power-of-two divisor: f = base / div, field = div / 2.
+             let mut div: u64 = 2;
+@@ -877,6 +898,73 @@ impl Sdhci {
+             ),
+             Err(e) => error!("{}: CMD13 after recovery failed: {e:?}", self.name),
+         }
++        if self.hs200 {
++            // Errors at HS200 usually mean the sampling point drifted.
++            let ok = self.execute_tuning();
++            info!("{}: re-tuning {}", self.name, if ok { "succeeded" } else { "FAILED" });
++        }
++    }
++
++    /// SDHCI 3.0 hardware tuning (Execute Tuning plus CMD21 tuning blocks, like Linux
++    /// sdhci_execute_tuning). Returns whether the controller selected a sampling clock.
++    fn execute_tuning(&self) -> bool {
++        let blksz: u16 = if self.bus_width == 8 { 128 } else { 64 };
++        let ctrl2 = self.regs.r16(HOST_CONTROL2);
++        self.regs
++            .w16(HOST_CONTROL2, (ctrl2 | CTRL2_EXEC_TUNING) & !CTRL2_TUNED_CLK);
++        let mut loops = 0;
++        let (mut inhibited, mut errors, mut timeouts) = (0, 0, 0);
++        let mut first_err = None;
++        for _ in 0..MAX_TUNING_LOOP {
++            loops += 1;
++            if !poll_until(Duration::from_millis(10), || {
++                self.regs.r32(PRESENT_STATE) & (PRES_CMD_INHIBIT | PRES_DATA_INHIBIT) == 0
++            }) {
++                inhibited += 1;
++                if first_err.is_none() {
++                    first_err = Some(("inhibit", self.regs.r32(PRESENT_STATE), self.regs.r16(HOST_CONTROL2) as u32));
++                }
++            }
++            self.regs.w32(INT_STATUS, 0xffff_ffff);
++            self.regs.w16(BLOCK_SIZE_REG, blksz);
++            self.regs.w16(BLOCK_COUNT, 1);
++            self.regs.w16(TRANSFER_MODE, TRNS_READ);
++            self.regs.w32(ARGUMENT, 0);
++            self.regs.w16(
++                COMMAND,
++                ((CMD_SEND_TUNING_BLOCK_HS200 as u16) << 8) | Self::resp_flags(Resp::R1) | CMD_DATA,
++            );
++            // The controller consumes the block itself and raises Buffer Read Ready.
++            let mut st = 0;
++            let done = poll_until(Duration::from_millis(50), || {
++                st = self.regs.r32(INT_STATUS);
++                st & (INT_BUF_RD_READY | INT_ERROR) != 0
++            });
++            self.regs.w32(INT_STATUS, 0xffff_ffff);
++            if !done || st & INT_ERROR != 0 {
++                if done { errors += 1 } else { timeouts += 1 }
++                if first_err.is_none() {
++                    first_err = Some(("status", st, self.regs.r32(PRESENT_STATE)));
++                }
++            }
++            if self.regs.r16(HOST_CONTROL2) & CTRL2_EXEC_TUNING == 0 {
++                break;
++            }
++        }
++        let ctrl2 = self.regs.r16(HOST_CONTROL2);
++        if ctrl2 & CTRL2_EXEC_TUNING != 0 {
++            warn!(
++                "{}: tuning did not finish after {loops} blocks ({errors} errors, {timeouts} timeouts, {inhibited} inhibit waits, first {first_err:x?}, CTRL2 {ctrl2:#06x})",
++                self.name
++            );
++            self.regs
++                .w16(HOST_CONTROL2, ctrl2 & !(CTRL2_EXEC_TUNING | CTRL2_TUNED_CLK));
++            self.reset_lines(RESET_CMD | RESET_DATA);
++            return false;
++        }
++        let tuned = ctrl2 & CTRL2_TUNED_CLK != 0;
++        info!("{}: tuning {} after {loops} blocks", self.name, if tuned { "done" } else { "failed" });
++        tuned
+     }
+ 
+     fn read_ext_csd(&self) -> CmdResult<[u8; 512]> {
+@@ -1070,11 +1158,30 @@ impl Sdhci {
+             }
+         }
+         info!("{name}: bus width {width} bit");
++        self.bus_width = width;
++
++        // HS200 when the device, the bus width and --max-khz allow it.
++        let mut timing = "legacy";
++        let hs200_ok = ext
++            .as_ref()
++            .is_some_and(|e| e[EXT_CSD_CARD_TYPE] & CARD_TYPE_HS200_18V != 0)
++            && width >= 4
++            && self.spec_v3
++            && self.phy.is_some()
++            && opts.max_hz.is_some_and(|max| max >= HS200_CLOCK_HZ);
++        if hs200_ok {
++            let reference = *ext.as_ref().unwrap();
++            if self.switch_hs200(&reference) {
++                timing = "HS200";
++            } else {
++                warn!("{name}: HS200 failed, trying high speed");
++            }
++        }
+ 
+         // High Speed (52 MHz SDR) when the device supports it.
+-        let hs_ok = ext.as_ref().is_some_and(|e| e[EXT_CSD_CARD_TYPE] & 0x02 != 0)
++        let hs_ok = timing == "legacy"
++            && ext.as_ref().is_some_and(|e| e[EXT_CSD_CARD_TYPE] & 0x02 != 0)
+             && opts.max_hz.is_none_or(|max| max >= HS_CLOCK_HZ);
+-        let mut timing = "legacy";
+         if hs_ok {
+             if self.switch_hs_timing() {
+                 timing = "high speed";
+@@ -1106,6 +1213,53 @@ impl Sdhci {
+         Ok(())
+     }
+ 
++    /// HS200: CMD6 HS_TIMING = 2, then the host side (high speed, UHS mode
++    /// SDR104, 1.8 V signalling, the undivided base clock with the PHY DLL)
++    /// and tuning. Verified with CMD13 and an EXT_CSD read. On failure the
++    /// device is put back to legacy timing at 26 MHz.
++    fn switch_hs200(&mut self, reference: &[u8; 512]) -> bool {
++        let arg = (3 << 24) | (EXT_CSD_HS_TIMING << 16) | (2 << 8);
++        if let Err(e) = self.send_cmd(6, arg, Resp::R1b, None) {
++            warn!("{}: CMD6 HS_TIMING=2 failed: {e:?}", self.name);
++            return false;
++        }
++        let ctrl = self.regs.r8(HOST_CONTROL);
++        self.regs.w8(HOST_CONTROL, ctrl | CTRL_HISPD);
++        let ctrl2 = self.regs.r16(HOST_CONTROL2);
++        self.regs.w16(
++            HOST_CONTROL2,
++            (ctrl2 & !(CTRL2_UHS_MASK | CTRL2_EXEC_TUNING | CTRL2_TUNED_CLK))
++                | CTRL2_UHS_SDR104
++                | CTRL2_VDD_180,
++        );
++        self.set_clock(HS200_CLOCK_HZ);
++        self.hs200 = true;
++        let ok = self.clock_hz > HS_CLOCK_HZ
++            && self.execute_tuning()
++            && match self.send_cmd(13, RCA << 16, Resp::R1, None) {
++                Ok(r) if r[0] & card::R1_SWITCH_ERROR != 0 => false,
++                Ok(_) => self.read_ext_csd().is_ok_and(|e| {
++                    e[EXT_CSD_HS_TIMING as usize] & 0xf == 2 && ext_csd_matches(&e, reference)
++                }),
++                Err(_) => false,
++            };
++        if !ok {
++            warn!("{}: HS200 verification failed", self.name);
++            self.hs200 = false;
++            self.regs.w16(
++                HOST_CONTROL2,
++                self.regs.r16(HOST_CONTROL2)
++                    & !(CTRL2_UHS_MASK | CTRL2_EXEC_TUNING | CTRL2_TUNED_CLK),
++            );
++            self.regs.w8(HOST_CONTROL, ctrl & !CTRL_HISPD);
++            self.set_clock(LEGACY_CLOCK_HZ);
++            self.recover();
++            let arg = (3 << 24) | (EXT_CSD_HS_TIMING << 16);
++            let _ = self.send_cmd(6, arg, Resp::R1b, None);
++        }
++        ok
++    }
++
+     /// CMD6 HS_TIMING = 1, then the host side: high-speed enable and the
+     /// 52 MHz clock. Verified with CMD13 and an EXT_CSD read.
+     fn switch_hs_timing(&mut self) -> bool {
+diff --git a/init.initfs.d/40_rk3399-emmc.service b/init.initfs.d/40_rk3399-emmc.service
+index 62c536267edfadc93ff338387cbf5ab9a97bf87e..f7fb67a02a1a78afe06aeec9d85d7ba2f7a6640b 100644
+--- a/init.initfs.d/40_rk3399-emmc.service
++++ b/init.initfs.d/40_rk3399-emmc.service
+@@ -8,6 +8,6 @@ cmd = "rk3399-mmcd"
+ # Started in the initfs so the root filesystem can live on the eMMC.
+ # Read/write; the driver refuses writes to blocks 34..65535, which hold the
+ # boot loader. U-Boot's device tree caps the slot at a legacy clock; run
+-# high speed (52 MHz) like Linux.
+-args = ["emmc", "--rw", "--max-khz", "52000"]
++# HS200 (198 MHz, tuned) like Linux, falling back to high speed (52 MHz).
++args = ["emmc", "--rw", "--max-khz", "200000"]
+ type = "notify"

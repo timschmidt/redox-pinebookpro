@@ -1,0 +1,1438 @@
+diff --git a/src/e_atan2f.c b/src/e_atan2f.c
+index a52a5815922bd82045f3b22d0a580271089bf530..f03cfc2aa9ebeb463df0752131affe5ef0a96ad4 100644
+--- a/src/e_atan2f.c
++++ b/src/e_atan2f.c
+@@ -20,78 +20,9 @@
+ 
+ #include "math_private.h"
+ 
+-static volatile float
+-tiny  = 1.0e-30;
+-static const float
+-zero  = 0.0,
+-pi_o_4  = 7.8539818525e-01, /* 0x3f490fdb */
+-pi_o_2  = 1.5707963705e+00, /* 0x3fc90fdb */
+-pi      = 3.1415927410e+00; /* 0x40490fdb */
+-static volatile float
+-pi_lo   = -8.7422776573e-08; /* 0xb3bbbd2e */
+-
+ OLM_DLLEXPORT float
+ __ieee754_atan2f(float y, float x)
+ {
+-	float z;
+-	int32_t k,m,hx,hy,ix,iy;
+-
+-	GET_FLOAT_WORD(hx,x);
+-	ix = hx&0x7fffffff;
+-	GET_FLOAT_WORD(hy,y);
+-	iy = hy&0x7fffffff;
+-	if((ix>0x7f800000)||
+-	   (iy>0x7f800000))	/* x or y is NaN */
+-	   return x+y;
+-	if(hx==0x3f800000) return atanf(y);   /* x=1.0 */
+-	m = ((hy>>31)&1)|((hx>>30)&2);	/* 2*sign(x)+sign(y) */
+-
+-    /* when y = 0 */
+-	if(iy==0) {
+-	    switch(m) {
+-		case 0:
+-		case 1: return y; 	/* atan(+-0,+anything)=+-0 */
+-		case 2: return  pi+tiny;/* atan(+0,-anything) = pi */
+-		case 3: return -pi-tiny;/* atan(-0,-anything) =-pi */
+-	    }
+-	}
+-    /* when x = 0 */
+-	if(ix==0) return (hy<0)?  -pi_o_2-tiny: pi_o_2+tiny;
+-
+-    /* when x is INF */
+-	if(ix==0x7f800000) {
+-	    if(iy==0x7f800000) {
+-		switch(m) {
+-		    case 0: return  pi_o_4+tiny;/* atan(+INF,+INF) */
+-		    case 1: return -pi_o_4-tiny;/* atan(-INF,+INF) */
+-		    case 2: return  (float)3.0*pi_o_4+tiny;/*atan(+INF,-INF)*/
+-		    case 3: return (float)-3.0*pi_o_4-tiny;/*atan(-INF,-INF)*/
+-		}
+-	    } else {
+-		switch(m) {
+-		    case 0: return  zero  ;	/* atan(+...,+INF) */
+-		    case 1: return -zero  ;	/* atan(-...,+INF) */
+-		    case 2: return  pi+tiny  ;	/* atan(+...,-INF) */
+-		    case 3: return -pi-tiny  ;	/* atan(-...,-INF) */
+-		}
+-	    }
+-	}
+-    /* when y is INF */
+-	if(iy==0x7f800000) return (hy<0)? -pi_o_2-tiny: pi_o_2+tiny;
+-
+-    /* compute y/x */
+-	k = (iy-ix)>>23;
+-	if(k > 26) {			/* |y/x| >  2**26 */
+-	    z=pi_o_2+(float)0.5*pi_lo;
+-	    m&=1;
+-	}
+-	else if(k<-26&&hx<0) z=0.0; 	/* 0 > |y|/x > -2**-26 */
+-	else z=atanf(fabsf(y/x));	/* safe to do y/x */
+-	switch (m) {
+-	    case 0: return       z  ;	/* atan(+,+) */
+-	    case 1: return      -z  ;	/* atan(-,+) */
+-	    case 2: return  pi-(z-pi_lo);/* atan(+,-) */
+-	    default: /* case 3 */
+-	    	    return  (z-pi_lo)-pi;/* atan(-,-) */
+-	}
++	/* In double, rounded once (correctly rounded but in rare cases). */
++	return ((float)atan2((double)y, (double)x));
+ }
+diff --git a/src/e_lgammaf_r.c b/src/e_lgammaf_r.c
+index 7446dfc17202c74a5e15a28588bceb1030eaca79..b2d741697c2559092e6edc077bed273f229a8a45 100644
+--- a/src/e_lgammaf_r.c
++++ b/src/e_lgammaf_r.c
+@@ -20,212 +20,9 @@
+ 
+ #include "math_private.h"
+ 
+-static const float
+-two23=  8.3886080000e+06, /* 0x4b000000 */
+-half=  5.0000000000e-01, /* 0x3f000000 */
+-one =  1.0000000000e+00, /* 0x3f800000 */
+-pi  =  3.1415927410e+00, /* 0x40490fdb */
+-a0  =  7.7215664089e-02, /* 0x3d9e233f */
+-a1  =  3.2246702909e-01, /* 0x3ea51a66 */
+-a2  =  6.7352302372e-02, /* 0x3d89f001 */
+-a3  =  2.0580807701e-02, /* 0x3ca89915 */
+-a4  =  7.3855509982e-03, /* 0x3bf2027e */
+-a5  =  2.8905137442e-03, /* 0x3b3d6ec6 */
+-a6  =  1.1927076848e-03, /* 0x3a9c54a1 */
+-a7  =  5.1006977446e-04, /* 0x3a05b634 */
+-a8  =  2.2086278477e-04, /* 0x39679767 */
+-a9  =  1.0801156895e-04, /* 0x38e28445 */
+-a10 =  2.5214456400e-05, /* 0x37d383a2 */
+-a11 =  4.4864096708e-05, /* 0x383c2c75 */
+-tc  =  1.4616321325e+00, /* 0x3fbb16c3 */
+-tf  = -1.2148628384e-01, /* 0xbdf8cdcd */
+-/* tt = -(tail of tf) */
+-tt  =  6.6971006518e-09, /* 0x31e61c52 */
+-t0  =  4.8383611441e-01, /* 0x3ef7b95e */
+-t1  = -1.4758771658e-01, /* 0xbe17213c */
+-t2  =  6.4624942839e-02, /* 0x3d845a15 */
+-t3  = -3.2788541168e-02, /* 0xbd064d47 */
+-t4  =  1.7970675603e-02, /* 0x3c93373d */
+-t5  = -1.0314224288e-02, /* 0xbc28fcfe */
+-t6  =  6.1005386524e-03, /* 0x3bc7e707 */
+-t7  = -3.6845202558e-03, /* 0xbb7177fe */
+-t8  =  2.2596477065e-03, /* 0x3b141699 */
+-t9  = -1.4034647029e-03, /* 0xbab7f476 */
+-t10 =  8.8108185446e-04, /* 0x3a66f867 */
+-t11 = -5.3859531181e-04, /* 0xba0d3085 */
+-t12 =  3.1563205994e-04, /* 0x39a57b6b */
+-t13 = -3.1275415677e-04, /* 0xb9a3f927 */
+-t14 =  3.3552918467e-04, /* 0x39afe9f7 */
+-u0  = -7.7215664089e-02, /* 0xbd9e233f */
+-u1  =  6.3282704353e-01, /* 0x3f2200f4 */
+-u2  =  1.4549225569e+00, /* 0x3fba3ae7 */
+-u3  =  9.7771751881e-01, /* 0x3f7a4bb2 */
+-u4  =  2.2896373272e-01, /* 0x3e6a7578 */
+-u5  =  1.3381091878e-02, /* 0x3c5b3c5e */
+-v1  =  2.4559779167e+00, /* 0x401d2ebe */
+-v2  =  2.1284897327e+00, /* 0x4008392d */
+-v3  =  7.6928514242e-01, /* 0x3f44efdf */
+-v4  =  1.0422264785e-01, /* 0x3dd572af */
+-v5  =  3.2170924824e-03, /* 0x3b52d5db */
+-s0  = -7.7215664089e-02, /* 0xbd9e233f */
+-s1  =  2.1498242021e-01, /* 0x3e5c245a */
+-s2  =  3.2577878237e-01, /* 0x3ea6cc7a */
+-s3  =  1.4635047317e-01, /* 0x3e15dce6 */
+-s4  =  2.6642270386e-02, /* 0x3cda40e4 */
+-s5  =  1.8402845599e-03, /* 0x3af135b4 */
+-s6  =  3.1947532989e-05, /* 0x3805ff67 */
+-r1  =  1.3920053244e+00, /* 0x3fb22d3b */
+-r2  =  7.2193557024e-01, /* 0x3f38d0c5 */
+-r3  =  1.7193385959e-01, /* 0x3e300f6e */
+-r4  =  1.8645919859e-02, /* 0x3c98bf54 */
+-r5  =  7.7794247773e-04, /* 0x3a4beed6 */
+-r6  =  7.3266842264e-06, /* 0x36f5d7bd */
+-w0  =  4.1893854737e-01, /* 0x3ed67f1d */
+-w1  =  8.3333335817e-02, /* 0x3daaaaab */
+-w2  = -2.7777778450e-03, /* 0xbb360b61 */
+-w3  =  7.9365057172e-04, /* 0x3a500cfd */
+-w4  = -5.9518753551e-04, /* 0xba1c065c */
+-w5  =  8.3633989561e-04, /* 0x3a5b3dd2 */
+-w6  = -1.6309292987e-03; /* 0xbad5c4e8 */
+-
+-static const float zero=  0.0000000000e+00;
+-
+-	static float sin_pif(float x)
+-{
+-	float y,z;
+-	int n,ix;
+-
+-	GET_FLOAT_WORD(ix,x);
+-	ix &= 0x7fffffff;
+-
+-	if(ix<0x3e800000) return __kernel_sindf(pi*x);
+-	y = -x;		/* x is assume negative */
+-
+-    /*
+-     * argument reduction, make sure inexact flag not raised if input
+-     * is an integer
+-     */
+-	z = floorf(y);
+-	if(z!=y) {				/* inexact anyway */
+-	    y  *= (float)0.5;
+-	    y   = (float)2.0*(y - floorf(y));	/* y = |x| mod 2.0 */
+-	    n   = (int) (y*(float)4.0);
+-	} else {
+-            if(ix>=0x4b800000) {
+-                y = zero; n = 0;                 /* y must be even */
+-            } else {
+-                if(ix<0x4b000000) z = y+two23;	/* exact */
+-		GET_FLOAT_WORD(n,z);
+-		n &= 1;
+-                y  = n;
+-                n<<= 2;
+-            }
+-        }
+-	switch (n) {
+-	    case 0:   y =  __kernel_sindf(pi*y); break;
+-	    case 1:
+-	    case 2:   y =  __kernel_cosdf(pi*((float)0.5-y)); break;
+-	    case 3:
+-	    case 4:   y =  __kernel_sindf(pi*(one-y)); break;
+-	    case 5:
+-	    case 6:   y = -__kernel_cosdf(pi*(y-(float)1.5)); break;
+-	    default:  y =  __kernel_sindf(pi*(y-(float)2.0)); break;
+-	    }
+-	return -y;
+-}
+-
+-
+ OLM_DLLEXPORT float
+ __ieee754_lgammaf_r(float x, int *signgamp)
+ {
+-	float t,y,z,nadj,p,p1,p2,p3,q,r,w;
+-	int32_t hx;
+-	int i,ix;
+-
+-	GET_FLOAT_WORD(hx,x);
+-
+-    /* purge off +-inf, NaN, +-0, tiny and negative arguments */
+-	*signgamp = 1;
+-	ix = hx&0x7fffffff;
+-	if(ix>=0x7f800000) return x*x;
+-	if(ix==0) return one/zero;
+-	if(ix<0x35000000) {	/* |x|<2**-21, return -log(|x|) */
+-	    if(hx<0) {
+-	        *signgamp = -1;
+-	        return -__ieee754_logf(-x);
+-	    } else return -__ieee754_logf(x);
+-	}
+-	if(hx<0) {
+-	    if(ix>=0x4b000000) 	/* |x|>=2**23, must be -integer */
+-		return one/zero;
+-	    t = sin_pif(x);
+-	    if(t==zero) return one/zero; /* -integer */
+-	    nadj = __ieee754_logf(pi/fabsf(t*x));
+-	    if(t<zero) *signgamp = -1;
+-	    x = -x;
+-	}
+-
+-    /* purge off 1 and 2 */
+-	if (ix==0x3f800000||ix==0x40000000) r = 0;
+-    /* for x < 2.0 */
+-	else if(ix<0x40000000) {
+-	    if(ix<=0x3f666666) { 	/* lgamma(x) = lgamma(x+1)-log(x) */
+-		r = -__ieee754_logf(x);
+-		if(ix>=0x3f3b4a20) {y = one-x; i= 0;}
+-		else if(ix>=0x3e6d3308) {y= x-(tc-one); i=1;}
+-	  	else {y = x; i=2;}
+-	    } else {
+-	  	r = zero;
+-	        if(ix>=0x3fdda618) {y=(float)2.0-x;i=0;} /* [1.7316,2] */
+-	        else if(ix>=0x3F9da620) {y=x-tc;i=1;} /* [1.23,1.73] */
+-		else {y=x-one;i=2;}
+-	    }
+-	    switch(i) {
+-	      case 0:
+-		z = y*y;
+-		p1 = a0+z*(a2+z*(a4+z*(a6+z*(a8+z*a10))));
+-		p2 = z*(a1+z*(a3+z*(a5+z*(a7+z*(a9+z*a11)))));
+-		p  = y*p1+p2;
+-		r  += (p-(float)0.5*y); break;
+-	      case 1:
+-		z = y*y;
+-		w = z*y;
+-		p1 = t0+w*(t3+w*(t6+w*(t9 +w*t12)));	/* parallel comp */
+-		p2 = t1+w*(t4+w*(t7+w*(t10+w*t13)));
+-		p3 = t2+w*(t5+w*(t8+w*(t11+w*t14)));
+-		p  = z*p1-(tt-w*(p2+y*p3));
+-		r += (tf + p); break;
+-	      case 2:
+-		p1 = y*(u0+y*(u1+y*(u2+y*(u3+y*(u4+y*u5)))));
+-		p2 = one+y*(v1+y*(v2+y*(v3+y*(v4+y*v5))));
+-		r += (-(float)0.5*y + p1/p2);
+-	    }
+-	}
+-	else if(ix<0x41000000) { 			/* x < 8.0 */
+-	    i = (int)x;
+-	    y = x-(float)i;
+-	    p = y*(s0+y*(s1+y*(s2+y*(s3+y*(s4+y*(s5+y*s6))))));
+-	    q = one+y*(r1+y*(r2+y*(r3+y*(r4+y*(r5+y*r6)))));
+-	    r = half*y+p/q;
+-	    z = one;	/* lgamma(1+s) = log(s) + lgamma(s) */
+-	    switch(i) {
+-	    case 7: z *= (y+(float)6.0);	/* FALLTHRU */
+-	    case 6: z *= (y+(float)5.0);	/* FALLTHRU */
+-	    case 5: z *= (y+(float)4.0);	/* FALLTHRU */
+-	    case 4: z *= (y+(float)3.0);	/* FALLTHRU */
+-	    case 3: z *= (y+(float)2.0);	/* FALLTHRU */
+-		    r += __ieee754_logf(z); break;
+-	    }
+-    /* 8.0 <= x < 2**58 */
+-	} else if (ix < 0x5c800000) {
+-	    t = __ieee754_logf(x);
+-	    z = one/x;
+-	    y = z*z;
+-	    w = w0+z*(w1+y*(w2+y*(w3+y*(w4+y*(w5+y*w6)))));
+-	    r = (x-half)*(t-one)+w;
+-	} else
+-    /* 2**58 <= x <= inf */
+-	    r =  x*(__ieee754_logf(x)-one);
+-	if(hx<0) r = nadj - r;
+-	return r;
++	/* In double, rounded once (correctly rounded but in rare cases). */
++	return ((float)lgamma_r((double)x, signgamp));
+ }
+diff --git a/src/e_powf.c b/src/e_powf.c
+index 9527ef0b57de5bd455a682f9bbb8fe5d1cf3caa4..d1c7f35bb774d3ce395beb44942559d1e20e4de4 100644
+--- a/src/e_powf.c
++++ b/src/e_powf.c
+@@ -20,234 +20,9 @@
+ 
+ #include "math_private.h"
+ 
+-static const float
+-bp[] = {1.0, 1.5,},
+-dp_h[] = { 0.0, 5.84960938e-01,}, /* 0x3f15c000 */
+-dp_l[] = { 0.0, 1.56322085e-06,}, /* 0x35d1cfdc */
+-zero    =  0.0,
+-half    =  0.5,
+-qrtr    =  0.25,
+-thrd    =  3.33333343e-01, /* 0x3eaaaaab */
+-one	=  1.0,
+-two	=  2.0,
+-two24	=  16777216.0,	/* 0x4b800000 */
+-huge	=  1.0e30,
+-tiny    =  1.0e-30,
+-	/* poly coefs for (3/2)*(log(x)-2s-2/3*s**3 */
+-L1  =  6.0000002384e-01, /* 0x3f19999a */
+-L2  =  4.2857143283e-01, /* 0x3edb6db7 */
+-L3  =  3.3333334327e-01, /* 0x3eaaaaab */
+-L4  =  2.7272811532e-01, /* 0x3e8ba305 */
+-L5  =  2.3066075146e-01, /* 0x3e6c3255 */
+-L6  =  2.0697501302e-01, /* 0x3e53f142 */
+-P1   =  1.6666667163e-01, /* 0x3e2aaaab */
+-P2   = -2.7777778450e-03, /* 0xbb360b61 */
+-P3   =  6.6137559770e-05, /* 0x388ab355 */
+-P4   = -1.6533901999e-06, /* 0xb5ddea0e */
+-P5   =  4.1381369442e-08, /* 0x3331bb4c */
+-lg2  =  6.9314718246e-01, /* 0x3f317218 */
+-lg2_h  =  6.93145752e-01, /* 0x3f317200 */
+-lg2_l  =  1.42860654e-06, /* 0x35bfbe8c */
+-ovt =  4.2995665694e-08, /* -(128-log2(ovfl+.5ulp)) */
+-cp    =  9.6179670095e-01, /* 0x3f76384f =2/(3ln2) */
+-cp_h  =  9.6191406250e-01, /* 0x3f764000 =12b cp */
+-cp_l  = -1.1736857402e-04, /* 0xb8f623c6 =tail of cp_h */
+-ivln2    =  1.4426950216e+00, /* 0x3fb8aa3b =1/ln2 */
+-ivln2_h  =  1.4426879883e+00, /* 0x3fb8aa00 =16b 1/ln2*/
+-ivln2_l  =  7.0526075433e-06; /* 0x36eca570 =1/ln2 tail*/
+-
+ OLM_DLLEXPORT float
+ __ieee754_powf(float x, float y)
+ {
+-	float z,ax,z_h,z_l,p_h,p_l;
+-	float y1,t1,t2,r,s,sn,t,u,v,w;
+-	int32_t i,j,k,yisint,n;
+-	int32_t hx,hy,ix,iy,is;
+-
+-	GET_FLOAT_WORD(hx,x);
+-	GET_FLOAT_WORD(hy,y);
+-	ix = hx&0x7fffffff;  iy = hy&0x7fffffff;
+-
+-    /* y==zero: x**0 = 1 */
+-	if(iy==0) return one;
+-
+-    /* x==1: 1**y = 1, even if y is NaN */
+-	if (hx==0x3f800000) return one;
+-
+-    /* y!=zero: result is NaN if either arg is NaN */
+-	if(ix > 0x7f800000 ||
+-	   iy > 0x7f800000)
+-	    return nan_mix(x, y);
+-
+-    /* determine if y is an odd int when x < 0
+-     * yisint = 0	... y is not an integer
+-     * yisint = 1	... y is an odd int
+-     * yisint = 2	... y is an even int
+-     */
+-	yisint  = 0;
+-	if(hx<0) {
+-	    if(iy>=0x4b800000) yisint = 2; /* even integer y */
+-	    else if(iy>=0x3f800000) {
+-		k = (iy>>23)-0x7f;	   /* exponent */
+-		j = iy>>(23-k);
+-		if((j<<(23-k))==iy) yisint = 2-(j&1);
+-	    }
+-	}
+-
+-    /* special value of y */
+-	if (iy==0x7f800000) {	/* y is +-inf */
+-	    if (ix==0x3f800000)
+-	        return  one;	/* (-1)**+-inf is NaN */
+-	    else if (ix > 0x3f800000)/* (|x|>1)**+-inf = inf,0 */
+-	        return (hy>=0)? y: zero;
+-	    else			/* (|x|<1)**-,+inf = inf,0 */
+-	        return (hy<0)?-y: zero;
+-	}
+-	if(iy==0x3f800000) {	/* y is  +-1 */
+-	    if(hy<0) return one/x; else return x;
+-	}
+-	if(hy==0x40000000) return x*x; /* y is  2 */
+-	if(hy==0x3f000000) {	/* y is  0.5 */
+-	    if(hx>=0)	/* x >= +0 */
+-	    return __ieee754_sqrtf(x);
+-	}
+-
+-	ax   = fabsf(x);
+-    /* special value of x */
+-	if(ix==0x7f800000||ix==0||ix==0x3f800000){
+-	    z = ax;			/*x is +-0,+-inf,+-1*/
+-	    if(hy<0) z = one/z;	/* z = (1/|x|) */
+-	    if(hx<0) {
+-		if(((ix-0x3f800000)|yisint)==0) {
+-		    z = (z-z)/(z-z); /* (-1)**non-int is NaN */
+-		} else if(yisint==1)
+-		    z = -z;		/* (x<0)**odd = -(|x|**odd) */
+-	    }
+-	    return z;
+-	}
+-
+-	n = ((u_int32_t)hx>>31)-1;
+-
+-    /* (x<0)**(non-int) is NaN */
+-	if((n|yisint)==0) return (x-x)/(x-x);
+-
+-	sn = one; /* s (sign of result -ve**odd) = -1 else = 1 */
+-	if((n|(yisint-1))==0) sn = -one;/* (-ve)**(odd int) */
+-
+-    /* |y| is huge */
+-	if(iy>0x4d000000) { /* if |y| > 2**27 */
+-	/* over/underflow if x is not close to one */
+-	    if(ix<0x3f7ffff6) return (hy<0)? sn*huge*huge:sn*tiny*tiny;
+-	    if(ix>0x3f800007) return (hy>0)? sn*huge*huge:sn*tiny*tiny;
+-	/* now |1-x| is tiny <= 2**-20, suffice to compute
+-	   log(x) by x-x^2/2+x^3/3-x^4/4 */
+-	    t = ax-1;		/* t has 20 trailing zeros */
+-	    w = (t*t)*(half-t*(thrd-t*qrtr));
+-	    u = ivln2_h*t;	/* ivln2_h has 16 sig. bits */
+-	    v = t*ivln2_l-w*ivln2;
+-	    t1 = u+v;
+-	    GET_FLOAT_WORD(is,t1);
+-	    SET_FLOAT_WORD(t1,is&0xfffff000);
+-	    t2 = v-(t1-u);
+-	} else {
+-	    float s2,s_h,s_l,t_h,t_l;
+-	    n = 0;
+-	/* take care subnormal number */
+-	    if(ix<0x00800000)
+-		{ax *= two24; n -= 24; GET_FLOAT_WORD(ix,ax); }
+-	    n  += ((ix)>>23)-0x7f;
+-	    j  = ix&0x007fffff;
+-	/* determine interval */
+-	    ix = j|0x3f800000;		/* normalize ix */
+-	    if(j<=0x1cc471) k=0;	/* |x|<sqrt(3/2) */
+-	    else if(j<0x5db3d7) k=1;	/* |x|<sqrt(3)   */
+-	    else {k=0;n+=1;ix -= 0x00800000;}
+-	    SET_FLOAT_WORD(ax,ix);
+-
+-	/* compute s = s_h+s_l = (x-1)/(x+1) or (x-1.5)/(x+1.5) */
+-	    u = ax-bp[k];		/* bp[0]=1.0, bp[1]=1.5 */
+-	    v = one/(ax+bp[k]);
+-	    s = u*v;
+-	    s_h = s;
+-	    GET_FLOAT_WORD(is,s_h);
+-	    SET_FLOAT_WORD(s_h,is&0xfffff000);
+-	/* t_h=ax+bp[k] High */
+-	    is = ((ix>>1)&0xfffff000)|0x20000000;
+-	    SET_FLOAT_WORD(t_h,is+0x00400000+(k<<21));
+-	    t_l = ax - (t_h-bp[k]);
+-	    s_l = v*((u-s_h*t_h)-s_h*t_l);
+-	/* compute log(ax) */
+-	    s2 = s*s;
+-	    r = s2*s2*(L1+s2*(L2+s2*(L3+s2*(L4+s2*(L5+s2*L6)))));
+-	    r += s_l*(s_h+s);
+-	    s2  = s_h*s_h;
+-	    t_h = 3+s2+r;
+-	    GET_FLOAT_WORD(is,t_h);
+-	    SET_FLOAT_WORD(t_h,is&0xfffff000);
+-	    t_l = r-((t_h-3)-s2);
+-	/* u+v = s*(1+...) */
+-	    u = s_h*t_h;
+-	    v = s_l*t_h+t_l*s;
+-	/* 2/(3log2)*(s+...) */
+-	    p_h = u+v;
+-	    GET_FLOAT_WORD(is,p_h);
+-	    SET_FLOAT_WORD(p_h,is&0xfffff000);
+-	    p_l = v-(p_h-u);
+-	    z_h = cp_h*p_h;		/* cp_h+cp_l = 2/(3*log2) */
+-	    z_l = cp_l*p_h+p_l*cp+dp_l[k];
+-	/* log2(ax) = (s+..)*2/(3*log2) = n + dp_h + z_h + z_l */
+-	    t = n;
+-	    t1 = (((z_h+z_l)+dp_h[k])+t);
+-	    GET_FLOAT_WORD(is,t1);
+-	    SET_FLOAT_WORD(t1,is&0xfffff000);
+-	    t2 = z_l-(((t1-t)-dp_h[k])-z_h);
+-	}
+-
+-    /* split up y into y1+y2 and compute (y1+y2)*(t1+t2) */
+-	GET_FLOAT_WORD(is,y);
+-	SET_FLOAT_WORD(y1,is&0xfffff000);
+-	p_l = (y-y1)*t1+y*t2;
+-	p_h = y1*t1;
+-	z = p_l+p_h;
+-	GET_FLOAT_WORD(j,z);
+-	if (j>0x43000000)				/* if z > 128 */
+-	    return sn*huge*huge;			/* overflow */
+-	else if (j==0x43000000) {			/* if z == 128 */
+-	    if(p_l+ovt>z-p_h) return sn*huge*huge;	/* overflow */
+-	}
+-	else if ((j&0x7fffffff)>0x43160000)		/* z <= -150 */
+-	    return sn*tiny*tiny;			/* underflow */
+-	else if (j==0xc3160000){			/* z == -150 */
+-	    if(p_l<=z-p_h) return sn*tiny*tiny;		/* underflow */
+-	}
+-    /*
+-     * compute 2**(p_h+p_l)
+-     */
+-	i = j&0x7fffffff;
+-	k = (i>>23)-0x7f;
+-	n = 0;
+-	if(i>0x3f000000) {		/* if |z| > 0.5, set n = [z+0.5] */
+-	    n = j+(0x00800000>>(k+1));
+-	    k = ((n&0x7fffffff)>>23)-0x7f;	/* new k for n */
+-	    SET_FLOAT_WORD(t,n&~(0x007fffff>>k));
+-	    n = ((n&0x007fffff)|0x00800000)>>(23-k);
+-	    if(j<0) n = -n;
+-	    p_h -= t;
+-	}
+-	t = p_l+p_h;
+-	GET_FLOAT_WORD(is,t);
+-	SET_FLOAT_WORD(t,is&0xffff8000);
+-	u = t*lg2_h;
+-	v = (p_l-(t-p_h))*lg2+t*lg2_l;
+-	z = u+v;
+-	w = v-(z-u);
+-	t  = z*z;
+-	t1  = z - t*(P1+t*(P2+t*(P3+t*(P4+t*P5))));
+-	r  = (z*t1)/(t1-two)-(w+z*w);
+-	z  = one-(r-z);
+-	GET_FLOAT_WORD(j,z);
+-	j += (n<<23);
+-	if((j>>23)<=0) z = scalbnf(z,n);	/* subnormal output */
+-	else SET_FLOAT_WORD(z,j);
+-	return sn*z;
++	/* In double, rounded once (correctly rounded but in rare cases). */
++	return ((float)pow((double)x, (double)y));
+ }
+diff --git a/src/s_cacosf.c b/src/s_cacosf.c
+index f3c0eb9c043c7b7bb9a7f23262e497aa6bf994c2..53e5baa1127bd53b9e7b5455d89d009172ae3b2b 100644
+--- a/src/s_cacosf.c
++++ b/src/s_cacosf.c
+@@ -52,9 +52,6 @@
+ float complex
+ cacosf(float complex z)
+ {
+-	float complex w;
+-
+-	w = casinf( z );
+-	w = ((float)M_PI_2 - crealf (w)) - cimagf (w) * I;
+-	return (w);
++	/* In double, rounded once: the float algorithm lost several ulps. */
++	return ((float complex)cacos((double complex)z));
+ }
+diff --git a/src/s_cacoshf.c b/src/s_cacoshf.c
+index f3c40aeddada2c75a07e50089e206b63932a6a9d..bbea2cc0a17d1f8c0142d72813e8d388b14d7ee9 100644
+--- a/src/s_cacoshf.c
++++ b/src/s_cacoshf.c
+@@ -48,8 +48,6 @@
+ float complex
+ cacoshf(float complex z)
+ {
+-	float complex w;
+-
+-	w = I * cacosf (z);
+-	return (w);
++	/* In double, rounded once: the float algorithm lost several ulps. */
++	return ((float complex)cacosh((double complex)z));
+ }
+diff --git a/src/s_cargf.c b/src/s_cargf.c
+index 41e320b34054f523b70425ca73352d4df5994213..566072e19902590232dc33bf5cd39a26e2180633 100644
+--- a/src/s_cargf.c
++++ b/src/s_cargf.c
+@@ -35,6 +35,6 @@
+ OLM_DLLEXPORT float
+ cargf(float complex z)
+ {
+-
+-	return (atan2f(cimagf(z), crealf(z)));
++	/* In double, rounded once. */
++	return ((float)carg((double complex)z));
+ }
+diff --git a/src/s_casinf.c b/src/s_casinf.c
+index 1573264debc63504034f208f62de21e176b3bea7..f5f2c144fc54bdcc8a996cb251a8433f1cca0ccd 100644
+--- a/src/s_casinf.c
++++ b/src/s_casinf.c
+@@ -53,80 +53,6 @@
+ float complex
+ casinf(float complex z)
+ {
+-	float complex w;
+-	float x, y;
+-	static float complex ca, ct, zz, z2;
+-	/*
+-	float cn, n;
+-	static float a, b, s, t, u, v, y2;
+-	static cmplxf sum;
+-	*/
+-
+-	x = crealf(z);
+-	y = cimagf(z);
+-
+-	if(y == 0.0f) {
+-		if(fabsf(x) > 1.0f) {
+-			w = (float)M_PI_2 + 0.0f * I;
+-			/*mtherr( "casinf", DOMAIN );*/
+-		}
+-		else {
+-			w = asinf (x) + 0.0f * I;
+-		}
+-		return (w);
+-	}
+-
+-	/* Power series expansion */
+-	/*
+-	b = cabsf(z);
+-	if(b < 0.125) {
+-		z2.r = (x - y) * (x + y);
+-		z2.i = 2.0 * x * y;
+-
+-		cn = 1.0;
+-		n = 1.0;
+-		ca.r = x;
+-		ca.i = y;
+-		sum.r = x;
+-		sum.i = y;
+-		do {
+-			ct.r = z2.r * ca.r  -  z2.i * ca.i;
+-			ct.i = z2.r * ca.i  +  z2.i * ca.r;
+-			ca.r = ct.r;
+-			ca.i = ct.i;
+-
+-			cn *= n;
+-			n += 1.0;
+-			cn /= n;
+-			n += 1.0;
+-			b = cn/n;
+-
+-			ct.r *= b;
+-			ct.i *= b;
+-			sum.r += ct.r;
+-			sum.i += ct.i;
+-			b = fabsf(ct.r) + fabsf(ct.i);
+-		}
+-		while(b > MACHEPF);
+-		w->r = sum.r;
+-		w->i = sum.i;
+-		return;
+-	}
+-	*/
+-
+-
+-	ca = x + y * I;
+-	ct = ca * I;	/* iz */
+-	/* sqrt( 1 - z*z) */
+-	/* cmul( &ca, &ca, &zz ) */
+-	/*x * x  -  y * y */
+-	zz = (x - y) * (x + y) + (2.0f * x * y) * I;
+-	zz = 1.0f - crealf(zz) - cimagf(zz) * I;
+-	z2 = csqrtf (zz);
+-
+-	zz = ct + z2;
+-	zz = clogf (zz);
+-	/* multiply by 1/i = -i */
+-	w = zz * (-1.0f * I);
+-	return (w);
++	/* In double, rounded once: the float algorithm lost several ulps. */
++	return ((float complex)casin((double complex)z));
+ }
+diff --git a/src/s_casinhf.c b/src/s_casinhf.c
+index 88946249fe6e04f822db76dbabbf0fff440fb0f3..c34a4f9cfa8d3d6fed29928976737b74cd2d541e 100644
+--- a/src/s_casinhf.c
++++ b/src/s_casinhf.c
+@@ -48,8 +48,6 @@
+ float complex
+ casinhf(float complex z)
+ {
+-	float complex w;
+-
+-	w = -1.0f * I * casinf (z * I);
+-	return (w);
++	/* In double, rounded once: the float algorithm lost several ulps. */
++	return ((float complex)casinh((double complex)z));
+ }
+diff --git a/src/s_catanf.c b/src/s_catanf.c
+index d40cb56c0e489ae5c62ff155bee96844e8ddd03f..ea034954ec518960abe7a3df96d8685694193514 100644
+--- a/src/s_catanf.c
++++ b/src/s_catanf.c
+@@ -62,63 +62,9 @@
+ #include <openlibm_complex.h>
+ #include <openlibm_math.h>
+ 
+-#define MAXNUMF 1.0e38F
+-
+-static const double DP1 = 3.140625;
+-static const double DP2 = 9.67502593994140625E-4;
+-static const double DP3 = 1.509957990978376432E-7;
+-
+-static float
+-_redupif(float xx)
+-{
+-	float x, t;
+-	long i;
+-
+-	x = xx;
+-	t = x/(float)M_PI;
+-	if(t >= 0.0)
+-		t += 0.5;
+-	else
+-		t -= 0.5;
+-
+-	i = t;	/* the multiple */
+-	t = i;
+-	t = ((x - t * DP1) - t * DP2) - t * DP3;
+-	return(t);
+-}
+-
+ float complex
+ catanf(float complex z)
+ {
+-	float complex w;
+-	float a, t, x, x2, y;
+-
+-	x = crealf(z);
+-	y = cimagf(z);
+-
+-	if((x == 0.0f) && (y > 1.0f))
+-		goto ovrf;
+-
+-	x2 = x * x;
+-	a = 1.0f - x2 - (y * y);
+-	if (a == 0.0f)
+-		goto ovrf;
+-
+-	t = 0.5f * atan2f(2.0f * x, a);
+-	w = _redupif(t);
+-
+-	t = y - 1.0f;
+-	a = x2 + (t * t);
+-	if(a == 0.0f)
+-		goto ovrf;
+-
+-	t = y + 1.0f;
+-	a = (x2 + (t * t))/a;
+-	w = w + (0.25f * logf (a)) * I;
+-	return (w);
+-
+-ovrf:
+-	/*mtherr( "catanf", OVERFLOW );*/
+-	w = MAXNUMF + MAXNUMF * I;
+-	return (w);
++	/* In double, rounded once: the float algorithm lost several ulps. */
++	return ((float complex)catan((double complex)z));
+ }
+diff --git a/src/s_catanhf.c b/src/s_catanhf.c
+index 7d43825ba2b940b64eb9e4c0690654a553481312..aab886c330a4f9e557b3aa821b2721baef68ed83 100644
+--- a/src/s_catanhf.c
++++ b/src/s_catanhf.c
+@@ -48,8 +48,6 @@
+ float complex
+ catanhf(float complex z)
+ {
+-	float complex w;
+-
+-	w = -1.0f * I * catanf (z * I);
+-	return (w);
++	/* In double, rounded once: the float algorithm lost several ulps. */
++	return ((float complex)catanh((double complex)z));
+ }
+diff --git a/src/s_ccosf.c b/src/s_ccosf.c
+index ce382f08da9e149f6732241ca0140674ce7f3a9a..b35824f2876815f72aff5d30123644c64c095330 100644
+--- a/src/s_ccosf.c
++++ b/src/s_ccosf.c
+@@ -51,34 +51,9 @@
+ #include <openlibm_complex.h>
+ #include <openlibm_math.h>
+ 
+-/* calculate cosh and sinh */
+-
+-static void
+-_cchshf(float xx, float *c, float *s)
+-{
+-	float x, e, ei;
+-
+-	x = xx;
+-	if(fabsf(x) <= 0.5f) {
+-		*c = coshf(x);
+-		*s = sinhf(x);
+-	}
+-	else {
+-		e = expf(x);
+-		ei = 0.5f/e;
+-		e = 0.5f * e;
+-		*s = e - ei;
+-		*c = e + ei;
+-	}
+-}
+-
+ float complex
+ ccosf(float complex z)
+ {
+-	float complex w;
+-	float ch, sh;
+-
+-	_cchshf( cimagf(z), &ch, &sh );
+-	w = cosf( crealf(z) ) * ch + ( -sinf( crealf(z) ) * sh) * I;
+-	return (w);
++	/* In double, rounded once: the float algorithm lost several ulps. */
++	return ((float complex)ccos((double complex)z));
+ }
+diff --git a/src/s_ccoshf.c b/src/s_ccoshf.c
+index 53c8e7ae6fd3b5cdca17f622f1918582ac9980f9..1669e56212b1b918bbe07fa8f99be7f56446ec6f 100644
+--- a/src/s_ccoshf.c
++++ b/src/s_ccoshf.c
+@@ -36,69 +36,9 @@
+ 
+ #include "math_private.h"
+ 
+-static const float huge = 0x1p127;
+-
+ OLM_DLLEXPORT float complex
+ ccoshf(float complex z)
+ {
+-	float x, y, h;
+-	int32_t hx, hy, ix, iy;
+-
+-	x = crealf(z);
+-	y = cimagf(z);
+-
+-	GET_FLOAT_WORD(hx, x);
+-	GET_FLOAT_WORD(hy, y);
+-
+-	ix = 0x7fffffff & hx;
+-	iy = 0x7fffffff & hy;
+-
+-	if (ix < 0x7f800000 && iy < 0x7f800000) {
+-		if (iy == 0)
+-			return (CMPLXF(coshf(x), x * y));
+-		if (ix < 0x41100000)	/* small x: normal case */
+-			return (CMPLXF(coshf(x) * cosf(y), sinhf(x) * sinf(y)));
+-
+-		/* |x| >= 9, so cosh(x) ~= exp(|x|) */
+-		if (ix < 0x42b17218) {
+-			/* x < 88.7: expf(|x|) won't overflow */
+-			h = expf(fabsf(x)) * 0.5f;
+-			return (CMPLXF(h * cosf(y), copysignf(h, x) * sinf(y)));
+-		} else if (ix < 0x4340b1e7) {
+-			/* x < 192.7: scale to avoid overflow */
+-			z = __ldexp_cexpf(CMPLXF(fabsf(x), y), -1);
+-			return (CMPLXF(crealf(z), cimagf(z) * copysignf(1, x)));
+-		} else {
+-			/* x >= 192.7: the result always overflows */
+-			h = huge * x;
+-			return (CMPLXF(h * h * cosf(y), h * sinf(y)));
+-		}
+-	}
+-
+-	if (ix == 0 && iy >= 0x7f800000)
+-		return (CMPLXF(y - y, copysignf(0, x * (y - y))));
+-
+-	if (iy == 0 && ix >= 0x7f800000) {
+-		if ((hx & 0x7fffff) == 0)
+-			return (CMPLXF(x * x, copysignf(0, x) * y));
+-		return (CMPLXF(x * x, copysignf(0, (x + x) * y)));
+-	}
+-
+-	if (ix < 0x7f800000 && iy >= 0x7f800000)
+-		return (CMPLXF(y - y, x * (y - y)));
+-
+-	if (ix >= 0x7f800000 && (hx & 0x7fffff) == 0) {
+-		if (iy >= 0x7f800000)
+-			return (CMPLXF(x * x, x * (y - y)));
+-		return (CMPLXF((x * x) * cosf(y), x * sinf(y)));
+-	}
+-
+-	return (CMPLXF((x * x) * (y - y), (x + x) * (y - y)));
+-}
+-
+-OLM_DLLEXPORT float complex
+-ccosf(float complex z)
+-{
+-
+-	return (ccoshf(CMPLXF(-cimagf(z), crealf(z))));
++	/* In double, rounded once: the float algorithm lost several ulps. */
++	return ((float complex)ccosh((double complex)z));
+ }
+diff --git a/src/s_cexpf.c b/src/s_cexpf.c
+index 05f4544007d331059d86cb67e3d289df7d8f8b66..b68183bc98c236d2820cc1e4fef0d60fbdd0a762 100644
+--- a/src/s_cexpf.c
++++ b/src/s_cexpf.c
+@@ -32,58 +32,9 @@
+ 
+ #include "math_private.h"
+ 
+-static const u_int32_t
+-exp_ovfl  = 0x42b17218,		/* MAX_EXP * ln2 ~= 88.722839355 */
+-cexp_ovfl = 0x43400074;		/* (MAX_EXP - MIN_DENORM_EXP) * ln2 */
+-
+ OLM_DLLEXPORT float complex
+ cexpf(float complex z)
+ {
+-	float x, y, exp_x;
+-	u_int32_t hx, hy;
+-
+-	x = crealf(z);
+-	y = cimagf(z);
+-
+-	GET_FLOAT_WORD(hy, y);
+-	hy &= 0x7fffffff;
+-
+-	/* cexp(x + I 0) = exp(x) + I 0 */
+-	if (hy == 0)
+-		return (CMPLXF(expf(x), y));
+-	GET_FLOAT_WORD(hx, x);
+-	/* cexp(0 + I y) = cos(y) + I sin(y) */
+-	if ((hx & 0x7fffffff) == 0)
+-		return (CMPLXF(cosf(y), sinf(y)));
+-
+-	if (hy >= 0x7f800000) {
+-		if ((hx & 0x7fffffff) != 0x7f800000) {
+-			/* cexp(finite|NaN +- I Inf|NaN) = NaN + I NaN */
+-			return (CMPLXF(y - y, y - y));
+-		} else if (hx & 0x80000000) {
+-			/* cexp(-Inf +- I Inf|NaN) = 0 + I 0 */
+-			return (CMPLXF(0.0, 0.0));
+-		} else {
+-			/* cexp(+Inf +- I Inf|NaN) = Inf + I NaN */
+-			return (CMPLXF(x, y - y));
+-		}
+-	}
+-
+-	if (hx >= exp_ovfl && hx <= cexp_ovfl) {
+-		/*
+-		 * x is between 88.7 and 192, so we must scale to avoid
+-		 * overflow in expf(x).
+-		 */
+-		return (__ldexp_cexpf(z, 0));
+-	} else {
+-		/*
+-		 * Cases covered here:
+-		 *  -  x < exp_ovfl and exp(x) won't overflow (common case)
+-		 *  -  x > cexp_ovfl, so exp(x) * s overflows for all s > 0
+-		 *  -  x = +-Inf (generated by exp())
+-		 *  -  x = NaN (spurious inexact exception from y)
+-		 */
+-		exp_x = expf(x);
+-		return (CMPLXF(exp_x * cosf(y), exp_x * sinf(y)));
+-	}
++	/* In double, rounded once: the float algorithm lost several ulps. */
++	return ((float complex)cexp((double complex)z));
+ }
+diff --git a/src/s_clogf.c b/src/s_clogf.c
+index e157aaeafebd3c5dc1970c209cbc0bb29ed106d5..0117bcba35d855deaa2ee50a49ebef98de67a865 100644
+--- a/src/s_clogf.c
++++ b/src/s_clogf.c
+@@ -59,14 +59,6 @@
+ float complex
+ clogf(float complex z)
+ {
+-	float complex w;
+-	float p, rr, x, y;
+-
+-	x = crealf(z);
+-	y = cimagf(z);
+-	rr = atan2f(y, x);
+-	p = cabsf(z);
+-	p = logf(p);
+-	w = p + rr * I;
+-	return (w);
++	/* In double, rounded once: the float algorithm lost several ulps. */
++	return ((float complex)clog((double complex)z));
+ }
+diff --git a/src/s_cpowf.c b/src/s_cpowf.c
+index 764053dc3bde84955274e53b2e3aea5b93c0e18c..d8d9aeec6472c0866f85d9045f7e8ece1c43f9bf 100644
+--- a/src/s_cpowf.c
++++ b/src/s_cpowf.c
+@@ -52,22 +52,7 @@
+ OLM_DLLEXPORT float complex
+ cpowf(float complex a, float complex z)
+ {
+-	float complex w;
+-	float x, y, r, theta, absa, arga;
+-
+-	x = crealf(z);
+-	y = cimagf(z);
+-	absa = cabsf (a);
+-	if (absa == 0.0f) {
+-		return (0.0f + 0.0f * I);
+-	}
+-	arga = cargf (a);
+-	r = powf (absa, x);
+-	theta = x * arga;
+-	if (y != 0.0f) {
+-		r = r * expf (-y * arga);
+-		theta = theta + y * logf (absa);
+-	}
+-	w = r * cosf (theta) + (r * sinf (theta)) * I;
+-	return (w);
++	/* In double, rounded once: theta = x arg(a) + y log|a| lost most of
++	 * the float precision. */
++	return ((float complex)cpow((double complex)a, (double complex)z));
+ }
+diff --git a/src/s_csinf.c b/src/s_csinf.c
+index 42aa9817f4d44a004da11ec47dff74df2b99fceb..f56d1bd54006ae4281a36d8654eb47197a17a3b1 100644
+--- a/src/s_csinf.c
++++ b/src/s_csinf.c
+@@ -52,34 +52,9 @@
+ #include <openlibm_complex.h>
+ #include <openlibm_math.h>
+ 
+-/* calculate cosh and sinh */
+-
+-static void
+-cchshf(float xx, float *c, float *s)
+-{
+-	float x, e, ei;
+-
+-	x = xx;
+-	if(fabsf(x) <= 0.5f) {
+-		*c = coshf(x);
+-		*s = sinhf(x);
+-	}
+-	else {
+-		e = expf(x);
+-		ei = 0.5f/e;
+-		e = 0.5f * e;
+-		*s = e - ei;
+-		*c = e + ei;
+-	}
+-}
+-
+ float complex
+ csinf(float complex z)
+ {
+-	float complex w;
+-	float ch, sh;
+-
+-	cchshf(cimagf(z), &ch, &sh);
+-	w = sinf(crealf(z)) * ch  + (cosf(crealf(z)) * sh) * I;
+-	return (w);
++	/* In double, rounded once: the float algorithm lost several ulps. */
++	return ((float complex)csin((double complex)z));
+ }
+diff --git a/src/s_csinhf.c b/src/s_csinhf.c
+index 94954b07b0cbdb4bf419217cbbfb3dce5be364f6..e2a4ec262d9c820f8ebf2334c577d3dfa27fa7a4 100644
+--- a/src/s_csinhf.c
++++ b/src/s_csinhf.c
+@@ -36,70 +36,9 @@
+ 
+ #include "math_private.h"
+ 
+-static const float huge = 0x1p127;
+-
+ OLM_DLLEXPORT float complex
+ csinhf(float complex z)
+ {
+-	float x, y, h;
+-	int32_t hx, hy, ix, iy;
+-
+-	x = crealf(z);
+-	y = cimagf(z);
+-
+-	GET_FLOAT_WORD(hx, x);
+-	GET_FLOAT_WORD(hy, y);
+-
+-	ix = 0x7fffffff & hx;
+-	iy = 0x7fffffff & hy;
+-
+-	if (ix < 0x7f800000 && iy < 0x7f800000) {
+-		if (iy == 0)
+-			return (CMPLXF(sinhf(x), y));
+-		if (ix < 0x41100000)	/* small x: normal case */
+-			return (CMPLXF(sinhf(x) * cosf(y), coshf(x) * sinf(y)));
+-
+-		/* |x| >= 9, so cosh(x) ~= exp(|x|) */
+-		if (ix < 0x42b17218) {
+-			/* x < 88.7: expf(|x|) won't overflow */
+-			h = expf(fabsf(x)) * 0.5f;
+-			return (CMPLXF(copysignf(h, x) * cosf(y), h * sinf(y)));
+-		} else if (ix < 0x4340b1e7) {
+-			/* x < 192.7: scale to avoid overflow */
+-			z = __ldexp_cexpf(CMPLXF(fabsf(x), y), -1);
+-			return (CMPLXF(crealf(z) * copysignf(1, x), cimagf(z)));
+-		} else {
+-			/* x >= 192.7: the result always overflows */
+-			h = huge * x;
+-			return (CMPLXF(h * cosf(y), h * h * sinf(y)));
+-		}
+-	}
+-
+-	if (ix == 0 && iy >= 0x7f800000)
+-		return (CMPLXF(copysignf(0, x * (y - y)), y - y));
+-
+-	if (iy == 0 && ix >= 0x7f800000) {
+-		if ((hx & 0x7fffff) == 0)
+-			return (CMPLXF(x, y));
+-		return (CMPLXF(x, copysignf(0, y)));
+-	}
+-
+-	if (ix < 0x7f800000 && iy >= 0x7f800000)
+-		return (CMPLXF(y - y, x * (y - y)));
+-
+-	if (ix >= 0x7f800000 && (hx & 0x7fffff) == 0) {
+-		if (iy >= 0x7f800000)
+-			return (CMPLXF(x * x, x * (y - y)));
+-		return (CMPLXF(x * cosf(y), INFINITY * sinf(y)));
+-	}
+-
+-	return (CMPLXF((x * x) * (y - y), (x + x) * (y - y)));
+-}
+-
+-OLM_DLLEXPORT float complex
+-csinf(float complex z)
+-{
+-
+-	z = csinhf(CMPLXF(-cimagf(z), crealf(z)));
+-	return (CMPLXF(cimagf(z), -crealf(z)));
++	/* In double, rounded once: the float algorithm lost several ulps. */
++	return ((float complex)csinh((double complex)z));
+ }
+diff --git a/src/s_ctanf.c b/src/s_ctanf.c
+index 3bb37425b0a2482668d2495ec00105267e5e7591..a58c7d6616f67db7230cc0c001ccd01eb19f2946 100644
+--- a/src/s_ctanf.c
++++ b/src/s_ctanf.c
+@@ -56,93 +56,9 @@
+ #include <openlibm_complex.h>
+ #include <openlibm_math.h>
+ 
+-#define MACHEPF 3.0e-8
+-#define MAXNUMF 1.0e38f
+-
+-static const double DP1 = 3.140625;
+-static const double DP2 = 9.67502593994140625E-4;
+-static const double DP3 = 1.509957990978376432E-7;
+-
+-static float
+-_redupif(float xx)
+-{
+-	float x, t;
+-	long i;
+-
+-	x = xx;
+-	t = x/(float)M_PI;
+-	if(t >= 0.0)
+-		t += 0.5;
+-	else
+-		t -= 0.5;
+-
+-	i = t;	/* the multiple */
+-	t = i;
+-	t = ((x - t * DP1) - t * DP2) - t * DP3;
+-	return(t);
+-}
+-
+-/*  Taylor series expansion for cosh(2y) - cos(2x)	*/
+-
+-static float
+-_ctansf(float complex z)
+-{
+-	float f, x, x2, y, y2, rn, t, d;
+-
+-	x = fabsf(2.0f * crealf(z));
+-	y = fabsf(2.0f * cimagf(z));
+-
+-	x = _redupif(x);
+-
+-	x = x * x;
+-	y = y * y;
+-	x2 = 1.0f;
+-	y2 = 1.0f;
+-	f = 1.0f;
+-	rn = 0.0f;
+-	d = 0.0f;
+-	do {
+-		rn += 1.0f;
+-		f *= rn;
+-		rn += 1.0f;
+-		f *= rn;
+-		x2 *= x;
+-		y2 *= y;
+-		t = y2 + x2;
+-		t /= f;
+-		d += t;
+-
+-		rn += 1.0f;
+-		f *= rn;
+-		rn += 1.0f;
+-		f *= rn;
+-		x2 *= x;
+-		y2 *= y;
+-		t = y2 - x2;
+-		t /= f;
+-		d += t;
+-	}
+-	while (fabsf(t/d) > MACHEPF)
+-		;
+-	return(d);
+-}
+-
+ float complex
+ ctanf(float complex z)
+ {
+-	float complex w;
+-	float d;
+-
+-	d = cosf( 2.0f * crealf(z) ) + coshf( 2.0f * cimagf(z) );
+-
+-	if(fabsf(d) < 0.25f)
+-		d = _ctansf(z);
+-
+-	if (d == 0.0f) {
+-		/*mtherr( "ctanf", OVERFLOW );*/
+-		w = MAXNUMF + MAXNUMF * I;
+-		return (w);
+-	}
+-	w = sinf (2.0f * crealf(z)) / d + (sinhf (2.0f * cimagf(z)) / d) * I;
+-	return (w);
++	/* In double, rounded once: the float algorithm lost several ulps. */
++	return ((float complex)ctan((double complex)z));
+ }
+diff --git a/src/s_ctanhf.c b/src/s_ctanhf.c
+index b2f8f19a9c05fbfe14b12e5a09ddb605f872c6fd..9294e2f6f0911c0c92ad46a904f47c8c8a4ec674 100644
+--- a/src/s_ctanhf.c
++++ b/src/s_ctanhf.c
+@@ -39,46 +39,6 @@
+ OLM_DLLEXPORT float complex
+ ctanhf(float complex z)
+ {
+-	float x, y;
+-	float t, beta, s, rho, denom;
+-	u_int32_t hx, ix;
+-
+-	x = crealf(z);
+-	y = cimagf(z);
+-
+-	GET_FLOAT_WORD(hx, x);
+-	ix = hx & 0x7fffffff;
+-
+-	if (ix >= 0x7f800000) {
+-		if (ix & 0x7fffff)
+-			return (CMPLXF(x, (y == 0 ? y : x * y)));
+-		SET_FLOAT_WORD(x, hx - 0x40000000);
+-		return (CMPLXF(x,
+-		    copysignf(0, isinf(y) ? y : sinf(y) * cosf(y))));
+-	}
+-
+-	if (!isfinite(y))
+-		return (CMPLXF(y - y, y - y));
+-
+-	if (ix >= 0x41300000) {	/* x >= 11 */
+-		float exp_mx = expf(-fabsf(x));
+-		return (CMPLXF(copysignf(1, x),
+-		    4 * sinf(y) * cosf(y) * exp_mx * exp_mx));
+-	}
+-
+-	t = tanf(y);
+-	beta = 1.0 + t * t;
+-	s = sinhf(x);
+-	rho = sqrtf(1 + s * s);
+-	denom = 1 + beta * s * s;
+-	return (CMPLXF((beta * rho * s) / denom, t / denom));
++	/* In double, rounded once: the float algorithm lost several ulps. */
++	return ((float complex)ctanh((double complex)z));
+ }
+-
+-OLM_DLLEXPORT float complex
+-ctanf(float complex z)
+-{
+-
+-	z = ctanhf(CMPLXF(-cimagf(z), crealf(z)));
+-	return (CMPLXF(cimagf(z), -crealf(z)));
+-}
+-
+diff --git a/src/s_log1pf.c b/src/s_log1pf.c
+index 53c8f498cce3f314a83df6b5b1090d3abf5a5b40..6674b19e79107b3a25d655a9b06238eca1e4d5dc 100644
+--- a/src/s_log1pf.c
++++ b/src/s_log1pf.c
+@@ -21,94 +21,9 @@
+ 
+ #include "math_private.h"
+ 
+-static const float
+-ln2_hi =   6.9313812256e-01,	/* 0x3f317180 */
+-ln2_lo =   9.0580006145e-06,	/* 0x3717f7d1 */
+-two25 =    3.355443200e+07,	/* 0x4c000000 */
+-Lp1 = 6.6666668653e-01,	/* 3F2AAAAB */
+-Lp2 = 4.0000000596e-01,	/* 3ECCCCCD */
+-Lp3 = 2.8571429849e-01, /* 3E924925 */
+-Lp4 = 2.2222198546e-01, /* 3E638E29 */
+-Lp5 = 1.8183572590e-01, /* 3E3A3325 */
+-Lp6 = 1.5313838422e-01, /* 3E1CD04F */
+-Lp7 = 1.4798198640e-01; /* 3E178897 */
+-
+-static const float zero = 0.0;
+-
+ OLM_DLLEXPORT float
+ log1pf(float x)
+ {
+-	float hfsq,f,c,s,z,R,u;
+-	int32_t k,hx,hu,ax;
+-
+-	GET_FLOAT_WORD(hx,x);
+-	ax = hx&0x7fffffff;
+-
+-	k = 1;
+-	if (hx < 0x3ed413d0) {			/* 1+x < sqrt(2)+  */
+-	    if(ax>=0x3f800000) {		/* x <= -1.0 */
+-		if(x==(float)-1.0) return -two25/zero; /* log1p(-1)=+inf */
+-		else return (x-x)/(x-x);	/* log1p(x<-1)=NaN */
+-	    }
+-	    if(ax<0x38000000) {			/* |x| < 2**-15 */
+-		if(two25+x>zero			/* raise inexact */
+-	            &&ax<0x33800000) 		/* |x| < 2**-24 */
+-		    return x;
+-		else
+-		    return x - x*x*(float)0.5;
+-	    }
+-	    if(hx>0||hx<=((int32_t)0xbe95f619)) {
+-		k=0;f=x;hu=1;}		/* sqrt(2)/2- <= 1+x < sqrt(2)+ */
+-	}
+-	if (hx >= 0x7f800000) return x+x;
+-	if(k!=0) {
+-	    if(hx<0x5a000000) {
+-		STRICT_ASSIGN(float,u,(float)1.0+x);
+-		GET_FLOAT_WORD(hu,u);
+-	        k  = (hu>>23)-127;
+-		/* correction term */
+-	        c  = (k>0)? (float)1.0-(u-x):x-(u-(float)1.0);
+-		c /= u;
+-	    } else {
+-		u  = x;
+-		GET_FLOAT_WORD(hu,u);
+-	        k  = (hu>>23)-127;
+-		c  = 0;
+-	    }
+-	    hu &= 0x007fffff;
+-	    /*
+-	     * The approximation to sqrt(2) used in thresholds is not
+-	     * critical.  However, the ones used above must give less
+-	     * strict bounds than the one here so that the k==0 case is
+-	     * never reached from here, since here we have committed to
+-	     * using the correction term but don't use it if k==0.
+-	     */
+-	    if(hu<0x3504f4) {			/* u < sqrt(2) */
+-	        SET_FLOAT_WORD(u,hu|0x3f800000);/* normalize u */
+-	    } else {
+-	        k += 1;
+-		SET_FLOAT_WORD(u,hu|0x3f000000);	/* normalize u/2 */
+-	        hu = (0x00800000-hu)>>2;
+-	    }
+-	    f = u-(float)1.0;
+-	}
+-	hfsq=(float)0.5*f*f;
+-	if(hu==0) {	/* |f| < 2**-20 */
+-	    if(f==zero) {
+-		if(k==0) {
+-		    return zero;
+-		} else {
+-		    c += k*ln2_lo;
+-		    return k*ln2_hi+c;
+-		}
+-	    }
+-	    R = hfsq*((float)1.0-(float)0.66666666666666666*f);
+-	    if(k==0) return f-R; else
+-	    	     return k*ln2_hi-((R-(k*ln2_lo+c))-f);
+-	}
+- 	s = f/((float)2.0+f);
+-	z = s*s;
+-	R = z*(Lp1+z*(Lp2+z*(Lp3+z*(Lp4+z*(Lp5+z*(Lp6+z*Lp7))))));
+-	if(k==0) return f-(hfsq-s*(hfsq+R)); else
+-		 return k*ln2_hi-((hfsq-(s*(hfsq+R)+(k*ln2_lo+c)))-f);
++	/* In double, rounded once (correctly rounded but in rare cases). */
++	return ((float)log1p((double)x));
+ }
+diff --git a/src/s_tanf.c b/src/s_tanf.c
+index 7ffe193a6a5f8db151055a82b7979133765251c4..1d28710043bc1cebe25c908458c9ec8223af3121 100644
+--- a/src/s_tanf.c
++++ b/src/s_tanf.c
+@@ -23,50 +23,10 @@
+ //#define	INLINE_KERNEL_TANDF
+ //#define INLINE_REM_PIO2F
+ #include "math_private.h"
+-//#include "e_rem_pio2f.c"
+-//#include "k_tanf.c"
+-
+-/* Small multiples of pi/2 rounded to double precision. */
+-static const double
+-t1pio2 = 1*M_PI_2,			/* 0x3FF921FB, 0x54442D18 */
+-t2pio2 = 2*M_PI_2,			/* 0x400921FB, 0x54442D18 */
+-t3pio2 = 3*M_PI_2,			/* 0x4012D97C, 0x7F3321D2 */
+-t4pio2 = 4*M_PI_2;			/* 0x401921FB, 0x54442D18 */
+ 
+ OLM_DLLEXPORT float
+ tanf(float x)
+ {
+-	double y;
+-	int32_t n, hx, ix;
+-
+-	GET_FLOAT_WORD(hx,x);
+-	ix = hx & 0x7fffffff;
+-
+-	if(ix <= 0x3f490fda) {		/* |x| ~<= pi/4 */
+-	    if(ix<0x39800000)		/* |x| < 2**-12 */
+-		if(((int)x)==0) return x;	/* x with inexact if x != 0 */
+-	    return __kernel_tandf(x,1);
+-	}
+-	if(ix<=0x407b53d1) {		/* |x| ~<= 5*pi/4 */
+-	    if(ix<=0x4016cbe3)		/* |x| ~<= 3pi/4 */
+-		return __kernel_tandf(x + (hx>0 ? -t1pio2 : t1pio2), -1);
+-	    else
+-		return __kernel_tandf(x + (hx>0 ? -t2pio2 : t2pio2), 1);
+-	}
+-	if(ix<=0x40e231d5) {		/* |x| ~<= 9*pi/4 */
+-	    if(ix<=0x40afeddf)		/* |x| ~<= 7*pi/4 */
+-		return __kernel_tandf(x + (hx>0 ? -t3pio2 : t3pio2), -1);
+-	    else
+-		return __kernel_tandf(x + (hx>0 ? -t4pio2 : t4pio2), 1);
+-	}
+-
+-    /* tan(Inf or NaN) is NaN */
+-	else if (ix>=0x7f800000) return x-x;
+-
+-    /* general argument reduction needed */
+-	else {
+-	    n = __ieee754_rem_pio2f(x,&y);
+-	    /* integer parameter: 1 -- n even; -1 -- n odd */
+-	    return __kernel_tandf(y,1-((n&1)<<1));
+-	}
++	/* In double, rounded once (correctly rounded but in rare cases). */
++	return ((float)tan((double)x));
+ }

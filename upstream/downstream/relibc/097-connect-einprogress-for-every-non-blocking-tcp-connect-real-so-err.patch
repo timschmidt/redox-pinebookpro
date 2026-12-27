@@ -1,0 +1,102 @@
+diff --git a/src/platform/redox/socket.rs b/src/platform/redox/socket.rs
+index 31e263970568a232f4dd3679e8974036647152f8..ad8553f54cd6db95acbd469402e65a5fd110aaeb 100644
+--- a/src/platform/redox/socket.rs
++++ b/src/platform/redox/socket.rs
+@@ -1,10 +1,12 @@
+-use alloc::{borrow::Cow, string::ToString, vec::Vec};
++use alloc::{borrow::Cow, collections::BTreeSet, string::ToString, vec::Vec};
+ use core::{cell::RefCell, cmp, mem, ptr, slice, str};
+ use redox_path::RedoxStr;
+ use redox_protocols::protocol::{O_CLOEXEC, SocketCall};
+ use redox_rt::{proc::FdGuard, signal::tmp_disable_signals};
+ use syscall::{self, flag::*};
+ 
++use crate::sync::Mutex;
++
+ use super::{
+     super::{Pal, PalSignal, PalSocket, types::*},
+     Sys,
+@@ -18,8 +20,8 @@ use crate::{
+         bits_safamily_t::sa_family_t,
+         bits_ucred::ucred,
+         errno::{
+-            EAFNOSUPPORT, EDOM, EFAULT, EINVAL, EMSGSIZE, ENOMEM, ENOPROTOOPT, ENOSYS, ENOTSOCK,
+-            EOPNOTSUPP, EPIPE, EPROTONOSUPPORT,
++            EAFNOSUPPORT, EDOM, EFAULT, EINPROGRESS, EINVAL, EMSGSIZE, ENOMEM, ENOPROTOOPT, ENOSYS,
++            ENOTSOCK, EOPNOTSUPP, EPIPE, EPROTONOSUPPORT,
+         },
+         fcntl,
+         netinet_in::{IP_TTL, IPPROTO_IP, IPPROTO_TCP, in_addr, in_addr_t, in_port_t, sockaddr_in},
+@@ -49,6 +51,30 @@ fn extract_sa_family(address_raw: &[u8]) -> Result<c_int> {
+     Ok(sa_family_t::from_ne_bytes(sa_family).into())
+ }
+ 
++/// TCP sockets whose non-blocking connect returned EINPROGRESS while the
++/// handshake was still going: SO_ERROR asks netstack how it ended.
++static PENDING_CONNECT: Mutex<BTreeSet<c_int>> = Mutex::new(BTreeSet::new());
++
++/// SO_ERROR: 0 while a non-blocking connect is in progress or once it
++/// succeeded, else its error (reported once).
++fn pending_connect_error(socket: c_int) -> c_int {
++    if !PENDING_CONNECT.lock().contains(&socket) {
++        return 0;
++    }
++    match redox_rt::sys::dup(socket as usize, b"connected") {
++        Ok(fd) => {
++            drop(FdGuard::new(fd));
++            PENDING_CONNECT.lock().remove(&socket);
++            0
++        }
++        Err(err) if err.errno == EINPROGRESS || err.errno == syscall::EAGAIN => 0,
++        Err(err) => {
++            PENDING_CONNECT.lock().remove(&socket);
++            err.errno
++        }
++    }
++}
++
+ fn bind_or_connect(op: SocketCall, socket: c_int, address_raw: &[u8]) -> Result<usize, Errno> {
+     let path = match extract_sa_family(address_raw)? {
+         AF_INET => {
+@@ -672,11 +698,27 @@ impl PalSocket for Sys {
+                 bind_or_connect_into(SocketCall::Connect, socket, address_raw)?;
+                 // netstack starts the TCP handshake and returns at once. A
+                 // blocking connect waits for the handshake, so a refused
+-                // connection fails here rather than at the first write. On a
+-                // non-blocking socket netstack answers at once: EINPROGRESS
+-                // while the handshake is still going, as POSIX requires.
++                // connection fails here rather than at the first write.
+                 if matches!(socket_domain_type(socket), Ok((_, SOCK_STREAM))) {
+-                    drop(FdGuard::new(redox_rt::sys::dup(socket as usize, b"connected")?));
++                    let nonblocking = Sys::fcntl(socket, fcntl::F_GETFL, 0)
++                        .is_ok_and(|flags| flags & fcntl::O_NONBLOCK == fcntl::O_NONBLOCK);
++                    // On a non-blocking socket netstack answers at once. Say
++                    // EINPROGRESS even when (over loopback) the handshake is
++                    // already done, as Linux does: programs then wait for
++                    // writability and read SO_ERROR.
++                    match redox_rt::sys::dup(socket as usize, b"connected") {
++                        Ok(fd) => {
++                            drop(FdGuard::new(fd));
++                            if nonblocking {
++                                return Err(Errno(EINPROGRESS));
++                            }
++                        }
++                        Err(err) if nonblocking && err.errno == EINPROGRESS => {
++                            PENDING_CONNECT.lock().insert(socket);
++                            return Err(Errno(EINPROGRESS));
++                        }
++                        Err(err) => return Err(err.into()),
++                    }
+                 }
+                 Ok(0)
+             }
+@@ -745,8 +787,7 @@ impl PalSocket for Sys {
+                 }
+                 SO_ERROR => {
+                     let option = option_c_int(option_value)?;
+-                    //TODO: Socket nonblock connection error
+-                    *option = 0;
++                    *option = pending_connect_error(socket);
+                     return Ok(size_of::<c_int>() as socklen_t);
+                 }
+                 SO_TYPE => {

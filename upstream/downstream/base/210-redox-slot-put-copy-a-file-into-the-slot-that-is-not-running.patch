@@ -1,0 +1,76 @@
+diff --git a/redox-slot/src/copy.rs b/redox-slot/src/copy.rs
+index d0b8c901204c7e10e7217ff5d6d0a442d1104d9a..104e52e86920a8ae2f3deb3ce402307aa13f3a90 100644
+--- a/redox-slot/src/copy.rs
++++ b/redox-slot/src/copy.rs
+@@ -174,3 +174,18 @@ pub fn carry_over<D: Disk>(fs: &mut FileSystem<D>, root: &Path, paths: &[&str],
+     }))?;
+     Ok(copied)
+ }
++
++/// Copy the file (or tree) `src` of the running system to `dest` (absolute)
++/// in `fs`, replacing what is there. Returns the bytes of file data copied.
++pub fn put<D: Disk>(fs: &mut FileSystem<D>, src: &Path, dest: &str) -> syscall::Result<u64> {
++    let components: Vec<&str> = dest.split('/').filter(|c| !c.is_empty()).collect();
++    let Some((name, dirs)) = components.split_last() else {
++        return Err(Error::new(syscall::EINVAL));
++    };
++    let mut copied = 0;
++    pollster::block_on(fs.tx(async |tx| {
++        let parent = dir_at(tx, dirs).await?;
++        copy_tree(tx, parent, name, src, &[], &mut copied).await
++    }))?;
++    Ok(copied)
++}
+diff --git a/redox-slot/src/main.rs b/redox-slot/src/main.rs
+index 9bbb91562b87a66d0590a2330e6dcf4c0d66014c..1daa0fbb81465abbf56705d2c7d91a68774afb1a 100644
+--- a/redox-slot/src/main.rs
++++ b/redox-slot/src/main.rs
+@@ -53,6 +53,10 @@ commands:
+                               users, Wi-Fi networks) unless --no-keep, then
+                               try it on the next boot; --keep-from: take
+                               them from below DIR instead of /
++  put SLOT FILE PATH          copy FILE of the running system to PATH in SLOT,
++                              which must not be the running slot (to test a
++                              kernel: put b kernel /usr/lib/boot/kernel, then
++                              try b --tries 1)
+   migrate [--dry-run] [--if-requested] [--uuid UUID]
+                               convert a disk with one RedoxFS system (boot
+                               partition + root) into A/B slots: shrink the
+@@ -140,6 +144,7 @@ fn run() {
+         "mark-good" => mark_good(disk),
+         "install" => install(disk, rest),
+         "migrate" => migrate(disk, rest),
++        "put" => put(disk, rest),
+         "-h" | "--help" | "help" => {
+             say!("{USAGE}");
+             Ok(())
+@@ -534,6 +539,29 @@ fn install(disk: Option<PathBuf>, args: &[String]) -> Result<()> {
+     Ok(())
+ }
+ 
++fn put(disk: Option<PathBuf>, args: &[String]) -> Result<()> {
++    let [_, file, dest] = args else {
++        return Err("put needs SLOT FILE PATH".into());
++    };
++    let slot = slot_arg(args)?;
++    if running_slot() == Some(slot) {
++        return Err(format!("slot {slot} is running: put only changes the other slot"));
++    }
++    if !dest.starts_with('/') {
++        return Err(format!("{dest}: PATH must be absolute"));
++    }
++    let sd = slot_disk(disk)?;
++    let part = sd
++        .open_part(slot.partition(), true)
++        .map_err(|e| format!("slot {slot}: {e}"))?;
++    let mut fs = pollster::block_on(FileSystem::open(part, None, None, false))
++        .map_err(|e| format!("slot {slot}: cannot open RedoxFS: {e}"))?;
++    let copied = copy::put(&mut fs, Path::new(file), dest).map_err(|e| format!("slot {slot}: {dest}: {e}"))?;
++    drop(fs);
++    say!("redox-slot: copied {copied} bytes to {dest} in slot {slot}");
++    Ok(())
++}
++
+ /// Smallest size (in blocks) the file system can shrink to: the start of
+ /// the free run that reaches its end.
+ fn min_blocks<D: redoxfs::Disk>(fs: &FileSystem<D>) -> u64 {

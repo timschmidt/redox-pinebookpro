@@ -1,0 +1,115 @@
+diff --git a/src/platform/redox/epoll.rs b/src/platform/redox/epoll.rs
+index c558402908ced0ba3839a0b94cbd28b1d83ccb70..69ddf9e49e2d48ce61e11c7b4d4ecb251b6016b4 100644
+--- a/src/platform/redox/epoll.rs
++++ b/src/platform/redox/epoll.rs
+@@ -64,6 +64,29 @@ pub(crate) fn forget_fd(fd: c_int) {
+         .retain(|&(level_epfd, level_fd), _| level_epfd != epfd && level_fd != fd);
+ }
+ 
++/// Registers `fd` again with every epoll file watching it, after the fd
++/// was pointed at another file (bind or connect of a socket replaces it).
++/// The event queue had registered the old file.
++pub(crate) fn reregister_fd(fd: c_int) {
++    if !LEVEL_USED.load(Ordering::Relaxed) {
++        return;
++    }
++    for (&(epfd, level_fd), registration) in LEVEL.lock().iter_mut() {
++        if level_fd != fd {
++            continue;
++        }
++        registration.rearm = false;
++        let _ = redox_rt::sys::posix_write(
++            epfd,
++            &Event {
++                id: fd as usize,
++                flags: epoll_to_event_flags(registration.events),
++                data: registration.data,
++            },
++        );
++    }
++}
++
+ struct Level {
+     /// Level-triggered (neither EPOLLET nor EPOLLONESHOT). The table holds
+     /// every registration, so that ADD of a registered fd fails with
+diff --git a/src/platform/redox/socket.rs b/src/platform/redox/socket.rs
+index 0b5e934c4cbb681ea03c20e2d25ebb398fea800c..32341871b94770842d7fa020962e5a3f0961075e 100644
+--- a/src/platform/redox/socket.rs
++++ b/src/platform/redox/socket.rs
+@@ -132,9 +132,37 @@ pub fn bind_or_connect_into(
+     if fd_flags & fcntl::FD_CLOEXEC != 0 {
+         Sys::fcntl(socket, fcntl::F_SETFD, fcntl::FD_CLOEXEC as u64)?;
+     }
++    // The fd now names another file: epoll sets watching it must watch the
++    // new one (an asyncio datagram transport registers its socket before
++    // the first sendto binds it).
++    super::epoll::reregister_fd(socket);
+     Ok(0)
+ }
+ 
++/// Binds an AF_INET socket that is not bound yet (netstack's "null" file,
++/// whose path is the bare scheme) to an ephemeral port on all addresses,
++/// as Linux does on listen() and on the first sendto() of a UDP socket.
++fn bind_any_if_unbound(socket: c_int) -> Result<(), Errno> {
++    let mut buf = [0; 256];
++    let len = syscall::fpath(socket as usize, &mut buf)?;
++    if !matches!(
++        &buf[..len],
++        b"/scheme/tcp/" | b"tcp:" | b"/scheme/udp/" | b"udp:"
++    ) {
++        return Ok(());
++    }
++    let any = sockaddr_in {
++        sin_family: AF_INET as sa_family_t,
++        sin_port: 0,
++        sin_addr: in_addr { s_addr: 0 },
++        sin_zero: [0; 8],
++    };
++    bind_or_connect_into(SocketCall::Bind, socket, unsafe {
++        slice::from_raw_parts((&raw const any).cast::<u8>(), size_of::<sockaddr_in>())
++    })?;
++    Ok(())
++}
++
+ fn inner_af_unix(buf: &[u8], address_dst: &mut [u8]) -> socklen_t {
+     let mut src_bytes = [0_u8; size_of::<sockaddr_un>()];
+     let src: &mut sockaddr_un = plain::from_mut_bytes(&mut src_bytes).unwrap();
+@@ -881,23 +909,7 @@ impl PalSocket for Sys {
+                 // as Linux does. It stayed unbound, so it had no events to
+                 // wait for (epoll_ctl gave EBADF; asyncio
+                 // test_create_server_stream_bittype).
+-                let mut buf = [0; 256];
+-                let len = syscall::fpath(socket as usize, &mut buf)?;
+-                if matches!(&buf[..len], b"/scheme/tcp/" | b"tcp:") {
+-                    let any = sockaddr_in {
+-                        sin_family: AF_INET as sa_family_t,
+-                        sin_port: 0,
+-                        sin_addr: in_addr { s_addr: 0 },
+-                        sin_zero: [0; 8],
+-                    };
+-                    bind_or_connect_into(SocketCall::Bind, socket, unsafe {
+-                        slice::from_raw_parts(
+-                            (&raw const any).cast::<u8>(),
+-                            size_of::<sockaddr_in>(),
+-                        )
+-                    })?;
+-                }
+-                Ok(())
++                bind_any_if_unbound(socket)
+             }
+             (_, SOCK_STREAM) => Ok(()),
+             _ => Err(Errno(EOPNOTSUPP)),
+@@ -1197,6 +1209,13 @@ impl PalSocket for Sys {
+             && !dest.is_empty()
+         {
+             let _siglock = tmp_disable_signals();
++            // Each datagram goes through a copy connected to `dest`, which
++            // shares the socket's port. An unbound socket would give every
++            // copy a port of its own and the replies would never reach it
++            // (asyncio test_sock_lowlevel test_recvfrom hung).
++            if matches!(socket_domain_type(socket), Ok((AF_INET, SOCK_DGRAM))) {
++                bind_any_if_unbound(socket)?;
++            }
+             match bind_or_connect(SocketCall::Connect, socket, dest) {
+                 Ok(fd) => {
+                     let fd = FdGuard::new(fd);
