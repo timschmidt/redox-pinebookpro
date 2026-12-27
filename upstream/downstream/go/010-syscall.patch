@@ -1,0 +1,106 @@
+diff --git a/src/syscall/asm_redox_arm64.s b/src/syscall/asm_redox_arm64.s
+new file mode 100644
+index 000000000..215c41811
+--- /dev/null
++++ b/src/syscall/asm_redox_arm64.s
+@@ -0,0 +1,73 @@
++// Copyright 2014 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++#include "textflag.h"
++
++//
++// System calls for redox/arm64 are implemented in ../runtime/syscall_redox.go
++//
++
++TEXT ·sysvicall6(SB),NOSPLIT,$0
++	JMP	runtime·syscall_sysvicall6(SB)
++
++TEXT ·rawSysvicall6(SB),NOSPLIT,$0
++	JMP	runtime·syscall_rawsysvicall6(SB)
++
++TEXT ·chdir(SB),NOSPLIT,$0
++	JMP	runtime·syscall_chdir(SB)
++
++TEXT ·chroot1(SB),NOSPLIT,$0
++	JMP	runtime·syscall_chroot(SB)
++
++TEXT ·closeFD(SB),NOSPLIT,$0
++	JMP	runtime·syscall_close(SB)
++
++TEXT ·dup2child(SB),NOSPLIT,$0
++	JMP	runtime·syscall_dup2(SB)
++	RET
++
++TEXT ·execve(SB),NOSPLIT,$0
++	JMP	runtime·syscall_execve(SB)
++
++TEXT ·exit(SB),NOSPLIT,$0
++	JMP	runtime·syscall_exit(SB)
++
++TEXT ·fcntl1(SB),NOSPLIT,$0
++	JMP	runtime·syscall_fcntl(SB)
++
++TEXT ·forkx(SB),NOSPLIT,$0
++	JMP	runtime·syscall_forkx(SB)
++
++TEXT ·gethostname(SB),NOSPLIT,$0
++	JMP	runtime·syscall_gethostname(SB)
++
++TEXT ·getpid(SB),NOSPLIT,$0
++	JMP	runtime·syscall_getpid(SB)
++
++TEXT ·ioctl(SB),NOSPLIT,$0
++	JMP	runtime·syscall_ioctl(SB)
++
++TEXT ·setgid(SB),NOSPLIT,$0
++	JMP	runtime·syscall_setgid(SB)
++
++TEXT ·setgroups1(SB),NOSPLIT,$0
++	JMP	runtime·syscall_setgroups(SB)
++
++TEXT ·setrlimit1(SB),NOSPLIT,$0
++	JMP	runtime·syscall_setrlimit(SB)
++
++TEXT ·setsid(SB),NOSPLIT,$0
++	JMP	runtime·syscall_setsid(SB)
++
++TEXT ·setuid(SB),NOSPLIT,$0
++	JMP	runtime·syscall_setuid(SB)
++
++TEXT ·setpgid(SB),NOSPLIT,$0
++	JMP	runtime·syscall_setpgid(SB)
++
++TEXT ·wait4(SB),NOSPLIT,$0
++	JMP	runtime·syscall_wait4(SB)
++
++TEXT ·write1(SB),NOSPLIT,$0
++	JMP	runtime·syscall_write(SB)
+diff --git a/src/syscall/syscall_redox_arm64.go b/src/syscall/syscall_redox_arm64.go
+new file mode 100644
+index 000000000..0214c3621
+--- /dev/null
++++ b/src/syscall/syscall_redox_arm64.go
+@@ -0,0 +1,21 @@
++// Copyright 2009 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package syscall
++
++func setTimespec(sec, nsec int64) Timespec {
++	return Timespec{Sec: sec, Nsec: nsec}
++}
++
++func setTimeval(sec, usec int64) Timeval {
++	return Timeval{Sec: sec, Usec: int32(usec)}
++}
++
++func (iov *Iovec) SetLen(length int) {
++	iov.Len = uint64(length)
++}
++
++func (cmsg *Cmsghdr) SetLen(length int) {
++	cmsg.Len = uint64(length)
++}

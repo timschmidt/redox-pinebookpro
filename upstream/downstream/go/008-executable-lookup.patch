@@ -1,0 +1,14 @@
+diff --git a/src/os/executable_redox.go b/src/os/executable_redox.go
+index c01b3ba56..c602f4c84 100644
+--- a/src/os/executable_redox.go
++++ b/src/os/executable_redox.go
+@@ -26,6 +26,9 @@ func executable() (string, error) {
+ 			path = string(b)
+ 		}
+ 	}
++	if path == "" {
++		return "", ErrNotExist
++	}
+ 	if path[0] == '/' {
+ 		return path, nil
+ 	}

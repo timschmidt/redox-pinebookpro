@@ -1,0 +1,20 @@
+diff --git a/src/internal/platform/zosarch.go b/src/internal/platform/zosarch.go
+index 42487d185..512e27d8f 100644
+--- a/src/internal/platform/zosarch.go
++++ b/src/internal/platform/zosarch.go
+@@ -53,6 +53,7 @@ var List = []OSArch{
+ 	{"plan9", "amd64"},
+ 	{"plan9", "arm"},
+ 	{"redox", "amd64"},
++	{"redox", "arm64"},
+ 	{"solaris", "amd64"},
+ 	{"wasip1", "wasm"},
+ 	{"windows", "386"},
+@@ -106,6 +107,7 @@ var distInfo = map[OSArch]osArchInfo{
+ 	{"plan9", "amd64"}:     {},
+ 	{"plan9", "arm"}:       {},
+ 	{"redox", "amd64"}:     {CgoSupported: true},
++	{"redox", "arm64"}:     {},
+ 	{"solaris", "amd64"}:   {CgoSupported: true},
+ 	{"wasip1", "wasm"}:     {},
+ 	{"windows", "386"}:     {CgoSupported: true, FirstClass: true},

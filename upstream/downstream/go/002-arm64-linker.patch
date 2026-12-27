@@ -1,0 +1,61 @@
+diff --git a/src/cmd/link/internal/arm64/asm.go b/src/cmd/link/internal/arm64/asm.go
+index 587a104d0..49ee67427 100644
+--- a/src/cmd/link/internal/arm64/asm.go
++++ b/src/cmd/link/internal/arm64/asm.go
+@@ -338,7 +338,7 @@ func adddynrel(target *ld.Target, ldr *loader.Loader, syms *ld.ArchSyms, s loade
+ 		return true
+ 
+ 	case objabi.R_ADDRARM64:
+-		if targType == sym.SDYNIMPORT && ldr.SymType(s).IsText() && target.IsDarwin() {
++		if targType == sym.SDYNIMPORT && ldr.SymType(s).IsText() && (target.IsDarwin() || target.IsRedox()) {
+ 			// Loading the address of a dynamic symbol. Rewrite to use GOT.
+ 			// turn MOVD $sym (adrp+add) into MOVD sym@GOT (adrp+ldr)
+ 			if r.Add() != 0 {
+@@ -359,7 +359,11 @@ func adddynrel(target *ld.Target, ldr *loader.Loader, syms *ld.ArchSyms, s loade
+ 				su.MakeWritable()
+ 				su.SetUint32(target.Arch, int64(off+4), o)
+ 				if target.IsInternal() {
+-					ld.AddGotSym(target, ldr, syms, targ, 0)
++					if target.IsElf() {
++						ld.AddGotSym(target, ldr, syms, targ, uint32(elf.R_AARCH64_GLOB_DAT))
++					} else {
++						ld.AddGotSym(target, ldr, syms, targ, 0)
++					}
+ 					su.SetRelocSym(rIdx, syms.GOT)
+ 					su.SetRelocAdd(rIdx, int64(ldr.SymGot(targ)))
+ 					su.SetRelocType(rIdx, objabi.R_ARM64_PCREL_LDST64)
+diff --git a/src/cmd/link/internal/arm64/obj.go b/src/cmd/link/internal/arm64/obj.go
+index 3d358155b..8c7fbd401 100644
+--- a/src/cmd/link/internal/arm64/obj.go
++++ b/src/cmd/link/internal/arm64/obj.go
+@@ -68,6 +68,7 @@ func Init() (*sys.Arch, ld.Arch) {
+ 			Openbsddynld:   "/usr/libexec/ld.so",
+ 			Netbsddynld:    "/libexec/ld.elf_so",
+ 			Dragonflydynld: "XXX",
++			Redoxdynld:     "/lib/ld.so.1",
+ 			Solarisdynld:   "XXX",
+ 
+ 			Reloc1:    elfreloc1,
+@@ -96,14 +97,20 @@ func archinit(ctxt *ld.Link) {
+ 	case objabi.Hlinux, /* arm64 elf */
+ 		objabi.Hfreebsd,
+ 		objabi.Hnetbsd,
+-		objabi.Hopenbsd:
++		objabi.Hopenbsd,
++		objabi.Hredox:
+ 		ld.Elfinit(ctxt)
+ 		ld.HEADR = ld.ELFRESERVE
+ 		if *ld.FlagRound == -1 {
+ 			*ld.FlagRound = 0x10000
+ 		}
+ 		if *ld.FlagTextAddr == -1 {
+-			*ld.FlagTextAddr = ld.Rnd(0x10000, *ld.FlagRound) + int64(ld.HEADR)
++			base := int64(0x10000)
++			if ctxt.HeadType == objabi.Hredox {
++				// Where aarch64-unknown-redox-ld puts programs.
++				base = 0x400000
++			}
++			*ld.FlagTextAddr = ld.Rnd(base, *ld.FlagRound) + int64(ld.HEADR)
+ 		}
+ 
+ 	case objabi.Hdarwin: /* apple MACH */

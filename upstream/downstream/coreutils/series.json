@@ -1,0 +1,79 @@
+{
+  "base": "bf65901e1ed82963436844c2cf8e796ba9158c65",
+  "tree": "a825f9c05c3019e6f1cd193fbb93d92c39bc8e46",
+  "patches": [
+    {
+      "file": "001-date-set.patch",
+      "source": [
+        "73cb9015b020e7f3b31c5b3cbb18646b53b0905c"
+      ]
+    },
+    {
+      "file": "002-mkfifo.patch",
+      "source": [
+        "c981a2b1e560c5d534457b9614ba2123257e7d06"
+      ]
+    },
+    {
+      "file": "003-sync.patch",
+      "source": [
+        "c981a2b1e560c5d534457b9614ba2123257e7d06"
+      ]
+    },
+    {
+      "file": "004-groups.patch",
+      "source": [
+        "c981a2b1e560c5d534457b9614ba2123257e7d06"
+      ]
+    },
+    {
+      "file": "005-redox-touch-symlink-times.patch",
+      "source": [
+        "c981a2b1e560c5d534457b9614ba2123257e7d06"
+      ]
+    },
+    {
+      "file": "006-tty-newline.patch",
+      "source": [
+        "c981a2b1e560c5d534457b9614ba2123257e7d06"
+      ]
+    },
+    {
+      "file": "007-timeout-kill-group.patch",
+      "source": [
+        "1b92313e3bcd0ac307edf4afade39b5a5e2b1b70"
+      ]
+    },
+    {
+      "file": "008-redox-uptime.patch",
+      "source": [
+        "f4ee751f5298b791eedd1734f136ad9bec6f7e21"
+      ]
+    },
+    {
+      "file": "009-redox-utmpx.patch",
+      "source": [
+        "83e132cb6f428512493c42aa13b0cef50e8054b2"
+      ]
+    },
+    {
+      "file": "010-redox-preserve.patch",
+      "source": [
+        "a7010aecae063d17429b49f7b557ff1a73104171",
+        "15ceead2d9109f48391be9445d9b8fa0ced35cfa"
+      ]
+    },
+    {
+      "file": "011-redox-install.patch",
+      "source": [
+        "15ceead2d9109f48391be9445d9b8fa0ced35cfa"
+      ]
+    },
+    {
+      "file": "012-redox-id.patch",
+      "source": [
+        "430cef2740b20f8349521b32f660c6541a4d20af"
+      ]
+    }
+  ]
+}

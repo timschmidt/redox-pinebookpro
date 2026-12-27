@@ -1,0 +1,90 @@
+{
+  "base": "cb13d39c731cc7c793c8b23047547b67980115ee",
+  "tree": "aa6af09f4c4bce5f72b4800dcec5f55a96be72ab",
+  "patches": [
+    {
+      "file": "001-redox-arm64-target-selection.patch",
+      "source": [
+        "d52f94b160419c3f71ba1af79918ef0d389a02d6"
+      ]
+    },
+    {
+      "file": "002-arm64-linker.patch",
+      "source": [
+        "d52f94b160419c3f71ba1af79918ef0d389a02d6"
+      ]
+    },
+    {
+      "file": "003-vendored-x-sys-unix.patch",
+      "source": [
+        "d52f94b160419c3f71ba1af79918ef0d389a02d6"
+      ]
+    },
+    {
+      "file": "004-vendored-x-sys-unix-zerrors.patch",
+      "source": [
+        "d52f94b160419c3f71ba1af79918ef0d389a02d6"
+      ]
+    },
+    {
+      "file": "005-vendored-x-sys-unix-zsyscall.patch",
+      "source": [
+        "d52f94b160419c3f71ba1af79918ef0d389a02d6"
+      ]
+    },
+    {
+      "file": "006-vendored-x-sys-unix-ztypes.patch",
+      "source": [
+        "d52f94b160419c3f71ba1af79918ef0d389a02d6"
+      ]
+    },
+    {
+      "file": "007-redox-arm64-target-selection-zosarch-go.patch",
+      "source": [
+        "d52f94b160419c3f71ba1af79918ef0d389a02d6"
+      ]
+    },
+    {
+      "file": "008-executable-lookup.patch",
+      "source": [
+        "d52f94b160419c3f71ba1af79918ef0d389a02d6"
+      ]
+    },
+    {
+      "file": "009-runtime-startup-tls-and-signals.patch",
+      "source": [
+        "d52f94b160419c3f71ba1af79918ef0d389a02d6"
+      ]
+    },
+    {
+      "file": "010-syscall.patch",
+      "source": [
+        "d52f94b160419c3f71ba1af79918ef0d389a02d6"
+      ]
+    },
+    {
+      "file": "011-syscall-zerrors.patch",
+      "source": [
+        "d52f94b160419c3f71ba1af79918ef0d389a02d6"
+      ]
+    },
+    {
+      "file": "012-syscall-zsyscall.patch",
+      "source": [
+        "d52f94b160419c3f71ba1af79918ef0d389a02d6"
+      ]
+    },
+    {
+      "file": "013-syscall-ztypes.patch",
+      "source": [
+        "d52f94b160419c3f71ba1af79918ef0d389a02d6"
+      ]
+    },
+    {
+      "file": "014-redox-entersyscall.patch",
+      "source": [
+        "a7c00490d4d806c8358d9194fcb3baf2808ce3c4"
+      ]
+    }
+  ]
+}

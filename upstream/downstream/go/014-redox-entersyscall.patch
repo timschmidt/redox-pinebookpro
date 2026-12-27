@@ -1,0 +1,32 @@
+--- a/src/runtime/syscall_redox.go
++++ b/src/runtime/syscall_redox.go
+@@ -74,13 +74,18 @@
+ //go:linkname syscall_sysvicall6
+ //go:cgo_unsafe_args
+ func syscall_sysvicall6(fn, nargs, a1, a2, a3, a4, a5, a6 uintptr) (r1, r2, err uintptr) {
+-	// TODO: use entersyscallblock/exitsyscall
+ 	call := libcall{
+ 		fn:   fn,
+ 		n:    nargs,
+ 		args: uintptr(unsafe.Pointer(&a1)),
+ 	}
++	// As on Solaris: the goroutine is in a system call (_Gsyscall) while
++	// libc runs, so sysmon hands its P off instead of sending it
++	// preemption signals (SIGURG) for as long as a read, wait4 or
++	// close blocks, and the GC does not wait for it to come back.
++	entersyscallblock()
+ 	asmcgocall(unsafe.Pointer(&asmsysvicall6x), unsafe.Pointer(&call))
++	exitsyscall()
+ 	return call.r1, call.r2, call.err
+ }
+ 
+@@ -342,7 +347,9 @@
+ 		n:    3,
+ 		args: uintptr(unsafe.Pointer(&pid)),
+ 	}
++	entersyscallblock()
+ 	asmcgocall(unsafe.Pointer(&asmsysvicall6x), unsafe.Pointer(&call))
++	exitsyscall()
+ 	KeepAlive(wstatus)
+ 	KeepAlive(rusage)
+ 	return int(call.r1), call.err

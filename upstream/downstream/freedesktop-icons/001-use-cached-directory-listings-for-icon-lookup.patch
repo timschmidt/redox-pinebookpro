@@ -1,0 +1,127 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 298d939..bd3fa02 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -13,7 +13,6 @@ keywords = ["icons", "gui", "freedesktop"]
+ bstr = "1.12.1"
+ btoi = "0.5.0"
+ memchr = "2.7.6"
+-memmap2 = "0.9"
+ thiserror = "2.0"
+ tracing = { version = "0.1.41", default-features = false }
+ xdg = "3.0"
+diff --git a/src/lib.rs b/src/lib.rs
+index 127c236..c463997 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -51,7 +51,6 @@
+ //!     .find();
+ //! # }
+ //! ```
+-use memmap2::Mmap;
+ use theme::BASE_PATHS;
+ 
+ use crate::cache::{CACHE, CacheEntry};
+@@ -86,9 +85,7 @@ pub fn list_themes() -> Vec<String> {
+         .flatten()
+         .map(|path| &path.index)
+         .filter_map(|index| {
+-            let file = std::fs::File::open(index)
+-                .and_then(|file| unsafe { Mmap::map(&file) })
+-                .ok()?;
++            let file = theme::read_ini_theme(index).ok()?;
+             let mut reader = std::io::Cursor::new(file.as_ref());
+ 
+             let mut line = String::new();
+diff --git a/src/theme/mod.rs b/src/theme/mod.rs
+index 5ae0e2d..7ed9dd1 100644
+--- a/src/theme/mod.rs
++++ b/src/theme/mod.rs
+@@ -1,13 +1,13 @@
+ use crate::theme::directories::DirectoryType;
+ use crate::theme::paths::ThemePath;
+-use memmap2::Mmap;
+ pub(crate) use paths::BASE_PATHS;
+ use std::cmp::Ordering;
+-use std::collections::BTreeMap;
++use std::collections::{BTreeMap, HashMap, HashSet};
++use std::ffi::{OsStr, OsString};
+ use std::ops::ControlFlow;
+ use std::os::unix::ffi::OsStrExt;
+ use std::path::{Path, PathBuf};
+-use std::sync::LazyLock;
++use std::sync::{Arc, LazyLock, RwLock};
+ 
+ mod directories;
+ mod parse;
+@@ -15,9 +15,58 @@ mod paths;
+ 
+ pub static THEMES: LazyLock<BTreeMap<Vec<u8>, Vec<Theme>>> = LazyLock::new(get_all_themes);
+ 
+-#[inline]
+-pub fn read_ini_theme(path: &Path) -> std::io::Result<Mmap> {
+-    std::fs::File::open(path).and_then(|file| unsafe { Mmap::map(&file) })
++/// Contents of the index.theme files read so far. A lookup consults the
++/// index of every theme it searches; reading it once per process instead of
++/// per lookup matters where each file operation is a round trip to a
++/// filesystem daemon (Redox).
++static INDEX_FILES: LazyLock<RwLock<HashMap<PathBuf, Arc<[u8]>>>> = LazyLock::new(Default::default);
++
++pub fn read_ini_theme(path: &Path) -> std::io::Result<Arc<[u8]>> {
++    if let Some(data) = INDEX_FILES.read().unwrap().get(path) {
++        return Ok(data.clone());
++    }
++    let data: Arc<[u8]> = std::fs::read(path)?.into();
++    INDEX_FILES
++        .write()
++        .unwrap()
++        .insert(path.to_path_buf(), data.clone());
++    Ok(data)
++}
++
++/// Names in each directory searched so far (None if it can't be read).
++/// A lookup probes every theme directory for every extension, so it asks
++/// for hundreds of paths that mostly don't exist; checking them against
++/// one listing per directory avoids a file system call for each.
++/// Icon themes are not expected to change while an application runs.
++static DIR_LISTINGS: LazyLock<RwLock<HashMap<PathBuf, Option<Arc<HashSet<OsString>>>>>> =
++    LazyLock::new(Default::default);
++
++fn dir_contains(dir: &Path, name: &OsStr) -> bool {
++    if let Some(listing) = DIR_LISTINGS.read().unwrap().get(dir) {
++        return listing.as_ref().is_some_and(|names| names.contains(name));
++    }
++    let listing = std::fs::read_dir(dir).ok().map(|entries| {
++        Arc::new(
++            entries
++                .filter_map(|entry| entry.ok().map(|entry| entry.file_name()))
++                .collect::<HashSet<_>>(),
++        )
++    });
++    let found = listing.as_ref().is_some_and(|names| names.contains(name));
++    DIR_LISTINGS
++        .write()
++        .unwrap()
++        .insert(dir.to_path_buf(), listing);
++    found
++}
++
++/// Whether `path` names an existing entry, from the cached listing of its
++/// directory.
++fn cached_exists(path: &Path) -> bool {
++    match (path.parent(), path.file_name()) {
++        (Some(dir), Some(name)) => dir_contains(dir, name),
++        _ => path.exists(),
++    }
+ }
+ 
+ #[derive(Debug)]
+@@ -159,7 +208,7 @@ fn try_build_ext(path: &mut PathBuf, name_buf: &mut String, name: &str, ext: &'s
+     name_buf.truncate(name.len());
+     name_buf.push_str(ext);
+     path.set_file_name(&name_buf);
+-    path.exists()
++    cached_exists(path)
+ }
+ 
+ // Iter through the base paths and get all theme directories

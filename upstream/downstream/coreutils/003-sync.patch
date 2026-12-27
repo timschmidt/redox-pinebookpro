@@ -1,0 +1,20 @@
+diff --git a/src/uu/sync/src/sync.rs b/src/uu/sync/src/sync.rs
+index 0599e8578..0ce25b2ea 100644
+--- a/src/uu/sync/src/sync.rs
++++ b/src/uu/sync/src/sync.rs
+@@ -38,6 +38,15 @@ mod platform {
+         reason = "fn sig must match on all platforms"
+     )]
+     pub fn do_sync() -> UResult<()> {
++        // rustix has no sync() for Redox; relibc's flushes the filesystems.
++        #[cfg(target_os = "redox")]
++        {
++            unsafe extern "C" {
++                fn sync();
++            }
++            unsafe { sync() };
++        }
++        #[cfg(not(target_os = "redox"))]
+         rustix::fs::sync();
+         Ok(())
+     }

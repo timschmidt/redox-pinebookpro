@@ -1,0 +1,50 @@
+diff -ruN a/vendor/golang.org/x/sys/unix/asm_redox_arm64.s b/vendor/golang.org/x/sys/unix/asm_redox_arm64.s
+--- a/vendor/golang.org/x/sys/unix/asm_redox_arm64.s	1969-12-31 19:00:00.000000000 -0500
++++ b/vendor/golang.org/x/sys/unix/asm_redox_arm64.s	2026-12-24 15:02:00.847382353 -0500
+@@ -0,0 +1,15 @@
++// Copyright 2014 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++//go:build redox && gc
++
++#include "textflag.h"
++
++// System calls for arm64, Redox are implemented in runtime/syscall_redox.go
++
++TEXT ·sysvicall6(SB),NOSPLIT,$0-88
++	JMP	syscall·sysvicall6(SB)
++
++TEXT ·rawSysvicall6(SB),NOSPLIT,$0-88
++	JMP	syscall·rawSysvicall6(SB)
+diff -ruN a/vendor/golang.org/x/sys/unix/syscall_redox_arm64.go b/vendor/golang.org/x/sys/unix/syscall_redox_arm64.go
+--- a/vendor/golang.org/x/sys/unix/syscall_redox_arm64.go	1969-12-31 19:00:00.000000000 -0500
++++ b/vendor/golang.org/x/sys/unix/syscall_redox_arm64.go	2026-12-24 15:02:00.847438170 -0500
+@@ -0,0 +1,27 @@
++// Copyright 2009 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++//go:build arm64 && redox
++
++package unix
++
++func setTimespec(sec, nsec int64) Timespec {
++	return Timespec{Sec: sec, Nsec: nsec}
++}
++
++func setTimeval(sec, usec int64) Timeval {
++	return Timeval{Sec: sec, Usec: int32(usec)}
++}
++
++func (iov *Iovec) SetLen(length int) {
++	iov.Len = uint64(length)
++}
++
++func (msghdr *Msghdr) SetIovlen(length int) {
++	msghdr.Iovlen = uint64(length)
++}
++
++func (cmsg *Cmsghdr) SetLen(length int) {
++	cmsg.Len = uint64(length)
++}

@@ -1,0 +1,663 @@
+diff --git a/src/runtime/defs_redox_arm64.go b/src/runtime/defs_redox_arm64.go
+new file mode 100644
+index 000000000..834e8bd46
+--- /dev/null
++++ b/src/runtime/defs_redox_arm64.go
+@@ -0,0 +1,257 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++// Generated with
++//	GOOS=redox GOARCH=arm64 CC=aarch64-unknown-redox-gcc \
++//		go tool cgo -godefs -- -fsigned-char defs_redox.go
++// against relibc's aarch64 headers, then edited by hand to the runtime's
++// naming. Values and layouts checked with offsetof/sizeof in
++// aarch64-unknown-redox-gcc.
++
++package runtime
++
++const (
++	_EINTR     = 0x4
++	_EAGAIN    = 0xb
++	_ETIMEDOUT = 0x6e
++
++	_PROT_NONE  = 0x0
++	_PROT_READ  = 0x4
++	_PROT_WRITE = 0x2
++	_PROT_EXEC  = 0x1
++
++	_MAP_ANON    = 0x20
++	_MAP_PRIVATE = 0x2
++	_MAP_FIXED   = 0x4
++
++	_MADV_DONTNEED   = 0x4
++	_MADV_FREE       = 0x8 // not defined by relibc; madvise is a no-op
++	_MADV_HUGEPAGE   = 0xe
++	_MADV_NOHUGEPAGE = 0xf
++	_MADV_COLLAPSE   = 0x19
++
++	_SA_SIGINFO  = 0x2000000
++	_SA_RESTART  = 0x8000000
++	_SA_ONSTACK  = 0x4000000
++	_SA_RESTORER = 0x4
++
++	_SS_DISABLE  = 2
++	_SIG_BLOCK   = 0
++	_SIG_UNBLOCK = 1
++	_SIG_SETMASK = 2
++	_NSIG        = 32 // standard signals only (len(sigtable))
++	_SI_USER     = 0
++
++	_FPE_INTDIV = 0x1
++	_FPE_INTOVF = 0x2
++	_FPE_FLTDIV = 0x3
++	_FPE_FLTOVF = 0x4
++	_FPE_FLTUND = 0x5
++	_FPE_FLTRES = 0x6
++	_FPE_FLTINV = 0x7
++	_FPE_FLTSUB = 0x8
++
++	_SIGHUP    = 0x1
++	_SIGINT    = 0x2
++	_SIGQUIT   = 0x3
++	_SIGILL    = 0x4
++	_SIGTRAP   = 0x5
++	_SIGABRT   = 0x6
++	_SIGBUS    = 0x7
++	_SIGFPE    = 0x8
++	_SIGKILL   = 0x9
++	_SIGUSR1   = 0xa
++	_SIGSEGV   = 0xb
++	_SIGUSR2   = 0xc
++	_SIGPIPE   = 0xd
++	_SIGALRM   = 0xe
++	_SIGTERM   = 0xf
++	_SIGSTKFLT = 0x10
++	_SIGCHLD   = 0x11
++	_SIGCONT   = 0x12
++	_SIGSTOP   = 0x13
++	_SIGTSTP   = 0x14
++	_SIGTTIN   = 0x15
++	_SIGTTOU   = 0x16
++	_SIGURG    = 0x17
++	_SIGXCPU   = 0x18
++	_SIGXFSZ   = 0x19
++	_SIGVTALRM = 0x1a
++	_SIGPROF   = 0x1b
++	_SIGWINCH  = 0x1c
++	_SIGIO     = 0x1d
++	_SIGPWR    = 0x1e
++	_SIGSYS    = 0x1f
++
++	_SIGRTMIN = 0x23
++
++	_BUS_ADRALN = 0x1
++	_BUS_ADRERR = 0x2
++	_BUS_OBJERR = 0x3
++
++	_SEGV_MAPERR = 0x1
++	_SEGV_ACCERR = 0x2
++
++	_ITIMER_REAL    = 0x0
++	_ITIMER_VIRTUAL = 0x1
++	_ITIMER_PROF    = 0x2
++
++	_AF_UNIX    = 0x1
++	_SOCK_DGRAM = 0x2
++
++	_O_RDONLY   = 0x10000
++	_O_WRONLY   = 0x20000
++	_O_NONBLOCK = 0x40000
++
++	_O_CLOEXEC = 0x1000000
++	_O_CREAT   = 0x2000000
++	_O_TRUNC   = 0x4000000
++	_O_EXCL    = 0x8000000
++
++	_O_DIRECTORY = 0x10000000
++
++	_SC_NPROCESSORS_ONLN = 84
++	_SC_PAGESIZE         = 30
++
++	_MAXHOSTNAMELEN          = 0x40
++	_PTHREAD_CREATE_DETACHED = 0
++)
++
++type pthread uintptr
++
++type pthreadattr struct {
++	_ [32]byte
++}
++
++type sigset uint64
++
++type siginfo struct {
++	si_signo  int32
++	si_errno  int32
++	si_code   int32
++	si_pid    int32
++	si_uid    int32
++	si_addr   uintptr // offset 24
++	si_status int32
++	si_value  uintptr
++}
++
++type semt struct {
++	_ [8]byte
++}
++
++type stackt struct {
++	ss_sp    uintptr
++	ss_flags int32
++	ss_size  uintptr
++}
++
++type sigactiont struct {
++	sa_handler  uintptr
++	sa_flags    uint32 // C int
++	_           [4]byte
++	sa_restorer uintptr
++	sa_mask     uint64
++}
++
++type timespec struct {
++	tv_sec  int64
++	tv_nsec int64
++}
++
++//go:nosplit
++func (ts *timespec) setNsec(ns int64) {
++	ts.tv_sec = ns / 1e9
++	ts.tv_nsec = ns % 1e9
++}
++
++type timeval struct {
++	tv_sec  int64
++	tv_usec int32
++	_       [4]byte
++}
++
++func (tv *timeval) set_usec(x int32) {
++	tv.tv_usec = x
++}
++
++type itimerval struct {
++	it_interval timeval
++	it_value    timeval
++}
++
++// mcontext is relibc's aarch64 mcontext_t: redox-rt's ArchIntRegs, x30 down
++// to x1, then sp, the NZCV flags, pc and x0. The kernel reloads all of them
++// on return from the handler (SYS_SIGRETURN), so a handler may change pc,
++// sp, lr and the other registers. The FP/SIMD registers are saved elsewhere.
++type mcontext struct {
++	x30  uint64
++	x29  uint64
++	x28  uint64
++	x27  uint64
++	x26  uint64
++	x25  uint64
++	x24  uint64
++	x23  uint64
++	x22  uint64
++	x21  uint64
++	x20  uint64
++	x19  uint64
++	x18  uint64
++	x17  uint64
++	x16  uint64
++	x15  uint64
++	x14  uint64
++	x13  uint64
++	x12  uint64
++	x11  uint64
++	x10  uint64
++	x9   uint64
++	x8   uint64
++	x7   uint64
++	x6   uint64
++	x5   uint64
++	x4   uint64
++	x3   uint64
++	x2   uint64
++	x1   uint64
++	sp   uint64
++	nzcv uint64
++	pc   uint64
++	x0   uint64
++}
++
++type ucontext struct {
++	_           [8]byte
++	uc_link     *ucontext
++	uc_stack    stackt
++	uc_sigmask  sigset
++	_sival      uintptr
++	_sigcode    uint32
++	_signum     uint32
++	uc_mcontext mcontext // offset 64
++}
++
++type sockaddr_un struct {
++	family uint16
++	path   [108]byte
++}
++
++type stat struct {
++	st_dev     uint64
++	st_ino     uint64
++	st_nlink   uint64
++	st_mode    uint32
++	st_uid     uint32
++	st_gid     uint32
++	_          [4]byte
++	st_rdev    uint64
++	st_size    int64
++	st_blksize int64
++	st_blocks  int64
++	st_atim    timespec
++	st_mtim    timespec
++	st_ctim    timespec
++	_pad       [24]int8
++}
+diff --git a/src/runtime/os_redox_arm64.go b/src/runtime/os_redox_arm64.go
+new file mode 100644
+index 000000000..59ba146e2
+--- /dev/null
++++ b/src/runtime/os_redox_arm64.go
+@@ -0,0 +1,11 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package runtime
++
++//go:nosplit
++func cputicks() int64 {
++	// nanotime() is a poor approximation of CPU ticks that is enough for the profiler.
++	return nanotime()
++}
+diff --git a/src/runtime/rt0_redox_arm64.s b/src/runtime/rt0_redox_arm64.s
+new file mode 100644
+index 000000000..8b6e57686
+--- /dev/null
++++ b/src/runtime/rt0_redox_arm64.s
+@@ -0,0 +1,39 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++#include "textflag.h"
++
++// _rt0_arm64_redox is the ELF entry point. The interpreter (relibc's
++// ld.so) has already relocated the program; the rest is what relibc's
++// crt0 does: call relibc_start_v1(sp, main), which sets up the thread
++// (TLS, signal handling), argv and environ and calls main(argc, argv, envp).
++TEXT _rt0_arm64_redox(SB),NOSPLIT|NOFRAME,$0
++	MOVD	RSP, R0		// arg 0: stack pointer (&argc)
++	MOVD	R0, R2
++	AND	$~15, R2	// align stack to 16 bytes
++	MOVD	R2, RSP
++	MOVD	$0, R29		// no caller frame
++	MOVD	$0, R30
++	MOVD	$_rt0_arm64_redox_main(SB), R1	// arg 1: main
++	BL	libc_relibc_start_v1(SB)
++	UNDEF	// unreachable
++
++// _rt0_arm64_redox_main is called by relibc_start_v1 with the C ABI,
++// R0 = argc, R1 = argv, R2 = envp. Stash envp then tail-jump to rt0_go,
++// which takes argc and argv in R0 and R1.
++TEXT _rt0_arm64_redox_main(SB),NOSPLIT|NOFRAME,$0
++	MOVD	R2, runtime·redoxEnvp(SB)
++	JMP	runtime·rt0_go(SB)
++
++// This is mainly untested
++TEXT _rt0_arm64_redox_lib(SB),NOSPLIT,$0
++	JMP	_rt0_arm64_lib(SB)
++
++// TODO _init is called by relibc_start_v1
++TEXT _init(SB),NOSPLIT|NOFRAME,$0
++	RET
++
++// TODO _fini is called by relibc_start_v1
++TEXT _fini(SB),NOSPLIT|NOFRAME,$0
++	RET
+diff --git a/src/runtime/signal_arm64.go b/src/runtime/signal_arm64.go
+index af7d29f9d..edab73e55 100644
+--- a/src/runtime/signal_arm64.go
++++ b/src/runtime/signal_arm64.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build darwin || freebsd || linux || netbsd || openbsd
++//go:build darwin || freebsd || linux || netbsd || openbsd || redox
+ 
+ package runtime
+ 
+diff --git a/src/runtime/signal_redox_arm64.go b/src/runtime/signal_redox_arm64.go
+new file mode 100644
+index 000000000..560271941
+--- /dev/null
++++ b/src/runtime/signal_redox_arm64.go
+@@ -0,0 +1,68 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package runtime
++
++import "unsafe"
++
++type sigctxt struct {
++	info *siginfo
++	ctxt unsafe.Pointer
++}
++
++//go:nosplit
++//go:nowritebarrierrec
++func (c *sigctxt) regs() *mcontext { return &(*ucontext)(c.ctxt).uc_mcontext }
++func (c *sigctxt) r0() uint64      { return c.regs().x0 }
++func (c *sigctxt) r1() uint64      { return c.regs().x1 }
++func (c *sigctxt) r2() uint64      { return c.regs().x2 }
++func (c *sigctxt) r3() uint64      { return c.regs().x3 }
++func (c *sigctxt) r4() uint64      { return c.regs().x4 }
++func (c *sigctxt) r5() uint64      { return c.regs().x5 }
++func (c *sigctxt) r6() uint64      { return c.regs().x6 }
++func (c *sigctxt) r7() uint64      { return c.regs().x7 }
++func (c *sigctxt) r8() uint64      { return c.regs().x8 }
++func (c *sigctxt) r9() uint64      { return c.regs().x9 }
++func (c *sigctxt) r10() uint64     { return c.regs().x10 }
++func (c *sigctxt) r11() uint64     { return c.regs().x11 }
++func (c *sigctxt) r12() uint64     { return c.regs().x12 }
++func (c *sigctxt) r13() uint64     { return c.regs().x13 }
++func (c *sigctxt) r14() uint64     { return c.regs().x14 }
++func (c *sigctxt) r15() uint64     { return c.regs().x15 }
++func (c *sigctxt) r16() uint64     { return c.regs().x16 }
++func (c *sigctxt) r17() uint64     { return c.regs().x17 }
++func (c *sigctxt) r18() uint64     { return c.regs().x18 }
++func (c *sigctxt) r19() uint64     { return c.regs().x19 }
++func (c *sigctxt) r20() uint64     { return c.regs().x20 }
++func (c *sigctxt) r21() uint64     { return c.regs().x21 }
++func (c *sigctxt) r22() uint64     { return c.regs().x22 }
++func (c *sigctxt) r23() uint64     { return c.regs().x23 }
++func (c *sigctxt) r24() uint64     { return c.regs().x24 }
++func (c *sigctxt) r25() uint64     { return c.regs().x25 }
++func (c *sigctxt) r26() uint64     { return c.regs().x26 }
++func (c *sigctxt) r27() uint64     { return c.regs().x27 }
++func (c *sigctxt) r28() uint64     { return c.regs().x28 }
++func (c *sigctxt) r29() uint64     { return c.regs().x29 }
++func (c *sigctxt) lr() uint64      { return c.regs().x30 }
++func (c *sigctxt) sp() uint64      { return c.regs().sp }
++
++//go:nosplit
++//go:nowritebarrierrec
++func (c *sigctxt) pc() uint64 { return c.regs().pc }
++
++func (c *sigctxt) pstate() uint64 { return c.regs().nzcv }
++
++// relibc passes the fault address of a CPU exception in si_addr
++// (and nil for other signals).
++func (c *sigctxt) fault() uintptr  { return c.info.si_addr }
++func (c *sigctxt) sigcode() uint64 { return uint64(c.info.si_code) }
++func (c *sigctxt) sigaddr() uint64 { return uint64(c.info.si_addr) }
++
++func (c *sigctxt) set_pc(x uint64)  { c.regs().pc = x }
++func (c *sigctxt) set_sp(x uint64)  { c.regs().sp = x }
++func (c *sigctxt) set_lr(x uint64)  { c.regs().x30 = x }
++func (c *sigctxt) set_r28(x uint64) { c.regs().x28 = x }
++
++func (c *sigctxt) set_sigcode(x uint64) { c.info.si_code = int32(x) }
++func (c *sigctxt) set_sigaddr(x uint64) { c.info.si_addr = uintptr(x) }
+diff --git a/src/runtime/sys_redox_arm64.s b/src/runtime/sys_redox_arm64.s
+new file mode 100644
+index 000000000..2c96c784f
+--- /dev/null
++++ b/src/runtime/sys_redox_arm64.s
+@@ -0,0 +1,198 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++//
++// System calls and other sys.stuff for arm64, Redox.
++// System calls are implemented in relibc; this file contains the
++// trampolines that convert from Go to the C calling convention (AAPCS64).
++//
++
++#include "go_asm.h"
++#include "go_tls.h"
++#include "textflag.h"
++#include "cgo/abi_arm64.h"
++
++// void miniterrno(void *(*___errno)(void));
++//
++// Set the TLS errno pointer in M.
++//
++// Called using runtime·asmcgocall from osinit/minit, on g0.
++// NOT USING GO CALLING CONVENTION.
++TEXT runtime·miniterrno(SB),NOSPLIT,$0
++	// asmcgocall put the first argument (the address of
++	// __errno_location) into R0.
++	MOVD	R0, R1
++	BL	(R1)		// returns the errno address in R0
++	// g (R28) is callee-saved in the C ABI.
++	MOVD	g_m(g), R1
++	MOVD	R0, (m_mOS+mOS_perrno)(R1)
++	RET
++
++// Call a library function with the C calling convention.
++// The called function can take a maximum of 6 INTEGER class arguments,
++// which AAPCS64 passes in R0-R5, also for variadic functions such as
++// open and fcntl.
++//
++// void asmsysvicall6(libcall *c)
++//
++// Called by runtime·asmcgocall or runtime·cgocall.
++// NOT USING GO CALLING CONVENTION.
++TEXT runtime·asmsysvicall6(SB),NOSPLIT,$16
++	MOVD	R0, 8(RSP)	// save libcall for later
++
++	// errno = 0
++	CBZ	g, skiperrno1
++	MOVD	g_m(g), R1
++	CBZ	R1, skiperrno1
++	MOVD	(m_mOS+mOS_perrno)(R1), R1
++	CBZ	R1, skiperrno1
++	MOVW	ZR, (R1)
++
++skiperrno1:
++	MOVD	8(RSP), R9
++	MOVD	libcall_fn(R9), R12
++	MOVD	libcall_args(R9), R10
++	CBZ	R10, skipargs
++	// Load 6 args into the argument registers.
++	MOVD	0(R10), R0
++	MOVD	8(R10), R1
++	MOVD	16(R10), R2
++	MOVD	24(R10), R3
++	MOVD	32(R10), R4
++	MOVD	40(R10), R5
++skipargs:
++	BL	(R12)
++
++	// Return result
++	MOVD	8(RSP), R9
++	MOVD	R0, libcall_r1(R9)
++	MOVD	R1, libcall_r2(R9)
++
++	CBZ	g, skiperrno2
++	MOVD	g_m(g), R1
++	CBZ	R1, skiperrno2
++	MOVD	(m_mOS+mOS_perrno)(R1), R1
++	CBZ	R1, skiperrno2
++	MOVW	(R1), R1
++	MOVD	R1, libcall_err(R9)
++
++skiperrno2:
++	RET
++
++// uint32 tstart_sysvicall(M *newm);
++//
++// The start routine of the threads created by newosproc with
++// pthread_create, called with the C calling convention (R0 = newm).
++TEXT runtime·tstart_sysvicall(SB),NOSPLIT,$160
++	// Save callee-save registers, we return to pthread.
++	SAVE_R19_TO_R28(8)
++	SAVE_F8_TO_F15(88)
++
++	MOVD	m_g0(R0), g
++	MOVD	R0, g_m(g)
++	BL	runtime·save_g(SB)	// clobbers R0, R27
++
++	// Layout new m scheduler stack on os stack.
++	MOVD	RSP, R1
++	MOVD	R1, (g_stack+stack_hi)(g)
++	SUB	$(0x100000), R1		// stack size (newosproc asks for 2 MiB)
++	MOVD	R1, (g_stack+stack_lo)(g)
++	ADD	$const_stackGuard, R1
++	MOVD	R1, g_stackguard0(g)
++	MOVD	R1, g_stackguard1(g)
++
++	BL	runtime·mstart(SB)
++
++	// Restore callee-save registers.
++	RESTORE_R19_TO_R28(8)
++	RESTORE_F8_TO_F15(88)
++
++	// Go is all done with this OS thread.
++	MOVD	$0, R0		// return 0 == success
++	RET
++
++// sigtramp is the SA_SIGINFO handler, called by relibc with the C calling
++// convention: R0 = signo, R1 = *siginfo, R2 = *ucontext. It may run on the
++// alternate signal stack (SA_ONSTACK).
++TEXT runtime·sigtramp(SB),NOSPLIT|TOPFRAME,$208
++	// Save callee-save registers in the case of signal forwarding.
++	// Please refer to https://golang.org/issue/31827 .
++	SAVE_R19_TO_R28(8*4)
++	SAVE_F8_TO_F15(8*14)
++
++	MOVW	R0, 8(RSP)	// signum
++	MOVD	R1, 16(RSP)	// info
++	MOVD	R2, 24(RSP)	// ctx
++
++	// g is not necessarily in R28: the signal may have interrupted C
++	// code, which can use R28. Load it from TLS (clobbers R0, R27).
++	BL	runtime·load_g(SB)
++
++	// Save errno, it might be EINTR; stuff we do here might reset it.
++	MOVD	ZR, 176(RSP)
++	CBZ	g, noerrno
++	MOVD	g_m(g), R3
++	CBZ	R3, noerrno
++	MOVD	(m_mOS+mOS_perrno)(R3), R3
++	CBZ	R3, noerrno
++	MOVD	R3, 176(RSP)
++	MOVW	(R3), R4
++	MOVW	R4, 184(RSP)
++noerrno:
++
++	MOVW	8(RSP), R0
++	MOVD	16(RSP), R1
++	MOVD	24(RSP), R2
++	BL	runtime·sigtrampgo<ABIInternal>(SB)
++
++	// Restore errno.
++	MOVD	176(RSP), R3
++	CBZ	R3, norestore
++	MOVW	184(RSP), R4
++	MOVW	R4, (R3)
++norestore:
++
++	// Restore callee-save registers.
++	RESTORE_R19_TO_R28(8*4)
++	RESTORE_F8_TO_F15(8*14)
++
++	RET
++
++TEXT runtime·sigfwd(SB),NOSPLIT,$0-32
++	MOVW	sig+8(FP), R0
++	MOVD	info+16(FP), R1
++	MOVD	ctx+24(FP), R2
++	MOVD	fn+0(FP), R11
++	BL	(R11)
++	RET
++
++// func usleep1(usec uint32)
++//
++// Called from runtime·usleep (Go). Can be called on Go stack, on OS stack,
++// can also be called without a g. asmcgocall switches to g0's stack
++// (or stays on the current one if there is no g).
++TEXT runtime·usleep1(SB),NOSPLIT,$32-4
++	MOVWU	usec+0(FP), R0
++	MOVD	$usleep2<>(SB), R1
++	MOVD	R1, 8(RSP)	// fn
++	MOVD	R0, 16(RSP)	// arg
++	BL	runtime·asmcgocall(SB)
++	RET
++
++// Runs on OS stack. duration (in µs units) is in R0.
++TEXT usleep2<>(SB),NOSPLIT,$0
++	BL	libc_usleep(SB)
++	RET
++
++// func osyield1()
++TEXT runtime·osyield1(SB),NOSPLIT,$32
++	MOVD	$osyield2<>(SB), R1
++	MOVD	R1, 8(RSP)	// fn
++	MOVD	ZR, 16(RSP)	// arg
++	BL	runtime·asmcgocall(SB)
++	RET
++
++// Runs on OS stack.
++TEXT osyield2<>(SB),NOSPLIT,$0
++	BL	libc_sched_yield(SB)
++	RET
+diff --git a/src/runtime/tls_arm64.h b/src/runtime/tls_arm64.h
+index 3aa8c63d3..54f15292a 100644
+--- a/src/runtime/tls_arm64.h
++++ b/src/runtime/tls_arm64.h
+@@ -36,6 +36,10 @@
+ #define MRS_TPIDR_R0 WORD $0xd53bd040 // MRS TPIDR_EL0, R0
+ #endif
+ 
++#ifdef GOOS_redox
++#define MRS_TPIDR_R0 WORD $0xd53bd040 // MRS TPIDR_EL0, R0
++#endif
++
+ #ifdef GOOS_windows
+ #define TLS_windows
+ #endif
+diff --git a/src/runtime/tls_arm64.s b/src/runtime/tls_arm64.s
+index a9a426127..3b076b163 100644
+--- a/src/runtime/tls_arm64.s
++++ b/src/runtime/tls_arm64.s
+@@ -11,11 +11,13 @@
+ TEXT runtime·load_g(SB),NOSPLIT,$0
+ #ifndef GOOS_darwin
+ #ifndef GOOS_openbsd
++#ifndef GOOS_redox
+ #ifndef GOOS_windows
+ 	MOVB	runtime·iscgo(SB), R0
+ 	CBZ	R0, nocgo
+ #endif
+ #endif
++#endif
+ #endif
+ 
+ 	MRS_TPIDR_R0
+@@ -39,11 +41,13 @@ nocgo:
+ TEXT runtime·save_g(SB),NOSPLIT,$0
+ #ifndef GOOS_darwin
+ #ifndef GOOS_openbsd
++#ifndef GOOS_redox
+ #ifndef GOOS_windows
+ 	MOVB	runtime·iscgo(SB), R0
+ 	CBZ	R0, nocgo
+ #endif
+ #endif
++#endif
+ #endif
+ 
+ 	MRS_TPIDR_R0

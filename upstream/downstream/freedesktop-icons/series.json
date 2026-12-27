@@ -1,0 +1,12 @@
+{
+  "base": "ab4c57b8e416c6af9297cb04d101889896fd9a92",
+  "tree": "941fbf00128197c1456cf7bfa58a5da579d07197",
+  "patches": [
+    {
+      "file": "001-use-cached-directory-listings-for-icon-lookup.patch",
+      "source": [
+        "ed03677f4d95c6e8ba1fb2bdcfaf6f813a397dc0"
+      ]
+    }
+  ]
+}

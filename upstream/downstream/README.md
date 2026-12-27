@@ -52,3 +52,28 @@ not a mail client.
   relibc and build-system bases when checked. Replay verifies the recorded
   tree, not compatibility with later upstream history. No per-patch boot
   or target CI result is implied.
+
+## Embedded dependencies
+
+These are technical reviews of port-specific changes from the Redox
+recipes. Their source IDs refer to the build-system history. Each series
+replays against its own base. No new runtime tests were run for these.
+
+* [Go](go/) uses [willnode/go](https://github.com/willnode/go), branch
+  go-1.27-redox. Review target selection, linker, runtime and syscall
+  changes together before the final scheduler change. Check generated
+  constants and layouts against relibc. [lazygit](lazygit/) uses
+  [willnode/lazygit](https://github.com/willnode/lazygit), branch redox.
+  Its vendored x/sys/unix changes overlap Go's copy. Resolve these in one
+  dependency before considering vendor updates.
+* [Coreutils](coreutils/) isolates the 0.11.0 backports. It excludes
+  the existing locale workaround and local libc and filetime overrides.
+  Check for fixes already in main, particularly tty. Audit signal errors
+  in timeout and symlink traversal in install. Follow the
+  [project instructions](https://github.com/uutils/coreutils/blob/main/AGENTS.md)
+  on provenance, issue history and Rust regression tests before considering
+  any surviving change.
+* [Icon lookup](freedesktop-icons/) isolates three files against
+  [pop-os/freedesktop-icons](https://github.com/pop-os/freedesktop-icons)
+  and preserves upstream benchmarks. Check invalidation after theme
+  changes and measure cold and repeated lookups.

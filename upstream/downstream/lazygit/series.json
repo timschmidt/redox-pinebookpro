@@ -1,0 +1,30 @@
+{
+  "base": "3ffbd428c39b4ac5f1212995b4f0f3d375f3f40d",
+  "tree": "63841d313620c69f530e6250194f6fcdf5babc2c",
+  "patches": [
+    {
+      "file": "001-vendored-x-sys-unix.patch",
+      "source": [
+        "d52f94b160419c3f71ba1af79918ef0d389a02d6"
+      ]
+    },
+    {
+      "file": "002-vendored-x-sys-unix-zerrors.patch",
+      "source": [
+        "d52f94b160419c3f71ba1af79918ef0d389a02d6"
+      ]
+    },
+    {
+      "file": "003-vendored-x-sys-unix-zsyscall.patch",
+      "source": [
+        "d52f94b160419c3f71ba1af79918ef0d389a02d6"
+      ]
+    },
+    {
+      "file": "004-vendored-x-sys-unix-ztypes.patch",
+      "source": [
+        "d52f94b160419c3f71ba1af79918ef0d389a02d6"
+      ]
+    }
+  ]
+}

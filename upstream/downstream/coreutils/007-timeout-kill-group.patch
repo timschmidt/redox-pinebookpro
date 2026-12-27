@@ -1,0 +1,23 @@
+diff --git a/src/uucore/src/lib/features/process/unix.rs b/src/uucore/src/lib/features/process/unix.rs
+index 6b98758f4..31057bbd9 100644
+--- a/src/uucore/src/lib/features/process/unix.rs
++++ b/src/uucore/src/lib/features/process/unix.rs
+@@ -115,11 +115,15 @@ impl ChildExt for Child {
+             .map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
+ 
+         // Ignore the signal temporarily so we don't receive it ourselves.
+-        let old_handler = unsafe { nix_signal::signal(signal, SigHandler::SigIgn) }
+-            .map_err(|e| io::Error::from_raw_os_error(e as i32))?;
++        // SIGKILL and SIGSTOP cannot be ignored: GNU sends them to the group
++        // all the same, so `timeout -s KILL` dies with its command (exit
++        // status 128+9) instead of reporting 124.
++        let old_handler = unsafe { nix_signal::signal(signal, SigHandler::SigIgn) }.ok();
+         let result = nix_signal::kill(Pid::from_raw(0), Some(signal));
+         // Restore the old handler
+-        let _ = unsafe { nix_signal::signal(signal, old_handler) };
++        if let Some(old_handler) = old_handler {
++            let _ = unsafe { nix_signal::signal(signal, old_handler) };
++        }
+         result.map_err(|e| io::Error::from_raw_os_error(e as i32))
+     }
+ 
