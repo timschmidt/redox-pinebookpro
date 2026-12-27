@@ -1,4 +1,4 @@
-From c3542aada732377c2d7af9d495a30d20f2ff85ed Mon Sep 17 00:00:00 2001
+From 0be56105f083c1970a9263e55d92776c9ab06013 Mon Sep 17 00:00:00 2001
 From: Timothy Schmidt <timschmidt@gmail.com>
 Date: Thu, 17 Dec 2026 15:10:16 -0500
 Subject: [PATCH] logger: add the logger utility
@@ -11,7 +11,7 @@ LOG_FTP for some systems (Redox): defined here with their usual values.
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 
 diff --git a/Cargo.lock b/Cargo.lock
-index 0443e8653899ab16015c064f8df81c735b27f68b..d9b5a3f3b4279c6051f6702e10ef3b05ddaa0b5f 100644
+index f52d385cab466af32a75417761b703a03a4a34c1..5dbdbb6cfd07f6e8c65f57d2bcd12b21de3dea8e 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
 @@ -1626,6 +1626,7 @@ dependencies = [

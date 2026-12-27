@@ -1,0 +1,12 @@
+{
+  "base": "13bf4e976d2488444a9c0245fe05bf177126cb28",
+  "tree": "5bffb2186243b7f8ba7efc16cbf05153371a12df",
+  "patches": [
+    {
+      "file": "001-redox-set-times-with-relibc-s-futimens-utimensat.patch",
+      "source": [
+        "9def37cb694a4947e45ebd890333a3bb5f7a96ab"
+      ]
+    }
+  ]
+}

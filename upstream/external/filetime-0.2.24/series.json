@@ -1,0 +1,12 @@
+{
+  "base": "186e19d3190ead16b05329400cb5b2350d8f44cf",
+  "tree": "b0828b26eb0d9784ee252ff985846ca34d90514e",
+  "patches": [
+    {
+      "file": "001-redox-set-symlink-file-times-opens-the-link-with-o-path.patch",
+      "source": [
+        "fe7461cc7af9ee4d268f3154347684d1b3b28588"
+      ]
+    }
+  ]
+}

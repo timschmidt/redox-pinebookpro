@@ -1,4 +1,4 @@
-From 666c7a35b48545ace2e9441de4fbd2416d0bd998 Mon Sep 17 00:00:00 2001
+From 75ee6ec4d30da054c072816a05410b2cdfa0df4b Mon Sep 17 00:00:00 2001
 From: Timothy Schmidt <timschmidt@gmail.com>
 Date: Thu, 17 Dec 2026 17:15:56 -0500
 Subject: [PATCH] script: make a typescript of a terminal session
@@ -13,7 +13,7 @@ with a packet-mode flag byte, which is stripped.
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 
 diff --git a/Cargo.lock b/Cargo.lock
-index 9f831ef091c4435afed92a005208d751113dd476..791c5bc43ec5d48f5e1fc5040ae7ca5553d852a9 100644
+index 990d1aff1d16f98e4120dcb840413d09c66fd014..8c5c28a42350dd33d1ddc5a86eee399488dc9215 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
 @@ -1640,6 +1640,7 @@ dependencies = [

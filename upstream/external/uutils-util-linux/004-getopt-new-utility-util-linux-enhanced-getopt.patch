@@ -1,4 +1,4 @@
-From 28c069172dd4c447cf5c679f15c6c67938907878 Mon Sep 17 00:00:00 2001
+From c55e5aab5b0a73f1869d128c542ab494e18f44dc Mon Sep 17 00:00:00 2001
 From: Timothy Schmidt <timschmidt@gmail.com>
 Date: Thu, 17 Dec 2026 01:07:53 -0500
 Subject: [PATCH] getopt: new utility (util-linux enhanced getopt)
@@ -13,7 +13,7 @@ usage, 4 -T). Matches util-linux 2.40 output on 28 test cases.
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 
 diff --git a/Cargo.lock b/Cargo.lock
-index 4b9808e264b622416de8b0c7caca824590f27c24..6d789f51c0497f3e2f628110ed450c85cbb4e788 100644
+index 358519487f77aff355dba50f4101166bc28f6d36..f4cfb7bf200f85db72ef071adf88044afad20f47 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
 @@ -1621,6 +1621,7 @@ dependencies = [

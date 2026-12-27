@@ -1,4 +1,4 @@
-From 69a5842217f93fc23a6cc662b94c58182c213d94 Mon Sep 17 00:00:00 2001
+From 13a62d3511621b3b9d8e9148f09263217abbbaed Mon Sep 17 00:00:00 2001
 From: Timothy Schmidt <timschmidt@gmail.com>
 Date: Thu, 17 Dec 2026 17:03:22 -0500
 Subject: [PATCH] w (Redox): users from the login records
@@ -12,7 +12,7 @@ terminal per process to add up a session's jobs).
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 
 diff --git a/src/uu/w/src/w.rs b/src/uu/w/src/w.rs
-index c53b36d7c3035c0763123ae51888e8298317892d..932398522e2e87e18d50046eaa365fda87e767b2 100644
+index 36c3cf257cbd9d597097aa731ed377813c0862a6..a8172cef03b4c04f430650a5b1c464f3d278f1ab 100644
 --- a/src/uu/w/src/w.rs
 +++ b/src/uu/w/src/w.rs
 @@ -5,7 +5,7 @@
@@ -25,7 +25,7 @@ index c53b36d7c3035c0763123ae51888e8298317892d..932398522e2e87e18d50046eaa365fda
  #[cfg(target_os = "redox")]
  use redox::{get_formatted_time, get_loadavg, get_nusers, get_uptime, UptimeError};
 @@ -54,9 +54,88 @@ pub mod redox {
-         Ok(time.tv_sec as i64)
+         Ok(std::time::Duration::from_secs(time.tv_sec as u64))
      }
  
 -    /// There are no login records (utmp) on Redox.

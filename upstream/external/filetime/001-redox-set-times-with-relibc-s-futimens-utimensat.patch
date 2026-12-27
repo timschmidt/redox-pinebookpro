@@ -1,0 +1,207 @@
+From 9686ba28846ee5d07dc5aa0343d41ddea008d885 Mon Sep 17 00:00:00 2001
+From: Timothy Schmidt <timschmidt@gmail.com>
+Date: Thu, 17 Dec 2026 17:24:08 -0500
+Subject: [PATCH] redox: set times with relibc's futimens/utimensat
+
+Since 0.2.25 filetime sets times through std's File::set_times, which
+std refuses on Redox ("setting file times not supported": it assumes
+Redox has no UTIME_OMIT), so every setter failed there: tar and zip
+extraction, cp -p and the like. On Redox the setters use relibc's
+futimens (with UTIME_OMIT for a time left alone) and utimensat with
+AT_SYMLINK_NOFOLLOW for links. UTIME_OMIT is relibc's value: the libc
+crate's Redox one (0xfffffffe) is not what relibc and redoxfs know.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Adapted-by: OpenAI Codex (Rust 1.99 dispatch)
+
+diff --git a/src/lib.rs b/src/lib.rs
+index 4a2288b1dfcee8eb97753a284dae0cb5a990fb8b..0deaf56b87d90792b384d35b7291a6c1c5ac9e55 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -41,7 +41,7 @@ use std::path::Path;
+ use std::time::{Duration, SystemTime, UNIX_EPOCH};
+ 
+ cfg_if::cfg_if! {
+-    if #[cfg(rust_199)] {
++    if #[cfg(all(rust_199, not(target_os = "redox")))] {
+         // Everything is implemented with `std`.
+     } else if #[cfg(target_os = "redox")] {
+         #[path = "redox.rs"]
+@@ -263,23 +263,33 @@ pub fn set_file_times<P>(p: P, atime: FileTime, mtime: FileTime) -> io::Result<(
+ where
+     P: AsRef<Path>,
+ {
+-    set_path_times(
+-        p.as_ref(),
+-        fs::FileTimes::new()
+-            .set_accessed(atime.into())
+-            .set_modified(mtime.into()),
+-    )
++    set_path_times(p.as_ref(), Some(atime), Some(mtime))
+ }
+ 
+-/// Sets `times` on the file at `p`, following symlinks.
+-fn set_path_times(p: &Path, times: fs::FileTimes) -> io::Result<()> {
+-    #[cfg(rust_199)]
++#[cfg(not(target_os = "redox"))]
++fn file_times(atime: Option<FileTime>, mtime: Option<FileTime>) -> fs::FileTimes {
++    let mut times = fs::FileTimes::new();
++    if let Some(t) = atime {
++        times = times.set_accessed(t.into());
++    }
++    if let Some(t) = mtime {
++        times = times.set_modified(t.into());
++    }
++    times
++}
++
++fn set_path_times(p: &Path, atime: Option<FileTime>, mtime: Option<FileTime>) -> io::Result<()> {
++    #[cfg(target_os = "redox")]
+     {
+-        fs::set_times(p, times)
++        imp::set_file_handle_times(&imp::open(p)?, atime, mtime)
+     }
+-    #[cfg(not(rust_199))]
++    #[cfg(all(rust_199, not(target_os = "redox")))]
+     {
+-        imp::open(p)?.set_times(times)
++        fs::set_times(p, file_times(atime, mtime))
++    }
++    #[cfg(all(not(rust_199), not(target_os = "redox")))]
++    {
++        imp::open(p)?.set_times(file_times(atime, mtime))
+     }
+ }
+ 
+@@ -295,14 +305,14 @@ pub fn set_file_handle_times(
+     atime: Option<FileTime>,
+     mtime: Option<FileTime>,
+ ) -> io::Result<()> {
+-    let mut times = fs::FileTimes::new();
+-    if let Some(t) = atime {
+-        times = times.set_accessed(t.into());
++    #[cfg(target_os = "redox")]
++    {
++        imp::set_file_handle_times(f, atime, mtime)
+     }
+-    if let Some(t) = mtime {
+-        times = times.set_modified(t.into());
++    #[cfg(not(target_os = "redox"))]
++    {
++        f.set_times(file_times(atime, mtime))
+     }
+-    f.set_times(times)
+ }
+ 
+ /// Set the last access and modification times for a file on the filesystem.
+@@ -318,7 +328,7 @@ pub fn set_symlink_file_times<P>(p: P, atime: FileTime, mtime: FileTime) -> io::
+ where
+     P: AsRef<Path>,
+ {
+-    #[cfg(rust_199)]
++    #[cfg(all(rust_199, not(target_os = "redox")))]
+     {
+         fs::set_times_nofollow(
+             p.as_ref(),
+@@ -327,7 +337,7 @@ where
+                 .set_modified(mtime.into()),
+         )
+     }
+-    #[cfg(not(rust_199))]
++    #[cfg(any(not(rust_199), target_os = "redox"))]
+     {
+         imp::set_symlink_file_times(p.as_ref(), atime, mtime)
+     }
+@@ -351,7 +361,7 @@ pub fn set_file_mtime<P>(p: P, mtime: FileTime) -> io::Result<()>
+ where
+     P: AsRef<Path>,
+ {
+-    set_path_times(p.as_ref(), fs::FileTimes::new().set_modified(mtime.into()))
++    set_path_times(p.as_ref(), None, Some(mtime))
+ }
+ 
+ /// Set the last access time for a file on the filesystem.
+@@ -372,7 +382,7 @@ pub fn set_file_atime<P>(p: P, atime: FileTime) -> io::Result<()>
+ where
+     P: AsRef<Path>,
+ {
+-    set_path_times(p.as_ref(), fs::FileTimes::new().set_accessed(atime.into()))
++    set_path_times(p.as_ref(), Some(atime), None)
+ }
+ 
+ #[cfg(test)]
+diff --git a/src/redox.rs b/src/redox.rs
+index 8d72a0b5fc609be6f1cb06f9dd45873a4140880e..c0e0d41e8f90447b5a140a96f9c7b929782a0206 100644
+--- a/src/redox.rs
++++ b/src/redox.rs
+@@ -1,17 +1,63 @@
+ use crate::FileTime;
+-use std::fs::{self};
++use std::ffi::CString;
++use std::fs;
+ use std::io;
+ use std::os::unix::prelude::*;
+ use std::path::Path;
+ 
+-pub const O_NOFOLLOW: i32 = 0x20000;
++// relibc's values (as Linux's); the libc crate's Redox ones
++// (0xffffffff, 0xfffffffe) are not what relibc and redoxfs understand.
++const UTIME_OMIT: libc::c_long = (1 << 30) - 2;
++
++fn to_timespec(ft: &Option<FileTime>) -> libc::timespec {
++    match ft {
++        Some(ft) => libc::timespec {
++            tv_sec: ft.seconds() as libc::time_t,
++            tv_nsec: ft.nanoseconds() as _,
++        },
++        None => libc::timespec {
++            tv_sec: 0,
++            tv_nsec: UTIME_OMIT as _,
++        },
++    }
++}
++
++/// std's `File::set_times` refuses on Redox (it says Redox has no
++/// UTIME_OMIT); relibc's futimens has it.
++pub fn set_file_handle_times(
++    f: &fs::File,
++    atime: Option<FileTime>,
++    mtime: Option<FileTime>,
++) -> io::Result<()> {
++    if atime.is_none() && mtime.is_none() {
++        return Ok(());
++    }
++    let times = [to_timespec(&atime), to_timespec(&mtime)];
++    // SAFETY: two valid timespecs.
++    if unsafe { libc::futimens(f.as_raw_fd(), times.as_ptr()) } == 0 {
++        Ok(())
++    } else {
++        Err(io::Error::last_os_error())
++    }
++}
+ 
+ pub fn set_symlink_file_times(p: &Path, atime: FileTime, mtime: FileTime) -> io::Result<()> {
+-    let file = std::fs::OpenOptions::new()
+-        .read(true)
+-        .custom_flags(O_NOFOLLOW)
+-        .open(p)?;
+-    crate::set_file_handle_times(&file, Some(atime), Some(mtime))
++    let p = CString::new(p.as_os_str().as_bytes())?;
++    let times = [to_timespec(&Some(atime)), to_timespec(&Some(mtime))];
++    // SAFETY: a valid path and two valid timespecs.
++    let rc = unsafe {
++        libc::utimensat(
++            libc::AT_FDCWD,
++            p.as_ptr(),
++            times.as_ptr(),
++            libc::AT_SYMLINK_NOFOLLOW,
++        )
++    };
++    if rc == 0 {
++        Ok(())
++    } else {
++        Err(io::Error::last_os_error())
++    }
+ }
+ 
+ pub fn open(path: &Path) -> io::Result<fs::File> {

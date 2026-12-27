@@ -1,4 +1,4 @@
-From e1a9ebba4fd4de72cfce5b361d381752c24c8510 Mon Sep 17 00:00:00 2001
+From 31176414ab2392314851d7b93cead6713c93edda Mon Sep 17 00:00:00 2001
 From: Timothy Schmidt <timschmidt@gmail.com>
 Date: Thu, 17 Dec 2026 01:11:11 -0500
 Subject: [PATCH] column: new utility (util-linux column)
@@ -15,7 +15,7 @@ output on 30 test cases.
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 
 diff --git a/Cargo.lock b/Cargo.lock
-index 6d789f51c0497f3e2f628110ed450c85cbb4e788..51c666d02add4486f24ead8bab939112b682032d 100644
+index f4cfb7bf200f85db72ef071adf88044afad20f47..79da885019881c30ff065b9a00780607b2b43257 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
 @@ -1618,6 +1618,7 @@ dependencies = [

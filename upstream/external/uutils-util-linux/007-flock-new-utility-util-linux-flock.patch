@@ -1,4 +1,4 @@
-From c797aee6593ee6d24fd4062834194e2de5ae7df6 Mon Sep 17 00:00:00 2001
+From b6c5c491b1aeefc24de9d7c6ce459be685b60d6b Mon Sep 17 00:00:00 2001
 From: Timothy Schmidt <timschmidt@gmail.com>
 Date: Thu, 17 Dec 2026 11:07:35 -0500
 Subject: [PATCH] flock: new utility (util-linux flock)
@@ -17,7 +17,7 @@ prefix on option errors).
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 
 diff --git a/Cargo.lock b/Cargo.lock
-index 51c666d02add4486f24ead8bab939112b682032d..0443e8653899ab16015c064f8df81c735b27f68b 100644
+index 79da885019881c30ff065b9a00780607b2b43257..f52d385cab466af32a75417761b703a03a4a34c1 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
 @@ -1621,6 +1621,7 @@ dependencies = [

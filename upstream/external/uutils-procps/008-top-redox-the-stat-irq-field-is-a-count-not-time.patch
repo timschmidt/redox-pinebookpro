@@ -1,4 +1,4 @@
-From 3887d4ce0f53d04016c25ea7130b56334d9c8813 Mon Sep 17 00:00:00 2001
+From 56b73159d37ef028e329ae3426dcbf3749868b4b Mon Sep 17 00:00:00 2001
 From: Timothy Schmidt <timschmidt@gmail.com>
 Date: Thu, 17 Dec 2026 21:33:54 -0500
 Subject: [PATCH] top (Redox): the stat irq field is a count, not time

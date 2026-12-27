@@ -1,4 +1,4 @@
-From 4205ac4ab222303325ab147350bcb8cea95bfbfd Mon Sep 17 00:00:00 2001
+From 0ae3dfcb4927a1a9f77620c2b2f208b35d264724 Mon Sep 17 00:00:00 2001
 From: Timothy Schmidt <timschmidt@gmail.com>
 Date: Thu, 17 Dec 2026 17:06:55 -0500
 Subject: [PATCH] last (Redox): read the login records from the file
@@ -11,7 +11,7 @@ module reading relibc's struct utmpx records (written by login to
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 
 diff --git a/Cargo.lock b/Cargo.lock
-index b03fd0080c981b07148afc2dc362c6eacf69b80a..9f831ef091c4435afed92a005208d751113dd476 100644
+index 89fe58efcf36b9282c89ae918b0d8a01df5de06b..990d1aff1d16f98e4120dcb840413d09c66fd014 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
 @@ -1752,6 +1752,7 @@ dependencies = [

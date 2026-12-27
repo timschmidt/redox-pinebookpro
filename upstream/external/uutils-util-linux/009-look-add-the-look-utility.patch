@@ -1,4 +1,4 @@
-From dc45af1ab40522b6c507630cd9aee84c0608ed8d Mon Sep 17 00:00:00 2001
+From 9482e0f6d11dd603ef7f8fd89caeeab1fb03e959 Mon Sep 17 00:00:00 2001
 From: Timothy Schmidt <timschmidt@gmail.com>
 Date: Thu, 17 Dec 2026 15:10:16 -0500
 Subject: [PATCH] look: add the look utility
@@ -10,7 +10,7 @@ exit 1 when nothing matches, 2 on errors.
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 
 diff --git a/Cargo.lock b/Cargo.lock
-index d9b5a3f3b4279c6051f6702e10ef3b05ddaa0b5f..c673a71c091a859556aea1e6b424844c2d06444c 100644
+index 5dbdbb6cfd07f6e8c65f57d2bcd12b21de3dea8e..b9cad54983ecb0e2ec8b8b066f656e02a830d6b6 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
 @@ -1627,6 +1627,7 @@ dependencies = [

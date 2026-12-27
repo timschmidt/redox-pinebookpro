@@ -1,4 +1,4 @@
-From 6ce0e5eb14ccbac69464d4be3b0419ff4a4552e4 Mon Sep 17 00:00:00 2001
+From b3638d09f0ea761fc7b0c76ee9fb0a3ff46053c1 Mon Sep 17 00:00:00 2001
 From: Timothy Schmidt <timschmidt@gmail.com>
 Date: Wed, 16 Dec 2026 23:56:11 -0500
 Subject: [PATCH] Redox: free, top and w
@@ -22,6 +22,7 @@ prints its header. Upstream's test_w failures on Linux (3, no /proc
 tty info here) are unchanged.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Adapted-by: OpenAI Codex (Duration uptime API and public sysinfo dependency)
 
 diff --git a/Cargo.lock b/Cargo.lock
 index c0c6f9a263f72c5f20752940c30ddf03c237f291..73090d81f84bf0e389dcbf880732eb8d215e0c66 100644
@@ -317,7 +318,7 @@ index 9d28e9fb7564584c61642eb995127486dcda2693..b8871f0ccb2c61d4f87a1c5be9226ee4
  path = "src/w.rs"
  
 diff --git a/src/uu/w/src/w.rs b/src/uu/w/src/w.rs
-index 1da5cba9ae533c8891e8075b89feceaa30da5b6d..bc06b80bef56db7a4805e20195144e07a2e0698d 100644
+index 1da5cba9ae533c8891e8075b89feceaa30da5b6d..a540f8d849a086ead631b343f37a92eb56c9d7b5 100644
 --- a/src/uu/w/src/w.rs
 +++ b/src/uu/w/src/w.rs
 @@ -13,10 +13,58 @@ use std::{process, time::Duration};
@@ -353,7 +354,7 @@ index 1da5cba9ae533c8891e8075b89feceaa30da5b6d..bc06b80bef56db7a4805e20195144e07
 +    }
 +
 +    /// Seconds since boot: Redox's monotonic clock starts at boot.
-+    pub fn get_uptime(_boot_time: Option<i64>) -> UResult<i64> {
++    pub fn get_uptime(_boot_time: Option<i64>) -> UResult<std::time::Duration> {
 +        let mut time = uucore::libc::timespec {
 +            tv_sec: 0,
 +            tv_nsec: 0,
@@ -362,7 +363,7 @@ index 1da5cba9ae533c8891e8075b89feceaa30da5b6d..bc06b80bef56db7a4805e20195144e07
 +        if unsafe { uucore::libc::clock_gettime(uucore::libc::CLOCK_MONOTONIC, &mut time) } != 0 {
 +            Err(UptimeError::SystemUptime)?;
 +        }
-+        Ok(time.tv_sec as i64)
++        Ok(std::time::Duration::from_secs(time.tv_sec as u64))
 +    }
 +
 +    /// There are no login records (utmp) on Redox.

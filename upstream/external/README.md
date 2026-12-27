@@ -36,3 +36,20 @@ Clippy and the project's CI matrix, and compare against the latest
 upstream branch. In particular, procps needs a released sysinfo with the
 Redox backend for the full process and CPU behavior. The new utilities
 and larger diff formats require prior scope agreement with maintainers.
+
+## Target checks and timestamp support
+
+* [filetime](filetime/) targets [alexcrichton/filetime](https://github.com/alexcrichton/filetime)
+  0.2.30. Review the path and handle setters together. Twelve Linux tests
+  passed. Verify symlink behavior and both timestamps on Redox.
+* [filetime 0.2.24](filetime-0.2.24/) is a separate backport for the
+  extrautils pin in [jackpot51/filetime](https://github.com/jackpot51/filetime).
+  Only patch replay was checked. Do not stack the two versions.
+
+The other eight series passed `scripts/redox-cargo.sh check --offline`
+from their patched checkouts using the port toolchain and cached dependencies.
+Use the feature flags above for procps and util-linux. The latter and
+hostname update rustix to 1.1.7 for libc 0.2.192. The procps changes
+follow the new character-based RunState and Duration uptime APIs.
+Warnings remain, including in pgrep. Cross-checking does not establish
+linkability or runtime behavior.

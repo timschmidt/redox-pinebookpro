@@ -1,4 +1,4 @@
-From 22c7130484acbffccebf5317913e3549d5aba3e6 Mon Sep 17 00:00:00 2001
+From e4cb4028235c02c26f7da0608148b40dbd87d2d7 Mon Sep 17 00:00:00 2001
 From: Timothy Schmidt <timschmidt@gmail.com>
 Date: Thu, 17 Dec 2026 15:13:45 -0500
 Subject: [PATCH] dmesg (Redox): show logd's backlog: kernel, drivers, daemons,
