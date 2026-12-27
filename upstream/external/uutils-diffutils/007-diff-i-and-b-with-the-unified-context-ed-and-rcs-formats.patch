@@ -1,0 +1,457 @@
+From 6fdabd2c6b24eb1deb541cecc47fdd410d366553 Mon Sep 17 00:00:00 2001
+From: Timothy Schmidt <timschmidt@gmail.com>
+Date: Thu, 24 Dec 2026 00:11:19 -0500
+Subject: [PATCH] diff: -I and -B with the unified, context, ed and RCS formats
+
+They were only implemented for the normal format; the others failed
+with "--ignore-matching-lines is not supported with this output format".
+
+As GNU diff, a change joins the hunk of the previous one if at most
+twice the context of common lines separates them, but an ignorable
+change (all its lines match a pattern) only if fewer than the context
+do; a hunk of ignorable changes only is left out, and each hunk shows
+its own context, even where it overlaps the previous one. The new
+utils::hunk_regions finds the parts of the files the hunks show; each
+part is then diffed with the usual code, as if it were the whole file.
+The ed and RCS formats leave out ignorable changes.
+
+Side by side and --ifdef output still reject -I.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/src/context_diff.rs b/src/context_diff.rs
+index 76032d8ca7389544550750367a4b432db0a18778..b57577eb32f8ff5e33e6fc5a3ab2860ab5fed744 100644
+--- a/src/context_diff.rs
++++ b/src/context_diff.rs
+@@ -7,7 +7,7 @@ use std::collections::VecDeque;
+ use std::io::Write;
+ 
+ use crate::params::Params;
+-use crate::utils::{comparison_lines, do_write_line, line_prefix};
++use crate::utils::{comparison_lines, do_write_line, hunk_regions, line_prefix};
+ use crate::utils::{
+     get_modification_time, is_posix_locale, write_file_header, FunctionLineFinder, TimestampStyle,
+ };
+@@ -94,8 +94,36 @@ impl ChangeBlock {
+     }
+ }
+ 
++/// With `-I`: the hunks of the parts of the files that `hunk_regions`
++/// shows, each found as if those parts were the whole files.
++fn make_diff_ignoring(expected: &[u8], actual: &[u8], params: &Params) -> Vec<Mismatch> {
++    let plain = Params {
++        ignore_matching_lines: Vec::new(),
++        ..params.clone()
++    };
++    let mut results = Vec::new();
++    for region in hunk_regions(expected, actual, params) {
++        for mut mismatch in make_diff(
++            &expected[region.expected.clone()],
++            &actual[region.actual.clone()],
++            &plain,
++        ) {
++            mismatch.line_number_expected += region.expected_line;
++            mismatch.line_number_actual += region.actual_line;
++            results.push(mismatch);
++        }
++        if params.brief && !results.is_empty() {
++            break;
++        }
++    }
++    results
++}
++
+ // Produces a diff between the expected output and actual output.
+ fn make_diff(expected: &[u8], actual: &[u8], params: &Params) -> Vec<Mismatch> {
++    if !params.ignore_matching_lines.is_empty() {
++        return make_diff_ignoring(expected, actual, params);
++    }
+     let context_size = params.context_count;
+     let stop_early = params.brief;
+     let mut line_number_expected = 1;
+diff --git a/src/diff.rs b/src/diff.rs
+index 20391e7eea8469fd232ac72177f24fd80156363c..311d158698443c97cfbe51e3166581ccef9a6f18 100644
+--- a/src/diff.rs
++++ b/src/diff.rs
+@@ -119,7 +119,9 @@ pub fn main<I: Iterator<Item = OsString>>(opts: Peekable<I>) -> ExitCode {
+     };
+     // --ignore-matching-lines is only implemented for the normal format so
+     // far; fail instead of silently ignoring the option with other formats.
+-    if !params.ignore_matching_lines.is_empty() && params.format != Format::Normal {
++    if !params.ignore_matching_lines.is_empty()
++        && matches!(params.format, Format::SideBySide | Format::Ifdef)
++    {
+         eprintln!("--ignore-matching-lines is not supported with this output format yet");
+         return ExitCode::from(2);
+     }
+@@ -292,6 +294,10 @@ pub fn compare_files(params: &Params, header: Option<&[u8]>) -> Outcome {
+             }
+         },
+     };
++    // -I or -B dropped every change of other formats too.
++    if result.is_empty() && !params.ignore_matching_lines.is_empty() {
++        dropped_hunk = true;
++    }
+     let differs = if params.format == Format::Ifdef {
+         ifdef_differs
+     } else {
+diff --git a/src/ed_diff.rs b/src/ed_diff.rs
+index ccffdb1aab950f24daa4f98b608a37416f0d205b..de8544a175f532dc986becdf9ce4d43890264f87 100644
+--- a/src/ed_diff.rs
++++ b/src/ed_diff.rs
+@@ -29,7 +29,8 @@ impl Mismatch {
+ 
+ // Produces a diff between the expected output and actual output.
+ fn make_diff(expected: &[u8], actual: &[u8], params: &Params) -> Vec<Mismatch> {
+-    let stop_early = params.brief;
++    // The first change found may be one -I leaves out.
++    let stop_early = params.brief && params.ignore_matching_lines.is_empty();
+     let mut line_number_expected = 1;
+     let mut line_number_actual = 1;
+     let mut results = Vec::new();
+@@ -94,7 +95,17 @@ fn make_diff(expected: &[u8], actual: &[u8], params: &Params) -> Vec<Mismatch> {
+ 
+ pub fn diff(expected: &[u8], actual: &[u8], params: &Params) -> Vec<u8> {
+     let mut output = Vec::new();
+-    let diff_results = make_diff(expected, actual, params);
++    let mut diff_results = make_diff(expected, actual, params);
++    // -I: changes whose lines all match a pattern are left out.
++    diff_results.retain(|result| {
++        params.ignore_matching_lines.is_empty()
++            || !result.expected.iter().chain(&result.actual).all(|line| {
++                params
++                    .ignore_matching_lines
++                    .iter()
++                    .any(|p| p.is_match(line))
++            })
++    });
+     if params.brief && !diff_results.is_empty() {
+         write!(&mut output, "\0").unwrap();
+         return output;
+diff --git a/src/rcs_diff.rs b/src/rcs_diff.rs
+index c07b6ccb4e95ebc633fcf3fabf3db4f99431b3cd..2fe09df505d2a12435d275556fbbdafb6cc1319f 100644
+--- a/src/rcs_diff.rs
++++ b/src/rcs_diff.rs
+@@ -20,11 +20,33 @@ pub fn diff(expected: &[u8], actual: &[u8], params: &Params) -> Vec<u8> {
+     // Line number in the from-file of the last line before the current hunk,
+     // and the lines the hunk deletes and adds.
+     let mut line_expected = 0;
+-    let mut deleted = 0;
++    let mut deleted: Vec<&[u8]> = Vec::new();
+     let mut added: Vec<&[u8]> = Vec::new();
+-    let mut flush = |line_expected: usize, deleted: &mut usize, added: &mut Vec<&[u8]>| {
+-        if *deleted > 0 {
+-            writeln!(output, "d{} {deleted}", line_expected - *deleted + 1).unwrap();
++    // -I: a change whose lines all match a pattern is left out.
++    let ignorable = |deleted: &[&[u8]], added: &[&[u8]]| {
++        !params.ignore_matching_lines.is_empty()
++            && deleted.iter().chain(added).all(|line| {
++                let line = line.strip_suffix(b"\n").unwrap_or(line);
++                params
++                    .ignore_matching_lines
++                    .iter()
++                    .any(|p| p.is_match(line))
++            })
++    };
++    let mut flush = |line_expected: usize, deleted: &mut Vec<&[u8]>, added: &mut Vec<&[u8]>| {
++        if ignorable(deleted, added) {
++            deleted.clear();
++            added.clear();
++            return;
++        }
++        let deleted_count = deleted.len();
++        if deleted_count > 0 {
++            writeln!(
++                output,
++                "d{} {deleted_count}",
++                line_expected - deleted_count + 1
++            )
++            .unwrap();
+         }
+         if !added.is_empty() {
+             writeln!(output, "a{line_expected} {}", added.len()).unwrap();
+@@ -32,25 +54,27 @@ pub fn diff(expected: &[u8], actual: &[u8], params: &Params) -> Vec<u8> {
+                 output.extend_from_slice(line);
+             }
+         }
+-        *deleted = 0;
++        deleted.clear();
+     };
+     for result in diff::slice(&expected_lines, &actual_lines) {
+         match result {
+-            diff::Result::Left(_) => {
++            diff::Result::Left(line) => {
+                 line_expected += 1;
+-                deleted += 1;
++                deleted.push(line.raw);
+             }
+             diff::Result::Right(line) => added.push(line.raw),
+             diff::Result::Both(..) => {
+-                flush(line_expected, &mut deleted, &mut added);
++                if !deleted.is_empty() || !added.is_empty() {
++                    flush(line_expected, &mut deleted, &mut added);
++                }
+                 line_expected += 1;
+             }
+         }
+-        if params.brief && (deleted > 0 || !added.is_empty()) {
+-            return b"\0".to_vec();
+-        }
+     }
+     flush(line_expected, &mut deleted, &mut added);
++    if params.brief && !output.is_empty() {
++        return b"\0".to_vec();
++    }
+     output
+ }
+ 
+diff --git a/src/unified_diff.rs b/src/unified_diff.rs
+index 9b245f0090d1ce535166e8323de9dd1c375d3d30..49179ae9002bdeab33def64c0d998480d791ad6e 100644
+--- a/src/unified_diff.rs
++++ b/src/unified_diff.rs
+@@ -7,7 +7,7 @@ use std::collections::VecDeque;
+ use std::io::Write;
+ 
+ use crate::params::Params;
+-use crate::utils::{comparison_lines, do_write_line, line_prefix};
++use crate::utils::{comparison_lines, do_write_line, hunk_regions, line_prefix};
+ use crate::utils::{get_modification_time, write_file_header, FunctionLineFinder, TimestampStyle};
+ 
+ #[derive(Debug, PartialEq)]
+@@ -57,8 +57,36 @@ impl Mismatch {
+     }
+ }
+ 
++/// With `-I`: the hunks of the parts of the files that `hunk_regions`
++/// shows, each found as if those parts were the whole files.
++fn make_diff_ignoring(expected: &[u8], actual: &[u8], params: &Params) -> Vec<Mismatch> {
++    let plain = Params {
++        ignore_matching_lines: Vec::new(),
++        ..params.clone()
++    };
++    let mut results = Vec::new();
++    for region in hunk_regions(expected, actual, params) {
++        for mut mismatch in make_diff(
++            &expected[region.expected.clone()],
++            &actual[region.actual.clone()],
++            &plain,
++        ) {
++            mismatch.line_number_expected += region.expected_line as u32;
++            mismatch.line_number_actual += region.actual_line as u32;
++            results.push(mismatch);
++        }
++        if params.brief && !results.is_empty() {
++            break;
++        }
++    }
++    results
++}
++
+ // Produces a diff between the expected output and actual output.
+ fn make_diff(expected: &[u8], actual: &[u8], params: &Params) -> Vec<Mismatch> {
++    if !params.ignore_matching_lines.is_empty() {
++        return make_diff_ignoring(expected, actual, params);
++    }
+     let context_size = params.context_count;
+     let stop_early = params.brief;
+     let mut line_number_expected = 1;
+diff --git a/src/utils.rs b/src/utils.rs
+index f0944be59bd3a1b8fb712ee59cf7476c4ec8c607..7e5057cb3ea2761404b7803ee3754c6df3b9b541 100644
+--- a/src/utils.rs
++++ b/src/utils.rs
+@@ -206,6 +206,118 @@ pub fn comparison_lines<'a>(content: &'a [u8], params: &Params) -> Vec<Compariso
+         .collect()
+ }
+ 
++/// A part of both files that one hunk shows when `-I` drops some changes:
++/// byte ranges, and the number of lines before them.
++#[derive(Debug, PartialEq)]
++pub struct HunkRegion {
++    pub expected: std::ops::Range<usize>,
++    pub actual: std::ops::Range<usize>,
++    pub expected_line: usize,
++    pub actual_line: usize,
++}
++
++/// The parts of the files shown by the hunks of a diff with `context` lines
++/// of context, when changes whose lines all match a `-I` pattern are
++/// ignored, as GNU diff does:
++///
++/// - a change joins the hunk of the previous one if at most `2 * context`
++///   common lines separate them, but an ignorable change only if fewer
++///   than `context` do;
++/// - a hunk of ignorable changes only is not shown;
++/// - each hunk shows `context` lines around its changes, even where this
++///   overlaps the previous hunk.
++pub fn hunk_regions(expected: &[u8], actual: &[u8], params: &Params) -> Vec<HunkRegion> {
++    let context = match params.format {
++        crate::params::Format::Unified | crate::params::Format::Context => params.context_count,
++        _ => 0,
++    };
++    // Lines with their newline: a last line without one differs from the
++    // same line with one.
++    let expected_lines = comparison_lines_inclusive(expected, params);
++    let actual_lines = comparison_lines_inclusive(actual, params);
++    // Changes as line ranges in the from-file and the to-file.
++    let mut changes: Vec<(std::ops::Range<usize>, std::ops::Range<usize>)> = Vec::new();
++    let (mut e, mut a) = (0, 0);
++    let mut in_change = false;
++    for result in diff::slice(&expected_lines, &actual_lines) {
++        let (de, da) = match result {
++            diff::Result::Left(_) => (1, 0),
++            diff::Result::Right(_) => (0, 1),
++            diff::Result::Both(..) => {
++                in_change = false;
++                e += 1;
++                a += 1;
++                continue;
++            }
++        };
++        if !in_change {
++            changes.push((e..e, a..a));
++            in_change = true;
++        }
++        e += de;
++        a += da;
++        let change = changes.last_mut().expect("pushed above");
++        change.0.end = e;
++        change.1.end = a;
++    }
++    let ignorable = |(from, to): &(std::ops::Range<usize>, std::ops::Range<usize>)| {
++        let line = |line: &[u8]| line.strip_suffix(b"\n").unwrap_or(line).to_vec();
++        expected_lines[from.clone()]
++            .iter()
++            .chain(&actual_lines[to.clone()])
++            .all(|l| {
++                let text = line(l.raw);
++                params
++                    .ignore_matching_lines
++                    .iter()
++                    .any(|pattern| pattern.is_match(&text))
++            })
++    };
++    let starts = |lines: &[ComparisonLine]| {
++        let mut starts = Vec::with_capacity(lines.len() + 1);
++        let mut offset = 0;
++        starts.push(0);
++        for line in lines {
++            offset += line.raw.len();
++            starts.push(offset);
++        }
++        starts
++    };
++    let (expected_starts, actual_starts) = (starts(&expected_lines), starts(&actual_lines));
++    let mut regions = Vec::new();
++    let mut i = 0;
++    while i < changes.len() {
++        let mut j = i + 1;
++        while j < changes.len() {
++            let gap = changes[j].0.start - changes[j - 1].0.end;
++            let joins = if ignorable(&changes[j]) {
++                gap < context
++            } else {
++                gap <= 2 * context
++            };
++            if !joins {
++                break;
++            }
++            j += 1;
++        }
++        if changes[i..j].iter().any(|change| !ignorable(change)) {
++            let (first, last) = (&changes[i], &changes[j - 1]);
++            let before = first.0.start.min(context);
++            let after = (expected_lines.len() - last.0.end).min(context);
++            let (e0, a0) = (first.0.start - before, first.1.start - before);
++            let (e1, a1) = (last.0.end + after, last.1.end + after);
++            regions.push(HunkRegion {
++                expected: expected_starts[e0]..expected_starts[e1],
++                actual: actual_starts[a0]..actual_starts[a1],
++                expected_line: e0,
++                actual_line: a0,
++            });
++        }
++        i = j;
++    }
++    regions
++}
++
+ /// Splits `content` into inclusive lines (preserving trailing newlines) wrapped for comparison.
+ pub fn comparison_lines_inclusive<'a>(
+     content: &'a [u8],
+diff --git a/tests/by-util/test_diff.rs b/tests/by-util/test_diff.rs
+index 20511c1593dee4588cf003786ccb867c06c8bcc9..12312cfc215499527bd934ef2b426bdc0f81bdb1 100644
+--- a/tests/by-util/test_diff.rs
++++ b/tests/by-util/test_diff.rs
+@@ -1189,7 +1189,7 @@ fn ignore_matching_lines_unsupported_format() {
+     at.write("a", "1\n");
+     at.write("b", "2\n");
+     ts.ucmd()
+-        .args(&["-u", "-I", "1", "a", "b"])
++        .args(&["-y", "-I", "1", "a", "b"])
+         .fails_with_code(2)
+         .no_stdout()
+         .stderr_contains("--ignore-matching-lines");
+@@ -1870,3 +1870,63 @@ fn exclude(#[case] args: &[&str], #[case] expected: &str) {
+         .fails_with_code(1)
+         .stdout_is(expected);
+ }
++
++/// Lines 1 to 16 with y, #n and z at lines 2, 6 and 9 in the from-file, and
++/// Y, #N and Z in the to-file.
++fn ignore_matching_lines_files(at: &uutests::util::AtPath) {
++    let lines = |y: &str, n: &str, z: &str| {
++        (1..=16)
++            .map(|i| match i {
++                2 => format!("{y}\n"),
++                6 => format!("{n}\n"),
++                9 => format!("{z}\n"),
++                _ => format!("{i}\n"),
++            })
++            .collect::<String>()
++    };
++    at.write("file1", &lines("y", "#n", "z"));
++    at.write("file2", &lines("Y", "#N", "Z"));
++}
++
++#[rstest]
++// #N is too far after Y to join its hunk, but close enough before Z to join
++// that one: the hunks overlap, as with GNU diff.
++#[case::unified(
++    &["-u"],
++    "@@ -1,5 +1,5 @@\n 1\n-y\n+Y\n 3\n 4\n 5\n@@ -3,10 +3,10 @@\n 3\n 4\n 5\n-#n\n+#N\n 7\n 8\n-z\n+Z\n 10\n 11\n 12\n",
++)]
++// An ignorable change within the trailing context joins the hunk.
++#[case::unified_more_context(
++    &["-U4"],
++    "@@ -1,13 +1,13 @@\n 1\n-y\n+Y\n 3\n 4\n 5\n-#n\n+#N\n 7\n 8\n-z\n+Z\n 10\n 11\n 12\n 13\n",
++)]
++#[case::ed(&["-e"], "9c\nZ\n.\n2c\nY\n.\n")]
++#[case::rcs(&["-n"], "d2 1\na2 1\nY\nd9 1\na9 1\nZ\n")]
++fn ignore_matching_lines_other_formats(#[case] args: &[&str], #[case] expected: &str) {
++    let (at, ts) = at_and_ts!();
++    ignore_matching_lines_files(&at);
++    let output = ts
++        .ucmd()
++        .args(args)
++        .args(&["-I", "^#", "file1", "file2"])
++        .fails_with_code(1)
++        .stdout_move_str();
++    let hunks = output
++        .split_inclusive('\n')
++        .skip_while(|line| line.starts_with("--- ") || line.starts_with("+++ "))
++        .collect::<String>();
++    assert_eq!(hunks, expected);
++}
++
++#[test]
++fn ignore_matching_lines_drops_every_change() {
++    let (at, ts) = at_and_ts!();
++    at.write("file1", "#a\nx\n");
++    at.write("file2", "#b\nx\n");
++    for format in ["-u", "-c", "-e", "-n"] {
++        ts.ucmd()
++            .args(&[format, "-I", "^#", "file1", "file2"])
++            .succeeds()
++            .no_stdout();
++    }
++}

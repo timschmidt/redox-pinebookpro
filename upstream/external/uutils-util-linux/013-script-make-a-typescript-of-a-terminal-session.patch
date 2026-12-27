@@ -1,0 +1,478 @@
+From 666c7a35b48545ace2e9441de4fbd2416d0bd998 Mon Sep 17 00:00:00 2001
+From: Timothy Schmidt <timschmidt@gmail.com>
+Date: Thu, 17 Dec 2026 17:15:56 -0500
+Subject: [PATCH] script: make a typescript of a terminal session
+
+New tool: runs $SHELL (or -c command) on a new pseudo-terminal, with
+standard input in raw mode, and copies the session's output to the
+terminal and to the log file (typescript by default), with util-linux's
+"Script started on ..." and "Script done on ... [COMMAND_EXIT_CODE=..]"
+lines. Options -a, -c, -e, -f, -q. On Redox, ptyd's master reads start
+with a packet-mode flag byte, which is stripped.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 9f831ef091c4435afed92a005208d751113dd476..791c5bc43ec5d48f5e1fc5040ae7ca5553d852a9 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1640,6 +1640,7 @@ dependencies = [
+  "uu_rename",
+  "uu_renice",
+  "uu_rev",
++ "uu_script",
+  "uu_setpgid",
+  "uu_setsid",
+  "uu_uuidgen",
+@@ -1886,6 +1887,16 @@ dependencies = [
+  "uucore",
+ ]
+ 
++[[package]]
++name = "uu_script"
++version = "0.0.1"
++dependencies = [
++ "chrono",
++ "clap",
++ "libc",
++ "uucore",
++]
++
+ [[package]]
+ name = "uu_setpgid"
+ version = "0.0.1"
+diff --git a/Cargo.toml b/Cargo.toml
+index 3d5db039b611d30f728589b217f47f8b3a1c4034..07256295d494a2ba7af9416cfe1994824f14688e 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -50,6 +50,7 @@ feat_common_core = [
+   "rename",
+   "renice",
+   "rev",
++  "script",
+   "setpgid",
+   "setsid",
+   "uuidgen",
+@@ -128,6 +129,7 @@ nologin = { optional = true, version = "0.0.1", package = "uu_nologin", path = "
+ rename = { optional = true, version = "0.0.1", package = "uu_rename", path = "src/uu/rename" }
+ renice = { optional = true, version = "0.0.1", package = "uu_renice", path = "src/uu/renice" }
+ rev = { optional = true, version = "0.0.1", package = "uu_rev", path = "src/uu/rev" }
++script = { optional = true, version = "0.0.1", package = "uu_script", path = "src/uu/script" }
+ setpgid = { optional = true, version = "0.0.1", package = "uu_setpgid", path = "src/uu/setpgid" }
+ setsid = { optional = true, version = "0.0.1", package = "uu_setsid", path ="src/uu/setsid" }
+ uuidgen = { optional = true, version = "0.0.1", package = "uu_uuidgen", path ="src/uu/uuidgen" }
+diff --git a/src/uu/script/Cargo.toml b/src/uu/script/Cargo.toml
+new file mode 100644
+index 0000000000000000000000000000000000000000..f65c9c87be902c4100c31111041539be19f1bbf2
+--- /dev/null
++++ b/src/uu/script/Cargo.toml
+@@ -0,0 +1,18 @@
++[package]
++name = "uu_script"
++version = "0.0.1"
++edition = "2021"
++description = "script ~ make a typescript of a terminal session"
++
++[dependencies]
++uucore = { workspace = true }
++libc = { workspace = true }
++clap = { workspace = true }
++chrono = { workspace = true }
++
++[lib]
++path = "src/script.rs"
++
++[[bin]]
++name = "script"
++path = "src/main.rs"
+diff --git a/src/uu/script/src/main.rs b/src/uu/script/src/main.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..5678a86c85d2924171c8fb19ddef39bd888c195e
+--- /dev/null
++++ b/src/uu/script/src/main.rs
+@@ -0,0 +1 @@
++uucore::bin!(uu_script);
+diff --git a/src/uu/script/src/script.rs b/src/uu/script/src/script.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..d415227d70be445a7e0d7c5f0c649d7585c31a95
+--- /dev/null
++++ b/src/uu/script/src/script.rs
+@@ -0,0 +1,378 @@
++// This file is part of the uutils util-linux package.
++//
++// For the full copyright and license information, please view the LICENSE
++// file that was distributed with this source code.
++
++//! script: runs a shell (or a command) on a new pseudo-terminal and copies
++//! everything it prints to the terminal and to a file (the typescript).
++
++use clap::{crate_version, Arg, ArgAction, Command};
++#[cfg(unix)]
++use uucore::error::{FromIo, USimpleError};
++use uucore::{error::UResult, format_usage};
++
++const ABOUT: &str = "Make a typescript of a terminal session.";
++const USAGE: &str = "{} [options] [file]";
++
++mod options {
++    pub const FILE: &str = "file";
++    pub const APPEND: &str = "append";
++    pub const COMMAND: &str = "command";
++    pub const RETURN: &str = "return";
++    pub const FLUSH: &str = "flush";
++    pub const QUIET: &str = "quiet";
++}
++
++#[cfg(unix)]
++mod unix {
++    use std::fs::File;
++    use std::io::{self, Read, Write};
++    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
++    use std::os::unix::process::{CommandExt, ExitStatusExt};
++    use std::process::{self, ExitStatus, Stdio};
++    use std::time::Duration;
++
++    /// The terminal settings of standard input, put back when dropped.
++    pub struct RawMode(libc::termios);
++
++    impl RawMode {
++        /// Switches standard input to raw mode (keys go to the session
++        /// unchanged, ^C included), if it is a terminal.
++        pub fn enable() -> Option<Self> {
++            // SAFETY: termios is plain data, filled in by tcgetattr.
++            unsafe {
++                if libc::isatty(0) != 1 {
++                    return None;
++                }
++                let mut saved: libc::termios = std::mem::zeroed();
++                if libc::tcgetattr(0, &mut saved) != 0 {
++                    return None;
++                }
++                let mut raw = saved;
++                libc::cfmakeraw(&mut raw);
++                libc::tcsetattr(0, libc::TCSANOW, &raw);
++                Some(Self(saved))
++            }
++        }
++    }
++
++    impl Drop for RawMode {
++        fn drop(&mut self) {
++            // SAFETY: restores the settings tcgetattr returned.
++            unsafe { libc::tcsetattr(0, libc::TCSANOW, &self.0) };
++        }
++    }
++
++    /// The window size of standard input, if it is a terminal.
++    pub fn window_size() -> Option<libc::winsize> {
++        // SAFETY: winsize is plain data, filled in by the ioctl.
++        unsafe {
++            let mut size: libc::winsize = std::mem::zeroed();
++            #[allow(clippy::useless_conversion)]
++            let ok = libc::ioctl(0, libc::TIOCGWINSZ.into(), &mut size) == 0;
++            (ok && size.ws_col > 0).then_some(size)
++        }
++    }
++
++    /// The name of standard input's terminal.
++    pub fn terminal_name() -> Option<String> {
++        // SAFETY: ttyname returns a C string or null.
++        unsafe {
++            let name = libc::ttyname(0);
++            (!name.is_null()).then(|| {
++                std::ffi::CStr::from_ptr(name)
++                    .to_string_lossy()
++                    .into_owned()
++            })
++        }
++    }
++
++    /// A new pseudo-terminal (master, slave) of the given size.
++    pub fn open_pty(size: Option<libc::winsize>) -> io::Result<(OwnedFd, OwnedFd)> {
++        let (mut master, mut slave) = (-1, -1);
++        let size_ptr = size.as_ref().map_or(std::ptr::null(), |s| s as *const _);
++        // SAFETY: openpty writes the two descriptors; the name is not asked for.
++        let res = unsafe {
++            libc::openpty(
++                &mut master,
++                &mut slave,
++                std::ptr::null_mut(),
++                std::ptr::null(),
++                size_ptr as _,
++            )
++        };
++        if res != 0 {
++            return Err(io::Error::last_os_error());
++        }
++        // SAFETY: both descriptors were just opened and are owned here.
++        unsafe { Ok((OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave))) }
++    }
++
++    /// Starts `shell` (with `-c command`) in a new session on the slave
++    /// side, which becomes its controlling terminal.
++    pub fn spawn(
++        shell: &str,
++        command: Option<&str>,
++        slave: &OwnedFd,
++    ) -> io::Result<process::Child> {
++        let mut cmd = process::Command::new(shell);
++        if let Some(command) = command {
++            cmd.arg("-c").arg(command);
++        }
++        cmd.stdin(Stdio::from(slave.try_clone()?))
++            .stdout(Stdio::from(slave.try_clone()?))
++            .stderr(Stdio::from(slave.try_clone()?));
++        // SAFETY: only async-signal-safe calls between fork and exec.
++        unsafe {
++            cmd.pre_exec(|| {
++                libc::setsid();
++                #[allow(clippy::useless_conversion)]
++                libc::ioctl(0, libc::TIOCSCTTY.into(), 0);
++                Ok(())
++            });
++        }
++        cmd.spawn()
++    }
++
++    /// Whether `fd` has data to read within `timeout_ms`.
++    fn readable(fd: RawFd, timeout_ms: i32) -> io::Result<bool> {
++        let mut pfd = libc::pollfd {
++            fd,
++            events: libc::POLLIN,
++            revents: 0,
++        };
++        // SAFETY: one valid pollfd.
++        match unsafe { libc::poll(&mut pfd, 1, timeout_ms) } {
++            n if n > 0 => Ok(true),
++            0 => Ok(false),
++            _ => {
++                let err = io::Error::last_os_error();
++                if err.kind() == io::ErrorKind::Interrupted {
++                    Ok(false)
++                } else {
++                    Err(err)
++                }
++            }
++        }
++    }
++
++    /// Copies standard input to the session, in the background.
++    pub fn forward_input(master: &OwnedFd) -> io::Result<()> {
++        let mut to_session = File::from(master.try_clone()?);
++        std::thread::spawn(move || {
++            let mut stdin = io::stdin().lock();
++            let mut buf = [0u8; 4096];
++            loop {
++                match stdin.read(&mut buf) {
++                    Ok(0) => break,
++                    Ok(n) => {
++                        if to_session.write_all(&buf[..n]).is_err() {
++                            break;
++                        }
++                    }
++                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
++                    Err(_) => break,
++                }
++            }
++        });
++        Ok(())
++    }
++
++    /// The output in what a read of the master side returned. Redox's ptyd
++    /// works in packet mode (as Linux's TIOCPKT): each read starts with a
++    /// flag byte, 0 before output and other values for flow control events,
++    /// which carry no output.
++    fn session_data(read: &[u8]) -> &[u8] {
++        if cfg!(target_os = "redox") {
++            match read.split_first() {
++                Some((0, data)) => data,
++                _ => &[],
++            }
++        } else {
++            read
++        }
++    }
++
++    /// Copies the session's output to standard output and `log` until the
++    /// session ends; returns how it ended.
++    pub fn copy_output(
++        master: OwnedFd,
++        child: &mut process::Child,
++        log: &mut File,
++    ) -> io::Result<ExitStatus> {
++        let fd = master.as_raw_fd();
++        let mut from_session = File::from(master);
++        let mut stdout = io::stdout().lock();
++        let mut buf = [0u8; 4096];
++        let mut copy = |from: &mut File| -> io::Result<bool> {
++            match from.read(&mut buf) {
++                Ok(0) => Ok(false),
++                Ok(n) => {
++                    let data = session_data(&buf[..n]);
++                    stdout.write_all(data)?;
++                    stdout.flush()?;
++                    log.write_all(data)?;
++                    Ok(true)
++                }
++                Err(e) if e.kind() == io::ErrorKind::Interrupted => Ok(true),
++                // EIO: the slave side is closed.
++                Err(_) => Ok(false),
++            }
++        };
++        loop {
++            match readable(fd, 100) {
++                Ok(true) => {
++                    if !copy(&mut from_session)? {
++                        break;
++                    }
++                }
++                Ok(false) => {}
++                Err(_) => std::thread::sleep(Duration::from_millis(50)),
++            }
++            if child.try_wait()?.is_some() {
++                // What the session printed last.
++                while readable(fd, 0).unwrap_or(false) && copy(&mut from_session)? {}
++                break;
++            }
++        }
++        child.wait()
++    }
++
++    /// The exit code of the session for -e, signals as 128 + n.
++    pub fn exit_code(status: ExitStatus) -> i32 {
++        status
++            .code()
++            .or_else(|| status.signal().map(|s| 128 + s))
++            .unwrap_or(1)
++    }
++}
++
++#[cfg(unix)]
++#[uucore::main]
++pub fn uumain(args: impl uucore::Args) -> UResult<()> {
++    use std::fs::OpenOptions;
++    use std::io::Write;
++
++    let matches = uu_app().try_get_matches_from(args)?;
++    let path = matches
++        .get_one::<String>(options::FILE)
++        .map_or("typescript", String::as_str);
++    let command = matches
++        .get_one::<String>(options::COMMAND)
++        .map(String::as_str);
++    let quiet = matches.get_flag(options::QUIET);
++
++    let mut log = OpenOptions::new()
++        .create(true)
++        .write(true)
++        .append(matches.get_flag(options::APPEND))
++        .truncate(!matches.get_flag(options::APPEND))
++        .open(path)
++        .map_err_context(|| format!("cannot open {path}"))?;
++
++    let size = unix::window_size();
++    let now = || chrono::Local::now().format("%Y-%m-%d %H:%M:%S%:z");
++    let mut info = Vec::new();
++    if let Some(command) = command {
++        info.push(format!("COMMAND=\"{command}\""));
++    }
++    if let Ok(term) = std::env::var("TERM") {
++        info.push(format!("TERM=\"{term}\""));
++    }
++    if let Some(tty) = unix::terminal_name() {
++        info.push(format!("TTY=\"{tty}\""));
++    }
++    if let Some(size) = size {
++        info.push(format!(
++            "COLUMNS=\"{}\" LINES=\"{}\"",
++            size.ws_col, size.ws_row
++        ));
++    }
++    writeln!(log, "Script started on {} [{}]", now(), info.join(" "))?;
++
++    let (master, slave) = unix::open_pty(size)
++        .map_err(|e| USimpleError::new(1, format!("cannot open a pseudo-terminal: {e}")))?;
++    let shell = std::env::var("SHELL")
++        .ok()
++        .filter(|s| !s.is_empty())
++        .unwrap_or_else(|| "/bin/sh".to_string());
++    let mut child = unix::spawn(&shell, command, &slave)
++        .map_err_context(|| format!("failed to execute {shell}"))?;
++    drop(slave);
++
++    if !quiet {
++        println!("Script started, output log file is '{path}'.");
++    }
++    let status = {
++        let _raw = unix::RawMode::enable();
++        unix::forward_input(&master)?;
++        unix::copy_output(master, &mut child, &mut log)?
++    };
++    let code = unix::exit_code(status);
++    writeln!(
++        log,
++        "\nScript done on {} [COMMAND_EXIT_CODE=\"{code}\"]",
++        now()
++    )?;
++    if !quiet {
++        println!("Script done.");
++    }
++    if matches.get_flag(options::RETURN) {
++        std::process::exit(code);
++    }
++    Ok(())
++}
++
++#[cfg(not(unix))]
++#[uucore::main]
++pub fn uumain(args: impl uucore::Args) -> UResult<()> {
++    let _ = uu_app().try_get_matches_from(args)?;
++    Err(uucore::error::USimpleError::new(
++        1,
++        "script is only supported on Unix",
++    ))
++}
++
++pub fn uu_app() -> Command {
++    Command::new(uucore::util_name())
++        .version(crate_version!())
++        .about(ABOUT)
++        .override_usage(format_usage(USAGE))
++        .infer_long_args(true)
++        .arg(
++            Arg::new(options::APPEND)
++                .short('a')
++                .long(options::APPEND)
++                .help("append to the log file")
++                .action(ArgAction::SetTrue),
++        )
++        .arg(
++            Arg::new(options::COMMAND)
++                .short('c')
++                .long(options::COMMAND)
++                .value_name("command")
++                .help("run the command rather than an interactive shell"),
++        )
++        .arg(
++            Arg::new(options::RETURN)
++                .short('e')
++                .long(options::RETURN)
++                .help("return the exit code of the child process")
++                .action(ArgAction::SetTrue),
++        )
++        .arg(
++            Arg::new(options::FLUSH)
++                .short('f')
++                .long(options::FLUSH)
++                .help("run flush after each write (the log is never buffered)")
++                .action(ArgAction::SetTrue),
++        )
++        .arg(
++            Arg::new(options::QUIET)
++                .short('q')
++                .long(options::QUIET)
++                .help("be quiet")
++                .action(ArgAction::SetTrue),
++        )
++        .arg(Arg::new(options::FILE).value_name("file").index(1))
++}

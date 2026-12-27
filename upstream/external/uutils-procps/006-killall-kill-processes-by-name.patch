@@ -1,0 +1,542 @@
+From 73d8cd017d969051ae62a1203db1ec76da6ec050 Mon Sep 17 00:00:00 2001
+From: Timothy Schmidt <timschmidt@gmail.com>
+Date: Thu, 17 Dec 2026 14:58:40 -0500
+Subject: [PATCH] killall: kill processes by name
+
+New util with psmisc's interface: exact program-name matches (the file
+name of the command line), -s SIGNAL and the -SIGNAL form, -I, -r
+(regex), -u USER, -i, -q, -v, -w (waits until the processes are gone;
+an unreaped zombie counts as gone, else -w on a child of the caller
+never returns) and -l. "NAME: no process found" and exit status 1 when
+a name matches nothing. Uses pgrep's process list, so it works on Redox
+(/scheme/sys/context) as well as Linux.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/Cargo.lock b/Cargo.lock
+index b760e762ad6c9146cfe51b9bc76d130f19a8e14c..8b1e301a1ae2fa5a9a6846115274bba6b71e7edf 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1723,6 +1723,7 @@ dependencies = [
+  "textwrap",
+  "uu_free",
+  "uu_hugetop",
++ "uu_killall",
+  "uu_pgrep",
+  "uu_pidof",
+  "uu_pidwait",
+@@ -2604,6 +2605,17 @@ dependencies = [
+  "uucore",
+ ]
+ 
++[[package]]
++name = "uu_killall"
++version = "0.0.1"
++dependencies = [
++ "clap",
++ "regex",
++ "rustix",
++ "uu_pgrep",
++ "uucore",
++]
++
+ [[package]]
+ name = "uu_pgrep"
+ version = "0.0.1"
+diff --git a/Cargo.toml b/Cargo.toml
+index 595448d77ead9b592e7ad26897e979fd3f77e5c7..401dbc7e5c9cc5c1a721e65efc8159b04a719780 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -37,6 +37,7 @@ uudoc = []
+ feat_common_core = [
+     "free",
+     "hugetop",
++    "killall",
+     "pgrep",
+     "pidof",
+     "pidwait",
+@@ -102,6 +103,7 @@ hugetop = { optional = true, version = "0.0.1", package = "uu_hugetop", path = "
+ pgrep = { optional = true, version = "0.0.1", package = "uu_pgrep", path = "src/uu/pgrep" }
+ pidof = { optional = true, version = "0.0.1", package = "uu_pidof", path = "src/uu/pidof" }
+ pidwait = { optional = true, version = "0.0.1", package = "uu_pidwait", path = "src/uu/pidwait" }
++killall = { optional = true, version = "0.0.1", package = "uu_killall", path = "src/uu/killall" }
+ pkill = { optional = true, version = "0.0.1", package = "uu_pkill", path = "src/uu/pkill" }
+ pmap = { optional = true, version = "0.0.1", package = "uu_pmap", path = "src/uu/pmap" }
+ ps = { optional = true, version = "0.0.1", package = "uu_ps", path = "src/uu/ps" }
+diff --git a/src/uu/killall/Cargo.toml b/src/uu/killall/Cargo.toml
+new file mode 100644
+index 0000000000000000000000000000000000000000..06a66bc67654fe5c8cf23dc97133a150e9896b1a
+--- /dev/null
++++ b/src/uu/killall/Cargo.toml
+@@ -0,0 +1,29 @@
++[package]
++name = "uu_killall"
++description = "killall ~ (uutils) Kills processes by name."
++repository = "https://github.com/uutils/procps/tree/main/src/uu/killall"
++authors.workspace = true
++categories.workspace = true
++edition.workspace = true
++homepage.workspace = true
++keywords.workspace = true
++license.workspace = true
++version.workspace = true
++
++[lints]
++workspace = true
++
++[dependencies]
++uucore = { workspace = true, features = ["entries"] }
++clap = { workspace = true }
++regex = { workspace = true }
++rustix = { workspace = true, features = ["process"] }
++
++uu_pgrep = { path = "../pgrep" }
++
++[lib]
++path = "src/killall.rs"
++
++[[bin]]
++name = "killall"
++path = "src/main.rs"
+diff --git a/src/uu/killall/src/killall.rs b/src/uu/killall/src/killall.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..793b2174e85b9f93052c93f3a06e435c5f906042
+--- /dev/null
++++ b/src/uu/killall/src/killall.rs
+@@ -0,0 +1,302 @@
++// This file is part of the uutils procps package.
++//
++// For the full copyright and license information, please view the LICENSE
++// file that was distributed with this source code.
++
++//! killall: send a signal to processes by name (psmisc's interface).
++
++use clap::{crate_version, Arg, ArgAction, Command};
++use regex::RegexBuilder;
++#[cfg(unix)]
++use rustix::process::{kill_process, test_kill_process, Pid, Signal};
++use std::io::{self, BufRead, Write};
++use std::thread::sleep;
++use std::time::Duration;
++use uu_pgrep::process::{walk_process, ProcessInformation, RunState};
++use uucore::error::{UResult, USimpleError};
++use uucore::signals::{signal_by_name_or_value, ALL_SIGNALS};
++
++/// The name killall matches: the program file name of the command line
++/// (the kernel's short name when there is none).
++fn process_name(p: &mut ProcessInformation) -> String {
++    let first = p.cmdline.split_whitespace().next().unwrap_or("");
++    let base = first.rsplit('/').next().unwrap_or("");
++    if base.is_empty() {
++        p.name().unwrap_or_default()
++    } else {
++        base.to_string()
++    }
++}
++
++/// Accepts the obsolete `-SIGNAL` form (`-9`, `-HUP`, `-SIGTERM`).
++fn handle_obsolete(args: &mut [String]) {
++    for arg in args.iter_mut().skip(1) {
++        if let Some(signal) = arg.strip_prefix('-') {
++            if signal.len() > 1 || signal.chars().all(|c| c.is_ascii_digit()) {
++                let sig = signal.strip_prefix("SIG").unwrap_or(signal);
++                if signal_by_name_or_value(sig).is_some() {
++                    *arg = format!("--signal={sig}");
++                }
++            }
++        }
++    }
++}
++
++fn list_signals() {
++    let names: Vec<&str> = ALL_SIGNALS
++        .iter()
++        .skip(1)
++        .copied()
++        .filter(|n| !n.is_empty())
++        .collect();
++    for line in names.chunks(16) {
++        println!("{}", line.join(" "));
++    }
++}
++
++#[cfg(unix)]
++fn send(pid: usize, sig: Option<Signal>) -> io::Result<()> {
++    let pid = Pid::from_raw(pid as i32).ok_or(io::ErrorKind::InvalidInput)?;
++    match sig {
++        Some(sig) => kill_process(pid, sig),
++        None => test_kill_process(pid),
++    }
++    .map_err(|e| io::Error::from_raw_os_error(e.raw_os_error()))
++}
++
++/// Whether a process still runs: signal 0 still reaches a zombie (an
++/// exited child its parent has not waited for yet), which counts as gone.
++#[cfg(unix)]
++fn alive(pid: usize) -> bool {
++    send(pid, None).is_ok()
++        && ProcessInformation::from_pid(pid)
++            .and_then(|mut p| p.run_state())
++            .is_ok_and(|state| !matches!(state, RunState::Zombie | RunState::Dead))
++}
++
++fn confirm(name: &str, pid: usize) -> bool {
++    eprint!("Kill {name}({pid}) ? (y/N) ");
++    let _ = io::stderr().flush();
++    let mut line = String::new();
++    io::stdin().lock().read_line(&mut line).is_ok() && line.trim_start().starts_with(['y', 'Y'])
++}
++
++#[uucore::main]
++pub fn uumain(args: impl uucore::Args) -> UResult<()> {
++    let mut args = args.collect_ignore();
++    handle_obsolete(&mut args);
++    let matches = uu_app().try_get_matches_from(&args)?;
++
++    if matches.get_flag("list") {
++        list_signals();
++        return Ok(());
++    }
++
++    let signal = match matches.get_one::<String>("signal") {
++        Some(s) => {
++            let s = s.strip_prefix("SIG").unwrap_or(s);
++            signal_by_name_or_value(s)
++                .ok_or_else(|| USimpleError::new(1, format!("{s}: unknown signal")))?
++        }
++        None => signal_by_name_or_value("TERM").unwrap(),
++    };
++    #[cfg(unix)]
++    let sig = if signal == 0 {
++        None
++    } else {
++        Some(
++            Signal::from_named_raw(signal as i32)
++                .ok_or_else(|| USimpleError::new(1, format!("{signal}: unknown signal")))?,
++        )
++    };
++    let names: Vec<String> = matches
++        .get_many::<String>("name")
++        .map(|v| v.cloned().collect())
++        .unwrap_or_default();
++    if names.is_empty() {
++        return Err(USimpleError::new(
++            1,
++            format!(
++                "no process name given\nTry '{} --help' for more information.",
++                uucore::util_name()
++            ),
++        ));
++    }
++
++    let ignore_case = matches.get_flag("ignore-case");
++    let quiet = matches.get_flag("quiet");
++    let verbose = matches.get_flag("verbose");
++    let interactive = matches.get_flag("interactive");
++    let use_regex = matches.get_flag("regexp");
++    let user = match matches.get_one::<String>("user") {
++        Some(u) => Some(match u.parse::<u32>() {
++            Ok(uid) => uid,
++            Err(_) => uucore::entries::usr2uid(u)
++                .map_err(|_| USimpleError::new(1, format!("Cannot find user {u}")))?,
++        }),
++        None => None,
++    };
++
++    let patterns = names
++        .iter()
++        .map(|name| {
++            let pattern = if use_regex {
++                name.clone()
++            } else {
++                format!("^{}$", regex::escape(name))
++            };
++            RegexBuilder::new(&pattern)
++                .case_insensitive(ignore_case)
++                .build()
++                .map_err(|e| USimpleError::new(1, format!("{name}: {e}")))
++        })
++        .collect::<Result<Vec<_>, _>>()?;
++
++    let our_pid = std::process::id() as usize;
++    let mut processes: Vec<(String, ProcessInformation)> = walk_process()
++        .filter(|p| p.pid != our_pid)
++        .filter_map(|mut p| {
++            if let Some(uid) = user {
++                if p.euid().ok() != Some(uid) {
++                    return None;
++                }
++            }
++            Some((process_name(&mut p), p))
++        })
++        .collect();
++    processes.sort_by_key(|(_, p)| p.pid);
++
++    let mut killed_pids = Vec::new();
++    let mut all_found = true;
++    for (name, pattern) in names.iter().zip(&patterns) {
++        let mut found = false;
++        for (proc_name, p) in processes.iter().filter(|(n, _)| pattern.is_match(n)) {
++            if killed_pids.contains(&p.pid) {
++                found = true;
++                continue;
++            }
++            if interactive && !confirm(proc_name, p.pid) {
++                continue;
++            }
++            #[cfg(unix)]
++            match send(p.pid, sig) {
++                Ok(()) => {
++                    found = true;
++                    killed_pids.push(p.pid);
++                    if verbose {
++                        eprintln!("Killed {proc_name}({}) with signal {signal}", p.pid);
++                    }
++                }
++                Err(e) => {
++                    if !quiet {
++                        eprintln!("{proc_name}({}): {e}", p.pid);
++                    }
++                }
++            }
++        }
++        if !found {
++            all_found = false;
++            if !quiet {
++                eprintln!("{name}: no process found");
++            }
++        }
++    }
++
++    #[cfg(unix)]
++    if matches.get_flag("wait") && !killed_pids.is_empty() && sig.is_some() {
++        // Like psmisc, give up when a signal no longer reaches a process
++        // (it exited, or the pid is gone).
++        while killed_pids.iter().any(|&pid| alive(pid)) {
++            sleep(Duration::from_millis(100));
++        }
++    }
++    if all_found {
++        Ok(())
++    } else {
++        uucore::error::set_exit_code(1);
++        Ok(())
++    }
++}
++
++pub fn uu_app() -> Command {
++    Command::new(uucore::util_name())
++        .version(crate_version!())
++        .about("Kills processes by name")
++        .override_usage("killall [options] [-s SIGNAL | -SIGNAL] NAME...")
++        .args_override_self(true)
++        .arg(
++            Arg::new("signal")
++                .short('s')
++                .long("signal")
++                .value_name("SIGNAL")
++                .help("send this signal instead of SIGTERM"),
++        )
++        .arg(
++            Arg::new("exact")
++                .short('e')
++                .long("exact")
++                .action(ArgAction::SetTrue)
++                .help("require an exact match (always the case here)"),
++        )
++        .arg(
++            Arg::new("ignore-case")
++                .short('I')
++                .long("ignore-case")
++                .action(ArgAction::SetTrue)
++                .help("case insensitive process name match"),
++        )
++        .arg(
++            Arg::new("interactive")
++                .short('i')
++                .long("interactive")
++                .action(ArgAction::SetTrue)
++                .help("ask for confirmation before killing"),
++        )
++        .arg(
++            Arg::new("list")
++                .short('l')
++                .long("list")
++                .action(ArgAction::SetTrue)
++                .help("list all known signal names"),
++        )
++        .arg(
++            Arg::new("quiet")
++                .short('q')
++                .long("quiet")
++                .action(ArgAction::SetTrue)
++                .help("don't print complaints"),
++        )
++        .arg(
++            Arg::new("regexp")
++                .short('r')
++                .long("regexp")
++                .action(ArgAction::SetTrue)
++                .help("interpret NAME as an extended regular expression"),
++        )
++        .arg(
++            Arg::new("user")
++                .short('u')
++                .long("user")
++                .value_name("USER")
++                .help("kill only processes the user owns"),
++        )
++        .arg(
++            Arg::new("verbose")
++                .short('v')
++                .long("verbose")
++                .action(ArgAction::SetTrue)
++                .help("report if the signal was successfully sent"),
++        )
++        .arg(
++            Arg::new("wait")
++                .short('w')
++                .long("wait")
++                .action(ArgAction::SetTrue)
++                .help("wait for processes to die"),
++        )
++        .arg(
++            Arg::new("name")
++                .action(ArgAction::Append)
++                .value_name("NAME"),
++        )
++}
+diff --git a/src/uu/killall/src/main.rs b/src/uu/killall/src/main.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..d5e20702e71c7383d3483e385f42354b1b2604e5
+--- /dev/null
++++ b/src/uu/killall/src/main.rs
+@@ -0,0 +1 @@
++uucore::bin!(uu_killall);
+diff --git a/tests/by-util/test_killall.rs b/tests/by-util/test_killall.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..ccb9ac696b6b9e368774bdf705fcd724461f46dd
+--- /dev/null
++++ b/tests/by-util/test_killall.rs
+@@ -0,0 +1,106 @@
++// This file is part of the uutils procps package.
++//
++// For the full copyright and license information, please view the LICENSE
++// file that was distributed with this source code.
++
++#[cfg(unix)]
++use uutests::new_ucmd;
++
++#[cfg(unix)]
++#[test]
++fn test_no_args() {
++    new_ucmd!()
++        .fails()
++        .code_is(1)
++        .stderr_contains("no process name given");
++}
++
++#[cfg(unix)]
++#[test]
++fn test_no_process_found() {
++    new_ucmd!()
++        .arg("uu_killall_no_such_process")
++        .fails()
++        .code_is(1)
++        .no_stdout()
++        .stderr_is("uu_killall_no_such_process: no process found\n");
++}
++
++#[cfg(unix)]
++#[test]
++fn test_quiet() {
++    new_ucmd!()
++        .args(&["-q", "uu_killall_no_such_process"])
++        .fails()
++        .code_is(1)
++        .no_output();
++}
++
++#[cfg(unix)]
++#[test]
++fn test_list() {
++    new_ucmd!()
++        .arg("-l")
++        .succeeds()
++        .stdout_contains("HUP")
++        .stdout_contains("KILL");
++}
++
++#[cfg(unix)]
++#[test]
++fn test_unknown_signal() {
++    new_ucmd!()
++        .args(&["-s", "NOSUCHSIG", "x"])
++        .fails()
++        .code_is(1)
++        .stderr_contains("unknown signal");
++}
++
++/// Kills a process by a name nothing else on the system has: a symlink to
++/// sleep with a unique name.
++#[cfg(target_os = "linux")]
++fn spawn_named(dir: &std::path::Path, name: &str) -> std::process::Child {
++    let sleep = ["/usr/bin/sleep", "/bin/sleep"]
++        .into_iter()
++        .find(|p| std::path::Path::new(p).exists())
++        .expect("sleep");
++    let link = dir.join(name);
++    std::os::unix::fs::symlink(sleep, &link).unwrap();
++    let child = std::process::Command::new(&link).arg("30").spawn().unwrap();
++    // Let it reach exec.
++    std::thread::sleep(std::time::Duration::from_millis(200));
++    child
++}
++
++#[cfg(target_os = "linux")]
++#[test]
++fn test_kill_by_name_signal_and_wait() {
++    use std::os::unix::process::ExitStatusExt;
++    let dir = std::env::temp_dir().join(format!("uu_killall_{}", std::process::id()));
++    std::fs::create_dir_all(&dir).unwrap();
++
++    let mut child = spawn_named(&dir, "uukillallT1");
++    new_ucmd!()
++        .args(&["-v", "-w", "-HUP", "uukillallT1"])
++        .succeeds()
++        .stderr_contains("Killed uukillallT1(")
++        .stderr_contains("with signal 1");
++    assert_eq!(child.wait().unwrap().signal(), Some(1));
++
++    let mut child = spawn_named(&dir, "UUKillallT2");
++    new_ucmd!()
++        .args(&["-I", "-s", "KILL", "uukillallt2"])
++        .succeeds()
++        .no_output();
++    assert_eq!(child.wait().unwrap().signal(), Some(9));
++
++    let mut child = spawn_named(&dir, "uukillallT3");
++    new_ucmd!()
++        .args(&["-r", "^uukillall.3$", "uu_killall_absent"])
++        .fails()
++        .code_is(1)
++        .stderr_is("uu_killall_absent: no process found\n");
++    assert_eq!(child.wait().unwrap().signal(), Some(15));
++
++    std::fs::remove_dir_all(&dir).unwrap();
++}
+diff --git a/tests/tests.rs b/tests/tests.rs
+index f9c80766eb616862b1ea52ab2f6c794ef2689b0b..f01bf29fc4fff5e69d0caecdbe7d3043179e59e8 100644
+--- a/tests/tests.rs
++++ b/tests/tests.rs
+@@ -75,6 +75,10 @@ mod test_skill;
+ #[path = "by-util/test_snice.rs"]
+ mod test_snice;
+ 
++#[cfg(feature = "killall")]
++#[path = "by-util/test_killall.rs"]
++mod test_killall;
++
+ #[cfg(feature = "pkill")]
+ #[path = "by-util/test_pkill.rs"]
+ mod test_pkill;

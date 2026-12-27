@@ -1,0 +1,353 @@
+From dc45af1ab40522b6c507630cd9aee84c0608ed8d Mon Sep 17 00:00:00 2001
+From: Timothy Schmidt <timschmidt@gmail.com>
+Date: Thu, 17 Dec 2026 15:10:16 -0500
+Subject: [PATCH] look: add the look utility
+
+look: lines of a sorted file starting with a string, by binary search;
+-d, -f, -t, -a, and the word list (with -d -f) when no file is given;
+exit 1 when nothing matches, 2 on errors.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/Cargo.lock b/Cargo.lock
+index d9b5a3f3b4279c6051f6702e10ef3b05ddaa0b5f..c673a71c091a859556aea1e6b424844c2d06444c 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1627,6 +1627,7 @@ dependencies = [
+  "uu_hexdump",
+  "uu_last",
+  "uu_logger",
++ "uu_look",
+  "uu_lscpu",
+  "uu_lsipc",
+  "uu_lslocks",
+@@ -1762,6 +1763,14 @@ dependencies = [
+  "uucore",
+ ]
+ 
++[[package]]
++name = "uu_look"
++version = "0.0.1"
++dependencies = [
++ "clap",
++ "uucore",
++]
++
+ [[package]]
+ name = "uu_lscpu"
+ version = "0.0.1"
+diff --git a/Cargo.toml b/Cargo.toml
+index 6b61dce2954870443195fd28649d2893b45c5ae1..ee4d28066864993d706f9f357510c4d736627cf1 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -37,6 +37,7 @@ feat_common_core = [
+   "hexdump",
+   "last",
+   "logger",
++  "look",
+   "lscpu",
+   "lsipc",
+   "lslocks",
+@@ -104,6 +105,7 @@ blockdev = { optional = true, version = "0.0.1", package = "uu_blockdev", path =
+ cal = { optional = true, version = "0.0.1", package = "uu_cal", path = "src/uu/cal" }
+ flock = { optional = true, version = "0.0.1", package = "uu_flock", path = "src/uu/flock" }
+ logger = { optional = true, version = "0.0.1", package = "uu_logger", path = "src/uu/logger" }
++look = { optional = true, version = "0.0.1", package = "uu_look", path = "src/uu/look" }
+ chcpu = { optional = true, version = "0.0.1", package = "uu_chcpu", path = "src/uu/chcpu" }
+ column = { optional = true, version = "0.0.1", package = "uu_column", path = "src/uu/column" }
+ ctrlaltdel = { optional = true, version = "0.0.1", package = "uu_ctrlaltdel", path = "src/uu/ctrlaltdel" }
+diff --git a/src/uu/look/Cargo.toml b/src/uu/look/Cargo.toml
+new file mode 100644
+index 0000000000000000000000000000000000000000..055854d9c70c7c36757f922085f36aff5572f4fc
+--- /dev/null
++++ b/src/uu/look/Cargo.toml
+@@ -0,0 +1,15 @@
++[package]
++name = "uu_look"
++version = "0.0.1"
++edition = "2021"
++
++[dependencies]
++uucore = { workspace = true }
++clap = { workspace = true }
++
++[lib]
++path = "src/look.rs"
++
++[[bin]]
++name = "look"
++path = "src/main.rs"
+diff --git a/src/uu/look/src/look.rs b/src/uu/look/src/look.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..6c635c1899d1b16c4b0f934faeaca392f29c789e
+--- /dev/null
++++ b/src/uu/look/src/look.rs
+@@ -0,0 +1,177 @@
++// This file is part of the uutils util-linux package.
++//
++// For the full copyright and license information, please view the LICENSE
++// file that was distributed with this source code.
++
++//! look: display lines of a sorted file that begin with a given string.
++
++use std::fs;
++use std::io::{self, Write};
++
++use clap::{crate_version, Arg, ArgAction, Command};
++use uucore::error::{UResult, USimpleError};
++
++const WORDS: &[&str] = &["/usr/share/dict/words", "/usr/share/dict/web2"];
++
++#[derive(Clone, Copy)]
++struct Options {
++    /// -d: compare only blanks and alphanumeric characters.
++    dictionary: bool,
++    /// -f: ignore case.
++    fold: bool,
++}
++
++/// The bytes of `s` that take part in comparisons, in compared form.
++fn key(s: &[u8], opts: Options) -> impl Iterator<Item = u8> + '_ {
++    s.iter()
++        .copied()
++        .filter(move |c| !opts.dictionary || c.is_ascii_alphanumeric() || *c == b' ' || *c == b'\t')
++        .map(move |c| if opts.fold { c.to_ascii_lowercase() } else { c })
++}
++
++/// Compares `line`'s start with `prefix` the way look does: Less or
++/// Greater as the line sorts before or after lines with the prefix,
++/// Equal when the line starts with it.
++fn compare(prefix: &[u8], line: &[u8], opts: Options) -> std::cmp::Ordering {
++    let mut l = key(line, opts);
++    for p in key(prefix, opts) {
++        match l.next() {
++            None => return std::cmp::Ordering::Less,
++            Some(c) if c == p => {}
++            Some(c) => return c.cmp(&p),
++        }
++    }
++    std::cmp::Ordering::Equal
++}
++
++fn lines(data: &[u8]) -> Vec<&[u8]> {
++    let mut v: Vec<&[u8]> = data.split(|&c| c == b'\n').collect();
++    if v.last().is_some_and(|l| l.is_empty()) {
++        v.pop();
++    }
++    v
++}
++
++#[uucore::main]
++pub fn uumain(args: impl uucore::Args) -> UResult<()> {
++    let matches = uu_app().try_get_matches_from(args)?;
++
++    let mut string = matches
++        .get_one::<String>("string")
++        .cloned()
++        .unwrap_or_default()
++        .into_bytes();
++    let file = matches.get_one::<String>("file").cloned();
++    // Without a file, look searches the word list with -d and -f on.
++    let default_file = file.is_none();
++    let opts = Options {
++        dictionary: matches.get_flag("alphanum") || default_file,
++        fold: matches.get_flag("ignore-case") || default_file,
++    };
++    if let Some(term) = matches.get_one::<String>("terminate") {
++        let term = term.as_bytes().first().copied().unwrap_or(0);
++        // The string ends with its first term character (inclusive).
++        if let Some(pos) = string.iter().position(|&c| c == term) {
++            string.truncate(pos + 1);
++        }
++    }
++
++    let path = match file {
++        Some(f) => f,
++        None if matches.get_flag("alternative") => WORDS[1].to_string(),
++        None => WORDS
++            .iter()
++            .find(|p| std::path::Path::new(p).exists())
++            .map(|p| p.to_string())
++            .unwrap_or_else(|| WORDS[0].to_string()),
++    };
++    let data = fs::read(&path).map_err(|e| USimpleError::new(2, format!("{}: {}", path, e)))?;
++    let all = lines(&data);
++
++    // Binary search for the first line that does not sort before the
++    // string (the file is sorted), then print while lines match.
++    let start = all.partition_point(|line| compare(&string, line, opts).is_lt());
++    let mut out = io::stdout().lock();
++    let mut found = false;
++    for line in &all[start..] {
++        if !compare(&string, line, opts).is_eq() {
++            break;
++        }
++        found = true;
++        out.write_all(line)?;
++        out.write_all(b"\n")?;
++    }
++    if found {
++        Ok(())
++    } else {
++        uucore::error::set_exit_code(1);
++        Ok(())
++    }
++}
++
++pub fn uu_app() -> Command {
++    Command::new(uucore::util_name())
++        .version(crate_version!())
++        .about("Display lines beginning with a specified string.")
++        .override_usage("look [options] <string> [<file>...]")
++        .infer_long_args(true)
++        .arg(
++            Arg::new("alternative")
++                .short('a')
++                .long("alternative")
++                .action(ArgAction::SetTrue)
++                .help("use the alternative dictionary"),
++        )
++        .arg(
++            Arg::new("alphanum")
++                .short('d')
++                .long("alphanum")
++                .action(ArgAction::SetTrue)
++                .help("compare only blanks and alphanumeric characters"),
++        )
++        .arg(
++            Arg::new("ignore-case")
++                .short('f')
++                .long("ignore-case")
++                .action(ArgAction::SetTrue)
++                .help("ignore case differences when comparing"),
++        )
++        .arg(
++            Arg::new("terminate")
++                .short('t')
++                .long("terminate")
++                .value_name("char")
++                .help("define the string-termination character"),
++        )
++        .arg(Arg::new("string").required(true).value_name("string"))
++        .arg(Arg::new("file").value_name("file"))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::cmp::Ordering;
++
++    const PLAIN: Options = Options {
++        dictionary: false,
++        fold: false,
++    };
++
++    #[test]
++    fn compares_prefixes() {
++        assert_eq!(compare(b"app", b"apple", PLAIN), Ordering::Equal);
++        assert_eq!(compare(b"app", b"ap", PLAIN), Ordering::Less);
++        assert_eq!(compare(b"app", b"aqua", PLAIN), Ordering::Greater);
++        assert_eq!(compare(b"App", b"apple", PLAIN), Ordering::Greater);
++        let fold = Options {
++            dictionary: false,
++            fold: true,
++        };
++        assert_eq!(compare(b"App", b"apple", fold), Ordering::Equal);
++        let dict = Options {
++            dictionary: true,
++            fold: false,
++        };
++        assert_eq!(compare(b"dont", b"don't stop", dict), Ordering::Equal);
++    }
++}
+diff --git a/src/uu/look/src/main.rs b/src/uu/look/src/main.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..4675077cbfda504d722287969db370e42f1cc891
+--- /dev/null
++++ b/src/uu/look/src/main.rs
+@@ -0,0 +1 @@
++uucore::bin!(uu_look);
+diff --git a/tests/by-util/test_look.rs b/tests/by-util/test_look.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..4466a35b4899679ed69956b6f5d3e7c20e218739
+--- /dev/null
++++ b/tests/by-util/test_look.rs
+@@ -0,0 +1,63 @@
++// This file is part of the uutils util-linux package.
++//
++// For the full copyright and license information, please view the LICENSE
++// file that was distributed with this source code.
++
++use uutests::new_ucmd;
++
++const WORDS: &str = "Apple\napple\napplesauce\napply\nbanana\ndon't\ndonut\n";
++
++#[test]
++fn test_prefix() {
++    let ts = uutests::util::TestScenario::new(uutests::util_name!());
++    ts.fixtures.write("w", WORDS);
++    ts.ucmd()
++        .args(&["appl", "w"])
++        .succeeds()
++        .stdout_is("apple\napplesauce\napply\n");
++}
++
++#[test]
++fn test_not_found() {
++    let ts = uutests::util::TestScenario::new(uutests::util_name!());
++    ts.fixtures.write("w", WORDS);
++    ts.ucmd()
++        .args(&["cherry", "w"])
++        .fails()
++        .code_is(1)
++        .no_output();
++}
++
++#[test]
++fn test_fold_and_dictionary() {
++    let ts = uutests::util::TestScenario::new(uutests::util_name!());
++    // Sorted the way -d and -f compare (as `sort -df` does).
++    ts.fixtures
++        .write("w", "Apple\napple\napply\ndon't\ndonut\n");
++    ts.ucmd()
++        .args(&["-f", "APPLE", "w"])
++        .succeeds()
++        .stdout_is("Apple\napple\n");
++    ts.ucmd()
++        .args(&["-d", "dont", "w"])
++        .succeeds()
++        .stdout_is("don't\n");
++}
++
++#[test]
++fn test_terminate() {
++    let ts = uutests::util::TestScenario::new(uutests::util_name!());
++    ts.fixtures.write("w", WORDS);
++    ts.ucmd()
++        .args(&["-t", "l", "applz", "w"])
++        .succeeds()
++        .stdout_is("apple\napplesauce\napply\n");
++}
++
++#[test]
++fn test_missing_file() {
++    new_ucmd!()
++        .args(&["a", "/nonexistent/words"])
++        .fails()
++        .code_is(2);
++}
+diff --git a/tests/tests.rs b/tests/tests.rs
+index cb83176e557d474965e3ae9ba9329913e6a75643..7e8943e9f1ae727589b2255e077d5a86d8f823bc 100644
+--- a/tests/tests.rs
++++ b/tests/tests.rs
+@@ -59,6 +59,10 @@ mod test_column;
+ #[path = "by-util/test_logger.rs"]
+ mod test_logger;
+ 
++#[cfg(feature = "look")]
++#[path = "by-util/test_look.rs"]
++mod test_look;
++
+ #[cfg(feature = "flock")]
+ #[path = "by-util/test_flock.rs"]
+ mod test_flock;

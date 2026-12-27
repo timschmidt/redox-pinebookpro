@@ -1,0 +1,84 @@
+{
+  "base": "64d8f901ff49c20648270f592dda49df412594cc",
+  "tree": "7f3ff81c0afe3544c776e4f3737c6e104edcc03d",
+  "patches": [
+    {
+      "file": "001-cal-util-linux-layout-title-centring-gaps-between-months.patch",
+      "source": [
+        "e00df39bf5e96d781dcaea4b415b8f6de08ecdeb"
+      ]
+    },
+    {
+      "file": "002-renice-util-linux-s-options-and-output.patch",
+      "source": [
+        "5c1b5b93c75d213baa536f9f1c8df81edee500e5"
+      ]
+    },
+    {
+      "file": "003-dmesg-redox-s-kernel-log.patch",
+      "source": [
+        "8795fbea160a36d9cd1f6e46822501be7e7f95ef"
+      ]
+    },
+    {
+      "file": "004-getopt-new-utility-util-linux-enhanced-getopt.patch",
+      "source": [
+        "b02ee2ffb7adb7866f5725d0bc7994ae40c0a061"
+      ]
+    },
+    {
+      "file": "005-column-new-utility-util-linux-column.patch",
+      "source": [
+        "bc331480510f0aaffcb08ad0d019b8a74afbc4c1"
+      ]
+    },
+    {
+      "file": "006-lscpu-read-redox-s-scheme-sys-cpu-report-the-real-architectu.patch",
+      "source": [
+        "90cc7ca881e3035b5d5fc4416dba56cc6e71b9bb"
+      ]
+    },
+    {
+      "file": "007-flock-new-utility-util-linux-flock.patch",
+      "source": [
+        "ddd354fb38fcf1b41e52a5e4dcc24b15ee9f84e0"
+      ]
+    },
+    {
+      "file": "008-logger-add-the-logger-utility.patch",
+      "source": [
+        "36015be10801c749ca00a701115272abc738f0d1"
+      ]
+    },
+    {
+      "file": "009-look-add-the-look-utility.patch",
+      "source": [
+        "36015be10801c749ca00a701115272abc738f0d1"
+      ]
+    },
+    {
+      "file": "010-whereis-add-the-whereis-utility.patch",
+      "source": [
+        "36015be10801c749ca00a701115272abc738f0d1"
+      ]
+    },
+    {
+      "file": "011-dmesg-redox-show-logd-s-backlog-kernel-drivers-daemons-syslo.patch",
+      "source": [
+        "2893c25e529edb82ecddf10eac79307ee8a86508"
+      ]
+    },
+    {
+      "file": "012-last-redox-read-the-login-records-from-the-file.patch",
+      "source": [
+        "114eb1ec7e91429f2b55bcf10786179d414bb036"
+      ]
+    },
+    {
+      "file": "013-script-make-a-typescript-of-a-terminal-session.patch",
+      "source": [
+        "29dc43817cb0310e2bb7d3f2ca24d263fb662785"
+      ]
+    }
+  ]
+}

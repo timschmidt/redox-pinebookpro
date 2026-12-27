@@ -1,0 +1,46 @@
+From 7bab60df6a58143717d6a6eca5ca19895114a132 Mon Sep 17 00:00:00 2001
+From: Timothy Schmidt <timschmidt@gmail.com>
+Date: Thu, 17 Dec 2026 00:11:41 -0500
+Subject: [PATCH] redox: load averages from /scheme/sys/loadavg
+
+Redox has no /proc; the kernel now serves /proc/loadavg's format at
+/scheme/sys/loadavg. Parsing no longer panics on a short or odd file.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/src/unix/redox/system.rs b/src/unix/redox/system.rs
+index 999bac58b7e4cda1926b8c3a108dec8aec0fd41c..160737015ac122164bb5574e16d65ce00774102e 100644
+--- a/src/unix/redox/system.rs
++++ b/src/unix/redox/system.rs
+@@ -310,23 +310,21 @@ impl SystemInner {
+     }
+ 
+     pub(crate) fn load_average() -> LoadAvg {
++        // The kernel's averages, in /proc/loadavg's format.
+         let mut s = String::new();
+-        if File::open("/proc/loadavg")
++        if File::open("/scheme/sys/loadavg")
+             .and_then(|mut f| f.read_to_string(&mut s))
+             .is_err()
+         {
+             return LoadAvg::default();
+         }
+-        let loads = s
+-            .trim()
+-            .split(' ')
+-            .take(3)
+-            .map(|val| val.parse::<f64>().unwrap())
+-            .collect::<Vec<f64>>();
++        let mut loads = s
++            .split_whitespace()
++            .map(|val| val.parse::<f64>().unwrap_or_default());
+         LoadAvg {
+-            one: loads[0],
+-            five: loads[1],
+-            fifteen: loads[2],
++            one: loads.next().unwrap_or_default(),
++            five: loads.next().unwrap_or_default(),
++            fifteen: loads.next().unwrap_or_default(),
+         }
+     }
+ 

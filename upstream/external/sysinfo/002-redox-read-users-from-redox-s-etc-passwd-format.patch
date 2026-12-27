@@ -1,0 +1,33 @@
+From a708e0d4245b40e1ef2e20ba57d9551b23a23223 Mon Sep 17 00:00:00 2001
+From: Timothy Schmidt <timschmidt@gmail.com>
+Date: Wed, 16 Dec 2026 23:49:54 -0500
+Subject: [PATCH] redox: read users from Redox's /etc/passwd format
+
+Redox's /etc/passwd is name;uid;gid;comment;home;shell (no password
+field), so no user was found and programs showed "?" for owners
+(top's USER column).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/src/unix/users.rs b/src/unix/users.rs
+index 90401e655dcf34f388493a4bf93995f994fb2059..d6eb2a38dfb06822d3358f3444338cd0f1ba447b 100644
+--- a/src/unix/users.rs
++++ b/src/unix/users.rs
+@@ -136,11 +136,17 @@ pub(crate) fn get_users(users: &mut Vec<crate::User>) {
+ 
+     for line in BufReader::new(file).lines() {
+         let Ok(line) = line else { continue };
++        // Redox: `name;uid;gid;comment;home;shell`, the passwords are in
++        // /etc/shadow.
++        #[cfg(target_os = "redox")]
++        let mut parts = line.split(';');
++        #[cfg(not(target_os = "redox"))]
+         let mut parts = line.split(':');
+         let Some(name) = parts.next() else { continue };
+         if users_map.contains_key(name) {
+             continue;
+         }
++        #[cfg(not(target_os = "redox"))]
+         parts.next(); // We skip the password field.
+         let Some(uid) = parts.next().and_then(|v| libc::uid_t::from_str(v).ok()) else {
+             continue;

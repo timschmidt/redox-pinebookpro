@@ -1,0 +1,22 @@
+From c1a0510544b465eec95fde988fedde54ee439acb Mon Sep 17 00:00:00 2001
+From: Timothy Schmidt <timschmidt@gmail.com>
+Date: Thu, 17 Dec 2026 21:33:51 -0500
+Subject: [PATCH] redox: the stat irq field is a count, not busy time
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/src/unix/redox/cpu.rs b/src/unix/redox/cpu.rs
+index d8e9cbaf2a3c34db607cea160a7640f80613a9eb..4a32bef802298571ebcb02bccced815e3ef681aa 100644
+--- a/src/unix/redox/cpu.rs
++++ b/src/unix/redox/cpu.rs
+@@ -82,7 +82,9 @@ Description of fields above
+                 let system = parts.next().unwrap_or_default().parse::<u64>().unwrap_or_default();
+                 let idle = parts.next().unwrap_or_default().parse::<u64>().unwrap_or_default();
+                 let iowait = 0;
+-                let irq = parts.next().unwrap_or_default().parse::<u64>().unwrap_or_default();
++                // The fifth field counts interrupts; it is not a time, so
++                // it must not count as busy time.
++                let irq = 0;
+                 let softirq = 0;
+                 let steal = 0;
+                 let guest = 0;

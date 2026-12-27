@@ -1,0 +1,318 @@
+From d5974cfa0fa625878b62ad82e1f23bb9065a9c95 Mon Sep 17 00:00:00 2001
+From: Timothy Schmidt <timschmidt@gmail.com>
+Date: Wed, 16 Dec 2026 19:57:12 -0500
+Subject: [PATCH] sed: implement -z (--null-data)
+
+The option was parsed but not used: records were still split at
+newlines, so `sed -z 's/\n/,/g'` changed nothing.
+
+As GNU sed's buffer_delimiter, NUL now (with -z):
+- ends input records, and the records written to the output and to w
+  files (a missing one is added before further output);
+- joins lines in N, G and H, and splits them in D, P and W;
+- ends the text of i, c, =, F and l, which end with a newline otherwise;
+  a, r, R and e text is written unchanged (R reads NUL-ended records);
+- is what ^ and $ match around in M mode (regex engine without
+  back-references; fancy-regex has no such option).
+
+40 cases compared byte for byte with GNU sed 4.9, plus tests.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/src/sed/fast_io.rs b/src/sed/fast_io.rs
+index 6854dc8f6276b44101bb55bbbf8e7155818fd54c..898d902553b22a139910a8f32204121f8dc2a161 100644
+--- a/src/sed/fast_io.rs
++++ b/src/sed/fast_io.rs
+@@ -38,6 +38,22 @@ use rustix::fs::copy_file_range as rustix_copy_file_range;
+ use std::os::unix::io::AsRawFd;
+ 
+ use std::str;
++use std::sync::atomic::{AtomicU8, Ordering};
++
++/// The byte that ends input and output records: `\n`, or NUL with `-z`
++/// (GNU sed's `buffer_delimiter`). It also joins lines in `N`, `G` and
++/// `H` and splits them in `D`, `P` and `W`. Set once, before processing.
++static DELIMITER: AtomicU8 = AtomicU8::new(b'\n');
++
++/// Use `delimiter` as the record delimiter (see [`delimiter`]).
++pub fn set_delimiter(delimiter: u8) {
++    DELIMITER.store(delimiter, Ordering::Relaxed);
++}
++
++/// The record delimiter: `\n`, or NUL with `-z`.
++pub fn delimiter() -> u8 {
++    DELIMITER.load(Ordering::Relaxed)
++}
+ 
+ use std::path::PathBuf;
+ use uucore::error::UError;
+@@ -86,7 +102,7 @@ impl<'a> MmapLineCursor<'a> {
+ 
+         let start = self.pos;
+ 
+-        let mut end = if let Some(pos) = memchr(b'\n', &self.data[start..]) {
++        let mut end = if let Some(pos) = memchr(delimiter(), &self.data[start..]) {
+             pos + start
+         } else {
+             self.data.len()
+@@ -98,7 +114,7 @@ impl<'a> MmapLineCursor<'a> {
+ 
+         self.pos = end;
+         let full_span = &self.data[start..end];
+-        let content = if full_span.ends_with(b"\n") {
++        let content = if full_span.last() == Some(&delimiter()) {
+             &full_span[..full_span.len() - 1]
+         } else {
+             full_span
+@@ -133,12 +149,12 @@ impl ReadLineCursor {
+     fn get_line(&mut self) -> io::Result<Option<(Vec<u8>, bool)>> {
+         self.buffer.clear();
+         // read_line *includes* the '\n' if present
+-        let bytes_read = self.reader.read_until(b'\n', &mut self.buffer)?;
++        let bytes_read = self.reader.read_until(delimiter(), &mut self.buffer)?;
+         if bytes_read == 0 {
+             return Ok(None);
+         }
+         // O(1) check whether it ended in '\n'
+-        let has_newline = self.buffer.ends_with(b"\n");
++        let has_newline = self.buffer.last() == Some(&delimiter());
+         // strip it if you don’t want to expose it to the caller
+         if has_newline {
+             self.buffer.pop();
+@@ -202,7 +218,7 @@ impl<'a> IOChunk<'a> {
+             #[cfg(unix)]
+             IOChunkContent::MmapInput { full_span, .. } => {
+                 if let Some(&last) = full_span.last() {
+-                    last == b'\n'
++                    last == delimiter()
+                 } else {
+                     false
+                 }
+@@ -745,7 +761,7 @@ impl OutputBuffer {
+ 
+         if self.pending_newline {
+             self.flush_mmap(WriteRange::Complete)?;
+-            self.out.write_all(b"\n")?;
++            self.out.write_all(&[delimiter()])?;
+             self.pending_newline = false;
+         }
+ 
+@@ -806,7 +822,7 @@ impl OutputBuffer {
+                 self.flush_mmap(WriteRange::Complete)?;
+                 self.out.write_all(content)?;
+                 if *has_newline {
+-                    self.out.write_all(b"\n")?;
++                    self.out.write_all(&[delimiter()])?;
+                 }
+                 self.pending_newline = !has_newline;
+             }
+@@ -863,7 +879,7 @@ impl OutputBuffer {
+     pub fn flush_pending_newline(&mut self) -> io::Result<()> {
+         if self.pending_newline {
+             self.flush_mmap(WriteRange::Complete)?;
+-            self.out.write_all(b"\n")?;
++            self.out.write_all(&[delimiter()])?;
+             self.pending_newline = false;
+         }
+         Ok(())
+@@ -885,7 +901,7 @@ impl OutputBuffer {
+         }
+ 
+         if self.pending_newline {
+-            self.out.write_all(b"\n")?;
++            self.out.write_all(&[delimiter()])?;
+             self.pending_newline = false;
+         }
+ 
+@@ -897,7 +913,7 @@ impl OutputBuffer {
+             } => {
+                 self.out.write_all(content)?;
+                 if *has_newline {
+-                    self.out.write_all(b"\n")?;
++                    self.out.write_all(&[delimiter()])?;
+                 }
+                 self.pending_newline = !has_newline;
+                 Ok(())
+@@ -908,7 +924,7 @@ impl OutputBuffer {
+     /// Write a deferred newline if the last output didn't end with one.
+     pub fn flush_pending_newline(&mut self) -> io::Result<()> {
+         if self.pending_newline {
+-            self.out.write_all(b"\n")?;
++            self.out.write_all(&[delimiter()])?;
+             self.pending_newline = false;
+         }
+         Ok(())
+diff --git a/src/sed/fast_regex.rs b/src/sed/fast_regex.rs
+index 0bca9e81d28ceeafe6c05acd7f47b94a5dcfce76..347806a803a5545dda208d8f67d4d466df73dade 100644
+--- a/src/sed/fast_regex.rs
++++ b/src/sed/fast_regex.rs
+@@ -286,6 +286,8 @@ impl Regex {
+                 Ok(Self::Byte(
+                     regex::bytes::RegexBuilder::new(pattern)
+                         .unicode(false)
++                        // With -z, M's ^ and $ match around NUL, as GNU.
++                        .line_terminator(crate::sed::fast_io::delimiter())
+                         .build()
+                         .map_err(|e| USimpleError::new(2, e.to_string()))?,
+                 ))
+@@ -294,7 +296,10 @@ impl Regex {
+                     .map_err(|e| USimpleError::new(2, e.to_string()))?;
+                 let pattern = &ensure_dotall(pattern);
+                 Ok(Self::Byte(
+-                    ByteRegex::new(pattern).map_err(|e| USimpleError::new(2, e.to_string()))?,
++                    regex::bytes::RegexBuilder::new(pattern)
++                        .line_terminator(crate::sed::fast_io::delimiter())
++                        .build()
++                        .map_err(|e| USimpleError::new(2, e.to_string()))?,
+                 ))
+             }
+         } else {
+diff --git a/src/sed/mod.rs b/src/sed/mod.rs
+index be5adc17e1f65bd753155bbacbcb7efccba7a8da..56920a2bcc7fe0f839ccc30341eeac938ae56524 100644
+--- a/src/sed/mod.rs
++++ b/src/sed/mod.rs
+@@ -51,6 +51,9 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
+ 
+     let (scripts, files) = get_scripts_files(&matches)?;
+     let mut context = build_context(&matches)?;
++    if context.null_data {
++        fast_io::set_delimiter(b'\0');
++    }
+ 
+     let executable = compile(scripts, &mut context)?;
+     process_all_files(executable, files, &mut context)?;
+diff --git a/src/sed/named_reader.rs b/src/sed/named_reader.rs
+index 58a32c150a4fae87d3d04a4f478add6c2166f4e6..5d14c209feb3e49f8a4055bd181e5f91f5d9d421 100644
+--- a/src/sed/named_reader.rs
++++ b/src/sed/named_reader.rs
+@@ -55,7 +55,7 @@ impl NamedReader {
+         };
+ 
+         let mut line = Vec::new();
+-        match reader.read_until(b'\n', &mut line) {
++        match reader.read_until(crate::sed::fast_io::delimiter(), &mut line) {
+             Ok(0) | Err(_) => {
+                 self.state = State::Exhausted;
+                 None
+diff --git a/src/sed/named_writer.rs b/src/sed/named_writer.rs
+index 8d807a62614db75dd345d72c17132e37f567c860..79f2a76450ccb998d8bc90d48f9ca26889cdc903 100644
+--- a/src/sed/named_writer.rs
++++ b/src/sed/named_writer.rs
+@@ -95,7 +95,7 @@ impl NamedWriter {
+             .write_all(line)
+             .and_then(|()| {
+                 if newline {
+-                    writer.write_all(b"\n")
++                    writer.write_all(&[crate::sed::fast_io::delimiter()])
+                 } else {
+                     Ok(())
+                 }
+diff --git a/src/sed/processor.rs b/src/sed/processor.rs
+index 884566338c0d5ecd473bb60c48315d68eacab72b..874cfa4e44a76e4df2d9acf6f171a8edc7d12db2 100644
+--- a/src/sed/processor.rs
++++ b/src/sed/processor.rs
+@@ -14,7 +14,7 @@ use crate::sed::command::{
+ };
+ use crate::sed::delimited_parser::os_string_from_bytes;
+ use crate::sed::error_handling::{ScriptLocation, input_runtime_error, semantic_error};
+-use crate::sed::fast_io::{IOChunk, LineReader, OutputBuffer};
++use crate::sed::fast_io::{IOChunk, LineReader, OutputBuffer, delimiter};
+ use crate::sed::fast_regex::Regex;
+ use crate::sed::in_place::InPlace;
+ use crate::sed::named_writer::{self, NamedWriter};
+@@ -204,7 +204,7 @@ fn write_to_file(
+     }
+     output.write_raw(line)?;
+     if newline {
+-        output.write_raw(b"\n")?;
++        output.write_raw(&[delimiter()])?;
+     }
+     Ok(())
+ }
+@@ -692,7 +692,7 @@ fn process_file(
+                     ..
+                 } = action.next_line
+                 {
+-                    combined_lines.push(b'\n');
++                    combined_lines.push(delimiter());
+                     combined_lines.extend_from_slice(pattern.as_bytes());
+ 
+                     pattern.set_to_bytes(combined_lines, pattern.is_newline_terminated());
+@@ -763,7 +763,7 @@ fn process_file(
+                 }
+                 'D' => {
+                     // Delete up to \n and start a new cycle without new input.
+-                    if let Some(pos) = memchr(b'\n', pattern.as_bytes()) {
++                    if let Some(pos) = memchr(delimiter(), pattern.as_bytes()) {
+                         let (s, _) = pattern.fields_mut()?;
+                         s.drain(..=pos);
+                         current.clone_from(&commands);
+@@ -796,7 +796,7 @@ fn process_file(
+                 'G' => {
+                     // Append to pattern \n followed by hold space contents.
+                     let (pat_content, pat_has_newline) = pattern.fields_mut()?;
+-                    pat_content.push(b'\n');
++                    pat_content.push(delimiter());
+                     pat_content.extend_from_slice(&context.hold.content);
+                     *pat_has_newline = context.hold.has_newline;
+                 }
+@@ -807,7 +807,7 @@ fn process_file(
+                 }
+                 'H' => {
+                     // Append to hold \n followed by pattern space contents.
+-                    context.hold.content.push(b'\n');
++                    context.hold.content.push(delimiter());
+                     context.hold.content.extend_from_slice(pattern.as_bytes());
+                     context.hold.has_newline = pattern.is_newline_terminated();
+                 }
+@@ -853,8 +853,8 @@ fn process_file(
+                 }
+                 'P' => {
+                     let line = pattern.as_bytes();
+-                    if let Some(pos) = memchr(b'\n', line) {
+-                        output.write_bytes(&line[..=pos])?;
++                    if let Some(pos) = memchr(delimiter(), line) {
++                        output.write_line(&line[..pos], true)?;
+                     } else {
+                         write_chunk(output, context, &pattern)?;
+                     }
+@@ -945,7 +945,7 @@ fn process_file(
+                     let writer = extract_variant!(command, NamedWriter);
+                     let pattern_bytes = pattern.as_bytes();
+                     let (first_line, found_newline) =
+-                        match pattern_bytes.iter().position(|&b| b == b'\n') {
++                        match pattern_bytes.iter().position(|&b| b == delimiter()) {
+                             // A slice including the newline
+                             Some(pos) => (&pattern_bytes[..=pos], true),
+                             None => (pattern_bytes, false),
+diff --git a/tests/by-util/test_sed.rs b/tests/by-util/test_sed.rs
+index 2e1b3e13825babf8faede59bb387498e8e89ec61..31f2ba6738de5931abaea48f1959685c661106ac 100644
+--- a/tests/by-util/test_sed.rs
++++ b/tests/by-util/test_sed.rs
+@@ -4694,3 +4694,26 @@ fn test_script_from_stdin_twice() {
+         .succeeds()
+         .stdout_is("1\n2\n");
+ }
++
++// -z: NUL ends input and output records and joins lines in N, G and H, as
++// GNU sed's buffer_delimiter (expected outputs from GNU sed 4.9).
++#[rstest]
++#[case::substitute_newlines(&["-z", "s/\\n/,/g"], b"1\n2\n3\n", b"1,2,3,")]
++#[case::each_record(&["-z", "s/^/>/"], b"a\0b\0", b">a\0>b\0")]
++#[case::next_print_delete(&["-z", "N;P;D"], b"a\0b\0c\0", b"a\0b\0c\0")]
++#[case::unterminated_last(&["-z", "p"], b"a\0b", b"a\0a\0b\0b")]
++#[case::append_hold(&["-z", "H;$!d;x"], b"a\0b\0", b"\0a\0b\0")]
++#[case::get_hold(&["-z", "G"], b"a\0b\0", b"a\0\0b\0\0")]
++#[case::join(&["-z", "N;s/\\x00/+/"], b"a\0b\0", b"a+b\0")]
++#[case::line_number(&["-z", "="], b"a\0b\0", b"1\0a\02\0b\0")]
++#[case::insert_ends_with_nul(&["-z", "1i\\X"], b"a\0", b"X\0a\0")]
++#[case::append_text_unchanged(&["-z", "a\\X"], b"a\0", b"a\0X\n")]
++#[case::list(&["-z", "-n", "l"], b"a\nb\0", b"a\\nb$\0")]
++#[case::multiline_anchors(&["-z", "N;s/^/>/Mg"], b"a\nb\0c\0", b">a\nb\0>c\0")]
++fn null_data(#[case] args: &[&str], #[case] input: &[u8], #[case] expected: &[u8]) {
++    new_ucmd!()
++        .args(args)
++        .pipe_in(input)
++        .succeeds()
++        .stdout_is_bytes(expected);
++}

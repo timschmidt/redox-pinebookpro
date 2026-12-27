@@ -1,0 +1,236 @@
+From 2bf4ba3c487eaf4a465afe9ad487da4689a88798 Mon Sep 17 00:00:00 2001
+From: Timothy Schmidt <timschmidt@gmail.com>
+Date: Wed, 16 Dec 2026 22:00:52 -0500
+Subject: [PATCH] hostname: build for Redox
+
+The libc crate does not declare getifaddrs, freeifaddrs, struct
+ifaddrs, sethostname or getdomainname for Redox, though relibc has all
+but the last. A small `sys` module declares them for Redox (relibc's
+ifaddrs layout and IFF_ flag values) and re-exports libc's elsewhere.
+Redox has no NIS domain, so domain_name() is None there.
+
+Redox's getnameinfo takes socklen_t lengths, as on Linux. The libc
+crate declares Redox's addrinfo.ai_addrlen as size_t where relibc has
+socklen_t plus padding, so the length is taken from the low 32 bits.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/src/uu/hostname/src/net/unix.rs b/src/uu/hostname/src/net/unix.rs
+index 0e72958be0b8c3c8f2fa743c5f0c663205b13eaf..9b6b8b6d97f5666612b49201777a1538716b42fc 100644
+--- a/src/uu/hostname/src/net/unix.rs
++++ b/src/uu/hostname/src/net/unix.rs
+@@ -11,6 +11,39 @@ use uucore::error::UResult;
+ 
+ use crate::errors::{GetNameOrAddrInfoError, HostNameError};
+ 
++/// The C library items for network interfaces and the host name. The libc
++/// crate does not declare them for Redox, whose C library (relibc) has them.
++#[cfg(not(target_os = "redox"))]
++pub(crate) mod sys {
++    pub(crate) use libc::{freeifaddrs, getifaddrs, ifaddrs, sethostname};
++}
++
++#[cfg(target_os = "redox")]
++pub(crate) mod sys {
++    use std::ffi::{c_char, c_int, c_uint, c_void};
++
++    /// relibc's `struct ifaddrs`.
++    #[repr(C)]
++    pub(crate) struct ifaddrs {
++        pub(crate) ifa_next: *mut ifaddrs,
++        pub(crate) ifa_name: *mut c_char,
++        pub(crate) ifa_flags: c_uint,
++        pub(crate) ifa_addr: *mut libc::sockaddr,
++        pub(crate) ifa_netmask: *mut libc::sockaddr,
++        pub(crate) ifa_ifu: *mut libc::sockaddr,
++        pub(crate) ifa_data: *mut c_void,
++    }
++
++    unsafe extern "C" {
++        pub(crate) fn getifaddrs(ifap: *mut *mut ifaddrs) -> c_int;
++        pub(crate) fn freeifaddrs(ifa: *mut ifaddrs);
++        pub(crate) fn sethostname(name: *const c_char, len: libc::size_t) -> c_int;
++    }
++
++    pub(crate) const IFF_UP: c_int = 0x1;
++    pub(crate) const IFF_LOOPBACK: c_int = 0x8;
++}
++
+ impl crate::net::LibraryGuard {
+     pub(crate) fn load() -> std::io::Result<Self> {
+         Ok(Self)
+@@ -59,6 +92,13 @@ pub(crate) fn host_name() -> std::io::Result<CString> {
+     }
+ }
+ 
++/// Redox has no NIS domain name.
++#[cfg(target_os = "redox")]
++pub(crate) fn domain_name() -> UResult<Option<CString>> {
++    Ok(None)
++}
++
++#[cfg(not(target_os = "redox"))]
+ pub(crate) fn domain_name() -> UResult<Option<CString>> {
+     let mut buffer: Vec<u8> = vec![0_u8; 256];
+     loop {
+@@ -138,7 +178,7 @@ pub(crate) fn set_host_name(host_name: &CStr) -> UResult<()> {
+     )))]
+     let host_name_len = host_name.count_bytes();
+ 
+-    if unsafe { libc::sethostname(host_name.as_ptr(), host_name_len) } != -1 {
++    if unsafe { sys::sethostname(host_name.as_ptr(), host_name_len) } != -1 {
+         return Ok(());
+     }
+ 
+@@ -150,6 +190,15 @@ pub(crate) fn set_host_name(host_name: &CStr) -> UResult<()> {
+     }
+ }
+ 
++/// The length of an `addrinfo`'s address, for `getnameinfo`.
++///
++/// The libc crate declares Redox's `ai_addrlen` as `size_t`, but relibc's is
++/// a `socklen_t` followed by padding: the low 32 bits are the length.
++#[allow(clippy::cast_possible_truncation, clippy::as_conversions)]
++pub(crate) fn address_info_len(address_info: &libc::addrinfo) -> libc::socklen_t {
++    address_info.ai_addrlen as libc::socklen_t
++}
++
+ #[allow(clippy::cast_possible_truncation, clippy::as_conversions)]
+ pub(crate) fn get_name_info(
+     address: *const libc::sockaddr,
+@@ -160,7 +209,8 @@ pub(crate) fn get_name_info(
+         target_os = "ios",
+         target_os = "linux",
+         target_os = "macos",
+-        target_os = "netbsd"
++        target_os = "netbsd",
++        target_os = "redox"
+     ))]
+     let initial_size = max_host_name_size().min(libc::socklen_t::MAX as usize);
+ 
+@@ -168,7 +218,8 @@ pub(crate) fn get_name_info(
+         target_os = "ios",
+         target_os = "linux",
+         target_os = "macos",
+-        target_os = "netbsd"
++        target_os = "netbsd",
++        target_os = "redox"
+     )))]
+     let initial_size = max_host_name_size();
+ 
+@@ -179,7 +230,8 @@ pub(crate) fn get_name_info(
+             target_os = "ios",
+             target_os = "linux",
+             target_os = "macos",
+-            target_os = "netbsd"
++            target_os = "netbsd",
++            target_os = "redox"
+         ))]
+         let Ok(buffer_len) = libc::socklen_t::try_from(buffer.len()) else {
+             return Err(HostNameError::HostNameTooLong);
+@@ -189,7 +241,8 @@ pub(crate) fn get_name_info(
+             target_os = "ios",
+             target_os = "linux",
+             target_os = "macos",
+-            target_os = "netbsd"
++            target_os = "netbsd",
++            target_os = "redox"
+         )))]
+         let buffer_len = buffer.len();
+ 
+@@ -223,15 +276,15 @@ pub(crate) fn get_name_info(
+ }
+ 
+ #[repr(transparent)]
+-pub(crate) struct InterfaceAddresses(NonNull<libc::ifaddrs>);
++pub(crate) struct InterfaceAddresses(NonNull<sys::ifaddrs>);
+ 
+ impl InterfaceAddresses {
+     pub(crate) fn new() -> std::io::Result<Self> {
+         use std::io::{Error, ErrorKind};
+ 
+-        let mut ptr: *mut libc::ifaddrs = ptr::null_mut();
++        let mut ptr: *mut sys::ifaddrs = ptr::null_mut();
+ 
+-        if unsafe { libc::getifaddrs(&mut ptr) } == -1 {
++        if unsafe { sys::getifaddrs(&mut ptr) } == -1 {
+             Err(Error::last_os_error())
+         } else {
+             NonNull::new(ptr)
+@@ -250,17 +303,17 @@ impl InterfaceAddresses {
+ 
+ impl Drop for InterfaceAddresses {
+     fn drop(&mut self) {
+-        unsafe { libc::freeifaddrs(self.0.as_ptr()) }
++        unsafe { sys::freeifaddrs(self.0.as_ptr()) }
+     }
+ }
+ 
+ pub(crate) struct InterfaceAddressesIter<'ia> {
+     _ia: &'ia InterfaceAddresses,
+-    ptr: Option<NonNull<libc::ifaddrs>>,
++    ptr: Option<NonNull<sys::ifaddrs>>,
+ }
+ 
+ impl<'ia> Iterator for InterfaceAddressesIter<'ia> {
+-    type Item = &'ia libc::ifaddrs;
++    type Item = &'ia sys::ifaddrs;
+ 
+     fn next(&mut self) -> Option<Self::Item> {
+         let element = unsafe { self.ptr?.as_ref() };
+diff --git a/src/uu/hostname/src/print/unix.rs b/src/uu/hostname/src/print/unix.rs
+index 4eb7f34907a5a9c0fd2a2dfb53b75297beec34d5..a45473a311448960ec79829dd4b18a47d5976453 100644
+--- a/src/uu/hostname/src/print/unix.rs
++++ b/src/uu/hostname/src/print/unix.rs
+@@ -6,16 +6,20 @@
+ use std::ffi::{CStr, c_int, c_uint};
+ use std::ptr::NonNull;
+ 
++#[cfg(target_os = "redox")]
++use crate::net::sys::{IFF_LOOPBACK, IFF_UP};
+ use libc::{
+-    AF_UNSPEC, AI_CANONNAME, IFF_LOOPBACK, IFF_UP, NI_NAMEREQD, NI_NUMERICHOST, SOCK_DGRAM,
+-    sockaddr, sockaddr_in, sockaddr_in6, socklen_t,
++    AF_UNSPEC, AI_CANONNAME, NI_NAMEREQD, NI_NUMERICHOST, SOCK_DGRAM, sockaddr, sockaddr_in,
++    sockaddr_in6, socklen_t,
+ };
++#[cfg(not(target_os = "redox"))]
++use libc::{IFF_LOOPBACK, IFF_UP};
+ use uucore::error::UResult;
+ 
+ use crate::errors::{GetNameOrAddrInfoError, HostNameError};
+ use crate::net::{
+-    AddressInfo, InterfaceAddresses, domain_name, get_name_info, host_name, in6_is_addr_linklocal,
+-    in6_is_addr_mc_linklocal, short_host_name,
++    AddressInfo, InterfaceAddresses, address_info_len, domain_name, get_name_info, host_name,
++    in6_is_addr_linklocal, in6_is_addr_mc_linklocal, short_host_name,
+ };
+ use crate::print::{
+     AliasHostName, AllFqdnHostName, AllIpAddressesHostName, DefaultHostName, DomainHostName,
+@@ -46,7 +50,7 @@ impl PrintHostName for AliasHostName {
+ 
+         address_info
+             .iter()
+-            .map(|ai| get_name_info(ai.ai_addr, ai.ai_addrlen, NI_NAMEREQD))
++            .map(|ai| get_name_info(ai.ai_addr, address_info_len(ai), NI_NAMEREQD))
+             .try_for_each(|name| -> UResult<()> {
+                 out.write_all(b" ")?;
+                 out.write_all(name?.as_bytes()).map_err(From::from)
+@@ -94,7 +98,7 @@ impl PrintHostName for FqdnHostName {
+ 
+ #[allow(clippy::cast_possible_truncation, clippy::as_conversions)]
+ fn filter_map_interface_addresses(
+-    interface_address: &libc::ifaddrs,
++    interface_address: &crate::net::sys::ifaddrs,
+ ) -> Option<(NonNull<sockaddr>, socklen_t)> {
+     // Ensure the interface has a configured address.
+     let addr = NonNull::new(interface_address.ifa_addr)?;
+@@ -146,7 +150,7 @@ impl PrintHostName for IpAddressHostName {
+ 
+         AddressInfo::new(&host_name()?, AF_UNSPEC, SOCK_DGRAM, 0, 0)?
+             .iter()
+-            .map(|ai| get_name_info(ai.ai_addr, ai.ai_addrlen, NI_NUMERICHOST))
++            .map(|ai| get_name_info(ai.ai_addr, address_info_len(ai), NI_NUMERICHOST))
+             .try_for_each(|name| -> UResult<()> {
+                 out.write_all(separator)?;
+                 separator = b" ";

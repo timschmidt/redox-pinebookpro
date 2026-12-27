@@ -1,0 +1,12 @@
+{
+  "base": "e4a008f10f301f54b956066d936c4342402a67f5",
+  "tree": "446344fecb83edd10e4d73125613582bde760db2",
+  "patches": [
+    {
+      "file": "001-find-build-on-redox-no-nix-user-group-there.patch",
+      "source": [
+        "703bb74462c9d8d2664e64548bb713496af1730a"
+      ]
+    }
+  ]
+}

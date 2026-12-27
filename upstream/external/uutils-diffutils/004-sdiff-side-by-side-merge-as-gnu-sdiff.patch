@@ -1,0 +1,1191 @@
+From ee17f3ec8b75d827c12ea2e149392c8a7ad371ea Mon Sep 17 00:00:00 2001
+From: Timothy Schmidt <timschmidt@gmail.com>
+Date: Wed, 16 Dec 2026 22:10:22 -0500
+Subject: [PATCH] sdiff: side by side merge, as GNU sdiff
+
+"sdiff" ran diff, as the name ends with "diff". It is now its own
+utility:
+- without -o, `diff -y` with sdiff's option letters (-w is the width,
+  -W ignores all white space, -l and -s the column options), grouped
+  short options and abbreviated long ones as getopt;
+- with -o FILE, the interactive merge: common lines are copied to FILE,
+  each change is shown side by side and a command at the "%" prompt
+  says what goes in its place: l/1, r/2, e, eb, ed (with "--- NAME
+  N,M" / "+++" headers), el/e1, er/e2 (edited with $EDITOR, else
+  $VISUAL, else ed), s and v (hide or show common lines), q. Anything
+  else prints the command help on stderr. q or the end of the input
+  ends with status 2, as GNU;
+- a directory with a file compares the file of that name in it; two
+  directories are refused with -o.
+
+side_diff is split into `pieces` (common lines and changes with their
+line numbers) and `Layout` (the formatting), which diff -y and sdiff
+share. diff::main takes any argument iterator.
+
+Compared with GNU sdiff 3.12 over 35 cases (stdout, stderr, status and
+merged file): identical. Integration tests from GNU's output.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/src/diff.rs b/src/diff.rs
+index 01afd79fede3d3066aa8b5a369c3856cba72d35b..a51cc53a0ab02ea3281225cb0d232de481926cb3 100644
+--- a/src/diff.rs
++++ b/src/diff.rs
+@@ -7,7 +7,6 @@ use crate::color::{colorize, ColorWhen, Palette, PaletteError};
+ use crate::params::{parse_params, Format, MissingFile, Params};
+ use crate::utils::report_failure_to_read_input_file;
+ use crate::{context_diff, dir_diff, ed_diff, ifdef_diff, normal_diff, side_diff, unified_diff};
+-use std::env::ArgsOs;
+ use std::ffi::OsString;
+ use std::fs;
+ use std::io::{self, stdout, IsTerminal, Read, Write};
+@@ -39,7 +38,7 @@ impl From<Outcome> for ExitCode {
+     }
+ }
+ 
+-pub fn main(opts: Peekable<ArgsOs>) -> ExitCode {
++pub fn main<I: Iterator<Item = OsString>>(opts: Peekable<I>) -> ExitCode {
+     let (mut params, option_args) = match parse_params(opts) {
+         Ok(parsed) => parsed,
+         Err(error) => {
+diff --git a/src/main.rs b/src/main.rs
+index f4017b57c3132861aa0c83ec56db20c30da65bce..63266b2718f77b96560bef6e06d44a3d6524aa35 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -22,6 +22,7 @@ mod ifdef_diff;
+ mod macros;
+ mod normal_diff;
+ mod params;
++mod sdiff;
+ mod side_diff;
+ mod unified_diff;
+ mod utils;
+@@ -47,7 +48,7 @@ fn usage(name: &str) {
+     println!("{name} {VERSION} (multi-call binary)\n");
+     println!("Usage: {name} [function [arguments...]]\n");
+     println!("Currently defined functions:\n");
+-    println!("    cmp, diff\n");
++    println!("    cmp, diff, sdiff\n");
+ }
+ 
+ fn second_arg_error(name: &OsStr) -> ! {
+@@ -74,6 +75,8 @@ fn main() -> ExitCode {
+     };
+ 
+     match util_name.as_encoded_bytes() {
++        // Before "diff", which "sdiff" also ends with.
++        name if name.ends_with(b"sdiff") => sdiff::main(args),
+         name if name.ends_with(b"diff") => diff::main(args),
+         name if name.ends_with(b"cmp") => cmp::main(args),
+         name => {
+diff --git a/src/sdiff.rs b/src/sdiff.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..70f1fa08df5cd8c448eb7fba5360e4596a4fe609
+--- /dev/null
++++ b/src/sdiff.rs
+@@ -0,0 +1,689 @@
++// This file is part of the uutils diffutils package.
++//
++// For the full copyright and license information, please view the LICENSE-*
++// files that was distributed with this source code.
++
++//! sdiff: side by side differences of two files, or with `-o` an
++//! interactive merge of them, as GNU sdiff.
++
++use crate::diff;
++use crate::params::parse_params;
++use crate::side_diff::{pieces, Layout, Piece};
++use crate::utils::report_failure_to_read_input_file;
++use std::ffi::{OsStr, OsString};
++use std::fs;
++use std::io::{self, BufRead, BufWriter, Read, Write};
++use std::iter::Peekable;
++use std::path::Path;
++use std::process::ExitCode;
++
++const HELP: &str = "Usage: {} [OPTION]... FILE1 FILE2
++Side-by-side merge of differences between FILE1 and FILE2.
++
++Mandatory arguments to long options are mandatory for short options too.
++  -o, --output=FILE            operate interactively, sending output to FILE
++
++  -i, --ignore-case            consider upper- and lower-case to be the same
++  -E, --ignore-tab-expansion   ignore changes due to tab expansion
++  -Z, --ignore-trailing-space  ignore white space at line end
++  -b, --ignore-space-change    ignore changes in the amount of white space
++  -W, --ignore-all-space       ignore all white space
++  -B, --ignore-blank-lines     ignore changes whose lines are all blank
++  -I, --ignore-matching-lines=RE  ignore changes all whose lines match RE
++      --strip-trailing-cr      strip trailing carriage return on input
++  -a, --text                   treat all files as text
++
++  -w, --width=NUM              output at most NUM (default 130) print columns
++  -l, --left-column            output only the left column of common lines
++  -s, --suppress-common-lines  do not output common lines
++
++  -t, --expand-tabs            expand tabs to spaces in output
++      --tabsize=NUM            tab stops at every NUM (default 8) print columns
++
++  -d, --minimal                try hard to find a smaller set of changes
++  -H, --speed-large-files      assume large files, many scattered small changes
++      --diff-program=PROGRAM   use PROGRAM to compare files
++
++      --help                   display this help and exit
++  -v, --version                output version information and exit
++
++If a FILE is '-', read standard input.
++Exit status is 0 if inputs are the same, 1 if different, 2 if trouble.
++";
++
++/// The answers to the `%` prompt, printed for anything else.
++const COMMANDS_HELP: &str = "ed:\tEdit then use both versions, each decorated with a header.
++eb:\tEdit then use both versions.
++el or e1:\tEdit then use the left version.
++er or e2:\tEdit then use the right version.
++e:\tDiscard both versions then edit a new one.
++l or 1:\tUse the left version.
++r or 2:\tUse the right version.
++s:\tSilently include common lines.
++v:\tVerbosely include common lines.
++q:\tQuit.
++";
++
++/// What an option does: sdiff's options are diff's, under other letters.
++#[derive(Clone, Copy, Debug, PartialEq)]
++enum Opt {
++    /// `-o FILE`: merge interactively into FILE.
++    Output,
++    /// A diff option without an argument.
++    Flag(&'static str),
++    /// A diff option with an argument, as `--name=`.
++    Value(&'static str),
++    /// Accepted and of no effect here (`-d`, `-H`).
++    Ignored,
++    /// Accepted with its argument, of no effect here (`--diff-program`).
++    IgnoredValue,
++    Help,
++    Version,
++}
++
++impl Opt {
++    fn takes_value(self) -> bool {
++        matches!(self, Self::Output | Self::Value(_) | Self::IgnoredValue)
++    }
++}
++
++const OPTIONS: &[(Option<u8>, &str, Opt)] = &[
++    (Some(b'o'), "output", Opt::Output),
++    (Some(b'i'), "ignore-case", Opt::Flag("-i")),
++    (Some(b'E'), "ignore-tab-expansion", Opt::Flag("-E")),
++    (Some(b'Z'), "ignore-trailing-space", Opt::Flag("-Z")),
++    (Some(b'b'), "ignore-space-change", Opt::Flag("-b")),
++    (Some(b'W'), "ignore-all-space", Opt::Flag("-w")),
++    (Some(b'B'), "ignore-blank-lines", Opt::Flag("-B")),
++    (
++        Some(b'I'),
++        "ignore-matching-lines",
++        Opt::Value("--ignore-matching-lines="),
++    ),
++    (None, "strip-trailing-cr", Opt::Flag("--strip-trailing-cr")),
++    (Some(b'a'), "text", Opt::Flag("-a")),
++    (Some(b'w'), "width", Opt::Value("--width=")),
++    (Some(b'l'), "left-column", Opt::Flag("--left-column")),
++    (
++        Some(b's'),
++        "suppress-common-lines",
++        Opt::Flag("--suppress-common-lines"),
++    ),
++    (Some(b't'), "expand-tabs", Opt::Flag("-t")),
++    (None, "tabsize", Opt::Value("--tabsize=")),
++    (Some(b'd'), "minimal", Opt::Ignored),
++    (Some(b'H'), "speed-large-files", Opt::Ignored),
++    (None, "diff-program", Opt::IgnoredValue),
++    (None, "help", Opt::Help),
++    (Some(b'v'), "version", Opt::Version),
++];
++
++/// An sdiff command line.
++#[derive(Debug, PartialEq)]
++struct Request {
++    /// The equivalent `diff -y` options (program name first, no operands).
++    diff_args: Vec<OsString>,
++    /// `-o`: the file to merge into.
++    output: Option<OsString>,
++    from: OsString,
++    to: OsString,
++}
++
++#[derive(Debug, PartialEq)]
++enum Parsed {
++    Run(Request),
++    Help,
++    Version,
++}
++
++/// A long option by its name or an unambiguous abbreviation, as getopt.
++fn long_option(name: &str) -> Result<(&'static str, Opt), String> {
++    if let Some(&(_, full, opt)) = OPTIONS.iter().find(|(_, full, _)| *full == name) {
++        return Ok((full, opt));
++    }
++    let matches: Vec<_> = OPTIONS
++        .iter()
++        .filter(|(_, full, _)| full.starts_with(name))
++        .collect();
++    match matches.as_slice() {
++        [(_, full, opt)] => Ok((full, *opt)),
++        [] => Err(format!("unrecognized option '--{name}'")),
++        _ => Err(format!("option '--{name}' is ambiguous")),
++    }
++}
++
++fn parse(args: Vec<OsString>) -> Result<Parsed, String> {
++    let mut args = args.into_iter();
++    let exe = args.next().unwrap_or_else(|| "sdiff".into());
++    let mut diff_args = vec![exe, OsString::from("-y")];
++    let mut output = None;
++    let mut operands = Vec::new();
++    let mut options_done = false;
++
++    let mut apply = |opt: Opt, value: Option<OsString>| -> Option<Parsed> {
++        match opt {
++            Opt::Output => output = value,
++            Opt::Flag(flag) => diff_args.push(flag.into()),
++            Opt::Value(prefix) => {
++                let mut arg = OsString::from(prefix);
++                arg.push(value.unwrap_or_default());
++                diff_args.push(arg);
++            }
++            Opt::Ignored | Opt::IgnoredValue => {}
++            Opt::Help => return Some(Parsed::Help),
++            Opt::Version => return Some(Parsed::Version),
++        }
++        None
++    };
++
++    while let Some(arg) = args.next() {
++        let bytes = arg.as_encoded_bytes();
++        if options_done || bytes == b"-" || !bytes.starts_with(b"-") {
++            operands.push(arg);
++            continue;
++        }
++        if bytes == b"--" {
++            options_done = true;
++            continue;
++        }
++        if let Some(long) = bytes.strip_prefix(b"--") {
++            let (name, value) = match long.iter().position(|&b| b == b'=') {
++                Some(i) => (&long[..i], Some(&long[i + 1..])),
++                None => (long, None),
++            };
++            let name = String::from_utf8_lossy(name);
++            let (full, opt) = long_option(&name)?;
++            let value = match (opt.takes_value(), value) {
++                // SAFETY: split after an ASCII '=' of a valid OsStr.
++                (true, Some(v)) => Some(unsafe { OsStr::from_encoded_bytes_unchecked(v) }.into()),
++                (true, None) => Some(
++                    args.next()
++                        .ok_or_else(|| format!("option '--{full}' requires an argument"))?,
++                ),
++                (false, Some(_)) => {
++                    return Err(format!("option '--{full}' doesn't allow an argument"))
++                }
++                (false, None) => None,
++            };
++            if let Some(parsed) = apply(opt, value) {
++                return Ok(parsed);
++            }
++            continue;
++        }
++        // Short options, possibly grouped; one with an argument takes the
++        // rest of the word, or else the next one.
++        let mut i = 1;
++        while i < bytes.len() {
++            let c = bytes[i];
++            let Some(&(_, _, opt)) = OPTIONS.iter().find(|(short, _, _)| *short == Some(c)) else {
++                return Err(format!("invalid option -- '{}'", c as char));
++            };
++            if opt.takes_value() {
++                let value = if i + 1 < bytes.len() {
++                    // SAFETY: split after an ASCII option letter.
++                    unsafe { OsStr::from_encoded_bytes_unchecked(&bytes[i + 1..]) }.into()
++                } else {
++                    args.next()
++                        .ok_or_else(|| format!("option requires an argument -- '{}'", c as char))?
++                };
++                if let Some(parsed) = apply(opt, Some(value)) {
++                    return Ok(parsed);
++                }
++                break;
++            }
++            if let Some(parsed) = apply(opt, None) {
++                return Ok(parsed);
++            }
++            i += 1;
++        }
++    }
++
++    let mut operands = operands.into_iter();
++    let (from, to) = match (operands.next(), operands.next(), operands.next()) {
++        (Some(from), Some(to), None) => (from, to),
++        (None, _, _) => {
++            return Err(format!(
++                "missing operand after \u{2018}{}\u{2019}",
++                diff_args[0].to_string_lossy()
++            ))
++        }
++        (Some(from), None, _) => {
++            return Err(format!(
++                "missing operand after \u{2018}{}\u{2019}",
++                from.to_string_lossy()
++            ))
++        }
++        (_, _, Some(extra)) => {
++            return Err(format!(
++                "extra operand \u{2018}{}\u{2019}",
++                extra.to_string_lossy()
++            ))
++        }
++    };
++    Ok(Parsed::Run(Request {
++        diff_args,
++        output,
++        from,
++        to,
++    }))
++}
++
++pub fn main<I: Iterator<Item = OsString>>(args: Peekable<I>) -> ExitCode {
++    let args: Vec<OsString> = args.collect();
++    // As GNU, messages name the program as it was run.
++    let exe = args
++        .first()
++        .map_or_else(|| "sdiff".into(), |a| a.to_string_lossy().into_owned());
++    let request = match parse(args) {
++        Ok(Parsed::Run(request)) => request,
++        Ok(Parsed::Help) => {
++            print!("{}", HELP.replacen("{}", &exe, 1));
++            return ExitCode::SUCCESS;
++        }
++        Ok(Parsed::Version) => {
++            println!("{exe} (uutils diffutils) {}", env!("CARGO_PKG_VERSION"));
++            return ExitCode::SUCCESS;
++        }
++        Err(message) => {
++            eprintln!("{exe}: {message}\n{exe}: Try '{exe} --help' for more information.");
++            return ExitCode::from(2);
++        }
++    };
++    let Request {
++        mut diff_args,
++        output,
++        from,
++        to,
++    } = request;
++    diff_args.extend(["--".into(), from, to]);
++    match output {
++        None => diff::main(diff_args.into_iter().peekable()),
++        Some(output) => match merge(&exe, diff_args, &output) {
++            Ok(Merge::Done { differs: false }) => ExitCode::SUCCESS,
++            Ok(Merge::Done { differs: true }) => ExitCode::from(1),
++            Ok(Merge::Quit) => ExitCode::from(2),
++            Err(message) => {
++                if !message.is_empty() {
++                    eprintln!("{exe}: {message}");
++                }
++                ExitCode::from(2)
++            }
++        },
++    }
++}
++
++enum Merge {
++    Done {
++        differs: bool,
++    },
++    /// `q`, or the end of the commands.
++    Quit,
++}
++
++/// What to do with a change.
++#[derive(Clone, Copy, Debug, PartialEq)]
++enum Command {
++    Left,
++    Right,
++    /// `s`: stop showing common lines.
++    Silent,
++    /// `v`: show common lines again.
++    Verbose,
++    Quit,
++    /// `e`, `eb`, `ed`, `el`/`e1`, `er`/`e2`: edit what the letter after
++    /// `e` names (nothing for a bare `e`), and use the result.
++    Edit(Option<u8>),
++}
++
++/// An answer to the `%` prompt, as GNU sdiff reads it: blanks are skipped,
++/// and anything but a command alone on its line is `None` (show the help).
++fn parse_command(line: &[u8]) -> Option<Command> {
++    let words: Vec<u8> = line
++        .iter()
++        .copied()
++        .filter(|&c| c == b'\n' || !c.is_ascii_whitespace())
++        .collect();
++    match words.as_slice() {
++        [b'l' | b'1', b'\n'] => Some(Command::Left),
++        [b'r' | b'2', b'\n'] => Some(Command::Right),
++        [b's', b'\n'] => Some(Command::Silent),
++        [b'v', b'\n'] => Some(Command::Verbose),
++        [b'q', b'\n'] => Some(Command::Quit),
++        [b'e', b'\n'] => Some(Command::Edit(None)),
++        [b'e', c @ (b'b' | b'd' | b'l' | b'1' | b'r' | b'2'), b'\n'] => {
++            Some(Command::Edit(Some(*c)))
++        }
++        _ => None,
++    }
++}
++
++/// "N" or "N,M", the lines a side of a change covers.
++fn line_range(start: usize, len: usize) -> String {
++    if len == 1 {
++        start.to_string()
++    } else {
++        format!("{start},{}", start + len - 1)
++    }
++}
++
++/// The text to edit for `e` followed by `kind`.
++fn edit_text(
++    kind: Option<u8>,
++    names: (&OsStr, &OsStr),
++    left: &[&[u8]],
++    right: &[&[u8]],
++    starts: (usize, usize),
++) -> Vec<u8> {
++    let mut text = Vec::new();
++    match kind {
++        Some(b'd') => {
++            if !left.is_empty() {
++                text.extend_from_slice(b"--- ");
++                text.extend_from_slice(names.0.as_encoded_bytes());
++                text.extend_from_slice(
++                    format!(" {}\n", line_range(starts.0, left.len())).as_bytes(),
++                );
++            }
++            text.extend(left.concat());
++            if !right.is_empty() {
++                text.extend_from_slice(b"+++ ");
++                text.extend_from_slice(names.1.as_encoded_bytes());
++                text.extend_from_slice(
++                    format!(" {}\n", line_range(starts.1, right.len())).as_bytes(),
++                );
++            }
++            text.extend(right.concat());
++        }
++        Some(b'b') => {
++            text.extend(left.concat());
++            text.extend(right.concat());
++        }
++        Some(b'l' | b'1') => text.extend(left.concat()),
++        Some(b'r' | b'2') => text.extend(right.concat()),
++        _ => {}
++    }
++    text
++}
++
++/// Writes `text` to a temporary file, runs the editor on it (`$EDITOR`, else
++/// `$VISUAL`, else `ed`) and returns what the file then holds.
++fn run_editor(text: &[u8]) -> Result<Vec<u8>, String> {
++    let dir = std::env::temp_dir();
++    let mut attempt = 0;
++    let (path, mut file) = loop {
++        let path = dir.join(format!("sdiff{}-{attempt}", std::process::id()));
++        match fs::OpenOptions::new()
++            .write(true)
++            .create_new(true)
++            .open(&path)
++        {
++            Ok(file) => break (path, file),
++            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && attempt < 100 => attempt += 1,
++            Err(e) => return Err(format!("{}: {e}", path.display())),
++        }
++    };
++    let result = (|| {
++        file.write_all(text)
++            .and_then(|()| file.flush())
++            .map_err(|e| format!("{}: {e}", path.display()))?;
++        drop(file);
++        let editor = std::env::var_os("EDITOR")
++            .or_else(|| std::env::var_os("VISUAL"))
++            .unwrap_or_else(|| "ed".into());
++        let name = editor.to_string_lossy();
++        match std::process::Command::new(&editor).arg(&path).status() {
++            Err(e) if e.kind() == io::ErrorKind::NotFound => {
++                return Err(format!(
++                    "subsidiary program \u{2018}{name}\u{2019} not found"
++                ))
++            }
++            Err(e) => {
++                return Err(format!(
++                    "subsidiary program \u{2018}{name}\u{2019} could not be invoked: {e}"
++                ))
++            }
++            Ok(status) if !status.success() => {
++                let how = status
++                    .code()
++                    .map_or_else(|| "killed".to_string(), |c| format!("exit status {c}"));
++                return Err(format!(
++                    "subsidiary program \u{2018}{name}\u{2019} failed ({how})"
++                ));
++            }
++            Ok(_) => {}
++        }
++        fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))
++    })();
++    let _ = fs::remove_file(&path);
++    result
++}
++
++fn read_input(exe: &OsString, path: &OsStr) -> Result<Vec<u8>, String> {
++    let result = if path == "-" {
++        let mut content = Vec::new();
++        io::stdin().read_to_end(&mut content).map(|_| content)
++    } else {
++        fs::read(path)
++    };
++    result.map_err(|e| {
++        report_failure_to_read_input_file(exe, &path.to_os_string(), &e);
++        String::new()
++    })
++}
++
++/// The interactive merge (`-o`): common lines are copied to `output`, and
++/// each change is shown side by side, then resolved by a command.
++fn merge(exe: &str, diff_args: Vec<OsString>, output: &OsStr) -> Result<Merge, String> {
++    let (params, _) = parse_params(diff_args.into_iter().peekable())?;
++    let mut from = params.from.clone();
++    let mut to = params.to.clone();
++    let is_dir = |p: &OsStr| p != "-" && Path::new(p).is_dir();
++    match (is_dir(&from), is_dir(&to)) {
++        (true, true) => return Err("both files to be compared are directories".into()),
++        (true, false) => {
++            let name = Path::new(&to).file_name().unwrap_or(to.as_ref());
++            from = Path::new(&from).join(name).into_os_string();
++        }
++        (false, true) => {
++            let name = Path::new(&from).file_name().unwrap_or(from.as_ref());
++            to = Path::new(&to).join(name).into_os_string();
++        }
++        (false, false) => {}
++    }
++    let exe_os = OsString::from(exe);
++    let from_content = read_input(&exe_os, &from)?;
++    let to_content = read_input(&exe_os, &to)?;
++    let file = fs::File::create(output)
++        .map_err(|e| format!("{}: {}", output.to_string_lossy(), describe(&e)))?;
++    let mut merged = BufWriter::new(file);
++
++    let write_err = |e: io::Error| format!("{}: {}", output.to_string_lossy(), describe(&e));
++    let show_err = |e: io::Error| format!("standard output: {}", describe(&e));
++
++    let mut layout = Layout::new(&params);
++    let mut stdout = io::stdout().lock();
++    let mut stdin = io::stdin().lock();
++    let mut differs = false;
++    for piece in pieces(&from_content, &to_content, &params) {
++        match piece {
++            Piece::Common { left, right } => {
++                merged.write_all(left).map_err(write_err)?;
++                layout
++                    .print_common(left, right, &mut stdout)
++                    .map_err(show_err)?;
++            }
++            Piece::Change {
++                left,
++                right,
++                left_start,
++                right_start,
++            } => {
++                differs = true;
++                layout
++                    .print_change(&left, &right, &mut stdout)
++                    .map_err(show_err)?;
++                loop {
++                    stdout
++                        .write_all(b"%")
++                        .and_then(|()| stdout.flush())
++                        .map_err(show_err)?;
++                    let mut line = Vec::new();
++                    let n = stdin
++                        .read_until(b'\n', &mut line)
++                        .map_err(|e| format!("standard input: {}", describe(&e)))?;
++                    if n == 0 {
++                        merged.flush().map_err(write_err)?;
++                        return Ok(Merge::Quit);
++                    }
++                    match parse_command(&line) {
++                        None => eprint!("{COMMANDS_HELP}"),
++                        Some(Command::Left) => {
++                            merged.write_all(&left.concat()).map_err(write_err)?;
++                            break;
++                        }
++                        Some(Command::Right) => {
++                            merged.write_all(&right.concat()).map_err(write_err)?;
++                            break;
++                        }
++                        Some(Command::Silent) => layout.set_suppress_common_lines(true),
++                        Some(Command::Verbose) => layout.set_suppress_common_lines(false),
++                        Some(Command::Quit) => {
++                            merged.flush().map_err(write_err)?;
++                            return Ok(Merge::Quit);
++                        }
++                        Some(Command::Edit(kind)) => {
++                            let text = edit_text(
++                                kind,
++                                (&from, &to),
++                                &left,
++                                &right,
++                                (left_start, right_start),
++                            );
++                            merged.flush().map_err(write_err)?;
++                            let edited = run_editor(&text)?;
++                            merged.write_all(&edited).map_err(write_err)?;
++                            break;
++                        }
++                    }
++                }
++            }
++        }
++    }
++    merged.flush().map_err(write_err)?;
++    stdout.flush().map_err(show_err)?;
++    Ok(Merge::Done { differs })
++}
++
++/// An I/O error as C's strerror, without Rust's " (os error N)".
++fn describe(error: &io::Error) -> String {
++    let text = error.to_string();
++    match text.find(" (os error ") {
++        Some(i) => text[..i].to_string(),
++        None => text,
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn args(list: &[&str]) -> Vec<OsString> {
++        list.iter().map(OsString::from).collect()
++    }
++
++    fn request(list: &[&str]) -> Request {
++        match parse(args(list)) {
++            Ok(Parsed::Run(request)) => request,
++            other => panic!("{other:?}"),
++        }
++    }
++
++    #[test]
++    fn options_become_diff_options() {
++        let r = request(&["sdiff", "-W", "-w", "60", "-ls", "--tabsize=4", "a", "b"]);
++        assert_eq!(
++            r.diff_args,
++            args(&[
++                "sdiff",
++                "-y",
++                "-w",
++                "--width=60",
++                "--left-column",
++                "--suppress-common-lines",
++                "--tabsize=4"
++            ])
++        );
++        assert_eq!((r.from, r.to, r.output), ("a".into(), "b".into(), None));
++    }
++
++    #[test]
++    fn output_forms() {
++        for list in [
++            &["sdiff", "-o", "m", "a", "b"][..],
++            &["sdiff", "-om", "a", "b"],
++            &["sdiff", "-so", "m", "a", "b"],
++            &["sdiff", "--output=m", "a", "b"],
++            &["sdiff", "--out", "m", "a", "b"],
++        ] {
++            assert_eq!(request(list).output, Some("m".into()), "{list:?}");
++        }
++    }
++
++    #[test]
++    fn operands() {
++        assert_eq!(request(&["sdiff", "--", "-a", "-"]).from, "-a");
++        assert!(parse(args(&["sdiff"]))
++            .unwrap_err()
++            .contains("missing operand after"));
++        assert!(parse(args(&["sdiff", "a"]))
++            .unwrap_err()
++            .contains("\u{2018}a\u{2019}"));
++        assert!(parse(args(&["sdiff", "a", "b", "c"]))
++            .unwrap_err()
++            .contains("extra operand"));
++        assert!(parse(args(&["sdiff", "-q", "a", "b"]))
++            .unwrap_err()
++            .contains("invalid option"));
++        assert!(parse(args(&["sdiff", "--ignore", "a", "b"]))
++            .unwrap_err()
++            .contains("ambiguous"));
++        assert!(parse(args(&["sdiff", "a", "b", "-o"]))
++            .unwrap_err()
++            .contains("requires"));
++        assert_eq!(parse(args(&["sdiff", "--help"])), Ok(Parsed::Help));
++        assert_eq!(parse(args(&["sdiff", "-v"])), Ok(Parsed::Version));
++    }
++
++    #[test]
++    fn commands() {
++        assert_eq!(parse_command(b"l\n"), Some(Command::Left));
++        assert_eq!(parse_command(b"  2 \n"), Some(Command::Right));
++        assert_eq!(parse_command(b"e\n"), Some(Command::Edit(None)));
++        assert_eq!(parse_command(b"e b\n"), Some(Command::Edit(Some(b'b'))));
++        assert_eq!(parse_command(b"e1\n"), Some(Command::Edit(Some(b'1'))));
++        assert_eq!(parse_command(b"\n"), None);
++        assert_eq!(parse_command(b"l"), None);
++        assert_eq!(parse_command(b"lr\n"), None);
++        assert_eq!(parse_command(b"ex\n"), None);
++    }
++
++    #[test]
++    fn edit_headers() {
++        let left: Vec<&[u8]> = vec![b"b\n", b"b2\n"];
++        let right: Vec<&[u8]> = vec![b"B\n"];
++        let names = (OsStr::new("L"), OsStr::new("R"));
++        assert_eq!(
++            edit_text(Some(b'd'), names, &left, &right, (2, 2)),
++            b"--- L 2,3\nb\nb2\n+++ R 2\nB\n"
++        );
++        assert_eq!(
++            edit_text(Some(b'd'), names, &[], &right, (6, 7)),
++            b"+++ R 7\nB\n"
++        );
++        assert_eq!(
++            edit_text(Some(b'b'), names, &left, &right, (2, 2)),
++            b"b\nb2\nB\n"
++        );
++        assert_eq!(edit_text(None, names, &left, &right, (2, 2)), b"");
++    }
++}
+diff --git a/src/side_diff.rs b/src/side_diff.rs
+index c6662d0e35a26a070c8a0fd0b930483e6521e9d9..e777e0722399f191777ae8eb950422e90639dfbf 100644
+--- a/src/side_diff.rs
++++ b/src/side_diff.rs
+@@ -265,19 +265,26 @@ fn print_sdiff_line<T: Write>(
+     Ok(())
+ }
+ 
+-/// Writes the side by side diff of the two files to `output`. Returns an
+-/// empty vector when the files have no differences, else a non-empty one
+-/// (the caller only looks at that).
+-pub fn diff<T: Write>(
+-    from_file: &[u8],
+-    to_file: &[u8],
+-    output: &mut T,
+-    params: &Params,
+-) -> Vec<u8> {
++/// A part of the side by side comparison: a common line, or a change.
++#[derive(Debug, PartialEq)]
++pub enum Piece<'a> {
++    /// A line of both files (equal, or equal as the options compare lines).
++    Common { left: &'a [u8], right: &'a [u8] },
++    /// Lines deleted from the first file and inserted from the second;
++    /// `left_start` and `right_start` are the 1-based numbers of the first
++    /// lines (the line before, if there are none).
++    Change {
++        left: Vec<&'a [u8]>,
++        right: Vec<&'a [u8]>,
++        left_start: usize,
++        right_start: usize,
++    },
++}
++
++/// Splits the comparison of the two files into common lines and changes.
++pub fn pieces<'a>(from_file: &'a [u8], to_file: &'a [u8], params: &Params) -> Vec<Piece<'a>> {
+     let mut left_lines = comparison_lines_inclusive(from_file, params);
+     let mut right_lines = comparison_lines_inclusive(to_file, params);
+-    let config = Config::new(params.width, params.tabsize, params.expand_tabs);
+-
+     if left_lines.last().is_some_and(|l| l.raw.is_empty()) {
+         left_lines.pop();
+     }
+@@ -285,52 +292,126 @@ pub fn diff<T: Write>(
+         right_lines.pop();
+     }
+ 
+-    // As GNU diff: within a change, the first deleted and inserted lines are
+-    // shown side by side with "|", the rest with "<" or ">".
+-    let mut differs = false;
+-    let mut deleted: Vec<&[u8]> = Vec::new();
+-    let mut inserted: Vec<&[u8]> = Vec::new();
+-    let flush = |deleted: &mut Vec<&[u8]>, inserted: &mut Vec<&[u8]>, output: &mut T| -> std::io::Result<()> {
+-        let paired = min(deleted.len(), inserted.len());
++    let mut pieces = Vec::new();
++    let (mut left_no, mut right_no) = (0, 0);
++    let mut left: Vec<&[u8]> = Vec::new();
++    let mut right: Vec<&[u8]> = Vec::new();
++    let flush = |pieces: &mut Vec<Piece<'a>>,
++                 left: &mut Vec<&'a [u8]>,
++                 right: &mut Vec<&'a [u8]>,
++                 left_no: usize,
++                 right_no: usize| {
++        if left.is_empty() && right.is_empty() {
++            return;
++        }
++        let start = |no: usize, len: usize| if len == 0 { no } else { no + 1 - len };
++        pieces.push(Piece::Change {
++            left_start: start(left_no, left.len()),
++            right_start: start(right_no, right.len()),
++            left: std::mem::take(left),
++            right: std::mem::take(right),
++        });
++    };
++    for result in diff::slice(&left_lines, &right_lines) {
++        match result {
++            Result::Left(line) => {
++                left_no += 1;
++                left.push(line.raw);
++            }
++            Result::Right(line) => {
++                right_no += 1;
++                right.push(line.raw);
++            }
++            Result::Both(l, r) => {
++                flush(&mut pieces, &mut left, &mut right, left_no, right_no);
++                left_no += 1;
++                right_no += 1;
++                pieces.push(Piece::Common {
++                    left: l.raw,
++                    right: r.raw,
++                });
++            }
++        }
++    }
++    flush(&mut pieces, &mut left, &mut right, left_no, right_no);
++    pieces
++}
++
++/// The side by side layout of lines, for the options in `params`.
++pub struct Layout {
++    config: Config,
++    suppress_common_lines: bool,
++    left_column: bool,
++}
++
++impl Layout {
++    pub fn new(params: &Params) -> Self {
++        Self {
++            config: Config::new(params.width, params.tabsize, params.expand_tabs),
++            suppress_common_lines: params.suppress_common_lines,
++            left_column: params.left_column,
++        }
++    }
++
++    /// Whether common lines are left out (sdiff's `s` and `v` commands).
++    pub fn set_suppress_common_lines(&mut self, suppress: bool) {
++        self.suppress_common_lines = suppress;
++    }
++
++    /// Prints a common line (nothing with `--suppress-common-lines`).
++    pub fn print_common<T: Write>(
++        &self,
++        left: &[u8],
++        right: &[u8],
++        out: &mut T,
++    ) -> std::io::Result<()> {
++        if self.suppress_common_lines {
++            Ok(())
++        } else if self.left_column {
++            print_sdiff_line(Some(left), b'(', None, &self.config, out)
++        } else {
++            print_sdiff_line(Some(left), b' ', Some(right), &self.config, out)
++        }
++    }
++
++    /// Prints a change as GNU diff: the first deleted and inserted lines side
++    /// by side with "|", the rest with "<" or ">".
++    pub fn print_change<T: Write>(
++        &self,
++        left: &[&[u8]],
++        right: &[&[u8]],
++        out: &mut T,
++    ) -> std::io::Result<()> {
++        let paired = min(left.len(), right.len());
+         for i in 0..paired {
+-            print_sdiff_line(Some(deleted[i]), b'|', Some(inserted[i]), &config, output)?;
++            print_sdiff_line(Some(left[i]), b'|', Some(right[i]), &self.config, out)?;
+         }
+-        for line in &deleted[paired..] {
+-            print_sdiff_line(Some(line), b'<', None, &config, output)?;
++        for line in &left[paired..] {
++            print_sdiff_line(Some(line), b'<', None, &self.config, out)?;
+         }
+-        for line in &inserted[paired..] {
+-            print_sdiff_line(None, b'>', Some(line), &config, output)?;
++        for line in &right[paired..] {
++            print_sdiff_line(None, b'>', Some(line), &self.config, out)?;
+         }
+-        deleted.clear();
+-        inserted.clear();
+         Ok(())
+-    };
++    }
++}
+ 
+-    let result = (|| -> std::io::Result<()> {
+-        for result in diff::slice(&left_lines, &right_lines) {
+-            match result {
+-                Result::Left(line) => {
+-                    differs = true;
+-                    deleted.push(line.raw);
+-                }
+-                Result::Right(line) => {
+-                    differs = true;
+-                    inserted.push(line.raw);
+-                }
+-                Result::Both(left, right) => {
+-                    flush(&mut deleted, &mut inserted, output)?;
+-                    if params.suppress_common_lines {
+-                        // Not shown.
+-                    } else if params.left_column {
+-                        print_sdiff_line(Some(left.raw), b'(', None, &config, output)?;
+-                    } else {
+-                        print_sdiff_line(Some(left.raw), b' ', Some(right.raw), &config, output)?;
+-                    }
+-                }
+-            }
+-        }
+-        flush(&mut deleted, &mut inserted, output)
+-    })();
++/// Writes the side by side diff of the two files to `output`. Returns an
++/// empty vector when the files have no differences, else a non-empty one
++/// (the caller only looks at that).
++pub fn diff<T: Write>(
++    from_file: &[u8],
++    to_file: &[u8],
++    output: &mut T,
++    params: &Params,
++) -> Vec<u8> {
++    let pieces = pieces(from_file, to_file, params);
++    let layout = Layout::new(params);
++    let differs = pieces.iter().any(|p| matches!(p, Piece::Change { .. }));
++    let result = pieces.iter().try_for_each(|piece| match piece {
++        Piece::Common { left, right } => layout.print_common(left, right, output),
++        Piece::Change { left, right, .. } => layout.print_change(left, right, output),
++    });
+     // A closed output (as with `| head`) ends the listing; the status still
+     // says whether the files differ.
+     let _ = result;
+@@ -409,9 +490,24 @@ mod tests {
+         #[case::added_line(b"", b"new line", b"\t\t\t\t\t\t\t      >\tnew line", true)]
+         #[case::removed_line(b"old line", b"", b"old line\t\t\t\t\t\t      <", true)]
+         #[case::multiple_changes(b"line1\nline2\nline3", b"line1\nmodified\nline4", b"line1\t\t\t\t\t\t\t\tline1\nline2\t\t\t\t\t\t\t      |\tmodified\nline3\t\t\t\t\t\t\t      |\tline4", true)]
+-        #[case::unicode_and_special_chars(b"\xc3\xa1\t\xe2\x82\xac", b"\xe2\x82\xac\t\xf0\x9f\x98\x8a", b"\xc3\xa1\t\xe2\x82\xac\t\t\t\t\t\t      |\t\xe2\x82\xac\t\xf0\x9f\x98\x8a", true)]
+-        #[case::mixed_whitespace(b"  \tspaces", b"\t\t tabs", b"  \tspaces\t\t\t\t\t\t      |\t\t\t tabs", true)]
+-        #[case::partially_matching_lines(b"match\nchange", b"match\nupdated", b"match\t\t\t\t\t\t\t\tmatch\nchange\t\t\t\t\t\t\t      |\tupdated", true)]
++        #[case::unicode_and_special_chars(
++            b"\xc3\xa1\t\xe2\x82\xac",
++            b"\xe2\x82\xac\t\xf0\x9f\x98\x8a",
++            b"\xc3\xa1\t\xe2\x82\xac\t\t\t\t\t\t      |\t\xe2\x82\xac\t\xf0\x9f\x98\x8a",
++            true
++        )]
++        #[case::mixed_whitespace(
++            b"  \tspaces",
++            b"\t\t tabs",
++            b"  \tspaces\t\t\t\t\t\t      |\t\t\t tabs",
++            true
++        )]
++        #[case::partially_matching_lines(
++            b"match\nchange",
++            b"match\nupdated",
++            b"match\t\t\t\t\t\t\t\tmatch\nchange\t\t\t\t\t\t\t      |\tupdated",
++            true
++        )]
+         #[case::interleaved_add_remove(b"A\nB\nC\nD", b"B\nX\nD\nY", b"A\t\t\t\t\t\t\t      <\nB\t\t\t\t\t\t\t\tB\nC\t\t\t\t\t\t\t      |\tX\nD\t\t\t\t\t\t\t      \\\tD\n\t\t\t\t\t\t\t      >\tY", true)]
+         #[case::swapped_lines(b"1\n2\n3\n4", b"4\n3\n2\n1", b"1\t\t\t\t\t\t\t      |\t4\n2\t\t\t\t\t\t\t      <\n3\t\t\t\t\t\t\t\t3\n4\t\t\t\t\t\t\t      \\\t2\n\t\t\t\t\t\t\t      >\t1", true)]
+         #[case::gap_between_changes(b"Start\nKeep1\nRemove\nKeep2\nEnd", b"Start\nNew1\nKeep1\nKeep2\nNew2\nEnd", b"Start\t\t\t\t\t\t\t\tStart\n\t\t\t\t\t\t\t      >\tNew1\nKeep1\t\t\t\t\t\t\t\tKeep1\nRemove\t\t\t\t\t\t\t      <\nKeep2\t\t\t\t\t\t\t\tKeep2\n\t\t\t\t\t\t\t      >\tNew2\nEnd\t\t\t\t\t\t\t\tEnd", true)]
+diff --git a/tests/by-util/test_sdiff.rs b/tests/by-util/test_sdiff.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..3550a35f6dcc83989d077b10166f11011c7569c7
+--- /dev/null
++++ b/tests/by-util/test_sdiff.rs
+@@ -0,0 +1,162 @@
++// This file is part of the uutils diffutils package.
++//
++// For the full copyright and license information, please view the LICENSE-*
++// files that was distributed with this source code.
++
++// The expected outputs are GNU sdiff 3.12's.
++
++use uutests::{at_and_ts, new_ucmd};
++
++const LEFT: &str = "a\nb\nb2\nc\nd\ne\nf\n";
++const RIGHT: &str = "a\nB\nc\nd\nE\nf\ng\n";
++
++const SIDE_BY_SIDE: &str = "a\t\t\ta\nb\t\t   |\tB\nb2\t\t   <\nc\t\t\tc\nd\t\t\td\n\
++                            e\t\t   |\tE\nf\t\t\tf\n\t\t   >\tg\n";
++
++#[test]
++fn side_by_side_without_output() {
++    let (at, ts) = at_and_ts!();
++    at.write("L", LEFT);
++    at.write("R", RIGHT);
++    ts.ucmd()
++        .args(&["-w", "40", "L", "R"])
++        .run()
++        .code_is(1)
++        .stdout_is(SIDE_BY_SIDE)
++        .no_stderr();
++}
++
++#[test]
++fn sdiff_options_are_translated() {
++    // -W is diff's -w (ignore all white space), -w the width.
++    let (at, ts) = at_and_ts!();
++    at.write("L", "a b\n");
++    at.write("R", "ab\n");
++    ts.ucmd()
++        .args(&["-W", "-w", "20", "L", "R"])
++        .succeeds()
++        .stdout_is("a b\tab\n");
++}
++
++#[test]
++fn merge_left_and_right() {
++    let (at, ts) = at_and_ts!();
++    at.write("L", LEFT);
++    at.write("R", RIGHT);
++    ts.ucmd()
++        .args(&["-w", "40", "-o", "out", "L", "R"])
++        .pipe_in("l\nr\nr\n")
++        .run()
++        .code_is(1)
++        .stdout_is(
++            "a\t\t\ta\nb\t\t   |\tB\nb2\t\t   <\n%c\t\t\tc\nd\t\t\td\n\
++             e\t\t   |\tE\n%f\t\t\tf\n\t\t   >\tg\n%",
++        )
++        .no_stderr();
++    assert_eq!(at.read("out"), "a\nb\nb2\nc\nd\nE\nf\ng\n");
++}
++
++#[test]
++fn merge_silent_verbose_and_quit() {
++    let (at, ts) = at_and_ts!();
++    at.write("L", LEFT);
++    at.write("R", RIGHT);
++    ts.ucmd()
++        .args(&["-w", "40", "-s", "-o", "out", "L", "R"])
++        .pipe_in("v\nr\nl\nq\n")
++        .run()
++        .code_is(2)
++        .stdout_is(
++            "b\t\t   |\tB\nb2\t\t   <\n%%c\t\t\tc\nd\t\t\td\n\
++             e\t\t   |\tE\n%f\t\t\tf\n\t\t   >\tg\n%",
++        );
++    assert_eq!(at.read("out"), "a\nB\nc\nd\ne\nf\n");
++}
++
++#[test]
++fn merge_end_of_input_is_quit() {
++    let (at, ts) = at_and_ts!();
++    at.write("L", LEFT);
++    at.write("R", RIGHT);
++    ts.ucmd()
++        .args(&["-o", "out", "L", "R"])
++        .pipe_in("l\n")
++        .run()
++        .code_is(2);
++    assert_eq!(at.read("out"), "a\nb\nb2\nc\nd\n");
++}
++
++#[test]
++#[cfg(unix)]
++fn merge_edit_with_headers_and_help() {
++    let (at, ts) = at_and_ts!();
++    at.write("L", LEFT);
++    at.write("R", RIGHT);
++    ts.ucmd()
++        .args(&["-w", "40", "-o", "out", "L", "R"])
++        .env("EDITOR", "cat")
++        .pipe_in("ed\nx\ne\n2\n")
++        .run()
++        .code_is(1)
++        .stdout_is(
++            "a\t\t\ta\nb\t\t   |\tB\nb2\t\t   <\n%--- L 2,3\nb\nb2\n+++ R 2\nB\n\
++             c\t\t\tc\nd\t\t\td\ne\t\t   |\tE\n%%f\t\t\tf\n\t\t   >\tg\n%",
++        )
++        .stderr_contains("ed:\tEdit then use both versions, each decorated with a header.\n");
++    assert_eq!(
++        at.read("out"),
++        "a\n--- L 2,3\nb\nb2\n+++ R 2\nB\nc\nd\nf\ng\n"
++    );
++}
++
++#[test]
++#[cfg(unix)]
++fn merge_editor_failure() {
++    let (at, ts) = at_and_ts!();
++    at.write("L", LEFT);
++    at.write("R", RIGHT);
++    ts.ucmd()
++        .args(&["-o", "out", "L", "R"])
++        .env("EDITOR", "false")
++        .pipe_in("eb\n")
++        .run()
++        .code_is(2)
++        .stderr_contains("subsidiary program \u{2018}false\u{2019} failed (exit status 1)");
++    assert_eq!(at.read("out"), "a\n");
++}
++
++#[test]
++fn identical_files_merge() {
++    let (at, ts) = at_and_ts!();
++    at.write("A", "x\ny\n");
++    ts.ucmd()
++        .args(&["-o", "out", "A", "A"])
++        .succeeds()
++        .stdout_is("x\t\t\t\t\t\t\t\tx\ny\t\t\t\t\t\t\t\ty\n");
++    assert_eq!(at.read("out"), "x\ny\n");
++}
++
++#[test]
++fn directories_with_output() {
++    let (at, ts) = at_and_ts!();
++    at.mkdir("d");
++    ts.ucmd()
++        .args(&["-o", "out", "d", "d"])
++        .run()
++        .code_is(2)
++        .stderr_contains("both files to be compared are directories");
++}
++
++#[test]
++fn operand_errors() {
++    new_ucmd!()
++        .arg("a")
++        .run()
++        .code_is(2)
++        .stderr_contains("missing operand after \u{2018}a\u{2019}");
++    new_ucmd!()
++        .args(&["a", "b", "c"])
++        .run()
++        .code_is(2)
++        .stderr_contains("extra operand \u{2018}c\u{2019}");
++}
+diff --git a/tests/tests.rs b/tests/tests.rs
+index 2a1076f63714b2fab7fe04d15650d2bb840aa317..0ce87c9dcd6c84dea65035c1c14d4d0f00355add 100644
+--- a/tests/tests.rs
++++ b/tests/tests.rs
+@@ -22,3 +22,6 @@ mod test_cmp;
+ 
+ #[path = "by-util/test_diff.rs"]
+ mod test_diff;
++
++#[path = "by-util/test_sdiff.rs"]
++mod test_sdiff;

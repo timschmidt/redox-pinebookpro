@@ -1,0 +1,32 @@
+From 90160e4e7b7d614cc48ff699448dd945bc8ffe9e Mon Sep 17 00:00:00 2001
+From: Timothy Schmidt <timschmidt@gmail.com>
+Date: Thu, 17 Dec 2026 00:12:21 -0500
+Subject: [PATCH] Redox: load averages from /scheme/sys/loadavg
+
+The kernel now keeps load averages (in /proc/loadavg's format); w and
+top show them. sysinfo's branch reads the same file.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/src/uu/w/src/w.rs b/src/uu/w/src/w.rs
+index bc06b80bef56db7a4805e20195144e07a2e0698d..b8f4a318b7d902d21050e0d45900bb67edde3fef 100644
+--- a/src/uu/w/src/w.rs
++++ b/src/uu/w/src/w.rs
+@@ -59,9 +59,15 @@ pub mod redox {
+         0
+     }
+ 
+-    /// The kernel keeps no load average.
++    /// The kernel's averages, in /proc/loadavg's format.
+     pub fn get_loadavg() -> UResult<(f64, f64, f64)> {
+-        Err(USimpleError::new(1, "no load average on Redox"))
++        let error = || USimpleError::new(1, "could not retrieve the load average");
++        let text = std::fs::read_to_string("/scheme/sys/loadavg").map_err(|_| error())?;
++        let mut loads = text.split_whitespace().map(str::parse::<f64>);
++        match (loads.next(), loads.next(), loads.next()) {
++            (Some(Ok(one)), Some(Ok(five)), Some(Ok(fifteen))) => Ok((one, five, fifteen)),
++            _ => Err(error()),
++        }
+     }
+ }
+ 

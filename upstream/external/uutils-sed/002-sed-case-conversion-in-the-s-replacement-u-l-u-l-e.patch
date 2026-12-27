@@ -1,0 +1,326 @@
+From c6f1fc470c1ee3c67f04adeb36001cd508e71f40 Mon Sep 17 00:00:00 2001
+From: Timothy Schmidt <timschmidt@gmail.com>
+Date: Wed, 23 Dec 2026 23:58:18 -0500
+Subject: [PATCH] sed: case conversion in the s replacement (\U, \L, \u, \l,
+ \E)
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+GNU sed's case conversions were read as unknown escapes, so
+`s/\w\+/\u&/g` wrote "uone utwo" instead of "One Two".
+
+\U and \L convert the rest of the replacement until \E or the other one,
+\u and \l the next character; \U, \L and \E cancel a pending \u or \l,
+as GNU sed does. Characters keep their length (ß stays ß in upper case).
+In byte mode only ASCII letters change.
+
+\u with four hex digits and \U with eight stay Unicode escapes, the
+documented extension; extensions.md lists the difference.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/docs/src/extensions.md b/docs/src/extensions.md
+index 4c79de7d86dd8e07a848d5631ba765bdccb60277..d8ed0f17c00e4e2b64d5075c41ad6f6b059b3ced 100644
+--- a/docs/src/extensions.md
++++ b/docs/src/extensions.md
+@@ -61,6 +61,11 @@ that aren't compatible with GNU sed or POSIX.
+   escapes rather than as octal UTF-8 byte sequences.
+ 
+ ## Incompatibilities
++* In the replacement of `s`, the GNU case conversions `\U`, `\L`, `\u`, `\l`
++  and `\E` are supported, but `\u` followed by four hex digits and `\U`
++  followed by eight are Unicode escapes (see above), where GNU _sed_ converts
++  the case of those digits. Without a UTF-8 locale only ASCII letters change
++  case; GNU _sed_ turns other bytes into 0xFF there.
+ * Similarly to GNU _sed_, input is processed as raw bytes or as valid UTF-8
+   (this includes 7-bit ASCII) based on the locale as specified by the
+   `LC_ALL`, `LC_CTYPE`, and `LANG` environment variables,
+diff --git a/src/sed/command.rs b/src/sed/command.rs
+index b95b41befb4568da19b32cece3252377c75e55d9..b9985197bd04fa7e6fe97f03f29cde492115a7e9 100644
+--- a/src/sed/command.rs
++++ b/src/sed/command.rs
+@@ -121,9 +121,98 @@ pub enum Address {
+ #[derive(Debug)]
+ /// A single part of an RE replacement
+ pub enum ReplacementPart {
+-    Literal(Vec<u8>), // Normal text
+-    WholeMatch,       // &
+-    Group(u32),       // \1 to \9
++    Literal(Vec<u8>),     // Normal text
++    WholeMatch,           // &
++    Group(u32),           // \1 to \9
++    Case(CaseConversion), // \U, \L, \u, \l, \E (GNU extension)
++}
++
++/// Case conversion of the replacement text that follows (GNU extension).
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum CaseConversion {
++    /// `\U`: upper case until `\L` or `\E`
++    Upper,
++    /// `\L`: lower case until `\U` or `\E`
++    Lower,
++    /// `\u`: upper case for the next character
++    UpperNext,
++    /// `\l`: lower case for the next character
++    LowerNext,
++    /// `\E`: end of `\U` or `\L`
++    End,
++}
++
++/// Writes replacement text, applying the case conversions met so far.
++struct CaseWriter<'a> {
++    out: &'a mut Vec<u8>,
++    utf8: bool,
++    /// `\U` (true) or `\L` (false) in force
++    mode: Option<bool>,
++    /// `\u` (true) or `\l` (false) waiting for a character
++    next: Option<bool>,
++}
++
++impl CaseWriter<'_> {
++    fn set(&mut self, conversion: CaseConversion) {
++        match conversion {
++            CaseConversion::UpperNext => self.next = Some(true),
++            CaseConversion::LowerNext => self.next = Some(false),
++            // As in GNU sed, these also cancel a pending \u or \l.
++            CaseConversion::Upper => (self.mode, self.next) = (Some(true), None),
++            CaseConversion::Lower => (self.mode, self.next) = (Some(false), None),
++            CaseConversion::End => (self.mode, self.next) = (None, None),
++        }
++    }
++
++    /// The case-converted character, kept as is when it would become several
++    /// (`ß` stays `ß` in upper case), as GNU sed does.
++    fn convert(c: char, upper: bool) -> char {
++        let mut converted = String::new();
++        if upper {
++            converted.extend(c.to_uppercase());
++        } else {
++            converted.extend(c.to_lowercase());
++        }
++        let mut chars = converted.chars();
++        match (chars.next(), chars.next()) {
++            (Some(single), None) => single,
++            _ => c,
++        }
++    }
++
++    fn write(&mut self, text: &[u8]) {
++        if self.mode.is_none() && self.next.is_none() {
++            self.out.extend_from_slice(text);
++            return;
++        }
++        if !self.utf8 {
++            // ASCII letters only; other bytes are kept (GNU sed makes them 0xff).
++            for &b in text {
++                let upper = self.next.take().or(self.mode);
++                self.out.push(match upper {
++                    Some(true) => b.to_ascii_uppercase(),
++                    Some(false) => b.to_ascii_lowercase(),
++                    None => b,
++                });
++            }
++            return;
++        }
++        for chunk in text.utf8_chunks() {
++            for c in chunk.valid().chars() {
++                let c = match self.next.take().or(self.mode) {
++                    Some(upper) => Self::convert(c, upper),
++                    None => c,
++                };
++                let mut buf = [0; 4];
++                self.out
++                    .extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
++            }
++            if !chunk.invalid().is_empty() {
++                self.next = None;
++                self.out.extend_from_slice(chunk.invalid());
++            }
++        }
++    }
+ }
+ 
+ // The maximum value allowed in regex quantifier
+@@ -146,6 +235,8 @@ pub struct ReplacementTemplate {
+     /// With `--posix`, like GNU sed, a reference to a group the RE lacks
+     /// expands to nothing instead of being an error.
+     pub missing_groups_are_empty: bool,
++    /// Case conversions convert characters (UTF-8) rather than ASCII bytes.
++    pub utf8: bool,
+ }
+ 
+ impl Default for ReplacementTemplate {
+@@ -172,6 +263,16 @@ impl ReplacementTemplate {
+             max_group_number: max_group_number.try_into().unwrap(),
+             max_group_location: None,
+             missing_groups_are_empty: false,
++            utf8: true,
++        }
++    }
++
++    fn case_writer<'a>(&self, out: &'a mut Vec<u8>) -> CaseWriter<'a> {
++        CaseWriter {
++            out,
++            utf8: self.utf8,
++            mode: None,
++            next: None,
+         }
+     }
+ 
+@@ -195,20 +296,21 @@ impl ReplacementTemplate {
+             );
+         }
+ 
++        let mut writer = self.case_writer(&mut result);
+         for part in &self.parts {
+             match part {
+-                ReplacementPart::Literal(s) => result.extend_from_slice(s),
++                ReplacementPart::Literal(s) => writer.write(s),
+ 
+                 ReplacementPart::WholeMatch => {
+-                    result
+-                        .extend_from_slice(caps.get(0)?.map(|m| m.as_bytes()).unwrap_or_default());
++                    writer.write(caps.get(0)?.map(|m| m.as_bytes()).unwrap_or_default());
+                 }
+ 
+                 ReplacementPart::Group(n) => {
+                     let i: usize = (*n).try_into().unwrap();
+-                    result
+-                        .extend_from_slice(caps.get(i)?.map(|m| m.as_bytes()).unwrap_or_default());
++                    writer.write(caps.get(i)?.map(|m| m.as_bytes()).unwrap_or_default());
+                 }
++
++                ReplacementPart::Case(conversion) => writer.set(*conversion),
+             }
+         }
+ 
+@@ -219,15 +321,18 @@ impl ReplacementTemplate {
+     pub fn apply_match(&self, m: &Match) -> Vec<u8> {
+         let mut result = Vec::new();
+ 
++        let mut writer = self.case_writer(&mut result);
+         for part in &self.parts {
+             match part {
+-                ReplacementPart::Literal(s) => result.extend_from_slice(s),
++                ReplacementPart::Literal(s) => writer.write(s),
+ 
+-                ReplacementPart::WholeMatch => result.extend_from_slice(m.as_bytes()),
++                ReplacementPart::WholeMatch => writer.write(m.as_bytes()),
+ 
+                 ReplacementPart::Group(_) => {
+                     panic!("unexpected Regex group replacement")
+                 }
++
++                ReplacementPart::Case(conversion) => writer.set(*conversion),
+             }
+         }
+         result
+diff --git a/src/sed/compiler.rs b/src/sed/compiler.rs
+index 070ee3aad27c2daee329b824bb7d4393234bc1aa..a4b159ac1b8ef3517feac65a2dbdc24fbad8e965 100644
+--- a/src/sed/compiler.rs
++++ b/src/sed/compiler.rs
+@@ -9,8 +9,9 @@
+ // file that was distributed with this source code.
+ 
+ use crate::sed::command::{
+-    Address, CharacterMode, Command, CommandData, ParsedTransliteration, ProcessingContext,
+-    RegexMode, ReplacementPart, ReplacementTemplate, Substitution, Transliteration,
++    Address, CaseConversion, CharacterMode, Command, CommandData, ParsedTransliteration,
++    ProcessingContext, RegexMode, ReplacementPart, ReplacementTemplate, Substitution,
++    Transliteration,
+ };
+ use crate::sed::delimited_parser::{
+     os_string_from_bytes, parse_char_escape, parse_regex_for_mode, parse_transliteration_for_mode,
+@@ -950,6 +951,18 @@ fn compile_regex(
+     Ok(Some(compiled))
+ }
+ 
++/// Whether the `u` or `U` at the cursor starts a Unicode escape: four or
++/// eight hex digits follow.
++fn unicode_escape_follows(line: &ScriptCharProvider) -> bool {
++    let digits = match line.current() {
++        'u' => 4,
++        'U' => 8,
++        _ => return false,
++    };
++    let rest = &line.get_line()[line.get_pos() + 1..];
++    rest.len() >= digits && rest[..digits].iter().all(u8::is_ascii_hexdigit)
++}
++
+ /// Compile a regular expression replacement string according to character mode.
+ pub fn compile_replacement(
+     lines: &mut ScriptLineProvider,
+@@ -1017,6 +1030,22 @@ pub fn compile_replacement(
+                             line.advance();
+                         }
+ 
++                        // Case conversion (GNU), unless four or eight hex digits
++                        // make a Unicode escape of \u or \U.
++                        c @ ('L' | 'U' | 'l' | 'u' | 'E') if !unicode_escape_follows(line) => {
++                            if !literal.is_empty() {
++                                parts.push(ReplacementPart::Literal(std::mem::take(&mut literal)));
++                            }
++                            parts.push(ReplacementPart::Case(match c {
++                                'L' => CaseConversion::Lower,
++                                'U' => CaseConversion::Upper,
++                                'l' => CaseConversion::LowerNext,
++                                'u' => CaseConversion::UpperNext,
++                                _ => CaseConversion::End,
++                            }));
++                            line.advance();
++                        }
++
+                         // other escape sequences
+                         _ => {
+                             if let Some(decoded) = parse_char_escape(lines, line)? {
+@@ -1052,6 +1081,7 @@ pub fn compile_replacement(
+                     }
+                     let mut template = ReplacementTemplate::new(parts);
+                     template.max_group_location = max_group.map(|(_, location)| location);
++                    template.utf8 = character_mode != CharacterMode::Byte;
+                     return Ok(template);
+                 }
+ 
+diff --git a/tests/by-util/test_sed.rs b/tests/by-util/test_sed.rs
+index 31f2ba6738de5931abaea48f1959685c661106ac..366adc9a6c1ea0d7e20a26846c15f6d42c885cce 100644
+--- a/tests/by-util/test_sed.rs
++++ b/tests/by-util/test_sed.rs
+@@ -4717,3 +4717,37 @@ fn null_data(#[case] args: &[&str], #[case] input: &[u8], #[case] expected: &[u8
+         .succeeds()
+         .stdout_is_bytes(expected);
+ }
++
++// Case conversion in the replacement (GNU extension)
++
++#[rstest]
++#[case::upper_whole(r"s/\w\+/\U&/", "hello world\n", "HELLO world\n")]
++#[case::upper_next(r"s/\w\+/\u&/g", "hello world\n", "Hello World\n")]
++#[case::lower_until_end(r"s/\(\w*\) \(\w*\)/\L\1\E \2/", "HELLO WORLD\n", "hello WORLD\n")]
++#[case::lower_next_in_upper(r"s/\(\w*\) \(\w*\)/\U\l\1 \2/", "hello world\n", "hELLO WORLD\n")]
++#[case::upper_cancels_lower_next(r"s/.*/\l\U&/", "hello\n", "HELLO\n")]
++#[case::lower_cancels_upper_next(r"s/.*/\u\L&/", "HELLO\n", "hello\n")]
++#[case::end_cancels_upper_next(r"s/.*/\u\E&/", "hello\n", "hello\n")]
++#[case::applies_to_literals(r"s/c/\Ux\Ly\Ez/", "abc\n", "abXyz\n")]
++#[case::upper_next_before_digits(r"s/b/\uxyz/", "abc\n", "aXyzc\n")]
++#[case::unicode_escape_wins(r"s/b/\u00e9/", "abc\n", "a\u{e9}c\n")]
++#[case::multi_char_mapping_kept(r"s/.*/\U&/", "stra\u{df}e\n", "STRA\u{df}E\n")]
++#[case::non_ascii(r"s/.*/\U&/", "\u{e9}cole\n", "\u{c9}COLE\n")]
++fn subst_case_conversion(#[case] script: &str, #[case] input: &str, #[case] expected: &str) {
++    new_ucmd!()
++        .env("LC_ALL", "C.UTF-8")
++        .arg(script)
++        .pipe_in(input)
++        .succeeds()
++        .stdout_is(expected);
++}
++
++#[test]
++fn subst_case_conversion_bytes_keeps_non_ascii() {
++    new_ucmd!()
++        .env("LC_ALL", "C")
++        .arg(r"s/.*/\U&/")
++        .pipe_in(&b"ab\xe9cd\n"[..])
++        .succeeds()
++        .stdout_is_bytes(b"AB\xe9CD\n");
++}

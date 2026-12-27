@@ -1,0 +1,116 @@
+From acc96082e3aefd8656404028f69da6e0f61a39b4 Mon Sep 17 00:00:00 2001
+From: Timothy Schmidt <timschmidt@gmail.com>
+Date: Wed, 16 Dec 2026 21:42:38 -0500
+Subject: [PATCH] cal: util-linux layout (title centring, gaps between months)
+
+- Titles are centred with the odd space on the left, as util-linux cal
+  (Rust's {:^} puts it on the right).
+- Calendars side by side are 3 spaces apart in the year view and 2 with
+  -3 and -n (it was 3 for all).
+
+12 layouts (month, -3, -n, year, -j, -w, -m, combinations) are now
+identical to util-linux 2.40's cal; three tests pinned the old titles.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/src/uu/cal/src/cal.rs b/src/uu/cal/src/cal.rs
+index f570fc68fa08234e8c58d10901bac66f6317ce99..04a3e31ad5227383467a6fdf4fcb1d93265b8539 100644
+--- a/src/uu/cal/src/cal.rs
++++ b/src/uu/cal/src/cal.rs
+@@ -30,9 +30,26 @@ struct CalOptions {
+ }
+ 
+ const NUM_CALENDAR_LINES: usize = 8;
+-const NUM_SPACES_BETWEEN_CALENDARS: usize = 3;
++/// Spaces between calendars side by side: util-linux cal leaves 3 in the
++/// year view and 2 for -3 and -n.
++fn spaces_between_calendars(options: &CalOptions) -> usize {
++    if options.display_mode == DisplayMode::Year {
++        3
++    } else {
++        2
++    }
++}
+ const MAX_CALENDARS_SIDE_BY_SIDE: usize = 3;
+ 
++/// `text` centred in `width` columns, the odd space on the left, as
++/// util-linux cal does (`{:^}` puts it on the right).
++fn center(text: &str, width: usize) -> String {
++    let len = text.chars().count();
++    let spare = width.saturating_sub(len);
++    let left = spare - spare / 2;
++    format!("{}{}{}", " ".repeat(left), text, " ".repeat(spare / 2))
++}
++
+ fn calculate_field_widths(options: &CalOptions) -> (usize, usize) {
+     let day_width = if options.julian { 3 } else { 2 };
+     let mut line_width = 7 * (day_width + 1) - 1;
+@@ -52,8 +69,8 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
+         DisplayMode::Year => {
+             let (_, line_width) = calculate_field_widths(&options);
+             let total_width = MAX_CALENDARS_SIDE_BY_SIDE * line_width
+-                + (MAX_CALENDARS_SIDE_BY_SIDE - 1) * NUM_SPACES_BETWEEN_CALENDARS;
+-            println!("{:^width$}", options.date.year(), width = total_width);
++                + (MAX_CALENDARS_SIDE_BY_SIDE - 1) * spaces_between_calendars(&options);
++            println!("{}", center(&options.date.year().to_string(), total_width));
+             println!();
+ 
+             (1..=12)
+@@ -170,7 +187,7 @@ fn print_months_side_by_side(months: &[NaiveDate], options: &CalOptions) {
+                 .iter()
+                 .map(|calendar| calendar[line_idx].as_str())
+                 .collect::<Vec<_>>()
+-                .join(&" ".repeat(NUM_SPACES_BETWEEN_CALENDARS));
++                .join(&" ".repeat(spaces_between_calendars(options)));
+             println!("{}", output_line);
+         }
+     }
+@@ -204,7 +221,7 @@ fn generate_month_lines(date: NaiveDate, options: &CalOptions) -> Vec<String> {
+     } else {
+         "%B %Y"
+     };
+-    let mut lines = vec![format!("{:^width$}", date.format(fmt), width = line_width)];
++    let mut lines = vec![center(&date.format(fmt).to_string(), line_width)];
+ 
+     let week_start = if options.monday_first {
+         Weekday::Mon
+diff --git a/tests/by-util/test_cal.rs b/tests/by-util/test_cal.rs
+index 89871ed2b72d9f77aa8946e5eeaee45ce44bf81b..370fd8e79ec833d24ae06f24bdd49e61b79e54b2 100644
+--- a/tests/by-util/test_cal.rs
++++ b/tests/by-util/test_cal.rs
+@@ -20,7 +20,7 @@ fn test_invalid_dates() {
+ #[test]
+ fn test_iso_week_numbers() {
+     let expected = [
+-        "     January 2021      \n",
++        "      January 2021     \n",
+         "   Mo Tu We Th Fr Sa Su\n",
+         "53              1  2  3\n",
+         " 1  4  5  6  7  8  9 10\n",
+@@ -35,7 +35,7 @@ fn test_iso_week_numbers() {
+         .stdout_is(expected.join(""));
+ 
+     let expected = [
+-        "     January 2015      \n",
++        "      January 2015     \n",
+         "   Mo Tu We Th Fr Sa Su\n",
+         " 1           1  2  3  4\n",
+         " 2  5  6  7  8  9 10 11\n",
+@@ -53,7 +53,7 @@ fn test_iso_week_numbers() {
+ #[test]
+ fn test_us_week_numbers() {
+     let expected = [
+-        "     January 2021      \n",
++        "      January 2021     \n",
+         "   Su Mo Tu We Th Fr Sa\n",
+         " 1                 1  2\n",
+         " 2  3  4  5  6  7  8  9\n",
+@@ -86,7 +86,7 @@ fn test_julian() {
+         .stdout_is(expected.join(""));
+ 
+     let expected = [
+-        "        February 2024         \n",
++        "         February 2024        \n",
+         "   Mon Tue Wed Thu Fri Sat Sun\n",
+         " 5              32  33  34  35\n",
+         " 6  36  37  38  39  40  41  42\n",

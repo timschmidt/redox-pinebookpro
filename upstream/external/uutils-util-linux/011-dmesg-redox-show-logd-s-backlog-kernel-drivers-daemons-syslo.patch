@@ -1,0 +1,243 @@
+From 22c7130484acbffccebf5317913e3549d5aba3e6 Mon Sep 17 00:00:00 2001
+From: Timothy Schmidt <timschmidt@gmail.com>
+Date: Thu, 17 Dec 2026 15:13:45 -0500
+Subject: [PATCH] dmesg (Redox): show logd's backlog: kernel, drivers, daemons,
+ syslog
+
+On Redox drivers and daemons run in user space and log through logd,
+so the kernel's log (/scheme/sys/log) has few of the messages dmesg
+shows on Linux. Read logd's /scheme/log/backlog instead when it exists:
+kernel lines keep the kernel facility, syslog lines (<PRI>...) their
+priority and facility, daemon lines (redox-log's "TIME [@module:line
+LEVEL] message", or plain text) the daemon facility with their level,
+so -f/-l filter them. Terminal color escapes are removed.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/src/uu/dmesg/src/dmesg.rs b/src/uu/dmesg/src/dmesg.rs
+index bd1cb607459a147e921e729ccb92dfe1db9bdfb5..d5bd0b740e6b88c10273722b6911c7dc1e3bbc28 100644
+--- a/src/uu/dmesg/src/dmesg.rs
++++ b/src/uu/dmesg/src/dmesg.rs
+@@ -33,7 +33,12 @@ mod time_formatter;
+ 
+ const ABOUT: &str = "Display or control the kernel ring buffer.";
+ 
+-/// Redox's kernel log: lines "target:LEVEL -- message", without timestamps.
++/// Redox's system log as logd keeps it: the kernel's lines ("kernel:
++/// target:LEVEL -- message"), the drivers' and daemons' (they run in user
++/// space and log through logd) and syslog() messages.
++const REDOX_BACKLOG: &str = "/scheme/log/backlog";
++/// Redox's kernel log alone (logd without a backlog): lines
++/// "target:LEVEL -- message", without timestamps.
+ const REDOX_LOG: &str = "/scheme/sys/log";
+ const USAGE: &str = "{} [options]";
+ 
+@@ -54,7 +59,11 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
+                 format!("{REDOX_LOG} has no timestamps; times need -K with a kmsg file"),
+             ));
+         }
+-        dmesg.kmsg_file = REDOX_LOG;
++        dmesg.kmsg_file = if std::path::Path::new(REDOX_BACKLOG).exists() {
++            REDOX_BACKLOG
++        } else {
++            REDOX_LOG
++        };
+         dmesg.redox_log = true;
+         dmesg.time_format = TimeFormat::Notime;
+     }
+@@ -319,6 +328,12 @@ impl Dmesg<'_> {
+             file_reader,
+             kmsg_record_separator: self.kmsg_record_separator,
+             redox_log: self.redox_log,
++            // Unmarked lines of the kernel's own log are the kernel's.
++            redox_default_facility: if self.kmsg_file == REDOX_LOG {
++                LOG_KERN
++            } else {
++                LOG_DAEMON
++            },
+         })
+     }
+ 
+@@ -419,6 +434,7 @@ struct RecordIterator {
+     file_reader: BufReader<File>,
+     kmsg_record_separator: u8,
+     redox_log: bool,
++    redox_default_facility: u32,
+ }
+ 
+ impl Iterator for RecordIterator {
+@@ -428,10 +444,12 @@ impl Iterator for RecordIterator {
+         match self.read_record_line() {
+             Err(e) => Some(Err(e)),
+             Ok(None) => None,
+-            Ok(Some(line)) if self.redox_log => match parse_redox_line(&line) {
+-                None => self.next(),
+-                Some(record) => Some(Ok(record)),
+-            },
++            Ok(Some(line)) if self.redox_log => {
++                match parse_redox_line(&line, self.redox_default_facility) {
++                    None => self.next(),
++                    Some(record) => Some(Ok(record)),
++                }
++            }
+             Ok(Some(line)) => match self.parse_record(&line) {
+                 None => self.next(),
+                 Some(record) => Some(Ok(record)),
+@@ -471,30 +489,90 @@ impl RecordIterator {
+     }
+ }
+ 
+-/// A line of Redox's kernel log as a record: its level ("target:LEVEL --
+-/// message") gives the priority, of the kernel facility. Empty lines are
+-/// skipped.
+-fn parse_redox_line(line: &str) -> Option<Record> {
+-    let line = line.trim_end_matches(['\n', '\r']);
++/// Removes terminal escape sequences (daemons log in color).
++fn strip_ansi(line: &str) -> String {
++    let mut out = String::with_capacity(line.len());
++    let mut chars = line.chars().peekable();
++    while let Some(c) = chars.next() {
++        if c != '\x1b' {
++            out.push(c);
++            continue;
++        }
++        if chars.peek() == Some(&'[') {
++            chars.next();
++            // Parameters up to the final byte (@ to ~).
++            for c in chars.by_ref() {
++                if ('@'..='~').contains(&c) {
++                    break;
++                }
++            }
++        }
++    }
++    out
++}
++
++const LOG_KERN: u32 = 0;
++const LOG_DAEMON: u32 = 3 << 3;
++
++fn level_priority(level: &str) -> Option<u32> {
++    Some(match level {
++        "ERROR" => 3,
++        "WARN" => 4,
++        "INFO" => 6,
++        "DEBUG" | "TRACE" => 7,
++        _ => return None,
++    })
++}
++
++/// A line of Redox's log as a record, with its priority and facility:
++/// - syslog messages "<PRI>date ident: message" carry both;
++/// - kernel lines ("kernel: target:LEVEL -- message", or without
++///   "kernel: " in /scheme/sys/log) have the kernel facility;
++/// - drivers and daemons ("TIME [@module:line LEVEL] message", or plain
++///   text) get `default_facility`: daemon for logd's backlog, kernel for
++///   the kernel's log.
++///
++/// Terminal escapes are removed and empty lines skipped.
++fn parse_redox_line(line: &str, default_facility: u32) -> Option<Record> {
++    let line = strip_ansi(line.trim_end_matches(['\n', '\r', '\0']));
++    let line = line.trim_start_matches('\0');
+     if line.is_empty() {
+         return None;
+     }
+-    let level = line
+-        .split_once(" -- ")
+-        .and_then(|(head, _)| head.rsplit_once(':'))
+-        .map(|(_, level)| level);
+-    let priority = match level {
+-        Some("ERROR") => 3,
+-        Some("WARN") => 4,
+-        Some("DEBUG" | "TRACE") => 7,
+-        _ => 6,
+-    };
+-    Some(Record {
+-        priority_facility: priority,
++    let record = |priority_facility, message: &str| Record {
++        priority_facility,
+         _sequence: 0,
+         timestamp_us: 0,
+-        message: line.to_string(),
+-    })
++        message: message.to_string(),
++    };
++    // syslog: <PRI>
++    if let Some(rest) = line.strip_prefix('<') {
++        if let Some((pri, message)) = rest.split_once('>') {
++            if let Ok(pri) = pri.parse::<u32>() {
++                return Some(record(pri, message));
++            }
++        }
++    }
++    // kernel: target:LEVEL -- message
++    let kernel = line.strip_prefix("kernel: ");
++    let body = kernel.unwrap_or(line);
++    if let Some(level) = body
++        .split_once(" -- ")
++        .and_then(|(head, _)| head.rsplit_once(':'))
++        .and_then(|(_, level)| level_priority(level))
++    {
++        return Some(record(LOG_KERN | level, line));
++    }
++    if kernel.is_some() {
++        return Some(record(LOG_KERN | 6, line));
++    }
++    // redox-log: TIME [@module:line LEVEL] message
++    let level = line
++        .split_once(" [")
++        .and_then(|(_, rest)| rest.split_once("] "))
++        .and_then(|(tag, _)| tag.rsplit(' ').next())
++        .and_then(level_priority);
++    Some(record(default_facility | level.unwrap_or(6), line))
+ }
+ 
+ fn record_regex() -> &'static Regex {
+@@ -588,21 +666,44 @@ impl From<u32> for Facility {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn redox_backlog_lines() {
++        let rec = |line| parse_redox_line(line, LOG_DAEMON).unwrap();
++        let r = rec("<11>Dec 17 20:09:23 2026 pyid[637]: failed\r\n");
++        assert_eq!(r.priority_facility, 11);
++        assert_eq!(r.message, "Dec 17 20:09:23 2026 pyid[637]: failed");
++        let r = rec("kernel: kernel::startup:DEBUG -- Env\r\n");
++        assert_eq!(r.priority_facility, 7);
++        let r = rec("\x1b[3m\x1b[38;5;15m2026-12-17T19-46-01.091\x1b[m\x1b[39mZ [\x1b[38;5;7m@usbnetd\x1b[39m:251 \x1b[1m\x1b[38;5;12mWARN\x1b[m\x1b[39m] \x1b[1mlink down\x1b[m\r\n");
++        assert_eq!(
++            r.message,
++            "2026-12-17T19-46-01.091Z [@usbnetd:251 WARN] link down"
++        );
++        assert_eq!(r.priority_facility, (3 << 3) | 4);
++        let r = rec("ohcid: starting \"/usr/lib/drivers/ohcid\"\r\n");
++        assert_eq!(r.priority_facility, (3 << 3) | 6);
++        assert!(parse_redox_line("\0\r\n", LOG_DAEMON).is_none());
++    }
++
+     #[test]
+     fn redox_log_lines() {
+-        let record = parse_redox_line("kernel::arch::aarch64::device:INFO -- PSCI INIT\n").unwrap();
++        let record = parse_redox_line(
++            "kernel::arch::aarch64::device:INFO -- PSCI INIT\n",
++            LOG_KERN,
++        )
++        .unwrap();
+         assert_eq!(record.priority_facility, 6);
+         assert_eq!(
+             record.message,
+             "kernel::arch::aarch64::device:INFO -- PSCI INIT"
+         );
+-        let pri = |line| parse_redox_line(line).unwrap().priority_facility;
++        let pri = |line| parse_redox_line(line, LOG_KERN).unwrap().priority_facility;
+         assert_eq!(pri("kernel::scheme:ERROR -- failed"), 3);
+         assert_eq!(pri("kernel::x:WARN -- slow"), 4);
+         assert_eq!(pri("kernel::x:DEBUG -- detail"), 7);
+         assert_eq!(pri("kernel::x:TRACE -- detail"), 7);
+         assert_eq!(pri("no level here"), 6);
+-        assert!(parse_redox_line("\n").is_none());
++        assert!(parse_redox_line("\n", LOG_KERN).is_none());
+         assert!(Level::from(pri("kernel::x:WARN -- slow")) == Level::Warn);
+         assert!(Facility::from(pri("kernel::x:WARN -- slow")) == Facility::Kern);
+     }

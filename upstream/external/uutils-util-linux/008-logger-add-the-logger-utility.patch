@@ -1,0 +1,386 @@
+From c3542aada732377c2d7af9d495a30d20f2ff85ed Mon Sep 17 00:00:00 2001
+From: Timothy Schmidt <timschmidt@gmail.com>
+Date: Thu, 17 Dec 2026 15:10:16 -0500
+Subject: [PATCH] logger: add the logger utility
+
+logger: through the C library's syslog() (logd on Redox): message
+arguments, standard input or -f FILE line by line, -p FACILITY.LEVEL,
+-t, -i, -s, --no-act. The libc crate lacks LOG_CRON, LOG_AUTHPRIV and
+LOG_FTP for some systems (Redox): defined here with their usual values.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 0443e8653899ab16015c064f8df81c735b27f68b..d9b5a3f3b4279c6051f6702e10ef3b05ddaa0b5f 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1626,6 +1626,7 @@ dependencies = [
+  "uu_getopt",
+  "uu_hexdump",
+  "uu_last",
++ "uu_logger",
+  "uu_lscpu",
+  "uu_lsipc",
+  "uu_lslocks",
+@@ -1752,6 +1753,15 @@ dependencies = [
+  "uucore",
+ ]
+ 
++[[package]]
++name = "uu_logger"
++version = "0.0.1"
++dependencies = [
++ "clap",
++ "libc",
++ "uucore",
++]
++
+ [[package]]
+ name = "uu_lscpu"
+ version = "0.0.1"
+diff --git a/Cargo.toml b/Cargo.toml
+index 810b09a3044a6dbfce3a9f1d366a2ce7a46a6321..6b61dce2954870443195fd28649d2893b45c5ae1 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -36,6 +36,7 @@ feat_common_core = [
+   "getopt",
+   "hexdump",
+   "last",
++  "logger",
+   "lscpu",
+   "lsipc",
+   "lslocks",
+@@ -102,6 +103,7 @@ zip = { workspace = true, optional = true }
+ blockdev = { optional = true, version = "0.0.1", package = "uu_blockdev", path = "src/uu/blockdev" }
+ cal = { optional = true, version = "0.0.1", package = "uu_cal", path = "src/uu/cal" }
+ flock = { optional = true, version = "0.0.1", package = "uu_flock", path = "src/uu/flock" }
++logger = { optional = true, version = "0.0.1", package = "uu_logger", path = "src/uu/logger" }
+ chcpu = { optional = true, version = "0.0.1", package = "uu_chcpu", path = "src/uu/chcpu" }
+ column = { optional = true, version = "0.0.1", package = "uu_column", path = "src/uu/column" }
+ ctrlaltdel = { optional = true, version = "0.0.1", package = "uu_ctrlaltdel", path = "src/uu/ctrlaltdel" }
+diff --git a/src/uu/logger/Cargo.toml b/src/uu/logger/Cargo.toml
+new file mode 100644
+index 0000000000000000000000000000000000000000..a80b78ba1bb52ac8deb413d0a6bb5707e7dd36d3
+--- /dev/null
++++ b/src/uu/logger/Cargo.toml
+@@ -0,0 +1,16 @@
++[package]
++name = "uu_logger"
++version = "0.0.1"
++edition = "2021"
++
++[dependencies]
++uucore = { workspace = true }
++libc = { workspace = true }
++clap = { workspace = true }
++
++[lib]
++path = "src/logger.rs"
++
++[[bin]]
++name = "logger"
++path = "src/main.rs"
+diff --git a/src/uu/logger/src/logger.rs b/src/uu/logger/src/logger.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..90506b3990adbbc195c9599a0f762cfbf2cfd88e
+--- /dev/null
++++ b/src/uu/logger/src/logger.rs
+@@ -0,0 +1,237 @@
++// This file is part of the uutils util-linux package.
++//
++// For the full copyright and license information, please view the LICENSE
++// file that was distributed with this source code.
++
++//! logger: enter messages into the system log, through the C library's
++//! syslog() (logd's /scheme/log on Redox, /dev/log on Linux).
++
++use std::ffi::CString;
++use std::fs::File;
++use std::io::{self, BufRead, BufReader};
++
++use clap::{crate_version, Arg, ArgAction, Command};
++use uucore::error::{UResult, USimpleError};
++
++// The libc crate defines these per system and not for every one (Redox);
++// the values are the same everywhere.
++const LOG_CRON: libc::c_int = 9 << 3;
++const LOG_AUTHPRIV: libc::c_int = 10 << 3;
++const LOG_FTP: libc::c_int = 11 << 3;
++
++const FACILITIES: &[(&str, libc::c_int)] = &[
++    ("kern", libc::LOG_KERN),
++    ("user", libc::LOG_USER),
++    ("mail", libc::LOG_MAIL),
++    ("daemon", libc::LOG_DAEMON),
++    ("auth", libc::LOG_AUTH),
++    ("security", libc::LOG_AUTH),
++    ("syslog", libc::LOG_SYSLOG),
++    ("lpr", libc::LOG_LPR),
++    ("news", libc::LOG_NEWS),
++    ("uucp", libc::LOG_UUCP),
++    ("cron", LOG_CRON),
++    ("authpriv", LOG_AUTHPRIV),
++    ("ftp", LOG_FTP),
++    ("local0", libc::LOG_LOCAL0),
++    ("local1", libc::LOG_LOCAL1),
++    ("local2", libc::LOG_LOCAL2),
++    ("local3", libc::LOG_LOCAL3),
++    ("local4", libc::LOG_LOCAL4),
++    ("local5", libc::LOG_LOCAL5),
++    ("local6", libc::LOG_LOCAL6),
++    ("local7", libc::LOG_LOCAL7),
++];
++
++const LEVELS: &[(&str, libc::c_int)] = &[
++    ("emerg", libc::LOG_EMERG),
++    ("panic", libc::LOG_EMERG),
++    ("alert", libc::LOG_ALERT),
++    ("crit", libc::LOG_CRIT),
++    ("err", libc::LOG_ERR),
++    ("error", libc::LOG_ERR),
++    ("warning", libc::LOG_WARNING),
++    ("warn", libc::LOG_WARNING),
++    ("notice", libc::LOG_NOTICE),
++    ("info", libc::LOG_INFO),
++    ("debug", libc::LOG_DEBUG),
++];
++
++fn lookup(table: &[(&str, libc::c_int)], name: &str) -> Option<libc::c_int> {
++    table
++        .iter()
++        .find(|(n, _)| n.eq_ignore_ascii_case(name))
++        .map(|(_, v)| *v)
++}
++
++/// Parses -p's FACILITY.LEVEL, FACILITY, LEVEL or a number.
++fn parse_priority(spec: &str) -> Option<libc::c_int> {
++    if let Ok(n) = spec.parse::<libc::c_int>() {
++        return (0..=191).contains(&n).then_some(n);
++    }
++    match spec.split_once('.') {
++        Some((fac, lvl)) => Some(lookup(FACILITIES, fac)? | lookup(LEVELS, lvl)?),
++        None => lookup(LEVELS, spec)
++            .map(|l| libc::LOG_USER | l)
++            .or_else(|| lookup(FACILITIES, spec).map(|f| f | libc::LOG_NOTICE)),
++    }
++}
++
++struct Log {
++    priority: libc::c_int,
++    tag: String,
++    stderr: bool,
++    no_act: bool,
++}
++
++impl Log {
++    fn send(&self, message: &str) {
++        if message.is_empty() {
++            return;
++        }
++        if self.stderr {
++            eprintln!("{}: {}", self.tag, message);
++        }
++        if self.no_act {
++            return;
++        }
++        // NUL bytes cannot pass through syslog(): drop them.
++        let msg = CString::new(message.replace('\0', "")).unwrap_or_default();
++        unsafe {
++            libc::syslog(self.priority, c"%s".as_ptr(), msg.as_ptr());
++        }
++    }
++}
++
++fn default_tag() -> String {
++    std::env::var("LOGNAME")
++        .or_else(|_| std::env::var("USER"))
++        .unwrap_or_else(|_| "logger".into())
++}
++
++#[uucore::main]
++pub fn uumain(args: impl uucore::Args) -> UResult<()> {
++    let matches = uu_app().try_get_matches_from(args)?;
++
++    let priority = match matches.get_one::<String>("priority") {
++        Some(p) => parse_priority(p)
++            .ok_or_else(|| USimpleError::new(1, format!("unknown priority name: {p}")))?,
++        None => libc::LOG_USER | libc::LOG_NOTICE,
++    };
++    let tag = matches
++        .get_one::<String>("tag")
++        .cloned()
++        .unwrap_or_else(default_tag);
++    let log = Log {
++        priority,
++        tag: tag.clone(),
++        stderr: matches.get_flag("stderr"),
++        no_act: matches.get_flag("no-act"),
++    };
++
++    // openlog keeps the identity pointer: it must outlive every syslog().
++    let ident = CString::new(tag).unwrap_or_default();
++    let mut options = 0;
++    if matches.get_flag("id") {
++        options |= libc::LOG_PID;
++    }
++    if !log.no_act {
++        unsafe { libc::openlog(ident.as_ptr(), options, priority & !7) };
++    }
++
++    let message: Vec<&String> = matches
++        .get_many::<String>("message")
++        .map(|v| v.collect())
++        .unwrap_or_default();
++    if !message.is_empty() {
++        let text: Vec<&str> = message.iter().map(|s| s.as_str()).collect();
++        log.send(&text.join(" "));
++    } else {
++        let reader: Box<dyn BufRead> = match matches.get_one::<String>("file") {
++            Some(path) if path != "-" => {
++                Box::new(BufReader::new(File::open(path).map_err(|e| {
++                    USimpleError::new(1, format!("file {path}: {e}"))
++                })?))
++            }
++            _ => Box::new(BufReader::new(io::stdin())),
++        };
++        for line in reader.lines() {
++            log.send(&line?);
++        }
++    }
++
++    if !log.no_act {
++        unsafe { libc::closelog() };
++    }
++    Ok(())
++}
++
++pub fn uu_app() -> Command {
++    Command::new(uucore::util_name())
++        .version(crate_version!())
++        .about("Enter messages into the system log.")
++        .override_usage("logger [options] [<message>]")
++        .infer_long_args(true)
++        .arg(
++            Arg::new("id")
++                .short('i')
++                .action(ArgAction::SetTrue)
++                .help("log the logger command's PID"),
++        )
++        .arg(
++            Arg::new("file")
++                .short('f')
++                .long("file")
++                .value_name("file")
++                .help("log the contents of this file"),
++        )
++        .arg(
++            Arg::new("priority")
++                .short('p')
++                .long("priority")
++                .value_name("prio")
++                .help("mark given message with this priority"),
++        )
++        .arg(
++            Arg::new("stderr")
++                .short('s')
++                .long("stderr")
++                .action(ArgAction::SetTrue)
++                .help("output message to standard error as well"),
++        )
++        .arg(
++            Arg::new("tag")
++                .short('t')
++                .long("tag")
++                .value_name("tag")
++                .help("mark every line with this tag"),
++        )
++        .arg(
++            Arg::new("no-act")
++                .long("no-act")
++                .action(ArgAction::SetTrue)
++                .help("do everything except write the log"),
++        )
++        .arg(
++            Arg::new("message")
++                .action(ArgAction::Append)
++                .value_name("message")
++                .trailing_var_arg(true),
++        )
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn priorities() {
++        assert_eq!(parse_priority("user.notice"), Some(libc::LOG_USER | 5));
++        assert_eq!(parse_priority("local3.err"), Some(libc::LOG_LOCAL3 | 3));
++        assert_eq!(parse_priority("warning"), Some(libc::LOG_USER | 4));
++        assert_eq!(parse_priority("daemon"), Some(libc::LOG_DAEMON | 5));
++        assert_eq!(parse_priority("13"), Some(13));
++        assert_eq!(parse_priority("user.bogus"), None);
++        assert_eq!(parse_priority("999"), None);
++    }
++}
+diff --git a/src/uu/logger/src/main.rs b/src/uu/logger/src/main.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..6a99a5c6d4cd3d3598b9e3a4acf4e732272854c7
+--- /dev/null
++++ b/src/uu/logger/src/main.rs
+@@ -0,0 +1 @@
++uucore::bin!(uu_logger);
+diff --git a/tests/by-util/test_logger.rs b/tests/by-util/test_logger.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..240d01a844ea44cc26d212a89a999ea82dec6e17
+--- /dev/null
++++ b/tests/by-util/test_logger.rs
+@@ -0,0 +1,33 @@
++// This file is part of the uutils util-linux package.
++//
++// For the full copyright and license information, please view the LICENSE
++// file that was distributed with this source code.
++
++use uutests::new_ucmd;
++
++#[test]
++fn test_stderr_no_act() {
++    new_ucmd!()
++        .args(&["--no-act", "-s", "-t", "uutest", "hello", "world"])
++        .succeeds()
++        .no_stdout()
++        .stderr_is("uutest: hello world\n");
++}
++
++#[test]
++fn test_stdin_lines() {
++    new_ucmd!()
++        .args(&["--no-act", "-s", "-t", "t"])
++        .pipe_in("one\n\ntwo\n")
++        .succeeds()
++        .stderr_is("t: one\nt: two\n");
++}
++
++#[test]
++fn test_bad_priority() {
++    new_ucmd!()
++        .args(&["--no-act", "-p", "user.bogus", "x"])
++        .fails()
++        .code_is(1)
++        .stderr_contains("unknown priority name");
++}
+diff --git a/tests/tests.rs b/tests/tests.rs
+index 80848b5586b30890494a8238e7dc90cd57acb4d2..cb83176e557d474965e3ae9ba9329913e6a75643 100644
+--- a/tests/tests.rs
++++ b/tests/tests.rs
+@@ -55,6 +55,10 @@ mod test_cal;
+ #[path = "by-util/test_column.rs"]
+ mod test_column;
+ 
++#[cfg(feature = "logger")]
++#[path = "by-util/test_logger.rs"]
++mod test_logger;
++
+ #[cfg(feature = "flock")]
+ #[path = "by-util/test_flock.rs"]
+ mod test_flock;

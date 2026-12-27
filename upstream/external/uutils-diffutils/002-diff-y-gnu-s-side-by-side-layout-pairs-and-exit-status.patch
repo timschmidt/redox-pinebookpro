@@ -1,0 +1,897 @@
+From c47104bf6e4b5f404abb3deda7d63395c4031169 Mon Sep 17 00:00:00 2001
+From: Timothy Schmidt <timschmidt@gmail.com>
+Date: Wed, 16 Dec 2026 19:46:50 -0500
+Subject: [PATCH] diff -y: GNU's side by side layout, "|" pairs and exit status
+
+Side by side output exited with status 0 whatever the files (the
+function returned an empty vector, read by the caller as "no
+differences"), never paired changed lines with "|" (a change showed as
+"<" then ">"), put the second column at the wrong place for common
+lines, and laid out -t output with tab stops.
+
+Port GNU diff's print_half_line and print_1sdiff_line: the right column
+starts at the column-two offset, the marker sits mid-gutter, a change
+pairs its first min(deleted, inserted) lines with "|" and marks the rest
+"<" or ">", "/" and "\" when only one paired line ends with a newline,
+\r, \b and control characters as GNU. With -t the layout uses a tab size
+of 1, as GNU. Adds --suppress-common-lines and --left-column.
+
+22 cases (widths 3..200, tabs, -t, long and wide lines, missing final
+newlines, empty and identical files) are byte for byte equal to GNU
+diff 3.12. The side_diff unit tests now check GNU's exact output; the
+integration tests that pinned the old layout are updated to GNU's.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/src/params.rs b/src/params.rs
+index 622ce157c9ddb9055df55d56fc14e2ca65216798..19f358cc7f27bbe5e2936a33d0f85a2b6697f90a 100644
+--- a/src/params.rs
++++ b/src/params.rs
+@@ -67,6 +67,10 @@ pub struct Params {
+     /// (`-S`).
+     pub starting_file: Option<OsString>,
+     pub ignore_case: bool,
++    /// `--suppress-common-lines` (side by side): only changed lines.
++    pub suppress_common_lines: bool,
++    /// `--left-column` (side by side): common lines in the left column only.
++    pub left_column: bool,
+     /// `-w`: whitespace is ignored when comparing lines.
+     pub ignore_all_space: bool,
+     /// `-b`: changes in the amount of whitespace are ignored.
+@@ -123,6 +127,8 @@ impl Default for Params {
+             recursive: false,
+             starting_file: None,
+             ignore_case: false,
++            suppress_common_lines: false,
++            left_column: false,
+             ignore_all_space: false,
+             ignore_space_change: false,
+             ignore_trailing_space: false,
+@@ -318,6 +324,14 @@ pub fn parse_params<I: Iterator<Item = OsString>>(
+             params.no_dereference = true;
+             continue;
+         }
++        if param == "--suppress-common-lines" {
++            params.suppress_common_lines = true;
++            continue;
++        }
++        if param == "--left-column" {
++            params.left_column = true;
++            continue;
++        }
+         if param == "-w" || param == "--ignore-all-space" {
+             params.ignore_all_space = true;
+             continue;
+diff --git a/src/side_diff.rs b/src/side_diff.rs
+index 9c0fbe06e775cbed52fe630889535521cd5d3f58..c6662d0e35a26a070c8a0fd0b930483e6521e9d9 100644
+--- a/src/side_diff.rs
++++ b/src/side_diff.rs
+@@ -81,12 +81,17 @@ impl Config {
+         // that can change this, however I just want to leave the calculate
+         // here, since it's not very clear and may cause some confusion
+ 
++        // As GNU diff: with -t, tab stops do not constrain the layout.
+         let w = full_width as isize;
+-        let t = tab_size as isize;
++        let t = if expanded { 1 } else { tab_size as isize };
+         let t_plus_g = t + GUTTER_WIDTH_MIN as isize;
+         let unaligned_off = (w >> 1) + (t_plus_g >> 1) + (w & t_plus_g & 1);
+         let off = unaligned_off - unaligned_off % t;
+-        let hw = max(0, min(off - GUTTER_WIDTH_MIN as isize, w - off)) as usize;
++        let hw = if off <= GUTTER_WIDTH_MIN as isize || w <= off {
++            0
++        } else {
++            max(0, min(off - GUTTER_WIDTH_MIN as isize, w - off)) as usize
++        };
+         let c2o = if hw != 0 { off as usize } else { w as usize };
+ 
+         Self {
+@@ -135,188 +140,140 @@ fn format_tabs_and_spaces<T: Write>(
+     Ok(())
+ }
+ 
+-fn process_half_line<T: Write>(
+-    s: &[u8],
+-    max_width: usize,
+-    is_right: bool,
+-    white_space_gutter: bool,
++/// Writes the part of `line` that fits in `out_bound` columns and returns
++/// the column reached, as GNU diff's `print_half_line`: `in_position` is
++/// where the text would be, `out_position` how far it was written. `indent`
++/// is the column of this half on the screen (for `\r`).
++fn print_half_line<T: Write>(
++    line: &[u8],
++    indent: usize,
++    out_bound: usize,
+     config: &Config,
+-    buf: &mut T,
+-) -> std::io::Result<()> {
+-    if s.is_empty() {
+-        if !is_right {
+-            format_tabs_and_spaces(
+-                0,
+-                max_width
+-                    + if white_space_gutter {
+-                        GUTTER_WIDTH_MIN
+-                    } else {
+-                        1
+-                    },
+-                config,
+-                buf,
+-            )?;
+-        }
+-
+-        return Ok(());
+-    }
+-
+-    if max_width > config.sdiff_half_width {
+-        return Ok(());
+-    }
+-
+-    if max_width > config.sdiff_column_two_offset && !is_right {
+-        return Ok(());
+-    }
+-
+-    let expanded = config.expanded;
++    out: &mut T,
++) -> std::io::Result<usize> {
+     let tab_size = config.tab_size;
+-    let sdiff_column_two_offset = config.sdiff_column_two_offset;
+-    let mut current_width = 0;
+-    let iter = CharIter::from(s);
+-
+-    // the encoding will probably be compatible with utf8, so we can take advantage
+-    // of that to get the size of the columns and iterate without breaking the encoding of anything.
+-    // It seems like a good trade, since there is still a fallback in case it is not utf8.
+-    // But I think it would be better if we used some lib that would allow us to handle this
+-    // in the best way possible, in order to avoid overhead (currently 2 for loops are needed).
+-    // There is a library called mcel (mcel.h) that is used in GNU diff, but the documentation
+-    // about it is very scarce, nor is its use documented on the internet. In fact, from my
+-    // research I didn't even find any information about it in the GNU lib's own documentation.
+-
+-    for c in iter {
+-        let (char, c_width) = c;
+-
+-        if current_width + c_width > max_width {
+-            break;
+-        }
++    let mut in_position = 0;
++    let mut out_position = 0;
+ 
+-        match char {
++    for (c, width) in CharIter::from(line) {
++        match c {
+             b"\t" => {
+-                if expanded && (current_width + tab_size - (current_width % tab_size)) <= max_width
+-                {
+-                    let mut spaces = tab_size - (current_width % tab_size);
+-                    while spaces > 0 {
+-                        buf.write_all(b" ")?;
+-                        current_width += 1;
+-                        spaces -= 1;
++                let spaces = tab_size - in_position % tab_size;
++                if in_position == out_position {
++                    let mut tabstop = out_position + spaces;
++                    if config.expanded {
++                        tabstop = min(tabstop, out_bound);
++                        while out_position < tabstop {
++                            out.write_all(b" ")?;
++                            out_position += 1;
++                        }
++                    } else if tabstop < out_bound {
++                        out_position = tabstop;
++                        out.write_all(b"\t")?;
+                     }
+-                } else if current_width + tab_size - (current_width % tab_size) <= max_width {
+-                    buf.write_all(b"\t")?;
+-                    current_width += tab_size - (current_width % tab_size);
+                 }
+-            }
+-            b"\n" => {
+-                break;
++                in_position += spaces;
+             }
+             b"\r" => {
+-                buf.write_all(b"\r")?;
+-                format_tabs_and_spaces(0, sdiff_column_two_offset, config, buf)?;
+-                current_width = 0;
++                out.write_all(b"\r")?;
++                format_tabs_and_spaces(0, indent, config, out)?;
++                in_position = 0;
++                out_position = 0;
++            }
++            b"\x08" => {
++                if in_position != 0 {
++                    in_position -= 1;
++                    if in_position < out_bound {
++                        if out_position <= in_position {
++                            // Make up for a tab suppressed past out_bound.
++                            while out_position < in_position {
++                                out.write_all(b" ")?;
++                                out_position += 1;
++                            }
++                        } else {
++                            out_position = in_position;
++                            out.write_all(b"\x08")?;
++                        }
++                    }
++                }
+             }
+-            b"\0" | b"\x07" | b"\x0C" | b"\x0B" => {
+-                buf.write_all(char)?;
++            b"\n" => return Ok(out_position),
++            b"\x0c" | b"\x0b" => {
++                if in_position < out_bound {
++                    out.write_all(c)?;
++                }
++            }
++            _ if c.len() == 1 && (c[0] < b' ' || c[0] == 0x7f) => {
++                // Other control characters take no column.
++                if in_position < out_bound {
++                    out.write_all(c)?;
++                }
+             }
+             _ => {
+-                buf.write_all(char)?;
+-                current_width += c_width;
++                if in_position + width <= out_bound {
++                    out.write_all(c)?;
++                    out_position = in_position + width;
++                }
++                in_position += width;
+             }
+         }
+     }
+-
+-    // gnu sdiff do not tabulate the hole empty right line, instead, just keep the line empty
+-    if !is_right {
+-        // we always sum + 1 or + GUTTER_WIDTH_MIN cause we want to expand
+-        // up to the third column of the gutter column if the gutter is gutter white space,
+-        // otherwise we can expand to only the first column of the gutter middle column, cause
+-        // the next is the sep char
+-        format_tabs_and_spaces(
+-            current_width,
+-            max_width
+-                + if white_space_gutter {
+-                    GUTTER_WIDTH_MIN
+-                } else {
+-                    1
+-                },
+-            config,
+-            buf,
+-        )?;
+-    }
+-
+-    Ok(())
++    Ok(out_position)
+ }
+ 
+-fn push_output<T: Write>(
+-    left_ln: &[u8],
+-    right_ln: &[u8],
+-    symbol: u8,
+-    output: &mut T,
++/// One output line, as GNU diff's `print_1sdiff_line`: the left line (if
++/// any), the separator (unless it is a space), then the right line (if any)
++/// from the second column.
++fn print_sdiff_line<T: Write>(
++    left: Option<&[u8]>,
++    mut sep: u8,
++    right: Option<&[u8]>,
+     config: &Config,
++    out: &mut T,
+ ) -> std::io::Result<()> {
+-    if left_ln.is_empty() && right_ln.is_empty() {
+-        writeln!(output)?;
+-        return Ok(());
++    let hw = config.sdiff_half_width;
++    let c2o = config.sdiff_column_two_offset;
++    let mut col = 0;
++    let mut put_newline = false;
++
++    if let Some(left) = left {
++        put_newline |= left.last() == Some(&b'\n');
++        col = print_half_line(left, 0, hw, config, out)?;
+     }
+-
+-    let white_space_gutter = symbol == b' ';
+-    let half_width = config.sdiff_half_width;
+-    let column_two_offset = config.sdiff_column_two_offset;
+-    let separator_pos = config.separator_pos;
+-    let put_new_line = true; // should be false when | is allowed
+-
+-    // this involves a lot of the '|' mark, however, as it is not active,
+-    // it is better to deactivate it as it introduces visual bug if
+-    // the line is empty.
+-    // if !left_ln.is_empty() {
+-    //     put_new_line = put_new_line || (left_ln.last() == Some(&b'\n'));
+-    // }
+-    // if !right_ln.is_empty() {
+-    //     put_new_line = put_new_line || (right_ln.last() == Some(&b'\n'));
+-    // }
+-
+-    process_half_line(
+-        left_ln,
+-        half_width,
+-        false,
+-        white_space_gutter,
+-        config,
+-        output,
+-    )?;
+-    if symbol != b' ' {
+-        // the diff always want to put all tabs possible in the usable are,
+-        // even in the middle space between the gutters if possible.
+-
+-        // Pad to the middle of the gutter so the marker doesn't drift on wider gutters (#269).
+-        format_tabs_and_spaces(half_width + 1, separator_pos, config, output)?;
+-        output.write_all(&[symbol])?;
+-        if !right_ln.is_empty() {
+-            format_tabs_and_spaces(separator_pos + 1, column_two_offset, config, output)?;
++    if sep != b' ' {
++        format_tabs_and_spaces(col, config.separator_pos, config, out)?;
++        col = config.separator_pos + 1;
++        if sep == b'|' {
++            let right_newline = right.is_some_and(|r| r.last() == Some(&b'\n'));
++            if put_newline != right_newline {
++                // Only one of the two lines ends with a newline.
++                sep = if put_newline { b'/' } else { b'\\' };
++            }
+         }
++        out.write_all(&[sep])?;
+     }
+-    process_half_line(
+-        right_ln,
+-        half_width,
+-        true,
+-        white_space_gutter,
+-        config,
+-        output,
+-    )?;
+-
+-    if put_new_line {
+-        writeln!(output)?;
++    if let Some(right) = right {
++        put_newline |= right.last() == Some(&b'\n');
++        if right.first() != Some(&b'\n') {
++            format_tabs_and_spaces(col, c2o, config, out)?;
++            print_half_line(right, c2o, hw, config, out)?;
++        }
++    }
++    if put_newline {
++        out.write_all(b"\n")?;
+     }
+-
+     Ok(())
+ }
+ 
++/// Writes the side by side diff of the two files to `output`. Returns an
++/// empty vector when the files have no differences, else a non-empty one
++/// (the caller only looks at that).
+ pub fn diff<T: Write>(
+     from_file: &[u8],
+     to_file: &[u8],
+     output: &mut T,
+     params: &Params,
+ ) -> Vec<u8> {
+-    //      ^ The left file  ^ The right file
+-
+     let mut left_lines = comparison_lines_inclusive(from_file, params);
+     let mut right_lines = comparison_lines_inclusive(to_file, params);
+     let config = Config::new(params.width, params.tabsize, params.expand_tabs);
+@@ -324,46 +281,65 @@ pub fn diff<T: Write>(
+     if left_lines.last().is_some_and(|l| l.raw.is_empty()) {
+         left_lines.pop();
+     }
+-
+     if right_lines.last().is_some_and(|l| l.raw.is_empty()) {
+         right_lines.pop();
+     }
+ 
+-    /*
+-    DISCLAIMER:
+-    Currently the diff engine does not produce results like the diff engine used in GNU diff,
+-    so some results may be inaccurate. For example, the line difference marker "|", according
+-    to the GNU documentation, appears when the same lines (only the actual line, although the
+-    relative line may change the result, so occasionally '|' markers appear with the same lines)
+-    are different but exist in both files. In the current solution the same result cannot be
+-    obtained because the diff engine does not return Both if both exist but are different,
+-    but instead returns a Left and a Right for each one, implying that two lines were added
+-    and deleted. Furthermore, the GNU diff program apparently stores some internal state
+-    (this internal state is just a note about how the diff engine works) about the lines.
+-    For example, an added or removed line directly counts in the line query of the original
+-    lines to be printed in the output. Because of this imbalance caused by additions and
+-    deletions, the characters ( and ) are introduced. They basically represent lines without
+-    context, which have lost their pair in the other file due to additions or deletions. Anyway,
+-    my goal with this disclaimer is to warn that for some reason, whether it's the diff engine's
+-    inability to determine and predict/precalculate the result of GNU's sdiff, with this software it's
+-    not possible to reproduce results that are 100% faithful to GNU's, however, the basic premise
+-    e of side diff of showing added and removed lines and creating edit scripts is totally possible.
+-    More studies are needed to cover GNU diff side by side with 100% accuracy, which is one of
+-    the goals of this project : )
+-    */
+-    for result in diff::slice(&left_lines, &right_lines) {
+-        match result {
+-            Result::Left(left_ln) => push_output(left_ln.raw, b"", b'<', output, &config).unwrap(),
+-            Result::Right(right_ln) => {
+-                push_output(b"", right_ln.raw, b'>', output, &config).unwrap()
+-            }
+-            Result::Both(left_ln, right_ln) => {
+-                push_output(left_ln.raw, right_ln.raw, b' ', output, &config).unwrap()
++    // As GNU diff: within a change, the first deleted and inserted lines are
++    // shown side by side with "|", the rest with "<" or ">".
++    let mut differs = false;
++    let mut deleted: Vec<&[u8]> = Vec::new();
++    let mut inserted: Vec<&[u8]> = Vec::new();
++    let flush = |deleted: &mut Vec<&[u8]>, inserted: &mut Vec<&[u8]>, output: &mut T| -> std::io::Result<()> {
++        let paired = min(deleted.len(), inserted.len());
++        for i in 0..paired {
++            print_sdiff_line(Some(deleted[i]), b'|', Some(inserted[i]), &config, output)?;
++        }
++        for line in &deleted[paired..] {
++            print_sdiff_line(Some(line), b'<', None, &config, output)?;
++        }
++        for line in &inserted[paired..] {
++            print_sdiff_line(None, b'>', Some(line), &config, output)?;
++        }
++        deleted.clear();
++        inserted.clear();
++        Ok(())
++    };
++
++    let result = (|| -> std::io::Result<()> {
++        for result in diff::slice(&left_lines, &right_lines) {
++            match result {
++                Result::Left(line) => {
++                    differs = true;
++                    deleted.push(line.raw);
++                }
++                Result::Right(line) => {
++                    differs = true;
++                    inserted.push(line.raw);
++                }
++                Result::Both(left, right) => {
++                    flush(&mut deleted, &mut inserted, output)?;
++                    if params.suppress_common_lines {
++                        // Not shown.
++                    } else if params.left_column {
++                        print_sdiff_line(Some(left.raw), b'(', None, &config, output)?;
++                    } else {
++                        print_sdiff_line(Some(left.raw), b' ', Some(right.raw), &config, output)?;
++                    }
++                }
+             }
+         }
++        flush(&mut deleted, &mut inserted, output)
++    })();
++    // A closed output (as with `| head`) ends the listing; the status still
++    // says whether the files differ.
++    let _ = result;
++
++    if differs {
++        vec![b'1']
++    } else {
++        vec![]
+     }
+-
+-    vec![]
+ }
+ 
+ #[cfg(test)]
+@@ -407,226 +383,6 @@ mod tests {
+         }
+     }
+ 
+-    mod process_half_line {
+-        use super::*;
+-
+-        fn create_test_config(expanded: bool, tab_size: usize) -> Config {
+-            Config {
+-                sdiff_half_width: 30,
+-                sdiff_column_two_offset: 60,
+-                tab_size,
+-                expanded,
+-                separator_pos: 15,
+-            }
+-        }
+-
+-        #[rstest]
+-        #[case::empty_line_left_expanded_false(b"", 10, false, false, false, b"\t\t   ")]
+-        #[case::tabs_unexpanded(b"\tabc", 8, false, false, false, b"\tabc\t ")]
+-        #[case::utf8_multibyte("😉😉😉".as_bytes(), 3, false, false, false, "😉\t".as_bytes())]
+-        #[case::newline_handling(b"abc\ndef", 5, false, false, false, b"abc\t  ")]
+-        #[case::carriage_return(
+-            b"\rxyz",
+-            5,
+-            true,
+-            false,
+-            false,
+-            &[b"\r".as_slice(), &[b'\t'; 15], b"xyz"].concat()
+-        )]
+-        #[case::exact_width_fit(b"abcd", 4, false, false, true, b"abcd ")]
+-        // ISO-8859-1
+-        #[case::non_utf8_bytes(b"caf\xE9", 5, false, false, false, b"caf\xE9  ")]
+-        // UTF-32LE, 4 bytes per char: 'c', 'a', 'f', 'é'
+-        #[case::non_utf8_bytes_ignore_padding_bytes(
+-            b"c\0\0\0a\0\0\0f\0\0\0\xE9\0\0\0",
+-            6,
+-            false,
+-            false,
+-            false,
+-            b"c\0\0\0a\0\0\0f\0\0\0\xE9\0\0\0   "
+-        )]
+-        // GB18030: \xA8\x80 is 'é', the cut breaks its encoding
+-        #[case::non_utf8_non_preserve_ascii_bytes_cut(
+-            b"caf\xA8\x80",
+-            4,
+-            false,
+-            false,
+-            false,
+-            b"caf\xA8 "
+-        )]
+-        #[case::mixed_tabs_spaces(b"\t  \t", 10, false, false, false, b"\t  \t   ")]
+-        #[case::overflow_multibyte("日本語".as_bytes(), 5, false, false, false, "日本  ".as_bytes())]
+-        #[case::white_space_gutter(b"abc", 3, false, true, false, b"abc\t  ")]
+-        #[case::expanded_true(b"abc", 10, false, false, true, b"abc        ")]
+-        #[case::expanded_true_with_gutter(b"abc", 10, false, true, true, b"abc          ")]
+-        #[case::width0_chars(b"abc\0\x0B\x07\x0C", 4, false, false, false, b"abc\0\x0B\x07\x0C\t ")]
+-        #[case::left_empty_white_space_gutter(b"", 9, false, true, false, b"\t\t\t")]
+-        #[case::s_size_eq_max_width_p1(b"abcdefghij", 10, false, false, false, b"abcdefghij ")]
+-        #[case::mixed_tabs_and_spaces_inversion(b" \t \t ", 10, false, false, false, b" \t \t   ")]
+-        #[case::expanded_with_tabs(b" \t \t ", 10, false, false, true, b"           ")]
+-        #[case::expanded_with_tabs_and_space_gutter(
+-            b" \t \t ",
+-            10,
+-            false,
+-            true,
+-            true,
+-            b"             "
+-        )]
+-        #[case::zero_width_unicode_chars(
+-            "\u{200B}".as_bytes(),
+-            10,
+-            false,
+-            false,
+-            false,
+-            "\u{200B}\t\t   ".as_bytes()
+-        )]
+-        #[case::multiple_carriage_returns(
+-            b"\r\r",
+-            10,
+-            false,
+-            false,
+-            false,
+-            &[b"\r".as_slice(), &[b'\t'; 15], b"\r", &[b'\t'; 17], b"   "].concat()
+-        )]
+-        #[case::multiple_carriage_returns_is_right_true(
+-            b"\r\r",
+-            10,
+-            true,
+-            false,
+-            false,
+-            &[b"\r".as_slice(), &[b'\t'; 15], b"\r", &[b'\t'; 15]].concat()
+-        )]
+-        #[case::mixed_invalid_utf8_with_valid(
+-            b"abc\xFF\xFEdef",
+-            10,
+-            false,
+-            false,
+-            false,
+-            b"abc\xFF\xFEdef   "
+-        )]
+-        #[case::max_width_zero(b"foo bar", 0, false, false, false, b" ")]
+-        #[case::line_only_with_tabs(b"\t\t\t", 10, false, false, false, b"\t\t   ")]
+-        #[case::tabs_expanded(b"\t\t\t", 12, false, false, true, &b" ".repeat(13))]
+-        #[case::mixed_tabs(b"a\tb\tc\t", 10, false, false, false, b"a\tb\tc  ")]
+-        #[case::mixed_tabs_with_gutter(b"a\tb\tc\t", 10, false, true, false, b"a\tb\tc\t ")]
+-        #[case::mixed_tabs_expanded(b"a\tb\tc\t", 10, false, false, true, b"a   b   c  ")]
+-        #[case::mixed_tabs_expanded_with_gutter(
+-            b"a\tb\tc\t",
+-            10,
+-            false,
+-            true,
+-            true,
+-            b"a   b   c    "
+-        )]
+-        #[case::break_if_invalid_max_width(b"a\tb\tc\t", 61, false, true, true, b"")]
+-        #[case::new_line(b"abc", 10, false, false, false, b"abc\t\t   ")]
+-        fn output(
+-            #[case] line: &[u8],
+-            #[case] max_width: usize,
+-            #[case] is_right: bool,
+-            #[case] white_space_gutter: bool,
+-            #[case] expanded: bool,
+-            #[case] expected: &[u8],
+-        ) {
+-            let config = create_test_config(expanded, DEF_TAB_SIZE);
+-            let mut buf = vec![];
+-            process_half_line(
+-                line,
+-                max_width,
+-                is_right,
+-                white_space_gutter,
+-                &config,
+-                &mut buf,
+-            )
+-            .unwrap();
+-            assert_eq!(buf, expected);
+-        }
+-
+-        #[test]
+-        fn test_right_line_padding() {
+-            let config = create_test_config(false, DEF_TAB_SIZE);
+-            let mut buf = vec![];
+-            process_half_line(b"xyz", 5, true, true, &config, &mut buf).unwrap();
+-            assert_eq!(buf.len(), 3);
+-        }
+-    }
+-
+-    mod push_output {
+-        // almost all behavior of the push_output was tested with tests on process_half_line
+-
+-        use super::*;
+-
+-        impl Default for Config {
+-            fn default() -> Self {
+-                Config::new(130, 8, false)
+-            }
+-        }
+-
+-        #[rstest]
+-        #[case::left_empty_right_not_added("", "bar", b'>', false, "\t\t\t\t\t\t\t      >\tbar\n")]
+-        #[case::right_empty_left_not_del("bar", "", b'>', false, "bar\t\t\t\t\t\t\t      >\n")]
+-        #[case::both_empty("", "", b' ', false, "\n")]
+-        #[case::output_cut_with_maximization(
+-            &"a".repeat(62),
+-            &"a".repeat(62),
+-            b' ',
+-            false,
+-            &format!("{0}\t{0}\n", "a".repeat(61))
+-        )]
+-        #[case::both_lines_non_empty_with_space_symbol_max_tabs(
+-            "left",
+-            "right",
+-            b' ',
+-            false,
+-            "left\t\t\t\t\t\t\t\tright\n"
+-        )]
+-        // impossible case, just to use different symbol
+-        #[case::non_space_symbol_with_padding(
+-            "data",
+-            "",
+-            b'<',
+-            false,
+-            "data\t\t\t\t\t\t\t      <\n"
+-        )]
+-        #[case::lines_exceeding_half_width(
+-            &"a".repeat(100),
+-            &"b".repeat(100),
+-            b' ',
+-            false,
+-            &format!("{}\t{}\n", "a".repeat(61), "b".repeat(61))
+-        )]
+-        #[case::tabs_in_lines_expanded(
+-            "\tleft",
+-            "\tright",
+-            b' ',
+-            true,
+-            &format!("{:<61}   {}\n", "        left", "        right")
+-        )]
+-        #[case::unicode_characters("áéíóú", "😀😃😄", b' ', false, "áéíóú\t\t\t\t\t\t\t\t😀😃😄\n")]
+-        fn output(
+-            #[case] left_ln: &str,
+-            #[case] right_ln: &str,
+-            #[case] symbol: u8,
+-            #[case] expanded: bool,
+-            #[case] expected: &str,
+-        ) {
+-            let config = Config {
+-                expanded,
+-                ..Config::default()
+-            };
+-            let mut buf = vec![];
+-            push_output(
+-                left_ln.as_bytes(),
+-                right_ln.as_bytes(),
+-                symbol,
+-                &mut buf,
+-                &config,
+-            )
+-            .unwrap();
+-            assert_eq!(buf, expected.as_bytes());
+-        }
+-    }
+-
+     mod diff {
+         /*
+         Probably this hole section should be refactored when complete sdiff
+@@ -646,88 +402,37 @@ mod tests {
+             }
+         }
+ 
+-        fn contains_string(vec: &[u8], s: &str) -> usize {
+-            let pattern = s.as_bytes();
+-            vec.windows(pattern.len()).filter(|s| s == &pattern).count()
+-        }
+-
+-        fn calc_lines(input: &[u8]) -> usize {
+-            input.iter().filter(|&&c| c == b'\n').count()
+-        }
+-
++        /// Expected output: GNU diff 3.12, `diff -y -W 130`.
+         #[rstest]
+-        #[case::equal_lines("equal", "equal", 1, 0, 0, &[("equal", 2)])]
+-        #[case::different_lines("eq", "ne", 2, 1, 1, &[("eq", 1), ("ne", 1)])]
+-        #[case::added_line("", "new line", 1, 0, 1, &[("new line", 1)])]
+-        #[case::removed_line("old line", "", 1, 1, 0, &[("old line", 1)])]
+-        #[case::multiple_changes("line1\nline2\nline3", "line1\nmodified\nline4", 5, 2, 2, &[])]
+-        #[case::unicode_and_special_chars(
+-            "á\t€",
+-            "€\t😊",
+-            2,
+-            1,
+-            1,
+-            &[("á", 1), ("€", 2), ("😊", 1)]
+-        )]
+-        #[case::mixed_whitespace("  \tspaces", "\t\t tabs", 2, 1, 1, &[("spaces", 1), ("tabs", 1)])]
+-        #[case::partially_matching_lines("match\nchange", "match\nupdated", 3, 1, 1, &[("match", 2)])]
+-        #[case::interleaved_add_remove(
+-            "A\nB\nC\nD",
+-            "B\nX\nD\nY",
+-            7,
+-            3,
+-            3,
+-            &[("A", 1), ("X", 1), ("Y", 1)]
+-        )]
+-        #[case::swapped_lines("1\n2\n3\n4", "4\n3\n2\n1", 7, 3, 3, &[])]
+-        #[case::gap_between_changes(
+-            "Start\nKeep1\nRemove\nKeep2\nEnd",
+-            "Start\nNew1\nKeep1\nKeep2\nNew2\nEnd",
+-            7,
+-            1,
+-            2,
+-            &[("Remove", 1), ("New1", 1), ("New2", 1)]
+-        )]
+-        #[case::mixed_operations_complex(
+-            "Same\nOld1\nSameMid\nOld2\nSameEnd",
+-            "Same\nNew1\nSameMid\nNew2\nNew3\nSameEnd",
+-            8,
+-            2,
+-            3,
+-            &[]
+-        )]
+-        #[case::insert_remove_middle(
+-            "Header\nContent1\nFooter",
+-            "Header\nContent2\nFooter",
+-            4,
+-            1,
+-            1,
+-            &[("Content1", 1), ("Content2", 1)]
+-        )]
+-        #[case::multiple_adjacent_changes("A\nB\nC\nD\nE", "A\nX\nY\nD\nZ", 8, 3, 3, &[])]
++        #[case::equal_lines(b"equal", b"equal", b"equal\t\t\t\t\t\t\t\tequal", false)]
++        #[case::different_lines(b"eq", b"ne", b"eq\t\t\t\t\t\t\t      |\tne", true)]
++        #[case::added_line(b"", b"new line", b"\t\t\t\t\t\t\t      >\tnew line", true)]
++        #[case::removed_line(b"old line", b"", b"old line\t\t\t\t\t\t      <", true)]
++        #[case::multiple_changes(b"line1\nline2\nline3", b"line1\nmodified\nline4", b"line1\t\t\t\t\t\t\t\tline1\nline2\t\t\t\t\t\t\t      |\tmodified\nline3\t\t\t\t\t\t\t      |\tline4", true)]
++        #[case::unicode_and_special_chars(b"\xc3\xa1\t\xe2\x82\xac", b"\xe2\x82\xac\t\xf0\x9f\x98\x8a", b"\xc3\xa1\t\xe2\x82\xac\t\t\t\t\t\t      |\t\xe2\x82\xac\t\xf0\x9f\x98\x8a", true)]
++        #[case::mixed_whitespace(b"  \tspaces", b"\t\t tabs", b"  \tspaces\t\t\t\t\t\t      |\t\t\t tabs", true)]
++        #[case::partially_matching_lines(b"match\nchange", b"match\nupdated", b"match\t\t\t\t\t\t\t\tmatch\nchange\t\t\t\t\t\t\t      |\tupdated", true)]
++        #[case::interleaved_add_remove(b"A\nB\nC\nD", b"B\nX\nD\nY", b"A\t\t\t\t\t\t\t      <\nB\t\t\t\t\t\t\t\tB\nC\t\t\t\t\t\t\t      |\tX\nD\t\t\t\t\t\t\t      \\\tD\n\t\t\t\t\t\t\t      >\tY", true)]
++        #[case::swapped_lines(b"1\n2\n3\n4", b"4\n3\n2\n1", b"1\t\t\t\t\t\t\t      |\t4\n2\t\t\t\t\t\t\t      <\n3\t\t\t\t\t\t\t\t3\n4\t\t\t\t\t\t\t      \\\t2\n\t\t\t\t\t\t\t      >\t1", true)]
++        #[case::gap_between_changes(b"Start\nKeep1\nRemove\nKeep2\nEnd", b"Start\nNew1\nKeep1\nKeep2\nNew2\nEnd", b"Start\t\t\t\t\t\t\t\tStart\n\t\t\t\t\t\t\t      >\tNew1\nKeep1\t\t\t\t\t\t\t\tKeep1\nRemove\t\t\t\t\t\t\t      <\nKeep2\t\t\t\t\t\t\t\tKeep2\n\t\t\t\t\t\t\t      >\tNew2\nEnd\t\t\t\t\t\t\t\tEnd", true)]
++        #[case::mixed_operations_complex(b"Same\nOld1\nSameMid\nOld2\nSameEnd", b"Same\nNew1\nSameMid\nNew2\nNew3\nSameEnd", b"Same\t\t\t\t\t\t\t\tSame\nOld1\t\t\t\t\t\t\t      |\tNew1\nSameMid\t\t\t\t\t\t\t\tSameMid\nOld2\t\t\t\t\t\t\t      |\tNew2\n\t\t\t\t\t\t\t      >\tNew3\nSameEnd\t\t\t\t\t\t\t\tSameEnd", true)]
++        #[case::insert_remove_middle(b"Header\nContent1\nFooter", b"Header\nContent2\nFooter", b"Header\t\t\t\t\t\t\t\tHeader\nContent1\t\t\t\t\t\t      |\tContent2\nFooter\t\t\t\t\t\t\t\tFooter", true)]
++        #[case::multiple_adjacent_changes(b"A\nB\nC\nD\nE", b"A\nX\nY\nD\nZ", b"A\t\t\t\t\t\t\t\tA\nB\t\t\t\t\t\t\t      |\tX\nC\t\t\t\t\t\t\t      |\tY\nD\t\t\t\t\t\t\t\tD\nE\t\t\t\t\t\t\t      |\tZ", true)]
++        #[case::with_final_newlines(b"a\nb\nc\n", b"a\nB\nc\nd\n", b"a\t\t\t\t\t\t\t\ta\nb\t\t\t\t\t\t\t      |\tB\nc\t\t\t\t\t\t\t\tc\n\t\t\t\t\t\t\t      >\td\n", true)]
+         fn output(
+-            #[case] from_file: &str,
+-            #[case] to_file: &str,
+-            #[case] lines: usize,
+-            #[case] removed: usize,
+-            #[case] added: usize,
+-            #[case] words: &[(&str, usize)],
++            #[case] from_file: &[u8],
++            #[case] to_file: &[u8],
++            #[case] expected: &[u8],
++            #[case] differs: bool,
+         ) {
+             let params = generate_params();
+             let mut output = vec![];
+-            diff(
+-                from_file.as_bytes(),
+-                to_file.as_bytes(),
+-                &mut output,
+-                &params,
++            let result = diff(from_file, to_file, &mut output, &params);
++            assert_eq!(
++                String::from_utf8_lossy(&output),
++                String::from_utf8_lossy(expected)
+             );
+-
+-            assert_eq!(calc_lines(&output), lines);
+-            assert_eq!(contains_string(&output, "<"), removed);
+-            assert_eq!(contains_string(&output, ">"), added);
+-            for (word, count) in words {
+-                assert_eq!(contains_string(&output, word), *count, "{word:?}");
+-            }
++            assert_eq!(!result.is_empty(), differs);
+         }
+ 
+         // Regression for #269: the `-y` marker must sit at the gutter middle at any width.
+@@ -765,7 +470,7 @@ mod tests {
+         #[rstest]
+         #[case::full_width_80_tab_4(80, 4, false, 37, 40, 38)]
+         // (16 + 24 - 1) / 2 = 19.5
+-        #[case::full_width_40_tab_8(40, 8, true, 16, 24, 19)]
++        #[case::full_width_40_tab_8(40, 8, true, 18, 22, 19)]
+         #[case::full_width_30_tab_2(30, 2, false, 13, 16, 14)]
+         #[case::small_width_10_tab_4(10, 4, false, 2, 8, 4)]
+         #[case::minimal_width_3_tab_4(3, 4, false, 0, 3, 1)]
+diff --git a/tests/by-util/test_diff.rs b/tests/by-util/test_diff.rs
+index 04fd5f7d73db1ee8ecde68229a5b3e956e03dac7..b672d70a295e9f2fda2486236935409891444636 100644
+--- a/tests/by-util/test_diff.rs
++++ b/tests/by-util/test_diff.rs
+@@ -45,7 +45,7 @@ fn no_differences_side_by_side() {
+     ts.ucmd()
+         .args(&["-y", "--width=40", "file1", "file2"])
+         .succeeds()
+-        .stdout_is("foo\t\t   foo\nbar\t\t   bar\n");
++        .stdout_is("foo\t\t\tfoo\nbar\t\t\tbar\n");
+ }
+ 
+ // Ifdef output of two identical files is the file itself.
+@@ -77,7 +77,7 @@ fn same_file_prints_lines() {
+     ts.ucmd()
+         .args(&["-y", "--width=40", "file1", "file1"])
+         .succeeds()
+-        .stdout_is("foo\t\t   foo\nbar\t\t   bar\n");
++        .stdout_is("foo\t\t\tfoo\nbar\t\t\tbar\n");
+     ts.ucmd()
+         .args(&["-u", "file1", "file1"])
+         .succeeds()
+@@ -101,7 +101,7 @@ fn stdin_twice_side_by_side_prints_lines() {
+         .args(&["-y", "--width=40", "-", "-"])
+         .pipe_in("foo\nbar\n")
+         .succeeds()
+-        .stdout_is("foo\t\t   foo\nbar\t\t   bar\n");
++        .stdout_is("foo\t\t\tfoo\nbar\t\t\tbar\n");
+ }
+ 
+ #[test]
+@@ -958,9 +958,9 @@ fn compare_file_to_directory() {
+ // Regression for #269: the `-y` gutter marker must sit at the middle of the gutter.
+ #[rstest]
+ // --expand-tabs: padding is spaces.
+-#[case::expand_tabs(&["--expand-tabs"], "aa                 <\n                   >    bb\n")]
++#[case::expand_tabs(&["--expand-tabs"], "aa                 |  bb\n")]
+ // Default (expand_tabs: false): padding goes through the tab path.
+-#[case::tabs(&[], "aa\t\t   <\n\t\t   >\tbb\n")]
++#[case::tabs(&[], "aa\t\t   |\tbb\n")]
+ fn sdiff_gutter_marker_column(#[case] options: &[&str], #[case] expected: &str) {
+     let (at, ts) = at_and_ts!();
+     at.write("file1", "aa\n");
+@@ -1418,7 +1418,7 @@ fn ignore_case() {
+     ts.ucmd()
+         .args(&["-i", "-y", "--width=40", "i1", "i2"])
+         .succeeds()
+-        .stdout_is("Funky Stuff\t   fUNKy stuFf\n");
++        .stdout_is("Funky Stuff\t\tfUNKy stuFf\n");
+ 
+     // Unicode case folding: in UTF-8 locale, Unicode characters are folded
+     let (at, ts) = at_and_ts!();
+@@ -1493,12 +1493,10 @@ fn width_option_forms() {
+             .arg("-y")
+             .args(args)
+             .args(&["w1", "w2"])
+-            .succeeds()
++            .fails_with_code(1)
+             .stderr_is("")
+-            // Note: GNU diff side-by-side format prints changed lines side-by-side
+-            // (e.g. "x     |\ty\n", see #396), while uutils side_diff currently emits
+-            // diffs with '<' and '>'. We pin current behavior here.
+-            .stdout_is("x     <\n      >\ty\n");
++            // As GNU diff: changed lines side by side with "|" (#396).
++            .stdout_is("x     |\ty\n");
+     }
+     ts.ucmd()
+         .args(&["--tabsize", "4", "w1", "w2"])

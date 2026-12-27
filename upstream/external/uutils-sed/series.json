@@ -1,0 +1,18 @@
+{
+  "base": "a38db064da7ae422d35c9256093be898fcfca946",
+  "tree": "de26431c78e737df01b73b7ac7e9b1c13f5a8cf8",
+  "patches": [
+    {
+      "file": "001-sed-implement-z-null-data.patch",
+      "source": [
+        "102391650112a4398c5e783d55d2c0bb50a8ce87"
+      ]
+    },
+    {
+      "file": "002-sed-case-conversion-in-the-s-replacement-u-l-u-l-e.patch",
+      "source": [
+        "1cbfb96dfb5302be9ffdf8842063ad1d4d40008c"
+      ]
+    }
+  ]
+}

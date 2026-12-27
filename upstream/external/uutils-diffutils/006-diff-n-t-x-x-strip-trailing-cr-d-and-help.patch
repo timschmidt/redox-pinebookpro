@@ -1,0 +1,691 @@
+From 1a967d9889b66ee2283fc2e9a77c2936de989a6a Mon Sep 17 00:00:00 2001
+From: Timothy Schmidt <timschmidt@gmail.com>
+Date: Thu, 24 Dec 2026 00:06:24 -0500
+Subject: [PATCH] diff: -n, -T, -x/-X, --strip-trailing-cr, -d and --help
+
+These options were rejected as unrecognized:
+
+- -n/--rcs writes an RCS script (new rcs_diff module); a last line
+  without a newline differs from the same line with one.
+- -T/--initial-tab writes a tab after the line markers ("<\t", "-\t",
+  " \t"; a unified context line starts with the tab), as GNU diff.
+- -x/--exclude and -X/--exclude-from leave out directory entries whose
+  name matches a wildcard (new utils::wildcard_match; `*` matches a
+  leading dot, a pattern with a slash matches nothing; the operands
+  themselves are never left out).
+- --strip-trailing-cr drops a carriage return before each newline when
+  the files are read.
+- -d/--minimal, --speed-large-files and --horizon-lines=N are accepted;
+  they tune heuristics this implementation does not have.
+- --help lists the options, -v/--version prints the version.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/src/color.rs b/src/color.rs
+index e36d5e225270caab4a62f338ef808ac200a51005..c709315d37c2783ae0efb9586b5f690a60d4e232 100644
+--- a/src/color.rs
++++ b/src/color.rs
+@@ -119,12 +119,12 @@ pub fn colorize(output: &[u8], format: Format, palette: &Palette) -> Vec<u8> {
+                 } else if line.starts_with(b"--- ") {
+                     in_new_file_part = true;
+                     LineKind::LineNumbers
+-                } else if line.starts_with(b"- ") || line == b"-\n" {
++                } else if (line.starts_with(b"- ") || line.starts_with(b"-\t")) || line == b"-\n" {
+                     LineKind::Deleted
+-                } else if line.starts_with(b"+ ") || line == b"+\n" {
++                } else if (line.starts_with(b"+ ") || line.starts_with(b"+\t")) || line == b"+\n" {
+                     LineKind::Added
+-                } else if line.starts_with(b"! ")
+-                    || line.starts_with(b"  ")
++                } else if (line.starts_with(b"! ") || line.starts_with(b"!\t"))
++                    || (line.starts_with(b"  ") || line.starts_with(b" \t"))
+                     || line == b"!\n"
+                     || line == b"\n"
+                 {
+@@ -137,7 +137,7 @@ pub fn colorize(output: &[u8], format: Format, palette: &Palette) -> Vec<u8> {
+                     LineKind::Plain
+                 }
+             }
+-            Format::Ed | Format::SideBySide | Format::Ifdef => LineKind::Plain,
++            Format::Ed | Format::SideBySide | Format::Ifdef | Format::Rcs => LineKind::Plain,
+         };
+         let sgr = match kind {
+             LineKind::Plain => {
+diff --git a/src/diff.rs b/src/diff.rs
+index a51cc53a0ab02ea3281225cb0d232de481926cb3..20391e7eea8469fd232ac72177f24fd80156363c 100644
+--- a/src/diff.rs
++++ b/src/diff.rs
+@@ -6,7 +6,9 @@
+ use crate::color::{colorize, ColorWhen, Palette, PaletteError};
+ use crate::params::{parse_params, Format, MissingFile, Params};
+ use crate::utils::report_failure_to_read_input_file;
+-use crate::{context_diff, dir_diff, ed_diff, ifdef_diff, normal_diff, side_diff, unified_diff};
++use crate::{
++    context_diff, dir_diff, ed_diff, ifdef_diff, normal_diff, rcs_diff, side_diff, unified_diff,
++};
+ use std::ffi::OsString;
+ use std::fs;
+ use std::io::{self, stdout, IsTerminal, Read, Write};
+@@ -38,8 +40,77 @@ impl From<Outcome> for ExitCode {
+     }
+ }
+ 
++const HELP: &str = "\
++Usage: {exe} [OPTION]... FROM TO
++Compare files line by line, or directories by their entries.
++
++Output formats:
++  --normal                  the default: changed lines with their numbers
++  -c, -C NUM, --context[=NUM]   context format, NUM (3) lines of context
++  -u, -U NUM, --unified[=NUM]   unified format, NUM (3) lines of context
++  -e, --ed                  an ed script
++  -n, --rcs                 an RCS script
++  -y, --side-by-side        two columns
++  -D NAME, --ifdef=NAME     a merged file with #ifdef NAME
++  -q, --brief               only whether the files differ
++  -s, --report-identical-files   also say when the files are the same
++
++Comparison:
++  -i, --ignore-case         ignore the case of letters
++  -E, --ignore-tab-expansion     ignore changes due to tab expansion
++  -Z, --ignore-trailing-space    ignore whitespace at the end of lines
++  -b, --ignore-space-change      ignore changes in the amount of whitespace
++  -w, --ignore-all-space    ignore all whitespace
++  -B, --ignore-blank-lines  ignore changes that only add or remove blank lines
++  -I RE, --ignore-matching-lines=RE   ignore changes whose lines all match RE
++  -a, --text                compare all files as text
++  --strip-trailing-cr       drop the carriage return before each newline
++  -d, --minimal, --horizon-lines=NUM, --speed-large-files   accepted, no effect
++
++Output:
++  -p, --show-c-function     show the C function of each change
++  -F RE, --show-function-line=RE  show the last line matching RE
++  -L LABEL, --label=LABEL   name a file LABEL in headers
++  -t, --expand-tabs         expand tabs to spaces
++  -T, --initial-tab         a tab rather than a space after line markers
++  --tabsize=NUM             tab stops every NUM (8) columns
++  --suppress-blank-empty    no space or tab before an empty line
++  -W NUM, --width=NUM       side by side: at most NUM (130) columns
++  --left-column, --suppress-common-lines   side by side: common lines
++  --color[=WHEN], --palette=PALETTE   color the output
++
++Directories:
++  -r, --recursive           compare subdirectories too
++  -N, --new-file            a missing file is an empty one
++  --unidirectional-new-file     a missing first file is an empty one
++  -x PAT, --exclude=PAT     leave out entries whose name matches PAT
++  -X FILE, --exclude-from=FILE  leave out entries matching a pattern in FILE
++  -S NAME, --starting-file=NAME  start with entry NAME
++  --ignore-file-name-case   ignore the case of entry names
++  --no-dereference          compare symbolic links, not their targets
++
++  --help                    show this help
++  -v, --version             show the version
++
++FROM or TO may be - for standard input. Exit status: 0 if the inputs are
++the same, 1 if they differ, 2 on trouble.
++";
++
+ pub fn main<I: Iterator<Item = OsString>>(opts: Peekable<I>) -> ExitCode {
+-    let (mut params, option_args) = match parse_params(opts) {
++    let args: Vec<OsString> = opts.collect();
++    let options = args.iter().skip(1).take_while(|arg| *arg != "--");
++    for arg in options {
++        if arg == "--help" {
++            let exe = args[0].to_string_lossy();
++            print!("{}", HELP.replace("{exe}", &exe));
++            return ExitCode::SUCCESS;
++        }
++        if arg == "-v" || arg == "--version" {
++            println!("diff (uutils diffutils) {}", env!("CARGO_PKG_VERSION"));
++            return ExitCode::SUCCESS;
++        }
++    }
++    let (mut params, option_args) = match parse_params(args.into_iter().peekable()) {
+         Ok(parsed) => parsed,
+         Err(error) => {
+             eprintln!("{error}");
+@@ -147,6 +218,14 @@ pub fn compare_files(params: &Params, header: Option<&[u8]>) -> Outcome {
+     if io_error {
+         return Outcome::Trouble;
+     }
++    let (from_content, to_content) = if params.strip_trailing_cr {
++        (
++            strip_trailing_cr(from_content),
++            strip_trailing_cr(to_content),
++        )
++    } else {
++        (from_content, to_content)
++    };
+ 
+     // identical contents need no diff, unless side by side or ifdef output
+     // shows their lines or an ed script warns about a missing newline
+@@ -189,6 +268,7 @@ pub fn compare_files(params: &Params, header: Option<&[u8]>) -> Outcome {
+         Format::Unified => unified_diff::diff(&from_content, &to_content, params),
+         Format::Context => context_diff::diff(&from_content, &to_content, params),
+         Format::Ed => ed_diff::diff(&from_content, &to_content, params),
++        Format::Rcs => rcs_diff::diff(&from_content, &to_content, params),
+         Format::Ifdef => {
+             let (res, differs) = ifdef_diff::diff(&from_content, &to_content, params);
+             ifdef_differs = differs;
+@@ -315,6 +395,19 @@ fn output_palette(params: &Params) -> Option<Palette> {
+ const BINARY_PROBE_LEN: usize = 16 * 1024;
+ 
+ /// An input is treated as binary when a NUL byte occurs near its start.
++/// Drops the carriage return before each newline (`--strip-trailing-cr`);
++/// like GNU diff, not one ending a last line without a newline.
++fn strip_trailing_cr(content: Vec<u8>) -> Vec<u8> {
++    let mut stripped = Vec::with_capacity(content.len());
++    let mut bytes = content.iter().copied().peekable();
++    while let Some(byte) = bytes.next() {
++        if byte != b'\r' || bytes.peek() != Some(&b'\n') {
++            stripped.push(byte);
++        }
++    }
++    stripped
++}
++
+ fn is_binary(content: &[u8]) -> bool {
+     content[..content.len().min(BINARY_PROBE_LEN)].contains(&0)
+ }
+diff --git a/src/dir_diff.rs b/src/dir_diff.rs
+index 833f47c6ae5cb68fdd7062b90757e45190c686b4..4ab6abef032b46e97e041e1f9841344dcab815ce 100644
+--- a/src/dir_diff.rs
++++ b/src/dir_diff.rs
+@@ -17,7 +17,7 @@ use crate::diff::{compare_files, Outcome};
+ use crate::params::{MissingFile, Params};
+ use crate::utils::{
+     fold_file_name_case, quote_file_name, quote_shell_argument, report_failure_to_read_input_file,
+-    single_quote,
++    single_quote, wildcard_match,
+ };
+ 
+ /// Compares `params.from` and `params.to` according to their types: the
+@@ -124,6 +124,7 @@ impl DirectoryWalker<'_> {
+         let mut names = Vec::new();
+         for entry in entries {
+             match entry {
++                Ok(entry) if self.excluded(&entry.file_name()) => {}
+                 Ok(entry) => names.push(entry.file_name()),
+                 Err(error) => {
+                     self.report_error(dir, &error);
+@@ -139,6 +140,17 @@ impl DirectoryWalker<'_> {
+         Some(names)
+     }
+ 
++    /// Whether a `-x` or `-X` pattern matches the entry name.
++    fn excluded(&self, name: &OsStr) -> bool {
++        self.params.exclude.iter().any(|pattern| {
++            if self.params.ignore_file_name_case {
++                wildcard_match(&fold_file_name_case(pattern), &fold_file_name_case(name))
++            } else {
++                wildcard_match(pattern.as_encoded_bytes(), name.as_encoded_bytes())
++            }
++        })
++    }
++
+     /// Returns what entry names are sorted and matched by: the names
+     /// themselves, or their lowercase form with --ignore-file-name-case.
+     fn name_key<'n>(&self, name: &'n OsStr) -> Cow<'n, [u8]> {
+diff --git a/src/lib.rs b/src/lib.rs
+index a06100c7fb62f427749dd5b4818058ee7767a9ab..af8c57c2a5c87e91994aff36bbb6f2ea2e9141f9 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -7,6 +7,7 @@ pub mod ifdef_diff;
+ pub mod macros;
+ pub mod normal_diff;
+ pub mod params;
++pub mod rcs_diff;
+ pub mod side_diff;
+ pub mod unified_diff;
+ pub mod utils;
+diff --git a/src/main.rs b/src/main.rs
+index 9cb275e2756d5505529746b9a2a4ce050a1864b1..8d5ed8f9fd4d8e9c6035af1e2ff4d4e69bbdd45c 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -23,6 +23,7 @@ mod ifdef_diff;
+ mod macros;
+ mod normal_diff;
+ mod params;
++mod rcs_diff;
+ mod sdiff;
+ mod side_diff;
+ mod unified_diff;
+diff --git a/src/params.rs b/src/params.rs
+index 19f358cc7f27bbe5e2936a33d0f85a2b6697f90a..104d85501afc0f6e6779fea19302f1f8b3d5c2e1 100644
+--- a/src/params.rs
++++ b/src/params.rs
+@@ -6,7 +6,7 @@ use regex::Regex;
+ 
+ use crate::bre::Bre;
+ use crate::color::ColorWhen;
+-use crate::utils::fold_file_name_case;
++use crate::utils::{fold_file_name_case, format_failure_to_read_input_file};
+ 
+ /// Largest value accepted for `--tabsize`.
+ /// Side-by-side mode computes `tabsize + GUTTER_WIDTH_MIN` (3) as an
+@@ -23,6 +23,7 @@ pub enum Format {
+     Ed,
+     SideBySide,
+     Ifdef,
++    Rcs,
+ }
+ 
+ /// How to handle an operand that does not exist (`-N` and
+@@ -86,6 +87,14 @@ pub struct Params {
+     pub from_label: Option<OsString>,
+     pub to_label: Option<OsString>,
+     pub ifdef_name: Option<OsString>,
++    /// `-T`: a tab rather than a space after the marker of each line.
++    pub initial_tab: bool,
++    /// `--strip-trailing-cr`: a carriage return before a newline is dropped
++    /// when the files are read.
++    pub strip_trailing_cr: bool,
++    /// `-x` and `-X`: glob patterns for the names of directory entries to
++    /// leave out.
++    pub exclude: Vec<OsString>,
+ }
+ 
+ impl Params {
+@@ -139,6 +148,9 @@ impl Default for Params {
+             from_label: None,
+             to_label: None,
+             ifdef_name: None,
++            initial_tab: false,
++            strip_trailing_cr: false,
++            exclude: Vec::new(),
+         }
+     }
+ }
+@@ -146,7 +158,7 @@ impl Default for Params {
+ /// Short options that take no argument and may be grouped (`-ru` is
+ /// `-r -u`, as with GNU diff). A group with any other character (such as
+ /// `-u42` or `-C3`) is left to the parser as it is.
+-const GROUPABLE_FLAGS: &[u8] = b"sqNratEeyipucwbBZ";
++const GROUPABLE_FLAGS: &[u8] = b"sqNratEeyipucwbBZnTd";
+ 
+ fn expand_short_flags(args: &[OsString]) -> (Vec<OsString>, Vec<usize>) {
+     let mut out = Vec::with_capacity(args.len());
+@@ -238,6 +250,24 @@ pub fn parse_params<I: Iterator<Item = OsString>>(
+             params.ifdef_name = Some(name);
+             continue;
+         }
++        // -x PAT, -xPAT, --exclude PAT or --exclude=PAT
++        if let Some(pattern) = option_os_value(bytes, &param, &mut opts, b"-x", b"--exclude")? {
++            params.exclude.push(pattern);
++            continue;
++        }
++        // -X FILE, -XFILE, --exclude-from FILE or --exclude-from=FILE: one
++        // pattern per line.
++        if let Some(file) = option_os_value(bytes, &param, &mut opts, b"-X", b"--exclude-from")? {
++            let patterns = std::fs::read(&file)
++                .map_err(|e| format_failure_to_read_input_file(&params.executable, &file, &e))?;
++            params.exclude.extend(
++                patterns
++                    .split(|&b| b == b'\n')
++                    .filter(|pattern| !pattern.is_empty())
++                    .map(|pattern| OsString::from(String::from_utf8_lossy(pattern).as_ref())),
++            );
++            continue;
++        }
+         let next_param = opts.peek().map(|(_, next_param)| next_param);
+         if param == "--" {
+             break;
+@@ -324,6 +354,36 @@ pub fn parse_params<I: Iterator<Item = OsString>>(
+             params.no_dereference = true;
+             continue;
+         }
++        if param == "-T" || param == "--initial-tab" {
++            params.initial_tab = true;
++            continue;
++        }
++        if param == "--strip-trailing-cr" {
++            params.strip_trailing_cr = true;
++            continue;
++        }
++        // The differences found are already minimal, and the heuristics for
++        // large files these options tune are not used.
++        if param == "-d" || param == "--minimal" || param == "--speed-large-files" {
++            continue;
++        }
++        if let Some(argument) = option_argument(&param, None, "--horizon-lines") {
++            let lines = argument_value(argument, &param, &mut opts)?;
++            if lines.to_string_lossy().parse::<usize>().is_err() {
++                return Err(format!(
++                    "invalid horizon length '{}'",
++                    lines.to_string_lossy()
++                ));
++            }
++            continue;
++        }
++        if param == "-n" || param == "--rcs" {
++            if format.is_some() && format != Some(Format::Rcs) {
++                return Err("Conflicting output style options".to_string());
++            }
++            format = Some(Format::Rcs);
++            continue;
++        }
+         if param == "--suppress-common-lines" {
+             params.suppress_common_lines = true;
+             continue;
+@@ -873,6 +933,16 @@ mod tests {
+         Params { from_label: Some(os("old")), to_label: Some(os("new")), ..foo_bar() },
+     )]
+     #[case::double_dash(&["--", "-g", "-h"], operands("-g", "-h"))]
++    #[case::rcs_short(&["-n", "foo", "bar"], Params { format: Format::Rcs, ..foo_bar() })]
++    #[case::rcs_long(&["--rcs", "foo", "bar"], Params { format: Format::Rcs, ..foo_bar() })]
++    #[case::initial_tab(&["-T", "foo", "bar"], Params { initial_tab: true, ..foo_bar() })]
++    #[case::initial_tab_grouped(&["-Tu", "foo", "bar"], Params { initial_tab: true, format: Format::Unified, ..foo_bar() })]
++    #[case::strip_trailing_cr(&["--strip-trailing-cr", "foo", "bar"], Params { strip_trailing_cr: true, ..foo_bar() })]
++    #[case::minimal(&["-d", "--minimal", "--speed-large-files", "--horizon-lines=4", "foo", "bar"], foo_bar())]
++    #[case::exclude(
++        &["-x", "a", "-xb", "--exclude", "c", "--exclude=d", "foo", "bar"],
++        Params { exclude: ["a", "b", "c", "d"].map(os).to_vec(), ..foo_bar() },
++    )]
+     #[case::stdin_to(&["foo", "-"], operands("foo", "-"))]
+     #[case::stdin_from(&["-", "bar"], operands("-", "bar"))]
+     #[case::stdin_both(&["-", "-"], operands("-", "-"))]
+diff --git a/src/rcs_diff.rs b/src/rcs_diff.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..c07b6ccb4e95ebc633fcf3fabf3db4f99431b3cd
+--- /dev/null
++++ b/src/rcs_diff.rs
+@@ -0,0 +1,75 @@
++// This file is part of the uutils diffutils package.
++//
++// For the full copyright and license information, please view the LICENSE-*
++// files that was distributed with this source code.
++
++//! The RCS format (`-n`, `--rcs`): `dN M` deletes M lines from line N,
++//! `aN M` adds the M lines that follow after line N of the from-file.
++
++use std::io::Write;
++
++use crate::params::Params;
++use crate::utils::comparison_lines_inclusive;
++
++pub fn diff(expected: &[u8], actual: &[u8], params: &Params) -> Vec<u8> {
++    // Lines keep their newline, so a last line without one differs from the
++    // same line with one, and is written as it is.
++    let expected_lines = comparison_lines_inclusive(expected, params);
++    let actual_lines = comparison_lines_inclusive(actual, params);
++    let mut output = Vec::new();
++    // Line number in the from-file of the last line before the current hunk,
++    // and the lines the hunk deletes and adds.
++    let mut line_expected = 0;
++    let mut deleted = 0;
++    let mut added: Vec<&[u8]> = Vec::new();
++    let mut flush = |line_expected: usize, deleted: &mut usize, added: &mut Vec<&[u8]>| {
++        if *deleted > 0 {
++            writeln!(output, "d{} {deleted}", line_expected - *deleted + 1).unwrap();
++        }
++        if !added.is_empty() {
++            writeln!(output, "a{line_expected} {}", added.len()).unwrap();
++            for line in added.drain(..) {
++                output.extend_from_slice(line);
++            }
++        }
++        *deleted = 0;
++    };
++    for result in diff::slice(&expected_lines, &actual_lines) {
++        match result {
++            diff::Result::Left(_) => {
++                line_expected += 1;
++                deleted += 1;
++            }
++            diff::Result::Right(line) => added.push(line.raw),
++            diff::Result::Both(..) => {
++                flush(line_expected, &mut deleted, &mut added);
++                line_expected += 1;
++            }
++        }
++        if params.brief && (deleted > 0 || !added.is_empty()) {
++            return b"\0".to_vec();
++        }
++    }
++    flush(line_expected, &mut deleted, &mut added);
++    output
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use pretty_assertions::assert_eq;
++    use rstest::rstest;
++
++    #[rstest]
++    #[case::identical("a\nb\n", "a\nb\n", "")]
++    #[case::change("a\nb\nc\n", "a\nB\nc\n", "d2 1\na2 1\nB\n")]
++    #[case::add_at_start_and_end("a\nb\n", "x\na\nb\ny\n", "a0 1\nx\na2 1\ny\n")]
++    #[case::delete_at_start_and_end("x\na\nb\ny\n", "a\nb\n", "d1 1\nd4 1\n")]
++    #[case::delete_run("a\nb\nc\nd\n", "a\nd\n", "d2 2\n")]
++    #[case::gains_newline("last", "last\n", "d1 1\na1 1\nlast\n")]
++    #[case::loses_newline("last\n", "last", "d1 1\na1 1\nlast")]
++    fn rcs(#[case] from: &str, #[case] to: &str, #[case] expected: &str) {
++        let output = diff(from.as_bytes(), to.as_bytes(), &Params::default());
++        assert_eq!(String::from_utf8(output).unwrap(), expected);
++    }
++}
+diff --git a/src/utils.rs b/src/utils.rs
+index 40a7e26ea768fdbb84d80e715718e0088b342892..f0944be59bd3a1b8fb712ee59cf7476c4ec8c607 100644
+--- a/src/utils.rs
++++ b/src/utils.rs
+@@ -237,11 +237,122 @@ impl<'a> PartialEq for ComparisonLine<'a> {
+ pub fn line_prefix<'a>(prefix: &'a [u8], line: &[u8], params: &Params) -> &'a [u8] {
+     if params.suppress_blank_empty && line.is_empty() {
+         prefix.trim_ascii_end()
++    } else if params.initial_tab {
++        // -T: the space after the marker becomes a tab ("<\t", " \t"); a
++        // unified marker gets a tab after it, and a context line only a tab.
++        match prefix {
++            b"< " => b"<\t",
++            b"> " => b">\t",
++            b"  " => b" \t",
++            b"! " => b"!\t",
++            b"- " | b"-" => b"-\t",
++            b"+ " | b"+" => b"+\t",
++            b" " => b"\t",
++            _ => prefix,
++        }
+     } else {
+         prefix
+     }
+ }
+ 
++/// Whether `name` matches the shell wildcard `pattern`, as `fnmatch` without
++/// flags: `*` and `?` match any characters, a leading dot included, and
++/// `[...]` a set (`[!...]` or `[^...]` its complement); `\` quotes.
++#[must_use]
++pub fn wildcard_match(pattern: &[u8], name: &[u8]) -> bool {
++    // Position after the last `*` in the pattern, and in the name where its
++    // match ends, to backtrack to.
++    let mut star: Option<(usize, usize)> = None;
++    let (mut p, mut n) = (0, 0);
++    while n < name.len() {
++        if p < pattern.len() {
++            match pattern[p] {
++                b'*' => {
++                    p += 1;
++                    star = Some((p, n));
++                    continue;
++                }
++                b'?' => {
++                    p += 1;
++                    n += 1;
++                    continue;
++                }
++                b'[' => {
++                    if let Some((matched, end)) = match_bracket(&pattern[p..], name[n]) {
++                        if matched {
++                            p += end;
++                            n += 1;
++                            continue;
++                        }
++                    } else if name[n] == b'[' {
++                        // An unclosed bracket is an ordinary character.
++                        p += 1;
++                        n += 1;
++                        continue;
++                    }
++                }
++                b'\\' if p + 1 < pattern.len() => {
++                    if pattern[p + 1] == name[n] {
++                        p += 2;
++                        n += 1;
++                        continue;
++                    }
++                }
++                c => {
++                    if c == name[n] {
++                        p += 1;
++                        n += 1;
++                        continue;
++                    }
++                }
++            }
++        }
++        match star {
++            Some((star_p, star_n)) => {
++                p = star_p;
++                n = star_n + 1;
++                star = Some((star_p, n));
++            }
++            None => return false,
++        }
++    }
++    pattern[p..].iter().all(|&c| c == b'*')
++}
++
++/// Matches `byte` against the bracket expression at the start of `pattern`:
++/// whether it matched and the length of the expression, or `None` if the
++/// bracket is not closed.
++fn match_bracket(pattern: &[u8], byte: u8) -> Option<(bool, usize)> {
++    let mut i = 1;
++    let negated = matches!(pattern.get(i), Some(b'!' | b'^'));
++    if negated {
++        i += 1;
++    }
++    let mut matched = false;
++    let mut first = true;
++    loop {
++        let &c = pattern.get(i)?;
++        if c == b']' && !first {
++            return Some((matched != negated, i + 1));
++        }
++        first = false;
++        let low = if c == b'\\' {
++            i += 1;
++            *pattern.get(i)?
++        } else {
++            c
++        };
++        i += 1;
++        if pattern.get(i) == Some(&b'-') && pattern.get(i + 1).is_some_and(|&h| h != b']') {
++            let high = pattern[i + 1];
++            i += 2;
++            matched |= (low..=high).contains(&byte);
++        } else {
++            matched |= low == byte;
++        }
++    }
++}
++
+ /// Quotes a file name for the headers of the diff output: a name containing
+ /// spaces, double quotes, backslashes, control characters or non-ASCII bytes
+ /// is written between double quotes with C-style escapes, other names are
+@@ -598,6 +709,33 @@ fn lowercase_key(raw: &[u8], posix: bool) -> Vec<u8> {
+ mod tests {
+     use super::*;
+ 
++    #[rstest::rstest]
++    #[case("f", "f", true)]
++    #[case("f", "ff", false)]
++    #[case("*", ".hidden", true)]
++    #[case("*.c", "a.c", true)]
++    #[case("*.c", "a.h", false)]
++    #[case("a*b*c", "aXbYbZc", true)]
++    #[case("a*b*c", "aXbYbZ", false)]
++    #[case("?x", "ax", true)]
++    #[case("?x", "x", false)]
++    #[case("[fs]", "s", true)]
++    #[case("[!f]*", "f", false)]
++    #[case("[^f]*", "gf", true)]
++    #[case("[a-c]x", "bx", true)]
++    #[case("[]]", "]", true)]
++    #[case("[a-]", "-", true)]
++    #[case("[ab", "[ab", true)]
++    #[case("\\*", "*", true)]
++    #[case("\\*", "a", false)]
++    #[case("s/g", "g", false)]
++    fn wildcard(#[case] pattern: &str, #[case] name: &str, #[case] expected: bool) {
++        assert_eq!(
++            wildcard_match(pattern.as_bytes(), name.as_bytes()),
++            expected
++        );
++    }
++
+     mod ignore_case {
+         use super::*;
+ 
+diff --git a/tests/by-util/test_diff.rs b/tests/by-util/test_diff.rs
+index b672d70a295e9f2fda2486236935409891444636..20511c1593dee4588cf003786ccb867c06c8bcc9 100644
+--- a/tests/by-util/test_diff.rs
++++ b/tests/by-util/test_diff.rs
+@@ -1816,3 +1816,57 @@ fn grouped_short_flags() {
+         .fails_with_code(1)
+         .stdout_contains("diff -rN d1/f d2/f\n");
+ }
++
++#[rstest]
++#[case::normal(&["-T"], "2c2\n<\tb\n---\n>\tB\n")]
++#[case::unified(&["-T", "-u", "--label", "1", "--label", "2"], "--- 1\n+++ 2\n@@ -1,3 +1,3 @@\n\ta\n-\tb\n+\tB\n\tc\n")]
++#[case::context(&["-Tc", "--label", "1", "--label", "2"], "*** 1\n--- 2\n***************\n*** 1,3 ****\n \ta\n!\tb\n \tc\n--- 1,3 ----\n \ta\n!\tB\n \tc\n")]
++#[case::rcs(&["-n"], "d2 1\na2 1\nB\n")]
++fn initial_tab_and_rcs(#[case] args: &[&str], #[case] expected: &str) {
++    let (at, ts) = at_and_ts!();
++    at.write("file1", "a\nb\nc\n");
++    at.write("file2", "a\nB\nc\n");
++    ts.ucmd()
++        .args(args)
++        .args(&["file1", "file2"])
++        .fails_with_code(1)
++        .stdout_is(expected);
++}
++
++#[test]
++fn strip_trailing_cr() {
++    let (at, ts) = at_and_ts!();
++    at.write("file1", "a\r\nb\r\n");
++    at.write("file2", "a\nB\n");
++    ts.ucmd()
++        .args(&["--strip-trailing-cr", "file1", "file2"])
++        .fails_with_code(1)
++        .stdout_is("2c2\n< b\n---\n> B\n");
++    at.write("file2", "a\nb\n");
++    ts.ucmd()
++        .args(&["--strip-trailing-cr", "file1", "file2"])
++        .succeeds()
++        .no_stdout();
++}
++
++#[rstest]
++#[case::name(&["-x", "f"], "Only in b: new\nOnly in a: only\n")]
++#[case::wildcard(&["--exclude=*n*"], "Files a/f and b/f differ\n")]
++#[case::bracket(&["-x", "[!f]*"], "Files a/f and b/f differ\n")]
++#[case::from_file(&["-X", "patterns"], "Files a/f and b/f differ\nOnly in b: new\n")]
++fn exclude(#[case] args: &[&str], #[case] expected: &str) {
++    let (at, ts) = at_and_ts!();
++    at.mkdir("a");
++    at.mkdir("b");
++    at.write("a/f", "1\n");
++    at.write("b/f", "2\n");
++    at.write("a/only", "\n");
++    at.write("b/new", "\n");
++    at.write("patterns", "only\n\n");
++    ts.ucmd()
++        .args(&["-rq"])
++        .args(args)
++        .args(&["a", "b"])
++        .fails_with_code(1)
++        .stdout_is(expected);
++}

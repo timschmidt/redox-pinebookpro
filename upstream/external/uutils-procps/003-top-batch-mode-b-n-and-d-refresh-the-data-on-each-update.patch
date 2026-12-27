@@ -1,0 +1,136 @@
+From 1b96b22bc2c9691bed74b3d9e51820e1bae5e782 Mon Sep 17 00:00:00 2001
+From: Timothy Schmidt <timschmidt@gmail.com>
+Date: Wed, 16 Dec 2026 23:56:11 -0500
+Subject: [PATCH] top: batch mode (-b), -n and -d; refresh the data on each
+ update
+
+-b writes each update as text to standard output, for scripts and
+logs: the TUI's frame drawn into a buffer as tall as the process list
+and 512 columns wide (procps' batch width without -w), with the
+summary as text and no colours, trailing blanks removed. -n stops
+after that many updates, -d sets the delay.
+
+The TUI's updates also never refreshed sysinfo after the start, so
+the process list and its CPU figures never changed.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/src/uu/top/src/top.rs b/src/uu/top/src/top.rs
+index b3a31e7d26f485e3943029d937a7f78734fd4c0d..a72de62e51b87a0dff0bd7c7f29b7e987ac06c64 100644
+--- a/src/uu/top/src/top.rs
++++ b/src/uu/top/src/top.rs
+@@ -100,6 +100,23 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
+     };
+     tui_stat.filter = filter;
+ 
++    if let Some(delay) = matches.get_one::<String>("delay") {
++        tui_stat.delay = match delay.parse::<f64>() {
++            Ok(secs) if secs.is_finite() && secs >= 0.0 => Duration::from_secs_f64(secs),
++            _ => {
++                return Err(USimpleError::new(
++                    1,
++                    format!("bad delay interval '{delay}'"),
++                ))
++            }
++        };
++    }
++    let iterations = matches.get_one::<u64>("iterations").copied();
++
++    if matches.get_flag("batch-mode") {
++        return batch(&settings, &mut tui_stat, iterations);
++    }
++
+     let settings = Arc::new(settings);
+     let tui_stat = Arc::new(RwLock::new(tui_stat));
+     let should_update = Arc::new(AtomicBool::new(true));
+@@ -118,6 +135,9 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
+         thread::spawn(move || loop {
+             let delay = { tui_stat.read().unwrap().delay };
+             sleep(delay);
++            // The process list and its usage figures were never refreshed
++            // after the start.
++            picker::sysinfo().write().unwrap().refresh_all();
+             {
+                 let header = Header::new(&tui_stat.read().unwrap());
+                 let proc_list = ProcList::new(&settings, &tui_stat.read().unwrap());
+@@ -166,6 +186,61 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
+     Ok(())
+ }
+ 
++/// Batch mode (-b): each update written to standard output as text, no
++/// terminal needed. The frames are the TUI's, drawn into a buffer tall enough
++/// for every process and 512 columns wide (as procps without -w), without
++/// colours, and printed with trailing blanks removed.
++fn batch(settings: &Settings, stat: &mut TuiStat, iterations: Option<u64>) -> UResult<()> {
++    use ratatui::{buffer::Buffer, layout::Rect};
++    use std::io::Write;
++
++    const WIDTH: u16 = 512;
++    stat.colorful = false;
++    // The summary as text (procps' default), not graphs stretched to the
++    // width, CPUs summed into one line.
++    stat.cpu_graph_mode = tui::stat::CpuGraphMode::Sum;
++    stat.cpu_value_mode = tui::stat::CpuValueMode::Sum;
++    stat.memory_graph_mode = tui::stat::MemoryGraphMode::Sum;
++    stat.cpu_column = 1;
++    let mut stdout = std::io::stdout().lock();
++    let mut iteration = 0;
++    loop {
++        if iteration > 0 {
++            sleep(stat.delay);
++            picker::sysinfo().write().unwrap().refresh_all();
++        }
++        let data = (Header::new(stat), ProcList::new(settings, stat), None);
++        // Header, input line, column titles and processes, with room to spare
++        // for the header's CPU and memory lines.
++        let height = (data.1.collected.len() + 64).min(u16::MAX as usize) as u16;
++        let area = Rect::new(0, 0, WIDTH, height);
++        let mut buffer = Buffer::empty(area);
++        Tui::new(settings, &data, stat).render(area, &mut buffer);
++
++        let mut lines: Vec<String> = (0..height)
++            .map(|y| {
++                let line: String = (0..WIDTH).map(|x| buffer[(x, y)].symbol()).collect();
++                line.trim_end().to_string()
++            })
++            .collect();
++        while lines.last().is_some_and(String::is_empty) {
++            lines.pop();
++        }
++        if iteration > 0 {
++            writeln!(stdout)?;
++        }
++        for line in lines {
++            writeln!(stdout, "{line}")?;
++        }
++        stdout.flush()?;
++
++        iteration += 1;
++        if iterations.is_some_and(|n| iteration >= n) {
++            return Ok(());
++        }
++    }
++}
++
+ fn try_into_uid<T>(input: T) -> UResult<String>
+ where
+     T: Into<String>,
+@@ -307,14 +382,15 @@ pub fn uu_app() -> Command {
+         .override_usage("top [options]")
+         .infer_long_args(true)
+         .args([
+-            // arg!(-b  --"batch-mode"                         "run in non-interactive batch mode"),
++            arg!(-b  --"batch-mode"                         "run in non-interactive batch mode"),
+             // arg!(-c  --"cmdline-toggle"                     "reverse last remembered 'c' state"),
+-            // arg!(-d  --delay                <SECS>          "iterative delay as SECS [.TENTHS]"),
++            arg!(-d  --delay                <SECS>          "iterative delay as SECS [.TENTHS]"),
+             arg!(-E  --"scale-summary-mem"  <SCALE>         "set mem as: k,m,g,t,p,e for SCALE"),
+             // arg!(-e  --"scale-task-mem"     <SCALE>         "set mem with: k,m,g,t,p for SCALE"),
+             // arg!(-H  --"threads-show"                       "show tasks plus all their threads"),
+             // arg!(-i  --"idle-toggle"                        "reverse last remembered 'i' state"),
+-            // arg!(-n  --iterations           <NUMBER>        "exit on maximum iterations NUMBER"),
++            arg!(-n  --iterations           <NUMBER>        "exit on maximum iterations NUMBER")
++                .value_parser(value_parser!(u64)),
+             arg!(-O  --"list-fields"                        "output all field names, then exit"),
+             // arg!(-o  --"sort-override"      <FIELD>         "force sorting on this named FIELD"),
+             arg!(-p  --pid                  <PIDLIST>       "monitor only the tasks in PIDLIST")

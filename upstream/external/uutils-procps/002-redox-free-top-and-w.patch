@@ -1,0 +1,390 @@
+From 6ce0e5eb14ccbac69464d4be3b0419ff4a4552e4 Mon Sep 17 00:00:00 2001
+From: Timothy Schmidt <timschmidt@gmail.com>
+Date: Wed, 16 Dec 2026 23:56:11 -0500
+Subject: [PATCH] Redox: free, top and w
+
+- free: memory from sysinfo, in KiB like /proc/meminfo (Redox has no
+  swap or page cache figures).
+- w: uucore's uptime and utmpx features need utmpx and getloadavg,
+  which Redox lacks; on Redox they are left out and w supplies the
+  same functions: uptime from CLOCK_MONOTONIC (since boot), no login
+  records, no load average.
+- top: CPU times from /scheme/sys/stat; VIRT/RES from sysinfo; PR is
+  20 + nice. Anywhere: USER falls back to the effective user ID and
+  COMMAND to the process name when there is no real ID or command
+  line; no ", " before a missing load average; build.rs checked the
+  host OS (cfg! in a build script), so cross builds from Linux looked
+  for libsystemd.
+
+Tested on the Pinebook Pro: free/free -h agree with Redox's own free,
+top's states, CPU summary, memory, users and commands are right, w
+prints its header. Upstream's test_w failures on Linux (3, no /proc
+tty info here) are unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/Cargo.lock b/Cargo.lock
+index c0c6f9a263f72c5f20752940c30ddf03c237f291..73090d81f84bf0e389dcbf880732eb8d215e0c66 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -2567,7 +2567,7 @@ checksum = "db5a80feb3b4d6ca5e7f2075904e6ef26d335a888f28c453f94efafbc9d0e5cb"
+ dependencies = [
+  "cfg-if",
+  "libc",
+- "thiserror 2.0.21",
++ "thiserror 2.0.24",
+  "time",
+  "utmp-classic-raw",
+  "zerocopy",
+diff --git a/src/uu/free/src/free.rs b/src/uu/free/src/free.rs
+index 296a635b43aae8209d457189814612798a1a482a..1d131b3a2b849f2ef60bc4c2092d26860a9bca7d 100644
+--- a/src/uu/free/src/free.rs
++++ b/src/uu/free/src/free.rs
+@@ -115,6 +115,28 @@ fn parse_meminfo() -> Result<MemInfo, Box<dyn std::error::Error>> {
+     Ok(mem_info)
+ }
+ 
++/// Redox reports physical memory through `statvfs("/scheme/memory")`, which
++/// sysinfo reads; it has no swap, page cache or kernel memory classes. The
++/// fields are in KiB, as /proc/meminfo's.
++#[cfg(target_os = "redox")]
++fn parse_meminfo() -> Result<MemInfo, Box<dyn std::error::Error>> {
++    let mut sys = sysinfo::System::new();
++    sys.refresh_memory();
++    if sys.total_memory() == 0 {
++        return Err("/scheme/memory reports no memory".into());
++    }
++
++    Ok(MemInfo {
++        total: sys.total_memory() / 1024,
++        free: sys.free_memory() / 1024,
++        available: sys.available_memory() / 1024,
++        swap_total: sys.total_swap() / 1024,
++        swap_free: sys.free_swap() / 1024,
++        swap_used: sys.used_swap() / 1024,
++        ..Default::default()
++    })
++}
++
+ #[cfg(target_os = "windows")]
+ fn parse_meminfo() -> Result<MemInfo, Box<dyn std::error::Error>> {
+     use std::mem::size_of;
+diff --git a/src/uu/top/Cargo.toml b/src/uu/top/Cargo.toml
+index 16f2256e23ffe65b022af35198df9f318b2565d0..96ae10ade075bdb24b506def042d3682ceefb486 100644
+--- a/src/uu/top/Cargo.toml
++++ b/src/uu/top/Cargo.toml
+@@ -21,11 +21,15 @@ nix = { workspace = true }
+ ratatui = { workspace = true, features = ["crossterm"] }
+ rustix = { workspace = true }
+ sysinfo = { workspace = true }
+-uucore = { workspace = true, features = ["utmpx", "uptime", "signals", "libc"] }
++uucore = { workspace = true, features = ["signals", "libc"] }
+ 
+ uu_vmstat = { path = "../vmstat" }
+ uu_w = { path = "../w" }
+ 
++# uucore's utmpx and uptime need utmpx and getloadavg, which Redox has not.
++[target.'cfg(not(target_os = "redox"))'.dependencies]
++uucore = { workspace = true, features = ["utmpx", "uptime", "signals", "libc"] }
++
+ [target.'cfg(target_os="windows")'.dependencies]
+ windows-sys = { workspace = true, features = [
+     "Wdk_System_SystemInformation",
+diff --git a/src/uu/top/build.rs b/src/uu/top/build.rs
+index 8adf5b0abbb6a209b9daa6a5ef5b081d2d0728cc..08e8b843fecde47a238f55d3cdbdd3e8c7068ef6 100644
+--- a/src/uu/top/build.rs
++++ b/src/uu/top/build.rs
+@@ -1,4 +1,9 @@
+ fn main() {
+-    #[cfg(target_os = "linux")]
+-    pkg_config::find_library("libsystemd").unwrap();
++    // The target's OS, not the host's: cfg!(target_os) in a build script is
++    // the OS the script runs on, so cross builds from Linux looked for
++    // libsystemd too.
++    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
++        #[cfg(target_os = "linux")]
++        pkg_config::find_library("libsystemd").unwrap();
++    }
+ }
+diff --git a/src/uu/top/src/header.rs b/src/uu/top/src/header.rs
+index aa7011cc67ed4f6a0d11c0891332302cf939f1e2..b29d4e2387aeedc335220df13a5e987a1f3cd3e8 100644
+--- a/src/uu/top/src/header.rs
++++ b/src/uu/top/src/header.rs
+@@ -9,6 +9,9 @@ use crate::tui::stat::{CpuValueMode, TuiStat};
+ use bytesize::ByteSize;
+ use uu_vmstat::{CpuLoad, CpuLoadRaw};
+ use uu_w::{get_formatted_loadavg, get_formatted_nusers, get_formatted_uptime_procps};
++#[cfg(target_os = "redox")]
++use uu_w::redox::get_formatted_time;
++#[cfg(not(target_os = "redox"))]
+ use uucore::uptime::get_formatted_time;
+ 
+ pub(crate) struct Header {
+diff --git a/src/uu/top/src/picker.rs b/src/uu/top/src/picker.rs
+index fd1c67363826ee575cccc36c58d2bcc5ba29cef5..46eacc6b69f0191bb5ea0f60718ff3dc2e1c2d1f 100644
+--- a/src/uu/top/src/picker.rs
++++ b/src/uu/top/src/picker.rs
+@@ -279,8 +279,9 @@ fn user(pid: u32, _stat: Stat) -> Box<dyn Column> {
+     };
+ 
+     let users = Users::new_with_refreshed_list();
++    // Not every system reports the real user ID of a process.
+     Box::new(
+-        match proc.user_id() {
++        match proc.user_id().or(proc.effective_user_id()) {
+             Some(uid) => users.get_user_by_id(uid).map(|it| it.name()).unwrap_or("?"),
+             None => "?",
+         }
+@@ -310,7 +311,14 @@ fn pr(pid: u32, _stat: Stat) -> Box<dyn Column> {
+     Box::new(Some(param.sched_priority))
+ }
+ 
+-#[cfg(not(target_os = "linux"))]
++/// Redox schedules every process alike: the priority is 20 + nice, as for
++/// Linux's normal processes.
++#[cfg(target_os = "redox")]
++fn pr(pid: u32, _stat: Stat) -> Box<dyn Column> {
++    Box::new(Some(get_nice(pid) + 20))
++}
++
++#[cfg(not(any(target_os = "linux", target_os = "redox")))]
+ fn pr(_pid: u32, _stat: Stat) -> Box<dyn Column> {
+     Box::new(None)
+ }
+@@ -335,7 +343,7 @@ fn ni(_pid: u32, _stat: Stat) -> Box<dyn Column> {
+     Box::new(None)
+ }
+ 
+-#[cfg(target_os = "linux")]
++#[cfg(any(target_os = "linux", target_os = "redox"))]
+ fn virt(pid: u32, _stat: Stat) -> Box<dyn Column> {
+     let binding = sysinfo().read().unwrap();
+     let Some(proc) = binding.process(Pid::from_u32(pid)) else {
+@@ -344,12 +352,12 @@ fn virt(pid: u32, _stat: Stat) -> Box<dyn Column> {
+     MemValue::new_boxed(proc.virtual_memory())
+ }
+ 
+-#[cfg(not(target_os = "linux"))]
++#[cfg(not(any(target_os = "linux", target_os = "redox")))]
+ fn virt(_pid: u32, _stat: Stat) -> Box<dyn Column> {
+     MemValue::new_boxed(0)
+ }
+ 
+-#[cfg(target_os = "linux")]
++#[cfg(any(target_os = "linux", target_os = "redox"))]
+ fn res(pid: u32, _stat: Stat) -> Box<dyn Column> {
+     let binding = sysinfo().read().unwrap();
+     let Some(proc) = binding.process(Pid::from_u32(pid)) else {
+@@ -358,7 +366,7 @@ fn res(pid: u32, _stat: Stat) -> Box<dyn Column> {
+     MemValue::new_boxed(proc.memory())
+ }
+ 
+-#[cfg(not(target_os = "linux"))]
++#[cfg(not(any(target_os = "linux", target_os = "redox")))]
+ fn res(_pid: u32, _stat: Stat) -> Box<dyn Column> {
+     MemValue::new_boxed(0)
+ }
+@@ -505,10 +513,18 @@ pub(crate) fn get_command(pid: u32, full_command_line: bool) -> String {
+             }
+         })
+         .map(|it| it.to_str().unwrap().to_string())
+-        .unwrap_or(if full_command_line {
+-            f(proc.cmd())
+-        } else {
+-            proc.name().to_str().unwrap().to_string()
++        .unwrap_or_else(|| {
++            let command = if full_command_line {
++                f(proc.cmd())
++            } else {
++                String::new()
++            };
++            // Without a command line (Redox keeps none), the name.
++            if command.is_empty() {
++                proc.name().to_string_lossy().into_owned()
++            } else {
++                command
++            }
+         })
+ }
+ 
+diff --git a/src/uu/top/src/platform/mod.rs b/src/uu/top/src/platform/mod.rs
+index 20576ac40b293d18d0a18a0f3abf0c34e99978f0..f86d8a8af25b9a9feef86251b54af0cc1d7aba4c 100644
+--- a/src/uu/top/src/platform/mod.rs
++++ b/src/uu/top/src/platform/mod.rs
+@@ -5,6 +5,8 @@
+ 
+ #[cfg(target_os = "linux")]
+ pub mod linux;
++#[cfg(target_os = "redox")]
++pub mod redox;
+ #[cfg(target_os = "windows")]
+ pub mod windows;
+ 
+@@ -12,6 +14,8 @@ pub mod fallback;
+ 
+ #[cfg(target_os = "linux")]
+ pub use linux::{get_cpu_loads, get_memory, get_numa_nodes, get_nusers_systemd};
++#[cfg(target_os = "redox")]
++pub use redox::get_cpu_loads;
+ #[cfg(target_os = "windows")]
+ pub use windows::get_cpu_loads;
+ 
+diff --git a/src/uu/top/src/platform/redox.rs b/src/uu/top/src/platform/redox.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..4cafeb709ca0361dbd1da97ae8751838e01f2dfd
+--- /dev/null
++++ b/src/uu/top/src/platform/redox.rs
+@@ -0,0 +1,36 @@
++// This file is part of the uutils procps package.
++//
++// For the full copyright and license information, please view the LICENSE
++// file that was distributed with this source code.
++
++/// Per-CPU times from the kernel's /scheme/sys/stat, whose lines are
++/// `cpuN user nice kernel idle irq context-switches` (and `cpu` the sums).
++pub fn get_cpu_loads() -> Vec<uu_vmstat::CpuLoadRaw> {
++    let Ok(content) = std::fs::read_to_string("/scheme/sys/stat") else {
++        return Vec::new();
++    };
++
++    content
++        .lines()
++        .filter_map(|line| {
++            let mut fields = line.split_whitespace();
++            let tag = fields.next()?;
++            if tag == "cpu" || !tag.starts_with("cpu") {
++                return None;
++            }
++            let mut next = || fields.next().and_then(|it| it.parse::<u64>().ok());
++            Some(uu_vmstat::CpuLoadRaw {
++                user: next()?,
++                nice: next()?,
++                system: next()?,
++                idle: next()?,
++                hardware_interrupt: next().unwrap_or(0),
++                io_wait: 0,
++                software_interrupt: 0,
++                steal_time: 0,
++                guest: 0,
++                guest_nice: 0,
++            })
++        })
++        .collect()
++}
+diff --git a/src/uu/top/src/tui/mod.rs b/src/uu/top/src/tui/mod.rs
+index 883de9cf29f571bcee14cbf54e95e10784cf2171..57cbadb8b2f19de28fd1f9d6ad4188354eabe7f8 100644
+--- a/src/uu/top/src/tui/mod.rs
++++ b/src/uu/top/src/tui/mod.rs
+@@ -202,13 +202,17 @@ impl<'a> Tui<'a> {
+         };
+ 
+         if self.stat.show_load_avg {
+-            let load_avg = format!(
+-                "top - {time} {uptime}, {user}, {load_average}",
++            let mut load_avg = format!(
++                "top - {time} {uptime}, {user}",
+                 time = self.header.uptime.time,
+                 uptime = self.header.uptime.uptime,
+                 user = self.header.uptime.user,
+-                load_average = self.header.uptime.load_average,
+             );
++            // Not every system has a load average.
++            if !self.header.uptime.load_average.is_empty() {
++                load_avg.push_str(", ");
++                load_avg.push_str(&self.header.uptime.load_average);
++            }
+             Paragraph::new(load_avg).render(header_layout[i], buf);
+             i += 1;
+         }
+diff --git a/src/uu/w/Cargo.toml b/src/uu/w/Cargo.toml
+index 9d28e9fb7564584c61642eb995127486dcda2693..b8871f0ccb2c61d4f87a1c5be9226ee45cb27519 100644
+--- a/src/uu/w/Cargo.toml
++++ b/src/uu/w/Cargo.toml
+@@ -14,10 +14,14 @@ version.workspace = true
+ workspace = true
+ 
+ [dependencies]
+-uucore = { workspace = true, features = ["utmpx", "uptime", "libc"] }
++uucore = { workspace = true, features = ["libc"] }
+ clap = { workspace = true }
+ jiff = { workspace = true }
+ 
++# uucore's utmpx and uptime need utmpx and getloadavg, which Redox has not.
++[target.'cfg(not(target_os = "redox"))'.dependencies]
++uucore = { workspace = true, features = ["utmpx", "uptime", "libc"] }
++
+ [lib]
+ path = "src/w.rs"
+ 
+diff --git a/src/uu/w/src/w.rs b/src/uu/w/src/w.rs
+index 1da5cba9ae533c8891e8075b89feceaa30da5b6d..bc06b80bef56db7a4805e20195144e07a2e0698d 100644
+--- a/src/uu/w/src/w.rs
++++ b/src/uu/w/src/w.rs
+@@ -13,10 +13,58 @@ use std::{process, time::Duration};
+ use uucore::error::UResult;
+ #[cfg(target_os = "linux")]
+ use uucore::libc::{sysconf, _SC_CLK_TCK};
++#[cfg(not(target_os = "redox"))]
+ use uucore::uptime::{get_formatted_time, get_loadavg, get_nusers, get_uptime, UptimeError};
++#[cfg(target_os = "redox")]
++use redox::{get_formatted_time, get_loadavg, get_nusers, get_uptime, UptimeError};
+ #[cfg(target_os = "linux")]
+ use uucore::utmpx::Utmpx;
+ 
++/// uucore's uptime feature needs utmpx and getloadavg, which Redox does not
++/// have: the same functions from what Redox does have.
++#[cfg(target_os = "redox")]
++pub mod redox {
++    use jiff::ZonedDateTime;
++    use uucore::error::{UResult, USimpleError};
++
++    pub enum UptimeError {
++        SystemUptime,
++    }
++
++    impl From<UptimeError> for Box<dyn uucore::error::UError> {
++        fn from(_: UptimeError) -> Self {
++            USimpleError::new(1, "could not retrieve system uptime")
++        }
++    }
++
++    pub fn get_formatted_time() -> String {
++        ZonedDateTime::now().strftime("%H:%M:%S").to_string()
++    }
++
++    /// Seconds since boot: Redox's monotonic clock starts at boot.
++    pub fn get_uptime(_boot_time: Option<i64>) -> UResult<i64> {
++        let mut time = uucore::libc::timespec {
++            tv_sec: 0,
++            tv_nsec: 0,
++        };
++        // SAFETY: time is a valid timespec to write to.
++        if unsafe { uucore::libc::clock_gettime(uucore::libc::CLOCK_MONOTONIC, &mut time) } != 0 {
++            Err(UptimeError::SystemUptime)?;
++        }
++        Ok(time.tv_sec as i64)
++    }
++
++    /// There are no login records (utmp) on Redox.
++    pub fn get_nusers() -> usize {
++        0
++    }
++
++    /// The kernel keeps no load average.
++    pub fn get_loadavg() -> UResult<(f64, f64, f64)> {
++        Err(USimpleError::new(1, "no load average on Redox"))
++    }
++}
++
+ struct UserInfo {
+     user: String,
+     terminal: String,
+@@ -266,7 +314,7 @@ fn print_uptime(from_container: bool) {
+     println!();
+ }
+ 
+-#[cfg(any(target_os = "macos", target_os = "windows"))]
++#[cfg(any(target_os = "macos", target_os = "windows", target_os = "redox"))]
+ fn fetch_user_info() -> Result<Vec<UserInfo>, std::io::Error> {
+     Ok(Vec::new())
+ }

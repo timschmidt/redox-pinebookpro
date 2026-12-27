@@ -1,0 +1,34 @@
+From 3887d4ce0f53d04016c25ea7130b56334d9c8813 Mon Sep 17 00:00:00 2001
+From: Timothy Schmidt <timschmidt@gmail.com>
+Date: Thu, 17 Dec 2026 21:33:54 -0500
+Subject: [PATCH] top (Redox): the stat irq field is a count, not time
+
+top showed it as hardware interrupt time (24% "hi" on an idle board).
+Also picks up the same sysinfo fix.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/src/uu/top/src/platform/redox.rs b/src/uu/top/src/platform/redox.rs
+index 4cafeb709ca0361dbd1da97ae8751838e01f2dfd..44109b62bece1868ec7dfee76c3e84db9e270b0f 100644
+--- a/src/uu/top/src/platform/redox.rs
++++ b/src/uu/top/src/platform/redox.rs
+@@ -4,7 +4,8 @@
+ // file that was distributed with this source code.
+ 
+ /// Per-CPU times from the kernel's /scheme/sys/stat, whose lines are
+-/// `cpuN user nice kernel idle irq context-switches` (and `cpu` the sums).
++/// `cpuN user nice kernel idle irq-count context-switches` (and `cpu` the
++/// sums); the times are in milliseconds.
+ pub fn get_cpu_loads() -> Vec<uu_vmstat::CpuLoadRaw> {
+     let Ok(content) = std::fs::read_to_string("/scheme/sys/stat") else {
+         return Vec::new();
+@@ -24,7 +25,8 @@ pub fn get_cpu_loads() -> Vec<uu_vmstat::CpuLoadRaw> {
+                 nice: next()?,
+                 system: next()?,
+                 idle: next()?,
+-                hardware_interrupt: next().unwrap_or(0),
++                // The fifth field counts interrupts, not time.
++                hardware_interrupt: 0,
+                 io_wait: 0,
+                 software_interrupt: 0,
+                 steal_time: 0,

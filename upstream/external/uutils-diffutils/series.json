@@ -1,0 +1,56 @@
+{
+  "base": "19a4449854e7daf49d6a3ce5094f32089b052271",
+  "tree": "8beb19bb6de9ff0df6a2f04103d36d3ebfb37e60",
+  "patches": [
+    {
+      "file": "001-diff-w-b-z-b-and-grouped-short-options.patch",
+      "source": [
+        "5c983570430c770b64d97f0f05c493924fc69507",
+        "0ea609e6d3574e53b6fdfaf5f35103879805b469"
+      ]
+    },
+    {
+      "file": "002-diff-y-gnu-s-side-by-side-layout-pairs-and-exit-status.patch",
+      "source": [
+        "15fdb375d39ed50be8c41b182cac0be09c46feeb"
+      ]
+    },
+    {
+      "file": "003-cmp-stop-at-the-n-limit.patch",
+      "source": [
+        "2a7385c954c1afa08b9745747b7fe9132c0f8321",
+        "0ea609e6d3574e53b6fdfaf5f35103879805b469"
+      ]
+    },
+    {
+      "file": "004-sdiff-side-by-side-merge-as-gnu-sdiff.patch",
+      "source": [
+        "f3e2ecc136ffe08cd7f5668a256743f2169539a1"
+      ]
+    },
+    {
+      "file": "005-diff3-compare-three-files-gnu-diff3-formats.patch",
+      "source": [
+        "9edb36a52f35c89a0aabdc01c2b554f8285c2e56"
+      ]
+    },
+    {
+      "file": "006-diff-n-t-x-x-strip-trailing-cr-d-and-help.patch",
+      "source": [
+        "359e37184d381dfab6dcba86bb03ec4864520c75"
+      ]
+    },
+    {
+      "file": "007-diff-i-and-b-with-the-unified-context-ed-and-rcs-formats.patch",
+      "source": [
+        "052c9775ecb54257fb413aad370eace0c71ef321"
+      ]
+    },
+    {
+      "file": "008-diff-line-and-group-formats-line-format-changed-group-format.patch",
+      "source": [
+        "38ad228f0572ce267e76f3bfd965f627f878c0e9"
+      ]
+    }
+  ]
+}

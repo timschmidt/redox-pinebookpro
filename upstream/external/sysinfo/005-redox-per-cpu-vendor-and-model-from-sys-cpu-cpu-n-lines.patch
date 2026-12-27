@@ -1,0 +1,52 @@
+From 689e0085af15e6de69409a67c4cd65f4a51a39c4 Mon Sep 17 00:00:00 2001
+From: Timothy Schmidt <timschmidt@gmail.com>
+Date: Thu, 17 Dec 2026 04:30:43 -0500
+Subject: [PATCH] redox: per-CPU vendor and model from sys:cpu "CPU N:" lines
+
+aarch64 Redox kernels list each core's model (big.LITTLE SoCs such as
+the RK3399 mix Cortex-A53 and Cortex-A72); use those for each CPU's
+vendor and brand, falling back to the global Vendor/Model lines.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/src/unix/redox/cpu.rs b/src/unix/redox/cpu.rs
+index d4f7162aef463366fc1d00555a4ae846bc6db790..d8e9cbaf2a3c34db607cea160a7640f80613a9eb 100644
+--- a/src/unix/redox/cpu.rs
++++ b/src/unix/redox/cpu.rs
+@@ -419,6 +419,7 @@ pub(crate) fn get_vendor_id_and_brand() -> HashMap<usize, (String, String)> {
+     let mut count = 1;
+     let mut vendor = String::new();
+     let mut model = String::new();
++    let mut per_cpu = HashMap::new();
+     for line in s.lines() {
+         let mut parts = line.splitn(2, ": ");
+         let Some(key) = parts.next() else { continue };
+@@ -433,11 +434,25 @@ pub(crate) fn get_vendor_id_and_brand() -> HashMap<usize, (String, String)> {
+             "Model" => {
+                 model = value.to_string();
+             }
+-            _ => {}
++            _ => {
++                // aarch64 kernels list each core ("CPU 4: Arm Cortex-A72
++                // r0p2 (MIDR ...)"): big.LITTLE parts mix models.
++                if let Some(id) = key
++                    .strip_prefix("CPU ")
++                    .and_then(|n| n.parse::<usize>().ok())
++                {
++                    let brand = value.split(" (").next().unwrap_or(value);
++                    let (cpu_vendor, cpu_model) = brand.split_once(' ').unwrap_or(("", brand));
++                    per_cpu.insert(id, (cpu_vendor.to_string(), cpu_model.to_string()));
++                }
++            }
+         }
+     }
+     for id in 0..count {
+-        cpus.insert(id, (vendor.clone(), model.clone()));
++        let entry = per_cpu
++            .remove(&id)
++            .unwrap_or_else(|| (vendor.clone(), model.clone()));
++        cpus.insert(id, entry);
+     }
+     cpus
+ }
+\ No newline at end of file

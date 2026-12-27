@@ -1,0 +1,456 @@
+From 8c6888f359a989b66f39e798f2813683766a1997 Mon Sep 17 00:00:00 2001
+From: Timothy Schmidt <timschmidt@gmail.com>
+Date: Thu, 17 Dec 2026 15:10:16 -0500
+Subject: [PATCH] whereis: add the whereis utility
+
+whereis: binaries, manual pages (and info) and sources, with
+util-linux's matching (binaries exactly; manuals and sources as NAME or
+NAME.EXT less a compression suffix), its default directories plus PATH,
+-b/-m/-s, -B/-M/-S ... -f, -u and -l. Same output as util-linux 2.41
+except the order of manual sections (it uses directory order).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/Cargo.lock b/Cargo.lock
+index c673a71c091a859556aea1e6b424844c2d06444c..b03fd0080c981b07148afc2dc362c6eacf69b80a 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1643,6 +1643,7 @@ dependencies = [
+  "uu_setpgid",
+  "uu_setsid",
+  "uu_uuidgen",
++ "uu_whereis",
+  "uucore",
+  "uuid",
+  "uutests",
+@@ -1916,6 +1917,14 @@ dependencies = [
+  "windows",
+ ]
+ 
++[[package]]
++name = "uu_whereis"
++version = "0.0.1"
++dependencies = [
++ "clap",
++ "uucore",
++]
++
+ [[package]]
+ name = "uucore"
+ version = "0.13.0"
+diff --git a/Cargo.toml b/Cargo.toml
+index ee4d28066864993d706f9f357510c4d736627cf1..3d5db039b611d30f728589b217f47f8b3a1c4034 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -53,6 +53,7 @@ feat_common_core = [
+   "setpgid",
+   "setsid",
+   "uuidgen",
++  "whereis",
+ ]
+ 
+ [workspace.dependencies]
+@@ -106,6 +107,7 @@ cal = { optional = true, version = "0.0.1", package = "uu_cal", path = "src/uu/c
+ flock = { optional = true, version = "0.0.1", package = "uu_flock", path = "src/uu/flock" }
+ logger = { optional = true, version = "0.0.1", package = "uu_logger", path = "src/uu/logger" }
+ look = { optional = true, version = "0.0.1", package = "uu_look", path = "src/uu/look" }
++whereis = { optional = true, version = "0.0.1", package = "uu_whereis", path = "src/uu/whereis" }
+ chcpu = { optional = true, version = "0.0.1", package = "uu_chcpu", path = "src/uu/chcpu" }
+ column = { optional = true, version = "0.0.1", package = "uu_column", path = "src/uu/column" }
+ ctrlaltdel = { optional = true, version = "0.0.1", package = "uu_ctrlaltdel", path = "src/uu/ctrlaltdel" }
+diff --git a/src/uu/whereis/Cargo.toml b/src/uu/whereis/Cargo.toml
+new file mode 100644
+index 0000000000000000000000000000000000000000..992eca78871172c98dc6b2d574f78afe6bd24a4a
+--- /dev/null
++++ b/src/uu/whereis/Cargo.toml
+@@ -0,0 +1,15 @@
++[package]
++name = "uu_whereis"
++version = "0.0.1"
++edition = "2021"
++
++[dependencies]
++uucore = { workspace = true }
++clap = { workspace = true }
++
++[lib]
++path = "src/whereis.rs"
++
++[[bin]]
++name = "whereis"
++path = "src/main.rs"
+diff --git a/src/uu/whereis/src/main.rs b/src/uu/whereis/src/main.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..5a25b320e60f6c8573c345353127cc987ca7062a
+--- /dev/null
++++ b/src/uu/whereis/src/main.rs
+@@ -0,0 +1 @@
++uucore::bin!(uu_whereis);
+diff --git a/src/uu/whereis/src/whereis.rs b/src/uu/whereis/src/whereis.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..3db568b36e5ebdb0391797f99a74d6dfce511a8d
+--- /dev/null
++++ b/src/uu/whereis/src/whereis.rs
+@@ -0,0 +1,304 @@
++// This file is part of the uutils util-linux package.
++//
++// For the full copyright and license information, please view the LICENSE
++// file that was distributed with this source code.
++
++//! whereis: locate the binary, source and manual page files of commands.
++
++use std::collections::HashSet;
++use std::env;
++use std::fs;
++use std::path::PathBuf;
++
++use clap::{crate_version, Arg, ArgAction, Command};
++use uucore::error::{UResult, USimpleError};
++
++const BIN_DIRS: &[&str] = &[
++    "/usr/bin",
++    "/usr/sbin",
++    "/bin",
++    "/sbin",
++    "/usr/local/bin",
++    "/usr/local/sbin",
++    "/usr/lib",
++    "/usr/libexec",
++    "/usr/lib64",
++    "/usr/local/lib",
++    "/lib",
++    "/lib64",
++    "/usr/games",
++    "/etc",
++    "/usr/include",
++    "/usr/share",
++];
++const MAN_DIRS: &[&str] = &["/usr/share/man", "/usr/local/share/man", "/usr/man"];
++const SRC_DIRS: &[&str] = &["/usr/src", "/usr/local/src"];
++
++#[derive(Clone, Copy, PartialEq)]
++enum Kind {
++    Bin,
++    Man,
++    Src,
++}
++
++/// The directories searched for each kind of file.
++struct Dirs {
++    bin: Vec<PathBuf>,
++    man: Vec<PathBuf>,
++    src: Vec<PathBuf>,
++}
++
++fn existing(list: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
++    let mut seen = HashSet::new();
++    list.into_iter()
++        .filter(|d| d.is_dir())
++        .filter(|d| seen.insert(fs::canonicalize(d).unwrap_or_else(|_| d.clone())))
++        .collect()
++}
++
++/// Manual directories: the man* sections below each manual tree.
++fn man_sections(trees: &[PathBuf]) -> Vec<PathBuf> {
++    let mut dirs = Vec::new();
++    for tree in trees {
++        if let Ok(entries) = fs::read_dir(tree) {
++            let mut sections: Vec<PathBuf> = entries
++                .filter_map(|e| e.ok())
++                .filter(|e| e.file_name().to_string_lossy().starts_with("man"))
++                .map(|e| e.path())
++                .collect();
++            sections.sort();
++            dirs.extend(sections);
++        }
++    }
++    dirs
++}
++
++/// The name to look for: the argument without its directory, as
++/// util-linux does (`ls.1` then finds `ls.1.gz` among the manuals).
++fn base_name(arg: &str) -> String {
++    arg.rsplit('/').next().unwrap_or(arg).to_string()
++}
++
++/// Whether a directory entry is the program's file, as util-linux decides:
++/// binaries match exactly; manual pages (less a compression suffix) and
++/// sources also match as NAME.EXT with no further dot, so `python3`
++/// finds `python3.1.gz` but not `python3.12.1.gz`.
++fn entry_matches(entry: &str, name: &str, kind: Kind) -> bool {
++    if entry == name {
++        return true;
++    }
++    let entry = match kind {
++        Kind::Bin => return false,
++        Kind::Man => [".Z", ".gz", ".xz", ".bz2", ".zst"]
++            .iter()
++            .find_map(|ext| entry.strip_suffix(ext))
++            .unwrap_or(entry),
++        Kind::Src => entry,
++    };
++    if entry == name {
++        return true;
++    }
++    entry
++        .strip_prefix(name)
++        .and_then(|rest| rest.strip_prefix('.'))
++        .is_some_and(|ext| !ext.contains('.'))
++}
++
++fn search(dirs: &[PathBuf], name: &str, kind: Kind, out: &mut Vec<String>) {
++    for dir in dirs {
++        let Ok(entries) = fs::read_dir(dir) else {
++            continue;
++        };
++        let mut found: Vec<String> = entries
++            .filter_map(|e| e.ok())
++            .filter(|e| entry_matches(&e.file_name().to_string_lossy(), name, kind))
++            .map(|e| e.path().to_string_lossy().into_owned())
++            .collect();
++        found.sort();
++        for path in found {
++            if !out.contains(&path) {
++                out.push(path);
++            }
++        }
++    }
++}
++
++fn dir_list(matches: &clap::ArgMatches, id: &str) -> Option<Vec<PathBuf>> {
++    matches
++        .get_many::<String>(id)
++        .map(|v| v.map(PathBuf::from).collect())
++}
++
++#[uucore::main]
++pub fn uumain(args: impl uucore::Args) -> UResult<()> {
++    let matches = uu_app().try_get_matches_from(args)?;
++
++    let want_bin = matches.get_flag("bin");
++    let want_man = matches.get_flag("man");
++    let want_src = matches.get_flag("source");
++    let any = !(want_bin || want_man || want_src);
++    let unusual = matches.get_flag("unusual");
++
++    let path_dirs: Vec<PathBuf> = env::var_os("PATH")
++        .map(|p| env::split_paths(&p).collect())
++        .unwrap_or_default();
++    let dirs = Dirs {
++        bin: existing(dir_list(&matches, "bin-dirs").unwrap_or_else(|| {
++            BIN_DIRS
++                .iter()
++                .map(PathBuf::from)
++                .chain(path_dirs.iter().cloned())
++                .collect()
++        })),
++        man: existing(match dir_list(&matches, "man-dirs") {
++            Some(d) => d,
++            None => {
++                let mut d = man_sections(&existing(MAN_DIRS.iter().map(PathBuf::from)));
++                d.push(PathBuf::from("/usr/share/info"));
++                d
++            }
++        }),
++        src: existing(
++            dir_list(&matches, "source-dirs")
++                .unwrap_or_else(|| SRC_DIRS.iter().map(PathBuf::from).collect()),
++        ),
++    };
++
++    if matches.get_flag("list") {
++        for (label, list) in [("bin", &dirs.bin), ("man", &dirs.man), ("src", &dirs.src)] {
++            for d in list {
++                println!("{}: {}", label, d.display());
++            }
++        }
++        return Ok(());
++    }
++
++    let names: Vec<&String> = matches
++        .get_many::<String>("name")
++        .map(|v| v.collect())
++        .unwrap_or_default();
++    if names.is_empty() {
++        return Err(USimpleError::new(
++            1,
++            "not enough arguments\nTry 'whereis --help' for more information.",
++        ));
++    }
++
++    for arg in names {
++        let name = base_name(arg);
++        let mut bins = Vec::new();
++        let mut mans = Vec::new();
++        let mut srcs = Vec::new();
++        if any || want_bin {
++            search(&dirs.bin, &name, Kind::Bin, &mut bins);
++        }
++        if any || want_man {
++            search(&dirs.man, &name, Kind::Man, &mut mans);
++        }
++        if any || want_src {
++            search(&dirs.src, &name, Kind::Src, &mut srcs);
++        }
++        if unusual {
++            // -u: only names that lack one entry of each requested kind.
++            let lacks = ((any || want_bin) && bins.len() != 1)
++                || ((any || want_man) && mans.len() != 1)
++                || ((any || want_src) && srcs.len() != 1);
++            if !lacks {
++                continue;
++            }
++        }
++        let mut line = format!("{}:", name);
++        for path in bins.iter().chain(&mans).chain(&srcs) {
++            line.push(' ');
++            line.push_str(path);
++        }
++        println!("{}", line);
++    }
++    Ok(())
++}
++
++pub fn uu_app() -> Command {
++    let dirs = |id: &'static str, short: char, help: &'static str| {
++        Arg::new(id)
++            .short(short)
++            .value_name("DIRS")
++            .num_args(1..)
++            .action(ArgAction::Append)
++            .help(help)
++    };
++    Command::new(uucore::util_name())
++        .version(crate_version!())
++        .about("Locate the binary, source, and manual-page files for a command.")
++        .override_usage("whereis [options] [-BMS <dir>... -f] <name>")
++        .infer_long_args(true)
++        .arg(
++            Arg::new("bin")
++                .short('b')
++                .action(ArgAction::SetTrue)
++                .help("search only for binaries"),
++        )
++        .arg(dirs("bin-dirs", 'B', "define binaries lookup path"))
++        .arg(
++            Arg::new("man")
++                .short('m')
++                .action(ArgAction::SetTrue)
++                .help("search only for manuals and infos"),
++        )
++        .arg(dirs("man-dirs", 'M', "define man and info lookup path"))
++        .arg(
++            Arg::new("source")
++                .short('s')
++                .action(ArgAction::SetTrue)
++                .help("search only for sources"),
++        )
++        .arg(dirs("source-dirs", 'S', "define sources lookup path"))
++        .arg(
++            Arg::new("end-of-dirs")
++                .short('f')
++                .action(ArgAction::SetTrue)
++                .help("terminate <dirs> argument list"),
++        )
++        .arg(
++            Arg::new("unusual")
++                .short('u')
++                .action(ArgAction::SetTrue)
++                .help("search for unusual entries"),
++        )
++        .arg(
++            Arg::new("list")
++                .short('l')
++                .action(ArgAction::SetTrue)
++                .help("output effective lookup paths"),
++        )
++        .arg(
++            Arg::new("name")
++                .action(ArgAction::Append)
++                .value_name("name"),
++        )
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn base_names() {
++        assert_eq!(base_name("/usr/bin/ls"), "ls");
++        assert_eq!(base_name("ls.1.gz"), "ls.1.gz");
++        assert_eq!(base_name("python3.12"), "python3.12");
++        assert_eq!(base_name("vim"), "vim");
++    }
++
++    #[test]
++    fn matching() {
++        assert!(entry_matches("ls", "ls", Kind::Bin));
++        assert!(!entry_matches("lsblk", "ls", Kind::Bin));
++        assert!(entry_matches("ls.1.gz", "ls", Kind::Man));
++        assert!(!entry_matches("lsblk.8", "ls", Kind::Man));
++        assert!(!entry_matches("ls.1", "ls", Kind::Bin));
++        assert!(entry_matches("python3.1.gz", "python3", Kind::Man));
++        assert!(!entry_matches("python3.12.1.gz", "python3", Kind::Man));
++        assert!(entry_matches("ls.1.gz", "ls.1", Kind::Man));
++        assert!(entry_matches("bash.info.gz", "bash", Kind::Man));
++    }
++}
+diff --git a/tests/by-util/test_whereis.rs b/tests/by-util/test_whereis.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..f66c434cf321dabe62b2096167eba34a125a42e9
+--- /dev/null
++++ b/tests/by-util/test_whereis.rs
+@@ -0,0 +1,37 @@
++// This file is part of the uutils util-linux package.
++//
++// For the full copyright and license information, please view the LICENSE
++// file that was distributed with this source code.
++
++use uutests::new_ucmd;
++
++#[test]
++fn test_no_args() {
++    new_ucmd!().fails().code_is(1);
++}
++
++#[test]
++fn test_custom_dirs() {
++    let ts = uutests::util::TestScenario::new(uutests::util_name!());
++    let at = &ts.fixtures;
++    at.mkdir("bin");
++    at.mkdir("man");
++    at.touch("bin/tool");
++    at.touch("bin/toolbox");
++    at.touch("man/tool.1.gz");
++    at.touch("man/toolbox.1");
++    let bin = at.plus_as_string("bin");
++    let man = at.plus_as_string("man");
++    ts.ucmd()
++        .args(&["-B", &bin, "-M", &man, "-f", "tool"])
++        .succeeds()
++        .stdout_is(format!("tool: {bin}/tool {man}/tool.1.gz\n"));
++    ts.ucmd()
++        .args(&["-b", "-B", &bin, "-f", "tool", "nothere"])
++        .succeeds()
++        .stdout_is(format!("tool: {bin}/tool\nnothere:\n"));
++    ts.ucmd()
++        .args(&["-m", "-M", &man, "-f", "/some/dir/toolbox"])
++        .succeeds()
++        .stdout_is(format!("toolbox: {man}/toolbox.1\n"));
++}
+diff --git a/tests/tests.rs b/tests/tests.rs
+index 7e8943e9f1ae727589b2255e077d5a86d8f823bc..c18bfdea8983444041d2ddb1f12f78650df725b5 100644
+--- a/tests/tests.rs
++++ b/tests/tests.rs
+@@ -63,6 +63,10 @@ mod test_logger;
+ #[path = "by-util/test_look.rs"]
+ mod test_look;
+ 
++#[cfg(feature = "whereis")]
++#[path = "by-util/test_whereis.rs"]
++mod test_whereis;
++
+ #[cfg(feature = "flock")]
+ #[path = "by-util/test_flock.rs"]
+ mod test_flock;

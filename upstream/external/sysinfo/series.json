@@ -1,0 +1,42 @@
+{
+  "base": "f9c9267402f026a1c1be2062745cc281cee6e094",
+  "tree": "06c3bd40a79a611c5abad955513f732a920dfd7b",
+  "patches": [
+    {
+      "file": "001-redox-process-states-names-and-virtual-memory.patch",
+      "source": [
+        "f63a4c968a06b4688f14488107ede0310615576f"
+      ]
+    },
+    {
+      "file": "002-redox-read-users-from-redox-s-etc-passwd-format.patch",
+      "source": [
+        "a708e0d4245b40e1ef2e20ba57d9551b23a23223"
+      ]
+    },
+    {
+      "file": "003-redox-name-processes-started-by-a-relative-path-by-their-fil.patch",
+      "source": [
+        "aa1b0d576bfef3247f8d0b0ecedeb3baf66f9d35"
+      ]
+    },
+    {
+      "file": "004-redox-load-averages-from-scheme-sys-loadavg.patch",
+      "source": [
+        "7bab60df6a58143717d6a6eca5ca19895114a132"
+      ]
+    },
+    {
+      "file": "005-redox-per-cpu-vendor-and-model-from-sys-cpu-cpu-n-lines.patch",
+      "source": [
+        "b56d8de96547a1772dddd6e39865539f1567ea5e"
+      ]
+    },
+    {
+      "file": "006-redox-the-stat-irq-field-is-a-count-not-busy-time.patch",
+      "source": [
+        "77f87b857ccdbc769c32cb9d14ca2b6dc3b637f0"
+      ]
+    }
+  ]
+}

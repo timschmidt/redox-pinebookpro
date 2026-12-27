@@ -1,0 +1,339 @@
+From f45aeee1e8e1710dacb33bca0cf2d5bd51561e23 Mon Sep 17 00:00:00 2001
+From: Timothy Schmidt <timschmidt@gmail.com>
+Date: Wed, 16 Dec 2026 19:42:53 -0500
+Subject: [PATCH] diff: -w, -b, -Z, -B and grouped short options
+
+- -w/--ignore-all-space, -b/--ignore-space-change and
+  -Z/--ignore-trailing-space change the key lines are compared by, like
+  -i; output still shows the lines as they are.
+- -B/--ignore-blank-lines drops hunks whose lines are all empty (through
+  the -I machinery, so for now with the normal format only).
+- Short options without arguments may be grouped: -ru, -rq, -rN, -wB.
+  The "diff ..." lines of a recursive diff repeat them as given.
+- When -I or -B drops every hunk, the exit status is 0, as GNU diff 3.6
+  and 3.12 do (checked); three tests expected 1 and are corrected.
+
+Found by comparing with GNU diff on Redox (Pinebook Pro port), where
+scripts use these options.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/src/diff.rs b/src/diff.rs
+index 7604d3bb828b9c1227f97ef3f98437fb5981e965..01afd79fede3d3066aa8b5a369c3856cba72d35b 100644
+--- a/src/diff.rs
++++ b/src/diff.rs
+@@ -268,9 +268,10 @@ pub fn compare_files(params: &Params, header: Option<&[u8]>) -> Outcome {
+     }
+     if !differs {
+         if dropped_hunk {
+-            // Every hunk was dropped by --ignore-matching-lines, but the
+-            // files still differ, so report differences (exit status 1).
+-            Outcome::Different
++            // Every hunk was dropped by --ignore-matching-lines or
++            // --ignore-blank-lines: no difference is reported, and the exit
++            // status is 0 (as GNU diff 3.12).
++            Outcome::Identical
+         } else {
+             maybe_report_identical_files();
+             Outcome::Identical
+diff --git a/src/params.rs b/src/params.rs
+index 5545cb52ca538d794b187787cdb80ee59fe4a4a2..622ce157c9ddb9055df55d56fc14e2ca65216798 100644
+--- a/src/params.rs
++++ b/src/params.rs
+@@ -67,6 +67,12 @@ pub struct Params {
+     /// (`-S`).
+     pub starting_file: Option<OsString>,
+     pub ignore_case: bool,
++    /// `-w`: whitespace is ignored when comparing lines.
++    pub ignore_all_space: bool,
++    /// `-b`: changes in the amount of whitespace are ignored.
++    pub ignore_space_change: bool,
++    /// `-Z`: whitespace at the end of lines is ignored.
++    pub ignore_trailing_space: bool,
+     pub ignore_file_name_case: bool,
+     pub no_dereference: bool,
+     /// Set when `from` did not exist and was compared as an empty file.
+@@ -117,6 +123,9 @@ impl Default for Params {
+             recursive: false,
+             starting_file: None,
+             ignore_case: false,
++            ignore_all_space: false,
++            ignore_space_change: false,
++            ignore_trailing_space: false,
+             ignore_file_name_case: false,
+             no_dereference: false,
+             from_missing: false,
+@@ -128,6 +137,45 @@ impl Default for Params {
+     }
+ }
+ 
++/// Short options that take no argument and may be grouped (`-ru` is
++/// `-r -u`, as with GNU diff). A group with any other character (such as
++/// `-u42` or `-C3`) is left to the parser as it is.
++const GROUPABLE_FLAGS: &[u8] = b"sqNratEeyipucwbBZ";
++
++fn expand_short_flags(args: &[OsString]) -> (Vec<OsString>, Vec<usize>) {
++    let mut out = Vec::with_capacity(args.len());
++    let mut origin = Vec::with_capacity(args.len());
++    let mut options_done = false;
++    for (i, arg) in args.iter().enumerate() {
++        let bytes = arg.as_encoded_bytes();
++        if i == 0 || options_done {
++            out.push(arg.clone());
++            origin.push(i);
++            continue;
++        }
++        if bytes == b"--" {
++            options_done = true;
++            out.push(arg.clone());
++            origin.push(i);
++            continue;
++        }
++        if bytes.len() > 2
++            && bytes[0] == b'-'
++            && bytes[1] != b'-'
++            && bytes[1..].iter().all(|b| GROUPABLE_FLAGS.contains(b))
++        {
++            for &b in &bytes[1..] {
++                out.push(OsString::from(format!("-{}", b as char)));
++                origin.push(i);
++            }
++        } else {
++            out.push(arg.clone());
++            origin.push(i);
++        }
++    }
++    (out, origin)
++}
++
+ fn extra_operand(executable: &OsStr, param: &OsStr) -> String {
+     let exe = executable.to_string_lossy();
+     format!(
+@@ -141,7 +189,9 @@ fn extra_operand(executable: &OsStr, param: &OsStr) -> String {
+ pub fn parse_params<I: Iterator<Item = OsString>>(
+     opts: Peekable<I>,
+ ) -> Result<(Params, Vec<OsString>), String> {
+-    let args: Vec<OsString> = opts.collect();
++    let original: Vec<OsString> = opts.collect();
++    // `origin[i]` is the position in `original` that `args[i]` came from.
++    let (args, origin) = expand_short_flags(&original);
+     // Each argument comes with its position, to tell the operands apart from
+     // an option argument with the same value.
+     let mut opts = args.iter().cloned().enumerate().peekable();
+@@ -268,6 +318,24 @@ pub fn parse_params<I: Iterator<Item = OsString>>(
+             params.no_dereference = true;
+             continue;
+         }
++        if param == "-w" || param == "--ignore-all-space" {
++            params.ignore_all_space = true;
++            continue;
++        }
++        if param == "-b" || param == "--ignore-space-change" {
++            params.ignore_space_change = true;
++            continue;
++        }
++        if param == "-Z" || param == "--ignore-trailing-space" {
++            params.ignore_trailing_space = true;
++            continue;
++        }
++        if param == "-B" || param == "--ignore-blank-lines" {
++            // Changes whose lines are all empty are ignored: the same as
++            // ignoring lines matching ^$.
++            push_pattern(&mut params.ignore_matching_lines, "^$")?;
++            continue;
++        }
+         if param == "-i" || param == "--ignore-case" {
+             params.ignore_case = true;
+             continue;
+@@ -452,11 +520,14 @@ pub fn parse_params<I: Iterator<Item = OsString>>(
+     if let Some(context_count) = context {
+         params.context_count = context_count;
+     }
+-    let options = args
++    // The options as given (`-ru`, not `-r -u`): they are repeated in the
++    // "diff ..." lines of a recursive diff.
++    let operand_origins: Vec<usize> = operand_positions.iter().map(|&p| origin[p]).collect();
++    let options = original
+         .into_iter()
+         .enumerate()
+         .skip(1)
+-        .filter(|(position, _)| !operand_positions.contains(position))
++        .filter(|(position, _)| !operand_origins.contains(position))
+         .map(|(_, arg)| arg)
+         .collect();
+     Ok((params, options))
+diff --git a/src/utils.rs b/src/utils.rs
+index a2506e28bbf0acc854d91ba395d3838467a20233..40a7e26ea768fdbb84d80e715718e0088b342892 100644
+--- a/src/utils.rs
++++ b/src/utils.rs
+@@ -132,6 +132,14 @@ impl<'a> ComparisonLine<'a> {
+             } else {
+                 Cow::Borrowed(raw)
+             };
++        let expanded = if params.ignore_all_space
++            || params.ignore_space_change
++            || params.ignore_trailing_space
++        {
++            Cow::Owned(whitespace_key(&expanded, params))
++        } else {
++            expanded
++        };
+         let key = if params.ignore_case {
+             Cow::Owned(lowercase_key(&expanded, posix))
+         } else {
+@@ -141,6 +149,50 @@ impl<'a> ComparisonLine<'a> {
+     }
+ }
+ 
++fn is_blank(b: u8) -> bool {
++    matches!(b, b' ' | b'\t' | b'\r' | b'\x0b' | b'\x0c')
++}
++
++/// The line as compared under `-w`, `-b` and `-Z`: without any whitespace
++/// (`-w`), with each run of whitespace as one space and none at the end
++/// (`-b`), or without whitespace at the end (`-Z`). A final newline is kept.
++fn whitespace_key(line: &[u8], params: &Params) -> Vec<u8> {
++    let (body, newline) = match line.strip_suffix(b"\n") {
++        Some(body) => (body, &b"\n"[..]),
++        None => (line, &b""[..]),
++    };
++    let mut key = Vec::with_capacity(line.len());
++    if params.ignore_all_space {
++        key.extend(body.iter().copied().filter(|&b| !is_blank(b)));
++    } else if params.ignore_space_change {
++        let mut in_space = false;
++        for &b in body {
++            if is_blank(b) {
++                in_space = true;
++            } else {
++                if in_space && !key.is_empty() {
++                    key.push(b' ');
++                }
++                in_space = false;
++                key.push(b);
++            }
++        }
++        // Leading whitespace still counts as a change of amount only:
++        // "  a" and " a" are equal, "a" and " a" are not (as GNU diff).
++        if body.first().is_some_and(|&b| is_blank(b)) {
++            key.insert(0, b' ');
++        }
++    } else {
++        let end = body
++            .iter()
++            .rposition(|&b| !is_blank(b))
++            .map_or(0, |i| i + 1);
++        key.extend_from_slice(&body[..end]);
++    }
++    key.extend_from_slice(newline);
++    key
++}
++
+ fn ignore_case_is_posix(params: &Params) -> bool {
+     params.ignore_case && is_posix_locale("LC_CTYPE")
+ }
+diff --git a/tests/by-util/test_diff.rs b/tests/by-util/test_diff.rs
+index 142e40edbd19fec5132a8fa273a5b5afb69fbab1..04fd5f7d73db1ee8ecde68229a5b3e956e03dac7 100644
+--- a/tests/by-util/test_diff.rs
++++ b/tests/by-util/test_diff.rs
+@@ -1123,6 +1123,8 @@ fn ignore_matching_lines_invalid_re() {
+         .stderr_contains("'\\': Trailing backslash");
+ }
+ 
++// When -I drops every hunk, GNU diff (3.6 and 3.12) prints nothing and
++// exits with status 0.
+ #[test]
+ fn ignore_matching_lines_all_filtered() {
+     let (at, ts) = at_and_ts!();
+@@ -1130,7 +1132,7 @@ fn ignore_matching_lines_all_filtered() {
+     at.write("b", "1b\n2\n3b\n");
+     ts.ucmd()
+         .args(&["-I", "1", "-I", "3", "a", "b"])
+-        .fails_with_code(1)
++        .succeeds()
+         .no_stdout();
+ }
+ 
+@@ -1155,7 +1157,7 @@ fn ignore_matching_lines_pure_add() {
+     at.write("b", "1\n2\n3x\n");
+     ts.ucmd()
+         .args(&["-I", "3x", "a", "b"])
+-        .fails_with_code(1)
++        .succeeds()
+         .no_stdout();
+ }
+ 
+@@ -1166,7 +1168,7 @@ fn ignore_matching_lines_pure_delete() {
+     at.write("b", "1\n2\n");
+     ts.ucmd()
+         .args(&["-I", "3x", "a", "b"])
+-        .fails_with_code(1)
++        .succeeds()
+         .no_stdout();
+ }
+ 
+@@ -1755,3 +1757,64 @@ fn unified_missing_newline_deletions_first() {
+             s.ends_with("@@ -1 +1,2 @@\n-1\n\\ No newline at end of file\n+0\n+1\n")
+         });
+ }
++
++#[test]
++fn ignore_all_space() {
++    let (at, ts) = at_and_ts!();
++    at.write("a", "a b\nx\t y\n");
++    at.write("b", "ab\nxy\n");
++    ts.ucmd().args(&["-w", "a", "b"]).succeeds().no_stdout();
++    ts.ucmd().args(&["a", "b"]).fails_with_code(1);
++}
++
++#[test]
++fn ignore_space_change() {
++    let (at, ts) = at_and_ts!();
++    at.write("a", "a b\n  c\nd  \n");
++    at.write("b", "a  b\n c\nd\n");
++    ts.ucmd().args(&["-b", "a", "b"]).succeeds().no_stdout();
++    // Whitespace that appears or disappears inside a line still counts.
++    at.write("c", "ab\n");
++    at.write("d", "a b\n");
++    ts.ucmd()
++        .args(&["-b", "c", "d"])
++        .fails_with_code(1)
++        .stdout_is("1c1\n< ab\n---\n> a b\n");
++}
++
++#[test]
++fn ignore_trailing_space() {
++    let (at, ts) = at_and_ts!();
++    at.write("a", "a \t\nb\n");
++    at.write("b", "a\nb\n");
++    ts.ucmd().args(&["-Z", "a", "b"]).succeeds().no_stdout();
++    at.write("c", " a\n");
++    ts.ucmd().args(&["-Z", "b", "c"]).fails_with_code(1);
++}
++
++#[test]
++fn ignore_blank_lines() {
++    let (at, ts) = at_and_ts!();
++    at.write("a", "a\n\nb\n");
++    at.write("b", "a\nb\n\n");
++    ts.ucmd().args(&["-B", "a", "b"]).succeeds().no_stdout();
++}
++
++#[test]
++fn grouped_short_flags() {
++    let (at, ts) = at_and_ts!();
++    at.mkdir("d1");
++    at.mkdir("d2");
++    at.write("d1/f", "a\n");
++    at.write("d2/f", "b\n");
++    at.write("d1/only", "x\n");
++    ts.ucmd()
++        .args(&["-rq", "d1", "d2"])
++        .fails_with_code(1)
++        .stdout_is("Files d1/f and d2/f differ\nOnly in d1: only\n");
++    // The header repeats the options as given.
++    ts.ucmd()
++        .args(&["-rN", "d1", "d2"])
++        .fails_with_code(1)
++        .stdout_contains("diff -rN d1/f d2/f\n");
++}

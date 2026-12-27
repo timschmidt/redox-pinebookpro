@@ -37,3 +37,23 @@ outside this inventory.
   and review discussion. Nontrivial work calls for prior discussion.
   The existing work predates this staging effort. No such agreement is
   assumed. Preserve all credit, verify licensing and test each scope.
+
+## Replay a series locally
+
+Each folder has a `series.json` with the exact base, ordered patch files,
+original commit IDs and expected Git tree. Use a local checkout containing
+that base. A clean working tree is unnecessary for verification. The
+script uses a temporary index and object store, makes no network calls
+and changes no refs.
+
+```sh
+python3 upstream/verify.py upstream/external/uutils-sed /path/to/sed
+```
+
+For a disposable review checkout, detach at the recorded base and apply
+the numbered external patches with `git am` in lexical order. Review each
+topic separately. Later changes can share context with earlier ones.
+Source IDs refer to the original component history, which the snapshot
+checkout does not retain. Mail IDs refer to the staged revision. Test
+claims in historical messages concern the original port. See the
+[external validation notes](external/README.md) for checks on these revisions.

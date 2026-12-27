@@ -1,0 +1,161 @@
+From f63a4c968a06b4688f14488107ede0310615576f Mon Sep 17 00:00:00 2001
+From: Timothy Schmidt <timschmidt@gmail.com>
+Date: Wed, 16 Dec 2026 23:44:32 -0500
+Subject: [PATCH] redox: process states, names and virtual memory
+
+Every process was reported as running: procmgr's /scheme/proc/ps
+STATUS is R for any live process ("possibly runnable") and, read
+first, it hid the scheduler states in /scheme/sys/context. procmgr's
+S (stopped) also read as sleeping. Stopped and exited processes now
+come from procmgr (S -> Stop, E/X -> Zombie) and running or sleeping
+from the threads: running if any thread is runnable.
+
+Redox names processes by the path they were started from: that is now
+exe(), and its file name name(), so programs showing names (top's
+COMMAND) have both as elsewhere. Virtual memory counts shared memory
+too.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/src/unix/redox/process.rs b/src/unix/redox/process.rs
+index 961647dc14a34a4bffe8e52cfea7585fb9978673..3db81ad3247bf3e2ba8a0c3b1fc48696dc719dd1 100644
+--- a/src/unix/redox/process.rs
++++ b/src/unix/redox/process.rs
+@@ -393,6 +393,7 @@ pub(crate) fn refresh_procs(
+     for (pid, proc) in proc_list.iter_mut() {
+         let mut p = &mut proc.inner;
+         p.name.clear();
++        p.exe = None;
+         p.parent = None;
+         p.memory = 0;
+         p.virtual_memory = 0;
+@@ -447,9 +448,7 @@ pub(crate) fn refresh_procs(
+             inner: ProcessInner::new(pid),
+         });
+         let mut p = &mut proc.inner;
+-        if p.name.is_empty() {
+-            p.name = name.into();
+-        }
++        set_name(p, name);
+         if p.parent.is_none() {
+             p.parent = ppid;
+         }
+@@ -465,9 +464,14 @@ pub(crate) fn refresh_procs(
+         if p.effective_group_id.is_none() {
+             p.effective_group_id = egid;
+         }
+-        if p.status == ProcessStatus::Unknown(0) {
+-            p.status = ProcessStatus::from(status);
+-        }
++        // procmgr's process states: R (possibly runnable), S (stopped),
++        // E (exiting) and X (exited, not yet reaped). Whether a live process
++        // runs or sleeps comes from its threads, in /scheme/sys/context.
++        p.status = match status {
++            'S' => ProcessStatus::Stop,
++            'E' | 'X' => ProcessStatus::Zombie,
++            _ => ProcessStatus::Unknown(0),
++        };
+         p.exists = true;
+ 
+         if !p.updated {
+@@ -522,22 +526,8 @@ pub(crate) fn refresh_procs(
+             time_parts.next().unwrap_or_default().parse::<u64>().unwrap_or_default() * 1000 +
+             // Centiseconds
+             time_cents.parse::<u64>().unwrap_or_default() * 10;
+-        let mut mem_parts = column("PRIVATE").split(' ');
+-        let mut mem = mem_parts
+-            .next()
+-            .unwrap_or_default()
+-            .parse::<f64>()
+-            .unwrap_or_default();
+-        match mem_parts.next().unwrap_or_default() {
+-            "B" => {}
+-            "KB" => mem *= 1024.0,
+-            "MB" => mem *= 1024.0 * 1024.0,
+-            "GB" => mem *= 1024.0 * 1024.0 * 1024.0,
+-            suffix => {
+-                sysinfo_debug!("unknown memory suffix {:?}", suffix);
+-            }
+-        }
+-        let mem = mem as u64;
++        let mem = parse_size(column("PRIVATE"));
++        let shared = parse_size(column("SHARED"));
+         let name = column("NAME");
+ 
+         //TODO: use TID or fill in tasks?
+@@ -547,13 +537,11 @@ pub(crate) fn refresh_procs(
+             inner: ProcessInner::new(pid),
+         });
+         let mut p = &mut proc.inner;
+-        if p.name.is_empty() {
+-            p.name = name.into();
+-        }
++        set_name(p, name);
+         // This ensures memory is not double counted by only adding it from one thread
+         if p.memory == 0 {
+             p.memory += mem;
+-            p.virtual_memory += mem;
++            p.virtual_memory += mem + shared;
+         }
+         if p.effective_user_id.is_none() {
+             p.effective_user_id = euid;
+@@ -561,8 +549,13 @@ pub(crate) fn refresh_procs(
+         if p.effective_group_id.is_none() {
+             p.effective_group_id = egid;
+         }
+-        if p.status == ProcessStatus::Unknown(0) {
+-            p.status = ProcessStatus::from(status);
++        // Running if any of its threads is runnable; stopped and exited
++        // processes (from procmgr) stay so.
++        let thread_status = ProcessStatus::from(status);
++        if p.status == ProcessStatus::Unknown(0)
++            || (p.status == ProcessStatus::Sleep && thread_status == ProcessStatus::Run)
++        {
++            p.status = thread_status;
+         }
+         if p.thread_kind.is_none() {
+             p.thread_kind = Some(match kind {
+@@ -586,6 +579,43 @@ pub(crate) fn refresh_procs(
+     nb_updated
+ }
+ 
++/// Redox names a process by the path it was started from: that is its
++/// executable, and the file name its name, as on other systems.
++fn set_name(p: &mut ProcessInner, name: &str) {
++    if !p.name.is_empty() {
++        return;
++    }
++    let path = Path::new(name);
++    match path.file_name() {
++        Some(file_name) if name.starts_with('/') => {
++            p.name = file_name.to_os_string();
++            p.exe = Some(path.to_path_buf());
++        }
++        _ => p.name = name.into(),
++    }
++}
++
++/// A size as /scheme/sys/context writes them: "832 B", "1.86 MB".
++fn parse_size(size: &str) -> u64 {
++    let mut parts = size.split(' ');
++    let value = parts
++        .next()
++        .unwrap_or_default()
++        .parse::<f64>()
++        .unwrap_or_default();
++    let unit = match parts.next().unwrap_or_default() {
++        "B" => 1.0,
++        "KB" => 1024.0,
++        "MB" => 1024.0 * 1024.0,
++        "GB" => 1024.0 * 1024.0 * 1024.0,
++        suffix => {
++            sysinfo_debug!("unknown memory suffix {:?}", suffix);
++            1.0
++        }
++    };
++    (value * unit) as u64
++}
++
+ struct Parts<'a> {
+     str_parts: Vec<&'a str>,
+     short_exe: &'a [u8],

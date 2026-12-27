@@ -1,0 +1,231 @@
+From 4722802c0fb037f8a004db0672c50f81bc82a2b3 Mon Sep 17 00:00:00 2001
+From: Timothy Schmidt <timschmidt@gmail.com>
+Date: Wed, 16 Dec 2026 22:42:27 -0500
+Subject: [PATCH] dmesg: Redox's kernel log
+
+On Redox, without -K, dmesg reads /scheme/sys/log, whose lines are
+"target:LEVEL -- message" with no timestamps or priorities. Each line
+becomes a kernel-facility record with the priority of its level (ERROR
+err, WARN warn, INFO info, DEBUG/TRACE debug; others info), so -l/-f
+and -J work; the lines print as they are. Time formats other than
+notime, --since and --until fail with a message saying the log has no
+timestamps (they still work with -K). The boot time for -K comes from
+CLOCK_MONOTONIC (Redox has no utmpx); kmsg's lseek(SEEK_DATA) is
+skipped there.
+
+Tested on the board: dmesg, dmesg -l err,warn, --level debug, -J.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/src/uu/dmesg/src/dmesg.rs b/src/uu/dmesg/src/dmesg.rs
+index 87ff0cd0a4645e8e66fef0e85ce2b14f46e9efd3..bd1cb607459a147e921e729ccb92dfe1db9bdfb5 100644
+--- a/src/uu/dmesg/src/dmesg.rs
++++ b/src/uu/dmesg/src/dmesg.rs
+@@ -15,8 +15,10 @@ use std::{
+     sync::OnceLock,
+ };
+ 
++#[cfg(not(any(target_os = "windows", target_os = "redox")))]
++use std::os::fd::AsRawFd;
+ #[cfg(not(target_os = "windows"))]
+-use std::{os::fd::AsRawFd, os::unix::fs::OpenOptionsExt};
++use std::os::unix::fs::OpenOptionsExt;
+ 
+ use uucore::{
+     error::{FromIo, UError, UIoError, UResult, USimpleError},
+@@ -30,12 +32,32 @@ mod json;
+ mod time_formatter;
+ 
+ const ABOUT: &str = "Display or control the kernel ring buffer.";
++
++/// Redox's kernel log: lines "target:LEVEL -- message", without timestamps.
++const REDOX_LOG: &str = "/scheme/sys/log";
+ const USAGE: &str = "{} [options]";
+ 
+ #[uucore::main]
+ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
+     let mut dmesg = Dmesg::new();
+     let matches: clap::ArgMatches = uu_app().try_get_matches_from(args)?;
++    // Without -K, Redox reads its own kernel log, which has no timestamps.
++    let redox_log = cfg!(target_os = "redox") && !matches.contains_id(options::KMSG_FILE);
++    if redox_log {
++        let time_option = matches
++            .get_one::<String>(options::TIME_FORMAT)
++            .is_some_and(|format| format != "notime");
++        if time_option || matches.contains_id(options::SINCE) || matches.contains_id(options::UNTIL)
++        {
++            return Err(USimpleError::new(
++                1,
++                format!("{REDOX_LOG} has no timestamps; times need -K with a kmsg file"),
++            ));
++        }
++        dmesg.kmsg_file = REDOX_LOG;
++        dmesg.redox_log = true;
++        dmesg.time_format = TimeFormat::Notime;
++    }
+     if matches.get_flag(options::JSON) {
+         dmesg.output_format = OutputFormat::Json;
+     }
+@@ -124,7 +146,7 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
+     if let Some(kmsg_file) = matches.get_one::<String>(options::KMSG_FILE) {
+         dmesg.kmsg_file = kmsg_file;
+         dmesg.kmsg_record_separator = 0;
+-    } else if cfg!(target_os = "windows") {
++    } else if cfg!(target_os = "windows") && !redox_log {
+         return Err(USimpleError::new(1, "Windows requires the use of '-K'"));
+     }
+     dmesg.print()?;
+@@ -200,6 +222,8 @@ mod options {
+ struct Dmesg<'a> {
+     kmsg_file: &'a str,
+     kmsg_record_separator: u8,
++    /// Whether `kmsg_file` is Redox's kernel log rather than kmsg records.
++    redox_log: bool,
+     output_format: OutputFormat,
+     time_format: TimeFormat,
+     facility_filters: Option<HashSet<Facility>>,
+@@ -213,6 +237,7 @@ impl Dmesg<'_> {
+         Dmesg {
+             kmsg_file: "/dev/kmsg",
+             kmsg_record_separator: b'\n',
++            redox_log: false,
+             output_format: OutputFormat::Normal,
+             time_format: TimeFormat::Raw,
+             facility_filters: None,
+@@ -283,7 +308,7 @@ impl Dmesg<'_> {
+             .open(self.kmsg_file)
+             .map_err_context(|| format!("cannot open {}", self.kmsg_file))?;
+ 
+-        #[cfg(not(target_os = "windows"))]
++        #[cfg(not(any(target_os = "windows", target_os = "redox")))]
+         {
+             let fd = file.as_raw_fd();
+             unsafe { libc::lseek(fd, 0, libc::SEEK_DATA) };
+@@ -293,6 +318,7 @@ impl Dmesg<'_> {
+         Ok(RecordIterator {
+             file_reader,
+             kmsg_record_separator: self.kmsg_record_separator,
++            redox_log: self.redox_log,
+         })
+     }
+ 
+@@ -392,6 +418,7 @@ enum Level {
+ struct RecordIterator {
+     file_reader: BufReader<File>,
+     kmsg_record_separator: u8,
++    redox_log: bool,
+ }
+ 
+ impl Iterator for RecordIterator {
+@@ -401,6 +428,10 @@ impl Iterator for RecordIterator {
+         match self.read_record_line() {
+             Err(e) => Some(Err(e)),
+             Ok(None) => None,
++            Ok(Some(line)) if self.redox_log => match parse_redox_line(&line) {
++                None => self.next(),
++                Some(record) => Some(Ok(record)),
++            },
+             Ok(Some(line)) => match self.parse_record(&line) {
+                 None => self.next(),
+                 Some(record) => Some(Ok(record)),
+@@ -440,6 +471,32 @@ impl RecordIterator {
+     }
+ }
+ 
++/// A line of Redox's kernel log as a record: its level ("target:LEVEL --
++/// message") gives the priority, of the kernel facility. Empty lines are
++/// skipped.
++fn parse_redox_line(line: &str) -> Option<Record> {
++    let line = line.trim_end_matches(['\n', '\r']);
++    if line.is_empty() {
++        return None;
++    }
++    let level = line
++        .split_once(" -- ")
++        .and_then(|(head, _)| head.rsplit_once(':'))
++        .map(|(_, level)| level);
++    let priority = match level {
++        Some("ERROR") => 3,
++        Some("WARN") => 4,
++        Some("DEBUG" | "TRACE") => 7,
++        _ => 6,
++    };
++    Some(Record {
++        priority_facility: priority,
++        _sequence: 0,
++        timestamp_us: 0,
++        message: line.to_string(),
++    })
++}
++
+ fn record_regex() -> &'static Regex {
+     RECORD_REGEX.get_or_init(|| {
+         let valid_number_pattern = "0|[1-9][0-9]*";
+@@ -526,3 +583,27 @@ impl From<u32> for Facility {
+         }
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn redox_log_lines() {
++        let record = parse_redox_line("kernel::arch::aarch64::device:INFO -- PSCI INIT\n").unwrap();
++        assert_eq!(record.priority_facility, 6);
++        assert_eq!(
++            record.message,
++            "kernel::arch::aarch64::device:INFO -- PSCI INIT"
++        );
++        let pri = |line| parse_redox_line(line).unwrap().priority_facility;
++        assert_eq!(pri("kernel::scheme:ERROR -- failed"), 3);
++        assert_eq!(pri("kernel::x:WARN -- slow"), 4);
++        assert_eq!(pri("kernel::x:DEBUG -- detail"), 7);
++        assert_eq!(pri("kernel::x:TRACE -- detail"), 7);
++        assert_eq!(pri("no level here"), 6);
++        assert!(parse_redox_line("\n").is_none());
++        assert!(Level::from(pri("kernel::x:WARN -- slow")) == Level::Warn);
++        assert!(Facility::from(pri("kernel::x:WARN -- slow")) == Facility::Kern);
++    }
++}
+diff --git a/src/uu/dmesg/src/time_formatter.rs b/src/uu/dmesg/src/time_formatter.rs
+index c8a0a196206e022be738c96c44e4640f366a6425..2fed2ab0c1600f80fc63bdd58a9c0cfb05cdc98c 100644
+--- a/src/uu/dmesg/src/time_formatter.rs
++++ b/src/uu/dmesg/src/time_formatter.rs
+@@ -221,7 +221,8 @@ fn lookup_boot_time() -> Option<DateTime<FixedOffset>> {
+     target_os = "linux",
+     target_os = "android",
+     target_os = "macos",
+-    target_os = "freebsd"
++    target_os = "freebsd",
++    target_os = "redox"
+ )))]
+ fn lookup_boot_time() -> Option<DateTime<FixedOffset>> {
+     for record in uucore::utmpx::Utmpx::iter_all_records() {
+@@ -237,6 +238,25 @@ fn lookup_boot_time() -> Option<DateTime<FixedOffset>> {
+     None
+ }
+ 
++/// Redox's monotonic clock counts from boot.
++#[cfg(not(feature = "fixed-boot-time"))]
++#[cfg(target_os = "redox")]
++fn lookup_boot_time() -> Option<DateTime<FixedOffset>> {
++    let mut since_boot = uucore::libc::timespec {
++        tv_sec: 0,
++        tv_nsec: 0,
++    };
++    if unsafe { uucore::libc::clock_gettime(uucore::libc::CLOCK_MONOTONIC, &mut since_boot) } != 0 {
++        return None;
++    }
++    let since_boot = std::time::Duration::new(
++        u64::try_from(since_boot.tv_sec).ok()?,
++        u32::try_from(since_boot.tv_nsec).ok()?,
++    );
++    let boot = chrono::Local::now() - chrono::TimeDelta::from_std(since_boot).ok()?;
++    Some(boot.fixed_offset())
++}
++
+ #[cfg(not(feature = "fixed-boot-time"))]
+ #[cfg(windows)]
+ fn lookup_boot_time() -> Option<DateTime<FixedOffset>> {

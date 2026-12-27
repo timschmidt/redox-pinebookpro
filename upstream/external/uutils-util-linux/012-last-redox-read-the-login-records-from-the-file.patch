@@ -1,0 +1,165 @@
+From 4205ac4ab222303325ab147350bcb8cea95bfbfd Mon Sep 17 00:00:00 2001
+From: Timothy Schmidt <timschmidt@gmail.com>
+Date: Thu, 17 Dec 2026 17:06:55 -0500
+Subject: [PATCH] last (Redox): read the login records from the file
+
+uucore leaves its utmpx module out on Redox (the libc crate has no
+utmpx there): last gets the part of that API it uses from a small
+module reading relibc's struct utmpx records (written by login to
+/var/log/wtmp) directly.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/Cargo.lock b/Cargo.lock
+index b03fd0080c981b07148afc2dc362c6eacf69b80a..9f831ef091c4435afed92a005208d751113dd476 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1752,6 +1752,7 @@ dependencies = [
+  "clap",
+  "dns-lookup",
+  "parse_datetime",
++ "time",
+  "uucore",
+ ]
+ 
+diff --git a/src/uu/last/Cargo.toml b/src/uu/last/Cargo.toml
+index 2e7b73a4b2ed822d1568a29235bbc5b303e594c2..a03631f06a92c22cfa2c72fb8117e25453c80cbf 100644
+--- a/src/uu/last/Cargo.toml
++++ b/src/uu/last/Cargo.toml
+@@ -15,3 +15,6 @@ uucore = { workspace = true, features = ["utmpx"] }
+ clap = { workspace = true}
+ dns-lookup = { workspace = true }
+ parse_datetime = { workspace = true }
++
++[target.'cfg(target_os = "redox")'.dependencies]
++time = { version = "0.3", features = ["formatting", "local-offset", "macros"] }
+diff --git a/src/uu/last/src/platform/mod.rs b/src/uu/last/src/platform/mod.rs
+index 73deaaf6d1923a4713a2de71f6b54ef5f71d0887..87f03e23f8108ac2f674168d0552c8f92a7c0708 100644
+--- a/src/uu/last/src/platform/mod.rs
++++ b/src/uu/last/src/platform/mod.rs
+@@ -3,6 +3,8 @@
+ // For the full copyright and license information, please view the LICENSE
+ // file that was distributed with this source code.
+ 
++#[cfg(target_os = "redox")]
++mod redox_utmpx;
+ #[cfg(all(unix, not(target_os = "macos")))]
+ mod unix;
+ #[cfg(all(unix, not(target_os = "macos")))]
+diff --git a/src/uu/last/src/platform/redox_utmpx.rs b/src/uu/last/src/platform/redox_utmpx.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..8c35693e0d322765fc985174fcff18e705d905b5
+--- /dev/null
++++ b/src/uu/last/src/platform/redox_utmpx.rs
+@@ -0,0 +1,92 @@
++// This file is part of the uutils util-linux package.
++//
++// For the full copyright and license information, please view the LICENSE
++// file that was distributed with this source code.
++
++//! The part of uucore's utmpx API that last uses, for Redox: uucore
++//! leaves utmpx out there (the libc crate has none), so the records
++//! (relibc's struct utmpx, written by login) are read from the file.
++
++pub use time;
++
++const RECORD_SIZE: usize = 400;
++const USER_PROCESS: i16 = 7;
++
++/// A login record.
++#[derive(Clone, Copy)]
++pub struct Utmpx {
++    ut_type: i16,
++    pid: i32,
++    line: [u8; 32],
++    user: [u8; 32],
++    host: [u8; 256],
++    tv_sec: i64,
++    tv_usec: i64,
++}
++
++pub enum UtmpxRecord {
++    Traditional(Box<Utmpx>),
++}
++
++fn text(bytes: &[u8]) -> String {
++    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
++    String::from_utf8_lossy(&bytes[..end]).into_owned()
++}
++
++impl Utmpx {
++    /// Parses relibc's struct utmpx: ut_type (0), ut_pid (4), ut_line
++    /// (8), ut_id (40), ut_user (44), ut_host (76), ut_exit (332),
++    /// ut_session (336), ut_tv (344).
++    fn parse(b: &[u8]) -> Self {
++        let i16_at = |o: usize| i16::from_ne_bytes([b[o], b[o + 1]]);
++        let i32_at = |o: usize| i32::from_ne_bytes(b[o..o + 4].try_into().unwrap());
++        let i64_at = |o: usize| i64::from_ne_bytes(b[o..o + 8].try_into().unwrap());
++        Self {
++            ut_type: i16_at(0),
++            pid: i32_at(4),
++            line: b[8..40].try_into().unwrap(),
++            user: b[44..76].try_into().unwrap(),
++            host: b[76..332].try_into().unwrap(),
++            tv_sec: i64_at(344),
++            tv_usec: i64_at(352),
++        }
++    }
++
++    /// The records of `path`, oldest first.
++    pub fn iter_all_records_from(path: &str) -> impl Iterator<Item = UtmpxRecord> {
++        let data = std::fs::read(path).unwrap_or_default();
++        data.chunks_exact(RECORD_SIZE)
++            .map(|b| UtmpxRecord::Traditional(Box::new(Self::parse(b))))
++            .collect::<Vec<_>>()
++            .into_iter()
++    }
++
++    pub fn user(&self) -> String {
++        text(&self.user)
++    }
++
++    pub fn tty_device(&self) -> String {
++        text(&self.line)
++    }
++
++    pub fn host(&self) -> String {
++        text(&self.host)
++    }
++
++    pub fn pid(&self) -> i32 {
++        self.pid
++    }
++
++    pub fn is_user_process(&self) -> bool {
++        !self.user().is_empty() && self.ut_type == USER_PROCESS
++    }
++
++    pub fn login_time(&self) -> time::OffsetDateTime {
++        let nanos = i128::from(self.tv_sec) * 1_000_000_000 + i128::from(self.tv_usec) * 1_000;
++        let offset = time::OffsetDateTime::now_local()
++            .map_or(time::UtcOffset::UTC, time::OffsetDateTime::offset);
++        time::OffsetDateTime::from_unix_timestamp_nanos(nanos)
++            .unwrap_or(time::OffsetDateTime::UNIX_EPOCH)
++            .to_offset(offset)
++    }
++}
+diff --git a/src/uu/last/src/platform/unix.rs b/src/uu/last/src/platform/unix.rs
+index 8e91909bd61ea2765d8b15ac5d21ac3ac3b9a4db..16a77d454d17d0950fc331f984076a1f5db5a54e 100644
+--- a/src/uu/last/src/platform/unix.rs
++++ b/src/uu/last/src/platform/unix.rs
+@@ -9,8 +9,14 @@ use crate::uu_app;
+ use uucore::error::UIoError;
+ use uucore::error::UResult;
+ 
++#[cfg(target_os = "redox")]
++use super::redox_utmpx::time::{OffsetDateTime, UtcOffset};
++#[cfg(target_os = "redox")]
++use super::redox_utmpx::{time, Utmpx, UtmpxRecord};
+ use uucore::error::USimpleError;
++#[cfg(not(target_os = "redox"))]
+ use uucore::utmpx::time::{OffsetDateTime, UtcOffset};
++#[cfg(not(target_os = "redox"))]
+ use uucore::utmpx::{time, Utmpx, UtmpxRecord};
+ 
+ use std::fmt::Write;

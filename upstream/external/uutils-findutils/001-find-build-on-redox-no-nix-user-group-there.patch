@@ -1,0 +1,125 @@
+From 174043fc280df9f89db5414eefd16b7f64d549dd Mon Sep 17 00:00:00 2001
+From: Timothy Schmidt <timschmidt@gmail.com>
+Date: Wed, 16 Dec 2026 20:34:22 -0500
+Subject: [PATCH] find: build on Redox (no nix User/Group there)
+
+nix leaves unistd::User and Group out on Redox, so findutils did not
+compile for it. -user NAME and -group NAME now look the name up with
+uucore::entries (same result as nix: a missing name and a failed lookup
+both give no match). -nouser/-nogroup keep nix elsewhere, and on Redox
+use uucore's getpwuid/getgrgid, which fail only when there is no entry.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/src/find/matchers/group.rs b/src/find/matchers/group.rs
+index 3feb731a08048e4e569c913d530dd465be959fec..82d806578cd8b316309f578ac730e05ef04dd95e 100644
+--- a/src/find/matchers/group.rs
++++ b/src/find/matchers/group.rs
+@@ -5,8 +5,6 @@
+ 
+ use super::{ComparableValue, Matcher, MatcherIO, WalkEntry};
+ 
+-#[cfg(unix)]
+-use nix::unistd::Group;
+ #[cfg(unix)]
+ use std::os::unix::fs::MetadataExt;
+ 
+@@ -20,8 +18,7 @@ impl GroupMatcher {
+     #[cfg(unix)]
+     pub fn from_group_name(group: &str) -> Option<Self> {
+         // get gid from group name
+-        let group = Group::from_name(group).ok()??;
+-        let gid = group.gid.as_raw();
++        let gid = uucore::entries::Group::locate_name(group).ok()?.gid;
+         Some(Self::from_gid(gid))
+     }
+ 
+diff --git a/src/find/matchers/names.rs b/src/find/matchers/names.rs
+index 2142f602a51d0a3bf424ce5d3f8b59560b635e7a..e8639ca0687e2f32913c0783eb48790888fe290f 100644
+--- a/src/find/matchers/names.rs
++++ b/src/find/matchers/names.rs
+@@ -9,6 +9,7 @@
+ //! Each lookup reads `/etc/passwd` or `/etc/group` (or asks NSS) again, while a
+ //! tree usually has only a few owners, so each id is looked up once.
+ 
++#[cfg(not(target_os = "redox"))]
+ use nix::unistd::{Gid, Group, Uid, User};
+ use std::cell::RefCell;
+ use std::collections::HashMap;
+@@ -50,22 +51,46 @@ fn cached(
+ 
+ /// Whether user `uid` has a passwd entry, for `-nouser`.
+ pub fn user_exists(uid: u32) -> bool {
+-    exists(&USER_EXISTS, uid, |id| {
+-        User::from_uid(Uid::from_raw(id)).map(|user| user.is_some())
+-    })
++    exists(&USER_EXISTS, uid, has_user_entry)
+ }
+ 
+ /// Whether group `gid` has a group entry, for `-nogroup`.
+ pub fn group_exists(gid: u32) -> bool {
+-    exists(&GROUP_EXISTS, gid, |id| {
+-        Group::from_gid(Gid::from_raw(id)).map(|group| group.is_some())
+-    })
++    exists(&GROUP_EXISTS, gid, has_group_entry)
++}
++
++/// Whether `id` has a passwd entry; `Err` if the lookup itself failed.
++#[cfg(not(target_os = "redox"))]
++fn has_user_entry(id: u32) -> Result<bool, ()> {
++    User::from_uid(Uid::from_raw(id))
++        .map(|user| user.is_some())
++        .map_err(drop)
++}
++
++/// Whether `id` has a group entry; `Err` if the lookup itself failed.
++#[cfg(not(target_os = "redox"))]
++fn has_group_entry(id: u32) -> Result<bool, ()> {
++    Group::from_gid(Gid::from_raw(id))
++        .map(|group| group.is_some())
++        .map_err(drop)
++}
++
++// nix has no User or Group on Redox. relibc's getpwuid and getgrgid read
++// /etc/passwd and /etc/group, so no entry is the only way they fail.
++#[cfg(target_os = "redox")]
++fn has_user_entry(id: u32) -> Result<bool, ()> {
++    Ok(uucore::entries::uid2usr(id).is_ok())
++}
++
++#[cfg(target_os = "redox")]
++fn has_group_entry(id: u32) -> Result<bool, ()> {
++    Ok(uucore::entries::gid2grp(id).is_ok())
+ }
+ 
+ fn exists(
+     cache: &'static LocalKey<EntryCache>,
+     id: u32,
+-    lookup: fn(u32) -> nix::Result<bool>,
++    lookup: fn(u32) -> Result<bool, ()>,
+ ) -> bool {
+     cache.with_borrow_mut(|known| {
+         if let Some(&exists) = known.get(&id) {
+diff --git a/src/find/matchers/user.rs b/src/find/matchers/user.rs
+index 17fdf82b08ada8df80d7d0e3b40fb35989756d53..db85f3a35994ca69feb6ede6bf052b6e364f21c1 100644
+--- a/src/find/matchers/user.rs
++++ b/src/find/matchers/user.rs
+@@ -5,8 +5,6 @@
+ 
+ use super::{ComparableValue, Matcher, MatcherIO, WalkEntry};
+ 
+-#[cfg(unix)]
+-use nix::unistd::User;
+ #[cfg(unix)]
+ use std::os::unix::fs::MetadataExt;
+ 
+@@ -20,8 +18,7 @@ impl UserMatcher {
+     #[cfg(unix)]
+     pub fn from_user_name(user: &str) -> Option<Self> {
+         // get uid from user name
+-        let user = User::from_name(user).ok()??;
+-        let uid = user.uid.as_raw();
++        let uid = uucore::entries::Passwd::locate_name(user).ok()?.uid;
+         Some(Self::from_uid(uid))
+     }
+ 

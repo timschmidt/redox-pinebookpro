@@ -1,0 +1,170 @@
+From 69a5842217f93fc23a6cc662b94c58182c213d94 Mon Sep 17 00:00:00 2001
+From: Timothy Schmidt <timschmidt@gmail.com>
+Date: Thu, 17 Dec 2026 17:03:22 -0500
+Subject: [PATCH] w (Redox): users from the login records
+
+Redox now has login records (relibc's utmpx, written by login): w
+counts and lists the USER_PROCESS sessions, with login time, idle time
+from the terminal's access time when it keeps one, and the session
+process's CPU time and name from the kernel's table (Redox keeps no
+terminal per process to add up a session's jobs).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/src/uu/w/src/w.rs b/src/uu/w/src/w.rs
+index c53b36d7c3035c0763123ae51888e8298317892d..932398522e2e87e18d50046eaa365fda87e767b2 100644
+--- a/src/uu/w/src/w.rs
++++ b/src/uu/w/src/w.rs
+@@ -5,7 +5,7 @@
+ 
+ use clap::crate_version;
+ use clap::{Arg, ArgAction, Command};
+-#[cfg(target_os = "linux")]
++#[cfg(any(target_os = "linux", target_os = "redox"))]
+ use jiff::ZonedDateTime;
+ #[cfg(target_os = "redox")]
+ use redox::{get_formatted_time, get_loadavg, get_nusers, get_uptime, UptimeError};
+@@ -54,9 +54,88 @@ pub mod redox {
+         Ok(time.tv_sec as i64)
+     }
+ 
+-    /// There are no login records (utmp) on Redox.
++    /// relibc's struct utmpx (the libc crate has no utmpx for Redox).
++    #[repr(C)]
++    struct Utmpx {
++        ut_type: i16,
++        ut_pid: i32,
++        ut_line: [u8; 32],
++        ut_id: [u8; 4],
++        ut_user: [u8; 32],
++        ut_host: [u8; 256],
++        ut_exit: [i16; 2],
++        ut_session: i64,
++        ut_tv_sec: i64,
++        ut_tv_usec: i64,
++        ut_addr_v6: [i32; 4],
++        unused: [u8; 20],
++    }
++
++    extern "C" {
++        fn setutxent();
++        fn getutxent() -> *const Utmpx;
++        fn endutxent();
++    }
++
++    const USER_PROCESS: i16 = 7;
++
++    /// A session from the login records.
++    pub struct Session {
++        pub user: String,
++        pub line: String,
++        pub pid: i32,
++        pub login_secs: i64,
++    }
++
++    fn text(bytes: &[u8]) -> String {
++        let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
++        String::from_utf8_lossy(&bytes[..end]).into_owned()
++    }
++
++    /// The users' sessions in /var/run/utmp (login writes them).
++    pub fn sessions() -> Vec<Session> {
++        let mut list = Vec::new();
++        // SAFETY: relibc's utmpx functions; each record is copied out
++        // before the next call.
++        unsafe {
++            setutxent();
++            loop {
++                let ut = getutxent();
++                let Some(ut) = ut.as_ref() else { break };
++                if ut.ut_type == USER_PROCESS && ut.ut_user[0] != 0 {
++                    list.push(Session {
++                        user: text(&ut.ut_user),
++                        line: text(&ut.ut_line),
++                        pid: ut.ut_pid,
++                        login_secs: ut.ut_tv_sec,
++                    });
++                }
++            }
++            endutxent();
++        }
++        list
++    }
++
+     pub fn get_nusers() -> usize {
+-        0
++        sessions().len()
++    }
++
++    /// The CPU time (seconds) and name of process `pid` from the kernel's
++    /// table (/scheme/sys/context: PID EUID EGID STAT CPU AFFINITY
++    /// ACTTIME SCHTIME PRIVATE SHARED NAME).
++    pub fn process(pid: i32) -> Option<(f64, String)> {
++        let table = std::fs::read_to_string("/scheme/sys/context").ok()?;
++        table.lines().skip(1).find_map(|line| {
++            let fields: Vec<&str> = line.split_whitespace().collect();
++            if fields.first()?.parse::<i32>().ok()? != pid || fields.len() < 13 {
++                return None;
++            }
++            let mut secs = 0.0;
++            for part in fields[6].split(':') {
++                secs = secs * 60.0 + part.parse::<f64>().ok()?;
++            }
++            Some((secs, fields[12..].join(" ")))
++        })
+     }
+ 
+     /// The kernel's averages, in /proc/loadavg's format.
+@@ -320,11 +399,51 @@ fn print_uptime(from_container: bool) {
+     println!();
+ }
+ 
+-#[cfg(any(target_os = "macos", target_os = "windows", target_os = "redox"))]
++#[cfg(any(target_os = "macos", target_os = "windows"))]
+ fn fetch_user_info() -> Result<Vec<UserInfo>, std::io::Error> {
+     Ok(Vec::new())
+ }
+ 
++/// The sessions from the login records; JCPU and PCPU are the session
++/// process's CPU time and WHAT its name (Redox keeps no terminal per
++/// process to add up a session's jobs).
++#[cfg(target_os = "redox")]
++fn fetch_user_info() -> Result<Vec<UserInfo>, std::io::Error> {
++    use std::time::SystemTime;
++    let now = ZonedDateTime::now();
++    let mut list = Vec::new();
++    for session in redox::sessions() {
++        let login_time = jiff::Timestamp::from_second(session.login_secs)
++            .map(|ts| ts.to_zoned_datetime(now.time_zone().clone()))
++            .map(|dt| {
++                if dt.date() == now.date() {
++                    dt.strftime("%H:%M").to_string()
++                } else {
++                    dt.strftime("%a%d").to_string()
++                }
++            })
++            .unwrap_or_default();
++        // Terminals that keep no access time report 0: idle unknown.
++        let idle_time = std::fs::metadata(format!("/scheme/{}", session.line))
++            .and_then(|m| m.accessed())
++            .ok()
++            .filter(|&t| t > SystemTime::UNIX_EPOCH)
++            .and_then(|t| SystemTime::now().duration_since(t).ok())
++            .unwrap_or_default();
++        let (cpu, command) = redox::process(session.pid).unwrap_or((0.0, String::new()));
++        list.push(UserInfo {
++            user: session.user,
++            terminal: session.line,
++            login_time,
++            idle_time,
++            jcpu: format!("{cpu:.2}s"),
++            pcpu: format!("{cpu:.2}s"),
++            command,
++        });
++    }
++    Ok(list)
++}
++
+ fn truncate_username(user: &str) -> String {
+     user.chars().take(8).collect::<String>()
+ }

@@ -1,0 +1,61 @@
+From f970c1f886371c01c09e1b27c98b36a89ea333bb Mon Sep 17 00:00:00 2001
+From: Timothy Schmidt <timschmidt@gmail.com>
+Date: Wed, 16 Dec 2026 19:47:41 -0500
+Subject: [PATCH] cmp: stop at the -n limit
+
+When the limit was reached inside the byte-by-byte loop, only that loop
+was left: the next buffers were read on, and a file longer than the
+other was reported as "EOF on ... after byte N" with status 1 although
+the first N bytes are equal (GNU: status 0, no output).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/src/cmp.rs b/src/cmp.rs
+index 4dfc66d73bfa524d38d3b52d673409b776a73f0c..8821d88e3ce83223bd2aa4b12e2c447d0fc1062b 100644
+--- a/src/cmp.rs
++++ b/src/cmp.rs
+@@ -358,7 +358,7 @@ pub fn cmp(params: &Params) -> Result<Cmp, String> {
+     let mut start_of_line = true;
+     let mut stdout = BufWriter::new(io::stdout().lock());
+     let mut compare = Cmp::Equal;
+-    loop {
++    'compare: loop {
+         // Fill up our buffers.
+         let from_buf = from
+             .fill_buf()
+@@ -446,7 +446,9 @@ pub fn cmp(params: &Params) -> Result<Cmp, String> {
+ 
+             if let Some(max_bytes) = params.max_bytes {
+                 if at_byte > max_bytes {
+-                    break;
++                    // Done: the rest of the files is not compared, and a
++                    // longer one is not reported as an EOF on the other.
++                    break 'compare;
+                 }
+             }
+         }
+diff --git a/tests/by-util/test_cmp.rs b/tests/by-util/test_cmp.rs
+index dbfe799a49ee2dcde236e57a12ee3702510feb17..5752a02022b159b5ade0b65f45023b20c6168a01 100644
+--- a/tests/by-util/test_cmp.rs
++++ b/tests/by-util/test_cmp.rs
+@@ -431,3 +431,20 @@ fn cmp_difference_term_follows_messages_locale(
+         .fails_with_code(1)
+         .stdout_is(format!("a b differ: {term} 1, line 1\n"));
+ }
++
++// -n stops the comparison: the files may differ, and have different
++// lengths, after the limit (the rest was read on and reported as an EOF).
++#[test]
++fn bytes_limit_before_difference_in_files_of_different_lengths() {
++    let (at, ts) = at_and_ts!();
++    at.write("a", "alpha one\nBeta\n");
++    at.write("b", "alpha one\nbeta\nmore\n");
++    ts.ucmd()
++        .args(&["-n", "5", "a", "b"])
++        .succeeds()
++        .no_output();
++    ts.ucmd()
++        .args(&["-n", "11", "a", "b"])
++        .fails_with_code(1)
++        .stdout_is("a b differ: char 11, line 2\n");
++}

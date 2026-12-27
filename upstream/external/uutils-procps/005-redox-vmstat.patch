@@ -1,0 +1,644 @@
+From 03ff28299c299a2cb30a915c57648d1284e69709 Mon Sep 17 00:00:00 2001
+From: Timothy Schmidt <timschmidt@gmail.com>
+Date: Thu, 17 Dec 2026 09:29:27 -0500
+Subject: [PATCH] Redox: vmstat
+
+Redox has no /proc. vmstat now reads its /proc texts through
+proc_text(), which on Redox builds them in Linux's format: stat from the
+kernel's /scheme/sys/stat (cpu times, interrupts, context switches,
+forks, boot time, running contexts), meminfo from the memory scheme
+(through sysinfo, as free does), uptime from the boot time. Swap and
+paging counters are 0 (no swap), "b" is 0 (the kernel's blocked count
+is every waiting context, not uninterruptible sleep), and -d/-D/-m
+report that there are no disk/slab statistics. Also rustfmt import order
+in top and w.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 73090d81f84bf0e389dcbf880732eb8d215e0c66..b760e762ad6c9146cfe51b9bc76d130f19a8e14c 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -2754,6 +2754,7 @@ dependencies = [
+  "bytesize",
+  "clap",
+  "jiff 1.1.1",
++ "sysinfo",
+  "terminal_size",
+  "uu_slabtop",
+  "uucore",
+diff --git a/src/uu/top/src/header.rs b/src/uu/top/src/header.rs
+index b29d4e2387aeedc335220df13a5e987a1f3cd3e8..cfd310a1bbb8c10a15578924d700843ee40c6a30 100644
+--- a/src/uu/top/src/header.rs
++++ b/src/uu/top/src/header.rs
+@@ -8,9 +8,9 @@ use crate::platform::*;
+ use crate::tui::stat::{CpuValueMode, TuiStat};
+ use bytesize::ByteSize;
+ use uu_vmstat::{CpuLoad, CpuLoadRaw};
+-use uu_w::{get_formatted_loadavg, get_formatted_nusers, get_formatted_uptime_procps};
+ #[cfg(target_os = "redox")]
+ use uu_w::redox::get_formatted_time;
++use uu_w::{get_formatted_loadavg, get_formatted_nusers, get_formatted_uptime_procps};
+ #[cfg(not(target_os = "redox"))]
+ use uucore::uptime::get_formatted_time;
+ 
+diff --git a/src/uu/vmstat/Cargo.toml b/src/uu/vmstat/Cargo.toml
+index 439404bff1ca4df17c358c2fb3b49045aed42ec5..7d86c16cf8603d4ceb13564fa9e2d5a917113049 100644
+--- a/src/uu/vmstat/Cargo.toml
++++ b/src/uu/vmstat/Cargo.toml
+@@ -28,3 +28,6 @@ path = "src/vmstat.rs"
+ [[bin]]
+ name = "vmstat"
+ path = "src/main.rs"
++
++[target.'cfg(target_os = "redox")'.dependencies]
++sysinfo = { workspace = true }
+diff --git a/src/uu/vmstat/src/parser.rs b/src/uu/vmstat/src/parser.rs
+index 728010d1139fc2a7a5250bba1220052b4be48502..e86ac37672f70283cb05e02d403504246a1bb60c 100644
+--- a/src/uu/vmstat/src/parser.rs
++++ b/src/uu/vmstat/src/parser.rs
+@@ -4,14 +4,25 @@
+ // file that was distributed with this source code.
+ 
+ use std::collections::HashMap;
+-#[cfg(target_os = "linux")]
++#[cfg(any(target_os = "linux", target_os = "redox"))]
+ use std::fmt::{Debug, Display, Formatter};
+ use std::{num::ParseIntError, str::FromStr};
+ 
++/// The contents of a /proc file (on Redox, its equivalent built from the
++/// kernel's statistics; see redox.rs).
+ #[cfg(target_os = "linux")]
++pub fn proc_text(path: &str) -> std::io::Result<String> {
++    std::fs::read_to_string(path)
++}
++
++#[cfg(target_os = "redox")]
++pub fn proc_text(path: &str) -> std::io::Result<String> {
++    crate::redox::proc_text(path.strip_prefix("/proc/").unwrap_or(path))
++}
++
++#[cfg(any(target_os = "linux", target_os = "redox"))]
+ pub fn parse_proc_file(path: &str) -> HashMap<String, String> {
+-    let file = std::fs::File::open(std::path::Path::new(path)).unwrap();
+-    let content = std::io::read_to_string(file).unwrap();
++    let content = proc_text(path).unwrap();
+     let mut map: HashMap<String, String> = HashMap::new();
+ 
+     for line in content.lines() {
+@@ -27,7 +38,7 @@ pub fn parse_proc_file(path: &str) -> HashMap<String, String> {
+     map
+ }
+ 
+-#[cfg(target_os = "linux")]
++#[cfg(any(target_os = "linux", target_os = "redox"))]
+ pub struct ProcData {
+     pub uptime: (f64, f64),
+     pub stat: HashMap<String, String>,
+@@ -35,21 +46,21 @@ pub struct ProcData {
+     pub vmstat: HashMap<String, String>,
+     pub diskstat: Vec<String>,
+ }
+-#[cfg(target_os = "linux")]
++#[cfg(any(target_os = "linux", target_os = "redox"))]
+ impl Default for ProcData {
+     fn default() -> Self {
+         Self::new()
+     }
+ }
+-#[cfg(target_os = "linux")]
++#[cfg(any(target_os = "linux", target_os = "redox"))]
+ impl ProcData {
+     pub fn new() -> Self {
+         let uptime = Self::get_uptime();
+         let stat = parse_proc_file("/proc/stat");
+         let meminfo = parse_proc_file("/proc/meminfo");
+         let vmstat = parse_proc_file("/proc/vmstat");
+-        let diskstat = std::fs::read_to_string("/proc/diskstats")
+-            .unwrap()
++        let diskstat = proc_text("/proc/diskstats")
++            .unwrap_or_default()
+             .lines()
+             .map(|line| line.to_string())
+             .collect();
+@@ -63,8 +74,7 @@ impl ProcData {
+     }
+ 
+     fn get_uptime() -> (f64, f64) {
+-        let file = std::fs::File::open(std::path::Path::new("/proc/uptime")).unwrap();
+-        let content = std::io::read_to_string(file).unwrap();
++        let content = proc_text("/proc/uptime").unwrap();
+         let mut parts = content.split_whitespace();
+         let uptime = parts.next().unwrap().parse::<f64>().unwrap();
+         let idle_time = parts.next().unwrap().parse::<f64>().unwrap();
+@@ -110,8 +120,7 @@ pub struct CpuLoad {
+ 
+ impl CpuLoadRaw {
+     pub fn current() -> Self {
+-        let file = std::fs::File::open(std::path::Path::new("/proc/stat")).unwrap(); // do not use `parse_proc_file` here because only one line is used
+-        let content = std::io::read_to_string(file).unwrap();
++        let content = proc_text("/proc/stat").unwrap(); // do not use `parse_proc_file` here because only one line is used
+         let load_str = content.lines().next().unwrap().strip_prefix("cpu").unwrap();
+         Self::from_str(load_str).unwrap()
+     }
+@@ -197,7 +206,7 @@ impl FromStr for CpuLoad {
+     }
+ }
+ 
+-#[cfg(target_os = "linux")]
++#[cfg(any(target_os = "linux", target_os = "redox"))]
+ pub struct Meminfo {
+     pub mem_total: bytesize::ByteSize,
+     pub mem_free: bytesize::ByteSize,
+@@ -212,7 +221,7 @@ pub struct Meminfo {
+     pub swap_free: bytesize::ByteSize,
+ }
+ 
+-#[cfg(target_os = "linux")]
++#[cfg(any(target_os = "linux", target_os = "redox"))]
+ fn kb_to_kib(mut size: bytesize::ByteSize) -> bytesize::ByteSize {
+     // "kB" means KiB instead of KB
+     // Convert from 1000-based(parsed by bytesize from "kB" ended string) to 1024-based(which it actually is)
+@@ -221,7 +230,7 @@ fn kb_to_kib(mut size: bytesize::ByteSize) -> bytesize::ByteSize {
+     size
+ }
+ 
+-#[cfg(target_os = "linux")]
++#[cfg(any(target_os = "linux", target_os = "redox"))]
+ impl Meminfo {
+     pub fn current() -> Self {
+         let meminfo = parse_proc_file("/proc/meminfo");
+@@ -269,21 +278,21 @@ impl Meminfo {
+     }
+ }
+ 
+-#[cfg(target_os = "linux")]
++#[cfg(any(target_os = "linux", target_os = "redox"))]
+ #[derive(Debug)]
+ pub struct DiskStatParseError;
+ 
+-#[cfg(target_os = "linux")]
++#[cfg(any(target_os = "linux", target_os = "redox"))]
+ impl Display for DiskStatParseError {
+     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+         Debug::fmt("Failed to parse diskstat line", f)
+     }
+ }
+ 
+-#[cfg(target_os = "linux")]
++#[cfg(any(target_os = "linux", target_os = "redox"))]
+ impl std::error::Error for DiskStatParseError {}
+ 
+-#[cfg(target_os = "linux")]
++#[cfg(any(target_os = "linux", target_os = "redox"))]
+ pub struct DiskStat {
+     // Name from https://www.kernel.org/doc/html/latest/admin-guide/iostats.html
+     pub major: u64,
+@@ -308,7 +317,7 @@ pub struct DiskStat {
+     pub milliseconds_spent_flushing: u64,
+ }
+ 
+-#[cfg(target_os = "linux")]
++#[cfg(any(target_os = "linux", target_os = "redox"))]
+ impl FromStr for DiskStat {
+     type Err = DiskStatParseError;
+ 
+@@ -349,15 +358,14 @@ impl FromStr for DiskStat {
+     }
+ }
+ 
+-#[cfg(target_os = "linux")]
++#[cfg(any(target_os = "linux", target_os = "redox"))]
+ impl DiskStat {
+     pub fn is_disk(&self) -> bool {
+         std::path::Path::new(&format!("/sys/block/{}", self.device)).exists()
+     }
+ 
+     pub fn current() -> Result<Vec<Self>, DiskStatParseError> {
+-        let diskstats =
+-            std::fs::read_to_string("/proc/diskstats").map_err(|_| DiskStatParseError)?;
++        let diskstats = proc_text("/proc/diskstats").map_err(|_| DiskStatParseError)?;
+         let lines = diskstats.lines();
+         Self::from_proc_vec(&lines.map(|line| line.to_string()).collect::<Vec<_>>())
+     }
+diff --git a/src/uu/vmstat/src/picker.rs b/src/uu/vmstat/src/picker.rs
+index 0954e2257f4681425561ac311aad8b420a65a4a2..efb9f4183e15d46be7581d83cb25c7aaca9eb8b2 100644
+--- a/src/uu/vmstat/src/picker.rs
++++ b/src/uu/vmstat/src/picker.rs
+@@ -3,20 +3,20 @@
+ // For the full copyright and license information, please view the LICENSE
+ // file that was distributed with this source code.
+ 
+-#[cfg(target_os = "linux")]
++#[cfg(any(target_os = "linux", target_os = "redox"))]
+ use crate::{CpuLoad, CpuLoadRaw, DiskStat, Meminfo, ProcData};
+-#[cfg(target_os = "linux")]
++#[cfg(any(target_os = "linux", target_os = "redox"))]
+ use clap::ArgMatches;
+-#[cfg(target_os = "linux")]
++#[cfg(any(target_os = "linux", target_os = "redox"))]
+ use uucore::error::{UResult, USimpleError};
+ 
+-#[cfg(target_os = "linux")]
++#[cfg(any(target_os = "linux", target_os = "redox"))]
+ pub type Picker = (
+     (String, String),
+     Box<dyn Fn(&ProcData, Option<&ProcData>, &ArgMatches, &mut Vec<String>, &mut usize)>,
+ );
+ 
+-#[cfg(target_os = "linux")]
++#[cfg(any(target_os = "linux", target_os = "redox"))]
+ pub fn get_pickers(matches: &ArgMatches) -> Vec<Picker> {
+     let wide = matches.get_flag("wide");
+     let mut pickers = vec![
+@@ -81,13 +81,13 @@ pub fn get_pickers(matches: &ArgMatches) -> Vec<Picker> {
+     pickers
+ }
+ 
+-#[cfg(target_os = "linux")]
++#[cfg(any(target_os = "linux", target_os = "redox"))]
+ pub fn get_stats() -> Vec<(String, u64)> {
+     let proc_data = ProcData::new();
+     get_stats_from(&proc_data)
+ }
+ 
+-#[cfg(target_os = "linux")]
++#[cfg(any(target_os = "linux", target_os = "redox"))]
+ fn get_stats_from(proc_data: &ProcData) -> Vec<(String, u64)> {
+     let memory_info = Meminfo::from_proc_map(&proc_data.meminfo);
+     let cpu_load = CpuLoadRaw::from_proc_map(&proc_data.stat);
+@@ -281,7 +281,7 @@ mod tests {
+     }
+ }
+ 
+-#[cfg(target_os = "linux")]
++#[cfg(any(target_os = "linux", target_os = "redox"))]
+ pub fn get_disk_sum() -> UResult<Vec<(String, u64)>> {
+     let disk_data = DiskStat::current()
+         .map_err(|_| USimpleError::new(1, "Unable to retrieve disk statistics"))?;
+@@ -336,7 +336,7 @@ pub fn get_disk_sum() -> UResult<Vec<(String, u64)>> {
+     ])
+ }
+ 
+-#[cfg(target_os = "linux")]
++#[cfg(any(target_os = "linux", target_os = "redox"))]
+ fn with_unit(x: u64, arg: &ArgMatches) -> u64 {
+     if let Some(unit) = arg.get_one::<String>("unit") {
+         return match unit.as_str() {
+@@ -350,7 +350,7 @@ fn with_unit(x: u64, arg: &ArgMatches) -> u64 {
+     x / bytesize::KIB
+ }
+ 
+-#[cfg(target_os = "linux")]
++#[cfg(any(target_os = "linux", target_os = "redox"))]
+ fn concat_helper(
+     title: (String, String),
+     func: impl Fn(&ProcData, Option<&ProcData>, &ArgMatches) -> Vec<(usize, String)> + 'static,
+@@ -379,7 +379,7 @@ fn concat_helper(
+     )
+ }
+ 
+-#[cfg(target_os = "linux")]
++#[cfg(any(target_os = "linux", target_os = "redox"))]
+ macro_rules! diff {
+     ($now:expr, $before:expr, $($property:tt)*) => {
+         if let Some(before) = &$before {
+@@ -390,7 +390,7 @@ macro_rules! diff {
+     };
+ }
+ 
+-#[cfg(target_os = "linux")]
++#[cfg(any(target_os = "linux", target_os = "redox"))]
+ fn get_process_info(
+     proc_data: &ProcData,
+     _proc_data_before: Option<&ProcData>,
+@@ -403,7 +403,7 @@ fn get_process_info(
+     vec![(len, runnable.clone()), (len, blocked.clone())]
+ }
+ 
+-#[cfg(target_os = "linux")]
++#[cfg(any(target_os = "linux", target_os = "redox"))]
+ fn get_memory_info(
+     proc_data: &ProcData,
+     _proc_data_before: Option<&ProcData>,
+@@ -443,7 +443,7 @@ fn get_memory_info(
+     ]
+ }
+ 
+-#[cfg(target_os = "linux")]
++#[cfg(any(target_os = "linux", target_os = "redox"))]
+ fn get_swap_info(
+     proc_data: &ProcData,
+     proc_data_before: Option<&ProcData>,
+@@ -467,7 +467,7 @@ fn get_swap_info(
+     ]
+ }
+ 
+-#[cfg(target_os = "linux")]
++#[cfg(any(target_os = "linux", target_os = "redox"))]
+ fn get_io_info(
+     proc_data: &ProcData,
+     proc_data_before: Option<&ProcData>,
+@@ -491,7 +491,7 @@ fn get_io_info(
+     ]
+ }
+ 
+-#[cfg(target_os = "linux")]
++#[cfg(any(target_os = "linux", target_os = "redox"))]
+ fn get_system_info(
+     proc_data: &ProcData,
+     proc_data_before: Option<&ProcData>,
+@@ -522,7 +522,7 @@ fn get_system_info(
+     ]
+ }
+ 
+-#[cfg(target_os = "linux")]
++#[cfg(any(target_os = "linux", target_os = "redox"))]
+ fn get_cpu_info(
+     proc_data: &ProcData,
+     _proc_data_before: Option<&ProcData>,
+@@ -542,7 +542,7 @@ fn get_cpu_info(
+     ]
+ }
+ 
+-#[cfg(target_os = "linux")]
++#[cfg(any(target_os = "linux", target_os = "redox"))]
+ fn get_timestamp(
+     _proc_data: &ProcData,
+     _proc_data_before: Option<&ProcData>,
+diff --git a/src/uu/vmstat/src/redox.rs b/src/uu/vmstat/src/redox.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..1e66328104d4676ca7d06ee009827dc9275ff343
+--- /dev/null
++++ b/src/uu/vmstat/src/redox.rs
+@@ -0,0 +1,127 @@
++// This file is part of the uutils procps package.
++//
++// For the full copyright and license information, please view the LICENSE
++// file that was distributed with this source code.
++
++//! Redox has no /proc: the texts vmstat reads from it are built from the
++//! kernel's /scheme/sys/stat and the memory scheme (through sysinfo), in
++//! the format Linux uses, so the rest of vmstat is shared with Linux.
++
++use std::fmt::Write as _;
++use std::io;
++use std::time::{SystemTime, UNIX_EPOCH};
++
++pub fn proc_text(name: &str) -> io::Result<String> {
++    match name {
++        "stat" => Ok(stat_text(&std::fs::read_to_string("/scheme/sys/stat")?)),
++        "meminfo" => meminfo_text(),
++        "uptime" => uptime_text(&std::fs::read_to_string("/scheme/sys/stat")?),
++        // No swap, and no paging or per-disk counters yet.
++        "vmstat" => Ok("pgpgin 0\npgpgout 0\npswpin 0\npswpout 0\n".to_string()),
++        _ => Err(io::Error::from(io::ErrorKind::NotFound)),
++    }
++}
++
++/// Translate /scheme/sys/stat into /proc/stat. The kernel's cpu lines are
++/// "user nice kernel idle irqs [context switches]", times in milliseconds;
++/// vmstat only uses their differences and ratios, so the unit does not
++/// matter. The fifth field counts interrupts rather than time, so it does
++/// not go into Linux's irq time (vmstat adds all the times up).
++pub fn stat_text(sys: &str) -> String {
++    let mut out = String::new();
++    for line in sys.lines() {
++        if let Some(rest) = line.strip_prefix("cpu") {
++            let (id, nums) = rest.split_at(rest.find(' ').unwrap_or(rest.len()));
++            let v: Vec<&str> = nums.split_whitespace().collect();
++            if v.len() >= 5 {
++                let sep = if id.is_empty() { "  " } else { " " };
++                let _ = writeln!(
++                    out,
++                    "cpu{id}{sep}{} {} {} {} 0 0 0 0 0 0",
++                    v[0], v[1], v[2], v[3]
++                );
++            }
++        } else if let Some(rest) = line.strip_prefix("IRQs ") {
++            let _ = writeln!(out, "intr {rest}");
++        } else if let Some((key, value)) = line.split_once(": ") {
++            let key = match key {
++                "context_switches" => "ctxt",
++                "boot_time" => "btime",
++                "contexts_created" => "processes",
++                "contexts_running" => "procs_running",
++                _ => continue,
++            };
++            let _ = writeln!(out, "{key} {}", value.trim());
++        }
++    }
++    // Linux's procs_blocked counts tasks in uninterruptible (I/O) sleep;
++    // the kernel's contexts_blocked counts every waiting context, i.e. all
++    // the idle daemons, which is not what vmstat's "b" column means.
++    out.push_str("procs_blocked 0\n");
++    out
++}
++
++fn meminfo_text() -> io::Result<String> {
++    let mut sys = sysinfo::System::new();
++    sys.refresh_memory();
++    if sys.total_memory() == 0 {
++        return Err(io::Error::other("/scheme/memory reports no memory"));
++    }
++    let kb = |bytes: u64| bytes / 1024;
++    let used = sys.total_memory() - sys.available_memory();
++    Ok(format!(
++        "MemTotal: {} kB\nMemFree: {} kB\nMemAvailable: {} kB\nBuffers: 0 kB\n\
++         Cached: 0 kB\nSwapCached: 0 kB\nActive: {} kB\nInactive: 0 kB\n\
++         SwapTotal: {} kB\nSwapFree: {} kB\nSReclaimable: 0 kB\n",
++        kb(sys.total_memory()),
++        kb(sys.free_memory()),
++        kb(sys.available_memory()),
++        kb(used),
++        kb(sys.total_swap()),
++        kb(sys.free_swap()),
++    ))
++}
++
++/// "<seconds since boot> <idle seconds summed over the CPUs>".
++fn uptime_text(sys: &str) -> io::Result<String> {
++    let mut boot = None;
++    let mut idle_ms = 0u64;
++    for line in sys.lines() {
++        if let Some(v) = line.strip_prefix("boot_time: ") {
++            boot = v.trim().parse::<f64>().ok();
++        } else if let Some(rest) = line.strip_prefix("cpu ") {
++            idle_ms = rest
++                .split_whitespace()
++                .nth(3)
++                .and_then(|v| v.parse().ok())
++                .unwrap_or(0);
++        }
++    }
++    let now = SystemTime::now()
++        .duration_since(UNIX_EPOCH)
++        .map_err(io::Error::other)?
++        .as_secs_f64();
++    let boot = boot.ok_or_else(|| io::Error::other("no boot_time in /scheme/sys/stat"))?;
++    Ok(format!(
++        "{:.2} {:.2}\n",
++        (now - boot).max(0.0),
++        idle_ms as f64 / 1000.0
++    ))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn translates_sys_stat() {
++        let sys = "cpu  10 0 20 300 5\ncpu0 5 0 10 150 2 77\nIRQs 42 40 2\n\
++                   boot_time: 1000\ncontext_switches: 99\ncontexts_running: 2\n\
++                   contexts_blocked: 30\nfutex_registries: 4\n";
++        assert_eq!(
++            stat_text(sys),
++            "cpu  10 0 20 300 0 0 0 0 0 0\ncpu0 5 0 10 150 0 0 0 0 0 0\nintr 42 40 2\n\
++             btime 1000\nctxt 99\nprocs_running 2\nprocs_blocked 0\n"
++        );
++    }
++}
+diff --git a/src/uu/vmstat/src/vmstat.rs b/src/uu/vmstat/src/vmstat.rs
+index 5e565ab72c5bf48571720f951fc8fd3c5b63d3c1..4a0f361277b6da40804d529731aab0a05c99d328 100644
+--- a/src/uu/vmstat/src/vmstat.rs
++++ b/src/uu/vmstat/src/vmstat.rs
+@@ -5,8 +5,10 @@
+ 
+ mod parser;
+ mod picker;
++#[cfg(target_os = "redox")]
++mod redox;
+ 
+-#[cfg(target_os = "linux")]
++#[cfg(any(target_os = "linux", target_os = "redox"))]
+ use crate::picker::{get_disk_sum, get_pickers, get_stats, Picker};
+ use clap::value_parser;
+ #[allow(unused_imports)]
+@@ -20,7 +22,7 @@ use uucore::error::{UResult, USimpleError};
+ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
+     #[allow(unused)]
+     let matches = uu_app().try_get_matches_from(args)?;
+-    #[cfg(target_os = "linux")]
++    #[cfg(any(target_os = "linux", target_os = "redox"))]
+     {
+         let wide = matches.get_flag("wide");
+         let one_header = matches.get_flag("one-header");
+@@ -91,7 +93,7 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
+     Ok(())
+ }
+ 
+-#[cfg(target_os = "linux")]
++#[cfg(any(target_os = "linux", target_os = "redox"))]
+ fn print_forks() -> UResult<()> {
+     let data = get_stats();
+ 
+@@ -101,7 +103,7 @@ fn print_forks() -> UResult<()> {
+     Ok(())
+ }
+ 
+-#[cfg(target_os = "linux")]
++#[cfg(any(target_os = "linux", target_os = "redox"))]
+ fn print_stats() -> UResult<()> {
+     let data = get_stats();
+ 
+@@ -111,7 +113,7 @@ fn print_stats() -> UResult<()> {
+     Ok(())
+ }
+ 
+-#[cfg(target_os = "linux")]
++#[cfg(any(target_os = "linux", target_os = "redox"))]
+ fn print_slabs(one_header: bool, term_height: u16) -> UResult<()> {
+     let mut slab_data = uu_slabtop::SlabInfo::new()?.data;
+ 
+@@ -133,12 +135,12 @@ fn print_slabs(one_header: bool, term_height: u16) -> UResult<()> {
+     Ok(())
+ }
+ 
+-#[cfg(target_os = "linux")]
++#[cfg(any(target_os = "linux", target_os = "redox"))]
+ fn needs_header(one_header: bool, term_height: u16, line_count: u64) -> bool {
+     !one_header && term_height > 0 && (line_count + 3).is_multiple_of(term_height as u64)
+ }
+ 
+-#[cfg(target_os = "linux")]
++#[cfg(any(target_os = "linux", target_os = "redox"))]
+ fn print_slab_header() {
+     println!(
+         "{:<24} {:>6} {:>6} {:>6} {:>6}",
+@@ -146,7 +148,7 @@ fn print_slab_header() {
+     );
+ }
+ 
+-#[cfg(target_os = "linux")]
++#[cfg(any(target_os = "linux", target_os = "redox"))]
+ fn print_disk_header(wide: bool) {
+     if wide {
+         println!("disk- -------------------reads------------------- -------------------writes------------------ ------IO-------");
+@@ -163,7 +165,7 @@ fn print_disk_header(wide: bool) {
+     }
+ }
+ 
+-#[cfg(target_os = "linux")]
++#[cfg(any(target_os = "linux", target_os = "redox"))]
+ fn print_disk(wide: bool, one_header: bool, term_height: u16) -> UResult<()> {
+     let disk_data = DiskStat::current()
+         .map_err(|_| USimpleError::new(1, "Unable to retrieve disk statistics"))?;
+@@ -218,7 +220,7 @@ fn print_disk(wide: bool, one_header: bool, term_height: u16) -> UResult<()> {
+     Ok(())
+ }
+ 
+-#[cfg(target_os = "linux")]
++#[cfg(any(target_os = "linux", target_os = "redox"))]
+ fn print_disk_sum() -> UResult<()> {
+     let data = get_disk_sum()?;
+ 
+@@ -228,7 +230,7 @@ fn print_disk_sum() -> UResult<()> {
+     Ok(())
+ }
+ 
+-#[cfg(target_os = "linux")]
++#[cfg(any(target_os = "linux", target_os = "redox"))]
+ fn print_partition(device: &str) -> UResult<()> {
+     let disk_data = DiskStat::current()
+         .map_err(|_| USimpleError::new(1, "Unable to retrieve disk statistics"))?;
+@@ -250,7 +252,7 @@ fn print_partition(device: &str) -> UResult<()> {
+     Ok(())
+ }
+ 
+-#[cfg(target_os = "linux")]
++#[cfg(any(target_os = "linux", target_os = "redox"))]
+ fn print_header(pickers: &[Picker]) {
+     let mut section: Vec<&str> = vec![];
+     let mut title: Vec<&str> = vec![];
+@@ -263,7 +265,7 @@ fn print_header(pickers: &[Picker]) {
+     println!("{}", title.join(" "));
+ }
+ 
+-#[cfg(target_os = "linux")]
++#[cfg(any(target_os = "linux", target_os = "redox"))]
+ fn print_data(
+     pickers: &[Picker],
+     proc_data: &ProcData,
+diff --git a/src/uu/w/src/w.rs b/src/uu/w/src/w.rs
+index b8f4a318b7d902d21050e0d45900bb67edde3fef..c53b36d7c3035c0763123ae51888e8298317892d 100644
+--- a/src/uu/w/src/w.rs
++++ b/src/uu/w/src/w.rs
+@@ -7,6 +7,8 @@ use clap::crate_version;
+ use clap::{Arg, ArgAction, Command};
+ #[cfg(target_os = "linux")]
+ use jiff::ZonedDateTime;
++#[cfg(target_os = "redox")]
++use redox::{get_formatted_time, get_loadavg, get_nusers, get_uptime, UptimeError};
+ #[cfg(target_os = "linux")]
+ use std::{collections::HashMap, fs, path::Path, time::SystemTime};
+ use std::{process, time::Duration};
+@@ -15,8 +17,6 @@ use uucore::error::UResult;
+ use uucore::libc::{sysconf, _SC_CLK_TCK};
+ #[cfg(not(target_os = "redox"))]
+ use uucore::uptime::{get_formatted_time, get_loadavg, get_nusers, get_uptime, UptimeError};
+-#[cfg(target_os = "redox")]
+-use redox::{get_formatted_time, get_loadavg, get_nusers, get_uptime, UptimeError};
+ #[cfg(target_os = "linux")]
+ use uucore::utmpx::Utmpx;
+ 
