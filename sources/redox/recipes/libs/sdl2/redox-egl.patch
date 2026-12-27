@@ -1,0 +1,240 @@
+diff --git a/src/video/orbital/SDL_orbitalopengl.c b/src/video/orbital/SDL_orbitalopengl.c
+index 68148d8..85a4665 100644
+--- a/src/video/orbital/SDL_orbitalopengl.c
++++ b/src/video/orbital/SDL_orbitalopengl.c
+@@ -26,21 +26,165 @@
+ #include <GL/osmesa.h>
+ #include <orbital.h>
+ #include <assert.h>
++#include <dlfcn.h>
++#include <stdint.h>
++#include <stdlib.h>
++#include <unistd.h>
++
++/*
++ * Hardware OpenGL through EGL (Mesa's Redox platform), used when a GPU
++ * render node exists (/scheme/mali/render: Panfrost on the Pinebook Pro).
++ * libEGL is loaded at run time. Applications keep calling gl* from
++ * libOSMesa: those are dispatch stubs into the shared libglapi, so they
++ * reach whichever context is current, EGL's included.
++ * SDL_ORBITAL_OSMESA=1, or any EGL failure, selects OSMesa as before.
++ */
++typedef void *EGLDisplay_;
++typedef void *EGLConfig_;
++typedef void *EGLSurface_;
++typedef void *EGLContext_;
++typedef int32_t EGLint_;
++#define EGL_NONE_ 0x3038
++#define EGL_RED_SIZE_ 0x3024
++#define EGL_GREEN_SIZE_ 0x3023
++#define EGL_BLUE_SIZE_ 0x3022
++#define EGL_ALPHA_SIZE_ 0x3021
++#define EGL_DEPTH_SIZE_ 0x3025
++#define EGL_STENCIL_SIZE_ 0x3026
++#define EGL_SURFACE_TYPE_ 0x3033
++#define EGL_WINDOW_BIT_ 0x0004
++#define EGL_RENDERABLE_TYPE_ 0x3040
++#define EGL_OPENGL_BIT_ 0x0008
++#define EGL_OPENGL_ES2_BIT_ 0x0004
++#define EGL_OPENGL_ES3_BIT_ 0x0040
++#define EGL_OPENGL_API_ 0x30A2
++#define EGL_OPENGL_ES_API_ 0x30A0
++#define EGL_CONTEXT_MAJOR_VERSION_ 0x3098
++#define EGL_CONTEXT_MINOR_VERSION_ 0x30FB
++#define EGL_CONTEXT_OPENGL_PROFILE_MASK_ 0x30FD
++#define EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT_ 0x0001
++
++static struct {
++    int tried, active;
++    void *lib;
++    EGLDisplay_ dpy;
++    EGLConfig_ config;
++    EGLSurface_ surface;
++    void *surface_window;
++    EGLDisplay_ (*GetDisplay)(void *);
++    unsigned (*Initialize)(EGLDisplay_, EGLint_ *, EGLint_ *);
++    unsigned (*BindAPI)(unsigned);
++    unsigned (*ChooseConfig)(EGLDisplay_, const EGLint_ *, EGLConfig_ *, EGLint_, EGLint_ *);
++    EGLSurface_ (*CreateWindowSurface)(EGLDisplay_, EGLConfig_, void *, const EGLint_ *);
++    EGLContext_ (*CreateContext)(EGLDisplay_, EGLConfig_, EGLContext_, const EGLint_ *);
++    unsigned (*MakeCurrent)(EGLDisplay_, EGLSurface_, EGLSurface_, EGLContext_);
++    unsigned (*SwapBuffers)(EGLDisplay_, EGLSurface_);
++    unsigned (*SwapInterval)(EGLDisplay_, EGLint_);
++    unsigned (*DestroyContext)(EGLDisplay_, EGLContext_);
++    void *(*GetProcAddress)(const char *);
++    EGLint_ (*GetError)(void);
++    int interval;
++} egl;
++
++static int ORBITAL_EGL_Load(void)
++{
++    if (egl.tried)
++        return egl.lib != NULL;
++    egl.tried = 1;
++    if (SDL_getenv("SDL_ORBITAL_OSMESA") || access("/scheme/mali/render", F_OK) != 0)
++        return 0;
++    egl.lib = dlopen("libEGL.so.1", RTLD_NOW | RTLD_GLOBAL);
++    if (!egl.lib)
++        return 0;
++#define EGL_SYM(name) \
++    if (!(*(void **)&egl.name = dlsym(egl.lib, "egl" #name))) goto fail;
++    EGL_SYM(GetDisplay) EGL_SYM(Initialize) EGL_SYM(BindAPI) EGL_SYM(ChooseConfig)
++    EGL_SYM(CreateWindowSurface) EGL_SYM(CreateContext) EGL_SYM(MakeCurrent)
++    EGL_SYM(SwapBuffers) EGL_SYM(SwapInterval) EGL_SYM(DestroyContext)
++    EGL_SYM(GetProcAddress) EGL_SYM(GetError)
++#undef EGL_SYM
++    egl.dpy = egl.GetDisplay(NULL);
++    if (!egl.dpy || !egl.Initialize(egl.dpy, NULL, NULL))
++        goto fail;
++    return 1;
++fail:
++    fprintf(stderr, "SDL orbital: EGL unavailable, using OSMesa\n");
++    dlclose(egl.lib);
++    egl.lib = NULL;
++    return 0;
++}
++
++static SDL_GLContext ORBITAL_EGL_CreateContext(_THIS, SDL_VideoData *video_data)
++{
++    int es = _this->gl_config.profile_mask == SDL_GL_CONTEXT_PROFILE_ES;
++    int major = _this->gl_config.major_version, minor = _this->gl_config.minor_version;
++    EGLint_ cfg_attrs[] = {
++        EGL_SURFACE_TYPE_, EGL_WINDOW_BIT_,
++        EGL_RENDERABLE_TYPE_, es ? (major >= 3 ? EGL_OPENGL_ES3_BIT_ : EGL_OPENGL_ES2_BIT_) : EGL_OPENGL_BIT_,
++        EGL_RED_SIZE_, 8, EGL_GREEN_SIZE_, 8, EGL_BLUE_SIZE_, 8, EGL_ALPHA_SIZE_, 8,
++        EGL_DEPTH_SIZE_, _this->gl_config.depth_size,
++        EGL_STENCIL_SIZE_, _this->gl_config.stencil_size,
++        EGL_NONE_
++    };
++    EGLint_ ctx_attrs[7], n = 0, count = 0;
++    EGLContext_ ctx;
++
++    if (!egl.BindAPI(es ? EGL_OPENGL_ES_API_ : EGL_OPENGL_API_) ||
++        !egl.ChooseConfig(egl.dpy, cfg_attrs, &egl.config, 1, &count) || count < 1)
++        return NULL;
++    if (es || major > 1) {
++        ctx_attrs[n++] = EGL_CONTEXT_MAJOR_VERSION_;
++        ctx_attrs[n++] = es ? (major ? major : 2) : major;
++        ctx_attrs[n++] = EGL_CONTEXT_MINOR_VERSION_;
++        ctx_attrs[n++] = minor;
++    }
++    if (!es && _this->gl_config.profile_mask == SDL_GL_CONTEXT_PROFILE_CORE) {
++        ctx_attrs[n++] = EGL_CONTEXT_OPENGL_PROFILE_MASK_;
++        ctx_attrs[n++] = EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT_;
++    }
++    ctx_attrs[n] = EGL_NONE_;
++    if (!egl.surface || egl.surface_window != video_data->orb_window) {
++        egl.surface = egl.CreateWindowSurface(egl.dpy, egl.config,
++            (void *)(intptr_t)orb_window_fd(video_data->orb_window), NULL);
++        egl.surface_window = video_data->orb_window;
++    }
++    if (!egl.surface)
++        return NULL;
++    ctx = egl.CreateContext(egl.dpy, egl.config, NULL, ctx_attrs);
++    if (!ctx || !egl.MakeCurrent(egl.dpy, egl.surface, egl.surface, ctx)) {
++        fprintf(stderr, "SDL orbital: EGL context failed (0x%x)\n", egl.GetError());
++        if (ctx)
++            egl.DestroyContext(egl.dpy, ctx);
++        return NULL;
++    }
++    egl.SwapInterval(egl.dpy, egl.interval);
++    fprintf(stderr, "SDL orbital: hardware OpenGL%s context through EGL\n", es ? " ES" : "");
++    return ctx;
++}
+ 
+ /* Passing a NULL path means load pointers from the application */
+ int ORBITAL_GL_LoadLibrary(_THIS, const char *path)
+ {
++    ORBITAL_EGL_Load();
+     return 0;
+ }
+ 
+ void* ORBITAL_GL_GetProcAddress(_THIS, const char *proc)
+ {
++    if (ORBITAL_EGL_Load()) {
++        void *p = egl.GetProcAddress(proc);
++        if (p)
++            return p;
++    }
+     return OSMesaGetProcAddress(proc);
+ }
+ 
+ int ORBITAL_GL_SwapWindow(_THIS, SDL_Window* window) {
+     SDL_VideoData* video_data = _this->driverdata;
+ 
++    if (egl.active)
++        return egl.SwapBuffers(egl.dpy, egl.surface) ? 0 : -1;
++
+     // It is currently required to flush for video data to be updated
+     glFlush();
+ 
+@@ -53,6 +197,12 @@ int ORBITAL_GL_MakeCurrent(_THIS, SDL_Window* window, SDL_GLContext ctx) {
+     OSMesaContext context = ctx;
+ 
+ 
++    if (egl.active) {
++        if (ctx == NULL)
++            return egl.MakeCurrent(egl.dpy, NULL, NULL, NULL) ? 0 : -1;
++        return egl.MakeCurrent(egl.dpy, egl.surface, egl.surface, ctx) ? 0 : -1;
++    }
++
+     if (ctx == NULL)
+         return -1;
+ 
+@@ -87,6 +237,15 @@ int ORBITAL_GL_MakeCurrent(_THIS, SDL_Window* window, SDL_GLContext ctx) {
+ 
+ 
+ SDL_GLContext ORBITAL_GL_CreateContext(_THIS, SDL_Window* window) {
++    if (ORBITAL_EGL_Load()) {
++        SDL_GLContext ctx = ORBITAL_EGL_CreateContext(_this, _this->driverdata);
++        if (ctx) {
++            egl.active = 1;
++            return ctx;
++        }
++        fprintf(stderr, "SDL orbital: no EGL context, using OSMesa\n");
++    }
++
+     // Fixme: verify _this->gl_config.double_buffer
+     OSMesaContext ctx = OSMesaCreateContextExt(OSMESA_BGRA, _this->gl_config.depth_size, _this->gl_config.stencil_size, 0, NULL);
+     if (ctx == NULL) {
+@@ -103,6 +262,12 @@ void ORBITAL_GL_DeleteContext(_THIS, SDL_GLContext context) {
+     SDL_VideoData* video_data = _this->driverdata;
+     assert(video_data != NULL);
+ 
++    if (egl.active) {
++        egl.MakeCurrent(egl.dpy, NULL, NULL, NULL);
++        egl.DestroyContext(egl.dpy, context);
++        return;
++    }
++
+     if (video_data->mesa_context == context) {
+         OSMesaMakeCurrent(NULL, NULL, GL_UNSIGNED_BYTE, 0, 0);
+         video_data->mesa_context = NULL;
+@@ -113,13 +278,14 @@ void ORBITAL_GL_DeleteContext(_THIS, SDL_GLContext context) {
+ 
+ 
+ int ORBITAL_GL_SetSwapInterval(_THIS, int interval) {
+-    // TODO: Implement this, if necessary?
++    egl.interval = interval;
++    if (egl.active)
++        egl.SwapInterval(egl.dpy, interval);
+     return 0;
+ }
+ 
+ int ORBITAL_GL_GetSwapInterval(_THIS) {
+-    // TODO: Implement this, if necessary?
+-    return 0;
++    return egl.interval;
+ }
+ 
+ 
+@@ -131,7 +297,8 @@ void ORBITAL_GL_SetSize(_THIS, int width, int height) {
+     SDL_VideoData* video_data = _this->driverdata;
+     assert(video_data != NULL);
+ 
+-    if (video_data->mesa_context == NULL) {
++    /* EGL follows the Orbital window's size by itself. */
++    if (egl.active || video_data->mesa_context == NULL) {
+         return;
+     }
+ 

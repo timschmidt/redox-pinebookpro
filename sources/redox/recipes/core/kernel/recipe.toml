@@ -1,0 +1,14 @@
+[package]
+description = "The Redox microkernel"
+
+[source]
+git = "@PBP_ROOT@/kernel"
+branch = "pinebookpro"
+shallow_clone = false
+
+[build]
+template = "custom"
+script = """
+cd "${COOKBOOK_SOURCE}"
+make install BUILD="${COOKBOOK_BUILD}" DESTDIR="${COOKBOOK_STAGE}"
+"""

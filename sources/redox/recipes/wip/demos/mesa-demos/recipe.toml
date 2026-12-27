@@ -1,0 +1,45 @@
+[source]
+tar = "https://archive.mesa3d.org/demos/mesa-demos-9.0.0.tar.xz"
+# redox.patch adds an EGLUT backend for Orbital (eglut_orbital.c): Mesa's
+# Redox EGL platform renders into an Orbital window given its fd.
+patches = [
+    "redox.patch"
+]
+[build]
+template = "custom"
+dependencies = [
+    "liborbital",
+    "mesa",
+    "mesa-glu",
+    "libwayland",
+    "libxkbcommon",
+    "wayland-protocols",
+    "libdecor",
+]
+dev-dependencies = [
+    "libstdcxx",
+]
+# No GLUT: freeglut here is Wayland-only and Mesa has no Wayland EGL
+# platform. The EGLUT demos are built for Orbital (*_orbital) and Wayland
+# (*_wayland); X11 and the GLUT demos come with mesa-demos-x11. No OSMesa
+# demos: the osdemo package already installs /usr/bin/osdemo.
+script = """
+DYNAMIC_INIT
+cookbook_meson \
+    -Dglut=disabled \
+    -Dx11=disabled \
+    -Dorbital=enabled \
+    -Dwayland=enabled \
+    -Degl=enabled \
+    -Dgles1=enabled \
+    -Dgles2=enabled \
+    -Dosmesa=disabled \
+    -Dlibdrm=disabled \
+    -Dvulkan=disabled
+# The GLUT demos' data files: none of these demos read them, and
+# mesa-demos-x11 installs the same files.
+rm -rf "${COOKBOOK_STAGE}/usr/share/mesa-demos"
+"""
+
+[package]
+description = "Mesa EGL demos for Orbital and Wayland"

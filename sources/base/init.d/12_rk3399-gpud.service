@@ -1,0 +1,12 @@
+# RK3399 Mali-T860 GPU: powers it down completely (cores, bus, power domain,
+# clocks), then serves /scheme/mali/render, a Panfrost DRM render node for
+# Mesa; the GPU is powered only while a client has it open. Exits quietly on
+# machines without an arm,mali-t860 in the device tree.
+[unit]
+description = "RK3399 GPU (Panfrost render node)"
+condition_architecture = ["aarch64"]
+
+[service]
+cmd = "/usr/lib/drivers/rk3399-gpud"
+args = ["--serve"]
+type = "notify"

@@ -1,0 +1,17 @@
+[source]
+# The sdist: a git checkout lacks the generated setuptools.egg-info that
+# registers its commands (pip failed with "invalid command 'dist_info'").
+tar = "https://files.pythonhosted.org/packages/source/s/setuptools/setuptools-83.0.0.tar.gz"
+
+[build]
+template = "python"
+dev-dependencies = [
+    "host:python312",
+    "python312",
+]
+
+[package]
+dependencies = [
+    "python312"
+]
+

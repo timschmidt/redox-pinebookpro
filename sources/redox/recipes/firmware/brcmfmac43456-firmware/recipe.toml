@@ -1,0 +1,22 @@
+[package]
+description = "Firmware, NVRAM and CLM blob for the Broadcom BCM43456 Wi-Fi (AP6256 module, Pinebook Pro), used by rk3399-wifid, and the BCM4345C5 Bluetooth patchram used by rk3399-btd"
+
+# Redistributable Broadcom/Cypress firmware (Cypress/Infineon firmware
+# licence, as in linux-firmware). Taken from Armbian's firmware repository
+# at a pinned commit; each file is checked against its SHA-256.
+[build]
+template = "custom"
+script = """
+REV=5c2a0a4b2f438a2dcb60720face971d263286d8b
+BASE="https://raw.githubusercontent.com/armbian/firmware/${REV}/brcm"
+DEST="${COOKBOOK_STAGE}/usr/lib/firmware/brcm"
+mkdir -p "${DEST}"
+fetch() {
+    curl -fsSL --retry 3 -o "${DEST}/$1" "${BASE}/$1"
+    echo "$2  ${DEST}/$1" | sha256sum -c -
+}
+fetch brcmfmac43456-sdio.bin 3167956a7b2cffc4cfcaf6a282b95728c529eebef18a5d9e6d9ff32de32cc67c
+fetch brcmfmac43456-sdio.clm_blob 2dbd7d22fc9af0eb560ceab45b19646d211bc7b34a1dd00c6bfac5dd6ba25e8a
+fetch brcmfmac43456-sdio.txt 66c71eb53b47c49d42386b66735134578640b0946f3f46e44f384fef5aacfd9e
+fetch BCM4345C5.hcd f67164f0eda8d4ca96305e177a61542bf8b470f2f1c456b66fe8c660650f1c7a
+"""

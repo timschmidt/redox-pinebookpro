@@ -1,0 +1,21 @@
+[source]
+same_as = "../../demos/mesa-demos"
+
+[build]
+dependencies = [
+    "mesa-glu-x11",
+    "mesa-x11",
+]
+dev-dependencies = [
+    "libstdcxx",
+]
+template = "custom"
+script = """
+DYNAMIC_INIT
+# mesa-demos asks for libglvnd's "opengl"; Mesa without glvnd ships gl.pc.
+pc="${COOKBOOK_SYSROOT}/usr/lib/pkgconfig"
+if [ ! -e "${pc}/opengl.pc" ] && [ -e "${pc}/gl.pc" ]; then
+    sed 's/^Name:.*/Name: opengl/' "${pc}/gl.pc" > "${pc}/opengl.pc"
+fi
+cookbook_meson
+"""

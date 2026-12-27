@@ -1,0 +1,28 @@
+# POSIX header spec: https://pubs.opengroup.org/onlinepubs/9799919799/basedefs/search.h.html
+#
+# "The <search.h> header shall define the size_t type as described in
+# <sys/types.h>."
+sys_includes = ["sys/types.h"]
+include_guard = "_RELIBC_SEARCH_H"
+language = "C"
+style = "Tag"
+after_includes = """
+typedef struct entry {
+  char *key;
+  void *data;
+} ENTRY;
+
+typedef enum { FIND, ENTER } ACTION;
+
+typedef enum { preorder, postorder, endorder, leaf } VISIT;
+
+typedef void posix_tnode;
+"""
+no_includes = true
+cpp_compat = true
+
+[enum]
+prefix_with_name = false
+
+[export]
+exclude = ["entry", "ENTRY", "ACTION", "VISIT", "posix_tnode"]

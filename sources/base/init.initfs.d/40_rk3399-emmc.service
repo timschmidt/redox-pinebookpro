@@ -1,0 +1,13 @@
+[unit]
+description = "RK3399 eMMC driver (Arasan SDHCI 5.1)"
+requires_weak = ["10_inputd.service", "10_lived.service", "20_graphics.target"]
+condition_architecture = ["aarch64"]
+
+[service]
+cmd = "rk3399-mmcd"
+# Started in the initfs so the root filesystem can live on the eMMC.
+# Read/write; the driver refuses writes to blocks 34..65535, which hold the
+# boot loader. U-Boot's device tree caps the slot at a legacy clock; run
+# HS200 (198 MHz, tuned) like Linux, falling back to high speed (52 MHz).
+args = ["emmc", "--rw", "--max-khz", "200000"]
+type = "notify"

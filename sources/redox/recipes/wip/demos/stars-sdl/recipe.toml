@@ -1,0 +1,25 @@
+[source]
+git = "https://github.com/Patater/demokit"
+rev = "5304bab243573c5aa09fb5c98fe34dff98f59675"
+shallow_clone = true
+patches = ["redox.patch"]
+[build]
+template = "custom"
+dependencies = ["sdl2"]
+dev-dependencies = ["libstdcxx"]
+script = """
+DYNAMIC_INIT
+export PATH="$COOKBOOK_RECIPE:$PATH"
+# GNU ld needs to find libSDL2.so's own dependencies (liborbital, OSMesa);
+# the Makefiles set LDFLAGS and CFLAGS themselves and link with CFLAGS, to
+# which sdl2-config --cflags (the one next to this recipe) adds CPPFLAGS.
+export CPPFLAGS="$CPPFLAGS -Wl,-rpath-link,${COOKBOOK_SYSROOT}/usr/lib"
+rsync -av --delete "${COOKBOOK_SOURCE}/" ./
+"${COOKBOOK_MAKE}" all -j "${COOKBOOK_MAKE_JOBS}"
+
+mkdir -p "$COOKBOOK_STAGE/usr/bin"
+for bin in "fire" "plasma" "stars" "tunnel"
+do
+    cp ./$bin/$bin "$COOKBOOK_STAGE/usr/bin/stars-sdl_$bin"
+done
+"""

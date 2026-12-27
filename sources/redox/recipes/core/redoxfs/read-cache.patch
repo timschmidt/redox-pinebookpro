@@ -1,0 +1,390 @@
+diff --git a/src/clone.rs b/src/clone.rs
+index bbdc574..b76db97 100644
+--- a/src/clone.rs
++++ b/src/clone.rs
+@@ -2,7 +2,7 @@ use crate::{BLOCK_SIZE, Disk, FileSystem, Node, Transaction, TreePtr};
+ 
+ fn tx_progress<D: Disk, F: FnMut(u64)>(tx: &mut Transaction<D>, progress: &mut F) {
+     let size = tx.header.size();
+-    let free = tx.allocator.free() * BLOCK_SIZE;
++    let free = tx.allocator().free() * BLOCK_SIZE;
+     progress(size - free);
+ }
+ 
+diff --git a/src/filesystem.rs b/src/filesystem.rs
+index 1b44b41..3499a1c 100644
+--- a/src/filesystem.rs
++++ b/src/filesystem.rs
+@@ -7,6 +7,7 @@ use syscall::error::{EKEYREJECTED, ENOENT, ENOKEY, Error, Result};
+ use xts_mode::{Xts128, get_tweak_default};
+ 
+ #[cfg(feature = "std")]
++use crate::read_cache::{NodeCache, VerifiedBlocks};
+ use crate::{AllocEntry, AllocList, BlockData, BlockTrait, Key, KeySlot, Node, Salt, TreeList};
+ use crate::{
+     Allocator, BLOCK_SIZE, BlockAddr, BlockLevel, BlockMeta, Disk, HEADER_RING, Header,
+@@ -29,6 +30,8 @@ pub struct FileSystem<D: Disk> {
+     pub(crate) cipher_opt: Option<Xts128<Aes128>>,
+     pub(crate) compress_cache: Vec<u8>,
+     pub node_usages: BTreeMap<u32, u64>,
++    pub(crate) node_cache: NodeCache,
++    pub(crate) verified: VerifiedBlocks,
+ }
+ 
+ impl<D: Disk> FileSystem<D> {
+@@ -97,6 +100,8 @@ impl<D: Disk> FileSystem<D> {
+                 cipher_opt,
+                 compress_cache: compress_cache(),
+                 node_usages: BTreeMap::new(),
++                node_cache: NodeCache::default(),
++                verified: VerifiedBlocks::default(),
+             };
+ 
+             unsafe { fs.reset_allocator().await? };
+@@ -180,6 +185,8 @@ impl<D: Disk> FileSystem<D> {
+             cipher_opt,
+             compress_cache: compress_cache(),
+             node_usages: BTreeMap::new(),
++            node_cache: NodeCache::default(),
++            verified: VerifiedBlocks::default(),
+         };
+ 
+         // Write header generation zero
+diff --git a/src/lib.rs b/src/lib.rs
+index cc5522c..8fea539 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -60,6 +60,7 @@ mod mount;
+ #[cfg(all(feature = "std", fuzzing))]
+ pub mod mount;
+ mod node;
++mod read_cache;
+ mod record;
+ mod transaction;
+ mod tree;
+diff --git a/src/tests.rs b/src/tests.rs
+index ad25007..4a8caee 100644
+--- a/src/tests.rs
++++ b/src/tests.rs
+@@ -1121,3 +1121,51 @@ async fn split_htree_with_multiple_levels_using_duplicates() {
+     })
+     .await;
+ }
++
++/// Tree entries are cached between transactions while the tree is
++/// unchanged; a change in a later transaction must be seen by the next read,
++/// both of the node itself and of file contents.
++#[pollster::test]
++async fn reads_see_changes_from_later_transactions() {
++    with_redoxfs(async |mut fs| {
++        let root = TreePtr::<Node>::root();
++        let node = fs
++            .tx(async |tx| tx.create_node(root, "f", Node::MODE_FILE | 0o644, 1, 0).await)
++            .await
++            .unwrap();
++        let ptr = node.ptr();
++        let write = async |fs: &mut FileSystem<DiskSparse>, data: &'static [u8]| {
++            fs.tx(async |tx| tx.write_node(ptr, 0, data, 1, 0).await)
++                .await
++                .unwrap();
++        };
++        let read = async |fs: &mut FileSystem<DiskSparse>| {
++            fs.tx(async |tx| {
++                let mut buf = [0u8; 5];
++                let n = tx.read_node(ptr, 0, &mut buf, 1, 0).await?;
++                let mode = tx.find_node(root, "f").await?.data().mode();
++                Ok((buf[..n].to_vec(), mode))
++            })
++            .await
++            .unwrap()
++        };
++
++        write(&mut fs, b"first").await;
++        for _ in 0..2 {
++            assert_eq!(read(&mut fs).await, (b"first".to_vec(), Node::MODE_FILE | 0o644));
++        }
++
++        write(&mut fs, b"later").await;
++        fs.tx(async |tx| {
++            let mut node = tx.read_tree(ptr).await?;
++            node.data_mut().set_mode(Node::MODE_FILE | 0o600);
++            tx.sync_tree(node).await
++        })
++        .await
++        .unwrap();
++        for _ in 0..2 {
++            assert_eq!(read(&mut fs).await, (b"later".to_vec(), Node::MODE_FILE | 0o600));
++        }
++    })
++    .await;
++}
+diff --git a/src/transaction.rs b/src/transaction.rs
+index 78ea311..4c755fe 100644
+--- a/src/transaction.rs
++++ b/src/transaction.rs
+@@ -69,7 +69,10 @@ pub struct Transaction<'a, D: Disk> {
+     pub header: Header,
+     //TODO: make private
+     pub header_changed: bool,
+-    pub(crate) allocator: Allocator,
++    /// The transaction's copy of the allocator, made when it first
++    /// allocates or frees a block (None: unchanged, use the file system's).
++    /// Most requests only read, and the free lists can be large.
++    allocator: Option<Allocator>,
+     allocator_log: VecDeque<AllocEntry>,
+     deallocate: Vec<BlockAddr>,
+     pub(crate) write_cache: BTreeMap<BlockAddr, Vec<u8>>,
+@@ -78,12 +81,11 @@ pub struct Transaction<'a, D: Disk> {
+ impl<'a, D: Disk> Transaction<'a, D> {
+     pub(crate) fn new(fs: &'a mut FileSystem<D>) -> Self {
+         let header = fs.header;
+-        let allocator = fs.allocator.clone();
+         Self {
+             fs,
+             header,
+             header_changed: false,
+-            allocator,
++            allocator: None,
+             allocator_log: VecDeque::new(),
+             deallocate: Vec::new(),
+             write_cache: BTreeMap::new(),
+@@ -93,7 +95,9 @@ impl<'a, D: Disk> Transaction<'a, D> {
+     pub async fn commit(mut self, squash: bool) -> Result<()> {
+         self.sync(squash).await?;
+         self.fs.header = self.header;
+-        self.fs.allocator = self.allocator;
++        if let Some(allocator) = self.allocator {
++            self.fs.allocator = allocator;
++        }
+         Ok(())
+     }
+ 
+@@ -101,6 +105,16 @@ impl<'a, D: Disk> Transaction<'a, D> {
+     // MARK: block operations
+     //
+ 
++    /// The allocator as this transaction sees it.
++    pub(crate) fn allocator(&self) -> &Allocator {
++        self.allocator.as_ref().unwrap_or(&self.fs.allocator)
++    }
++
++    fn allocator_mut(&mut self) -> &mut Allocator {
++        self.allocator
++            .get_or_insert_with(|| self.fs.allocator.clone())
++    }
++
+     /// Allocate a new block of size defined by `meta`, returning its address.
+     /// - returns `Err(ENOSPC)` if a block of this size could not be alloated.
+     /// - unsafe because order must be done carefully and changes must be flushed to disk
+@@ -109,7 +123,7 @@ impl<'a, D: Disk> Transaction<'a, D> {
+         ctx: &mut dyn AllocCtx,
+         meta: BlockMeta,
+     ) -> Result<BlockAddr> {
+-        match self.allocator.allocate(meta) {
++        match self.allocator_mut().allocate(meta) {
+             Some(addr) => {
+                 self.allocator_log.push_back(AllocEntry::allocate(addr));
+                 ctx.allocate(addr);
+@@ -142,7 +156,7 @@ impl<'a, D: Disk> Transaction<'a, D> {
+ 
+         if found {
+             // Deallocate immediately since it is an allocation that was not needed
+-            self.allocator.deallocate(addr);
++            self.allocator_mut().deallocate(addr);
+         } else {
+             // Deallocate later when syncing filesystem, to avoid re-use
+             self.deallocate.push(addr);
+@@ -176,11 +190,11 @@ impl<'a, D: Disk> Transaction<'a, D> {
+         let mut prev_ptr = BlockPtr::default();
+         let should_gc = self.header.generation() % ALLOC_GC_THRESHOLD == 0
+             && self.header.generation() >= ALLOC_GC_THRESHOLD
+-            && self.allocator.free() > 0;
++            && self.allocator().free() > 0;
+         if force_squash || should_gc {
+             // Clear and rebuild alloc log
+             self.allocator_log.clear();
+-            let levels = self.allocator.levels();
++            let levels = self.allocator.as_ref().unwrap_or(&self.fs.allocator).levels();
+             for level in (0..levels.len()).rev() {
+                 let count = (1 << level) as i64;
+                 'indexs: for &index in levels[level].iter() {
+@@ -241,7 +255,7 @@ impl<'a, D: Disk> Transaction<'a, D> {
+         // De-allocate old blocks (after allocation to prevent re-use)
+         //TODO: optimize allocator log in memory
+         while let Some(addr) = self.deallocate.pop() {
+-            self.allocator.deallocate(addr);
++            self.allocator_mut().deallocate(addr);
+             self.allocator_log.push_back(AllocEntry::deallocate(addr));
+         }
+ 
+@@ -273,6 +287,7 @@ impl<'a, D: Disk> Transaction<'a, D> {
+         let mut batch = Vec::with_capacity(self.write_cache.len());
+         let mut expected_written = 0;
+         for (addr, raw) in self.write_cache.iter_mut() {
++            self.fs.verified.remove(*addr);
+             self.fs.encrypt(raw, *addr);
+             batch.push((self.fs.block + addr.index(), raw.as_slice()));
+             expected_written += raw.len();
+@@ -342,9 +357,11 @@ impl<'a, D: Disk> Transaction<'a, D> {
+                 return Err(Error::new(ENOENT));
+             }
+         };
++        let mut from_disk = false;
+         if let Some(raw) = self.write_cache.get(&ptr.addr()) {
+             data.copy_from_slice(raw);
+         } else {
++            from_disk = true;
+             let count = unsafe {
+                 self.fs
+                     .disk
+@@ -361,6 +378,11 @@ impl<'a, D: Disk> Transaction<'a, D> {
+         }
+ 
+         let block = BlockData::new(ptr.addr(), data);
++        // A block read from disk (or the disk cache) and verified before
++        // under the same hash need not be hashed again.
++        if from_disk && self.fs.verified.contains(ptr.addr(), ptr.hash()) {
++            return Ok(block);
++        }
+         let block_ptr = block.create_ptr();
+         if block_ptr.hash() != ptr.hash() {
+             // Incorrect hash
+@@ -373,6 +395,9 @@ impl<'a, D: Disk> Transaction<'a, D> {
+             );
+             return Err(Error::new(EIO));
+         }
++        if from_disk {
++            self.fs.verified.insert(ptr.addr(), ptr.hash());
++        }
+         Ok(block)
+     }
+ 
+@@ -515,14 +540,6 @@ impl<'a, D: Disk> Transaction<'a, D> {
+             return Err(Error::new(ENOENT));
+         }
+ 
+-        let (i3, i2, i1, i0) = ptr.indexes();
+-        let l3 = self.read_block(self.header.tree).await?;
+-        let l2 = self.read_block(l3.data().ptrs[i3]).await?;
+-        let l1 = self.read_block(l2.data().ptrs[i2]).await?;
+-        let l0 = self.read_block(l1.data().ptrs[i1]).await?;
+-        let raw = self.read_block(l0.data().ptrs[i0]).await?;
+-
+-        //TODO: transmute instead of copy?
+         let mut data = match T::empty(BlockLevel::default()) {
+             Some(some) => some,
+             None => {
+@@ -531,7 +548,33 @@ impl<'a, D: Disk> Transaction<'a, D> {
+                 return Err(Error::new(ENOENT));
+             }
+         };
++
++        // Entries read under the committed tree root are cached; a
++        // transaction that changed the tree reads its own version.
++        let root = self.header.tree;
++        let committed = root.addr() == self.fs.header.tree.addr()
++            && root.hash() == self.fs.header.tree.hash();
++        if committed {
++            if let Some((addr, cached)) = self.fs.node_cache.get(&root, ptr.id()) {
++                if cached.len() == data.len() {
++                    data.copy_from_slice(cached);
++                    return Ok((TreeData::new(ptr.id(), data), *addr));
++                }
++            }
++        }
++
++        let (i3, i2, i1, i0) = ptr.indexes();
++        let l3 = self.read_block(self.header.tree).await?;
++        let l2 = self.read_block(l3.data().ptrs[i3]).await?;
++        let l1 = self.read_block(l2.data().ptrs[i2]).await?;
++        let l0 = self.read_block(l1.data().ptrs[i1]).await?;
++        let raw = self.read_block(l0.data().ptrs[i0]).await?;
++
++        //TODO: transmute instead of copy?
+         data.copy_from_slice(raw.data());
++        if committed {
++            self.fs.node_cache.insert(&root, ptr.id(), raw.addr(), &data);
++        }
+ 
+         Ok((TreeData::new(ptr.id(), data), raw.addr()))
+     }
+diff --git a/src/read_cache.rs b/src/read_cache.rs
+new file mode 100644
+index 0000000..2c9ff29
+--- /dev/null
++++ b/src/read_cache.rs
+@@ -0,0 +1,74 @@
++//! Caches that spare repeated work when reading the tree.
++//!
++//! Every file system request walks the node tree from its root (four levels
++//! of tree blocks, then the node block), and every block read is copied out
++//! of the disk cache and verified against its hash. Requests that only read
++//! mostly revisit the same blocks.
++
++use alloc::{boxed::Box, collections::BTreeMap};
++
++use crate::{BlockAddr, BlockPtr, Tree};
++
++/// Tree entries are capped at this many (4 KiB each).
++const NODE_CACHE_MAX: usize = 2048;
++/// Verified block hashes are capped at this many.
++const VERIFIED_MAX: usize = 65536;
++
++/// Contents of tree entries read under one committed tree root.
++///
++/// Blocks are copy-on-write: while the committed root pointer (address and
++/// hash) is unchanged, nothing reachable from it changes, so a cached entry
++/// is valid exactly as long as the root it was read under. A commit that
++/// changes the tree gives it a new root, which empties the cache.
++#[derive(Default)]
++pub(crate) struct NodeCache {
++    root: Option<(BlockAddr, u64)>,
++    entries: BTreeMap<u32, (BlockAddr, Box<[u8]>)>,
++}
++
++impl NodeCache {
++    fn key(root: &BlockPtr<Tree>) -> (BlockAddr, u64) {
++        (root.addr(), root.hash())
++    }
++
++    pub(crate) fn get(&self, root: &BlockPtr<Tree>, id: u32) -> Option<&(BlockAddr, Box<[u8]>)> {
++        if self.root != Some(Self::key(root)) {
++            return None;
++        }
++        self.entries.get(&id)
++    }
++
++    pub(crate) fn insert(&mut self, root: &BlockPtr<Tree>, id: u32, addr: BlockAddr, data: &[u8]) {
++        let key = Self::key(root);
++        if self.root != Some(key) || self.entries.len() >= NODE_CACHE_MAX {
++            self.entries.clear();
++            self.root = Some(key);
++        }
++        self.entries.insert(id, (addr, data.into()));
++    }
++}
++
++/// Hashes of blocks that were read and verified, by address.
++///
++/// A block read again with the same expected hash is the same block: its
++/// address is only written again after being freed and reallocated, and
++/// writes remove the address from this map.
++#[derive(Default)]
++pub(crate) struct VerifiedBlocks(BTreeMap<BlockAddr, u64>);
++
++impl VerifiedBlocks {
++    pub(crate) fn contains(&self, addr: BlockAddr, hash: u64) -> bool {
++        self.0.get(&addr) == Some(&hash)
++    }
++
++    pub(crate) fn insert(&mut self, addr: BlockAddr, hash: u64) {
++        if self.0.len() >= VERIFIED_MAX {
++            self.0.clear();
++        }
++        self.0.insert(addr, hash);
++    }
++
++    pub(crate) fn remove(&mut self, addr: BlockAddr) {
++        self.0.remove(&addr);
++    }
++}

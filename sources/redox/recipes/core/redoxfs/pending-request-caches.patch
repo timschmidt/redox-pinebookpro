@@ -1,0 +1,379 @@
+diff -ruN a/src/filesystem.rs b/src/filesystem.rs
+--- a/src/filesystem.rs	2026-12-18 14:31:24.419421251 -0500
++++ b/src/filesystem.rs	2026-12-18 17:11:44.299692534 -0500
+@@ -32,6 +32,11 @@
+     pub node_usages: BTreeMap<u32, u64>,
+     pub(crate) node_cache: NodeCache,
+     pub(crate) verified: VerifiedBlocks,
++    /// Hashes of the blocks in the (pending) write cache, as computed when
++    /// they were written: a read through a pointer with the same hash
++    /// need not hash the block again. Only consulted for blocks that are in
++    /// the write cache.
++    pub(crate) written: BTreeMap<BlockAddr, u64>,
+     pub(crate) records: RecordCache,
+     /// A transaction left uncommitted by [`FileSystem::tx_deferred`] (and
+     /// continued by every request after it) until [`FileSystem::flush`].
+@@ -110,6 +115,7 @@
+                 pending: None,
+                 node_cache: NodeCache::default(),
+                 verified: VerifiedBlocks::default(),
++                written: BTreeMap::new(),
+                 records: RecordCache::default(),
+             };
+ 
+@@ -197,6 +203,7 @@
+                 pending: None,
+             node_cache: NodeCache::default(),
+             verified: VerifiedBlocks::default(),
++            written: BTreeMap::new(),
+             records: RecordCache::default(),
+         };
+ 
+diff -ruN a/src/read_cache.rs b/src/read_cache.rs
+--- a/src/read_cache.rs	2026-12-18 14:31:24.399328321 -0500
++++ b/src/read_cache.rs	2026-12-18 17:13:18.618176557 -0500
+@@ -49,6 +49,33 @@
+         }
+         self.entries.insert(id, (addr, data.into()));
+     }
++
++    /// The tree went from `old` to `new` by changing only entry `id` (to
++    /// `update`, or removing it): carry the cache over to the new root.
++    /// If the cache was not for `old` (a change it did not see, a step that
++    /// was undone), it no longer matches any root and starts over.
++    pub(crate) fn advance(
++        &mut self,
++        old: &BlockPtr<Tree>,
++        new: &BlockPtr<Tree>,
++        id: u32,
++        update: Option<(BlockAddr, &[u8])>,
++    ) {
++        if self.root != Some(Self::key(old)) {
++            self.entries.clear();
++            self.root = None;
++            return;
++        }
++        match update {
++            Some((addr, data)) if self.entries.len() < NODE_CACHE_MAX => {
++                self.entries.insert(id, (addr, data.into()));
++            }
++            _ => {
++                self.entries.remove(&id);
++            }
++        }
++        self.root = Some(Self::key(new));
++    }
+ }
+ 
+ /// Hashes of blocks that were read and verified, by address.
+diff -ruN a/src/tests.rs b/src/tests.rs
+--- a/src/tests.rs	2026-12-18 17:11:33.223428284 -0500
++++ b/src/tests.rs	2026-12-18 17:13:50.369485194 -0500
+@@ -1373,6 +1373,76 @@
+         fs::remove_file(path).unwrap();
+     }
+ 
++    /// Node lookups are cached across the pending transaction's tree
++    /// updates: they must see each step's changes, and not those of a
++    /// step that failed.
++    #[pollster::test]
++    async fn node_cache_follows_pending_changes() {
++        let path = "deferred_nc.bin";
++        let node;
++        {
++            let disk = DiskSparse::create(path, 256 * 1024 * 1024).unwrap();
++            let mut fs = FileSystem::create(disk, None, 1, 0).await.unwrap();
++            node = create(&mut fs, "f").await;
++            fs.flush().await.unwrap();
++            let mode = async |fs: &mut FileSystem<DiskSparse>| {
++                fs.tx_deferred(async |tx| Ok(tx.read_tree(node).await?.data().mode()))
++                    .await
++                    .unwrap()
++                    & 0o777
++            };
++            let size = async |fs: &mut FileSystem<DiskSparse>| {
++                fs.tx_deferred(async |tx| Ok(tx.read_tree(node).await?.data().size()))
++                    .await
++                    .unwrap()
++            };
++            assert_eq!(size(&mut fs).await, 0);
++            write(&mut fs, node, 0, &[7; 100]).await;
++            assert!(fs.has_pending());
++            assert_eq!(size(&mut fs).await, 100);
++            for round in 0..3 {
++                let failed = fs
++                    .tx_deferred(async |tx| {
++                        let mut n = tx.read_tree(node).await?;
++                        n.data_mut().set_mode(Node::MODE_FILE | 0o600);
++                        tx.sync_tree(n).await?;
++                        assert_eq!(tx.read_tree(node).await?.data().mode() & 0o777, 0o600);
++                        Err::<(), _>(Error::new(EIO))
++                    })
++                    .await;
++                assert!(failed.is_err());
++                assert_eq!(mode(&mut fs).await, 0o644, "failed step leaked (round {round})");
++                assert_eq!(size(&mut fs).await, 100);
++            }
++            fs.tx_deferred(async |tx| {
++                let mut n = tx.read_tree(node).await?;
++                n.data_mut().set_mode(Node::MODE_FILE | 0o640);
++                tx.sync_tree(n).await
++            })
++            .await
++            .unwrap();
++            assert_eq!(mode(&mut fs).await, 0o640);
++            write(&mut fs, node, 100, &[8; 50]).await;
++            assert_eq!(size(&mut fs).await, 150);
++            assert_eq!(mode(&mut fs).await, 0o640);
++            fs.flush().await.unwrap();
++            assert_eq!(size(&mut fs).await, 150);
++        }
++        {
++            let disk = DiskFile::open(path).unwrap();
++            let mut fs = FileSystem::open(disk, None, None, false).await.unwrap();
++            let (m, sz) = fs
++                .tx(async |tx| {
++                    let n = tx.read_tree(node).await?;
++                    Ok((n.data().mode() & 0o777, n.data().size()))
++                })
++                .await
++                .unwrap();
++            assert_eq!((m, sz), (0o640, 150));
++        }
++        fs::remove_file(path).unwrap();
++    }
++
+     /// A failing step on top of pending writes is undone alone, even after
+     /// it replaced (and so freed at once) blocks the pending writes made.
+     #[pollster::test]
+@@ -1566,3 +1636,79 @@
+         }
+     }
+ }
++
++#[cfg(test)]
++mod reqbench {
++    use crate::{DiskSparse, FileSystem, Node, TreePtr};
++    use std::time::Instant;
++
++    #[pollster::test]
++    #[ignore]
++    async fn reqbench() {
++        let path = "reqbench.bin";
++        let disk = DiskSparse::create(path, 512 * 1024 * 1024).unwrap();
++        let mut fs = FileSystem::create(disk, None, 1, 0).await.unwrap();
++        let (usr, bin) = fs
++            .tx(async |tx| {
++                let usr = tx.create_node(TreePtr::root(), "usr", Node::MODE_DIR | 0o755, 1, 0).await?.ptr();
++                let bin = tx.create_node(usr, "bin", Node::MODE_DIR | 0o755, 1, 0).await?.ptr();
++                Ok((usr, bin))
++            })
++            .await
++            .unwrap();
++        for i in 0..1500 {
++            let name = format!("prog{i}");
++            fs.tx(async |tx| tx.create_node(bin, &name, Node::MODE_FILE | 0o755, 1, 0).await.map(|_| ()))
++                .await
++                .unwrap();
++        }
++        let bash = fs
++            .tx(async |tx| tx.create_node(bin, "bash", Node::MODE_FILE | 0o755, 1, 0).await.map(|n| n.ptr()))
++            .await
++            .unwrap();
++        fs.flush().await.unwrap();
++        let _ = usr;
++
++        let n = 200_000;
++        for (label, pending) in [("idle", false), ("pending", true)] {
++            if pending {
++                let f = fs
++                    .tx(async |tx| tx.create_node(TreePtr::root(), "dirty", Node::MODE_FILE | 0o644, 1, 0).await.map(|n| n.ptr()))
++                    .await
++                    .unwrap();
++                fs.tx_deferred(async |tx| tx.write_node(f, 0, &[1u8; 5000], 1, 0).await.map(|_| ()))
++                    .await
++                    .unwrap();
++                assert!(fs.has_pending());
++            }
++            let t = Instant::now();
++            for _ in 0..n {
++                fs.tx_deferred(async |tx| tx.read_tree(bash).await.map(|n| n.data().size()))
++                    .await
++                    .unwrap();
++            }
++            println!("{label}: stat-like tx_deferred(read_tree): {:.2} us", t.elapsed().as_secs_f64() * 1e6 / n as f64);
++            let t = Instant::now();
++            for _ in 0..n / 10 {
++                fs.tx_deferred(async |tx| {
++                    let u = tx.find_node(TreePtr::root(), "usr").await?;
++                    let b = tx.find_node(u.ptr(), "bin").await?;
++                    tx.find_node(b.ptr(), "bash").await.map(|_| ())
++                })
++                .await
++                .unwrap();
++            }
++            println!("{label}: lookup /usr/bin/bash: {:.2} us", t.elapsed().as_secs_f64() * 1e6 / (n / 10) as f64);
++            let mut buf = [0u8; 64];
++            let t = Instant::now();
++            for _ in 0..n {
++                fs.tx_deferred(async |tx| tx.read_node(bash, 0, &mut buf, 1, 0).await.map(|_| ()))
++                    .await
++                    .unwrap();
++            }
++            println!("{label}: read_node 64B: {:.2} us", t.elapsed().as_secs_f64() * 1e6 / n as f64);
++        }
++        drop(fs);
++        std::fs::remove_file(path).unwrap();
++    }
++}
+diff -ruN a/src/transaction.rs b/src/transaction.rs
+--- a/src/transaction.rs	2026-12-18 14:31:24.424795702 -0500
++++ b/src/transaction.rs	2026-12-18 17:13:18.618699261 -0500
+@@ -198,6 +198,7 @@
+     /// Undo the current step.
+     pub(crate) fn rollback(&mut self, checkpoint: Checkpoint) {
+         for (addr, old) in self.undo.take().unwrap_or_default().into_iter().rev() {
++            self.fs.written.remove(&addr);
+             match old {
+                 Some(raw) => {
+                     self.write_cache.insert(addr, raw);
+@@ -246,6 +247,7 @@
+     }
+ 
+     fn cache_remove(&mut self, addr: BlockAddr) {
++        self.fs.written.remove(&addr);
+         if let Some(old) = self.write_cache.remove(&addr) {
+             if let Some(undo) = self.undo.as_mut() {
+                 undo.push((addr, Some(old)));
+@@ -452,7 +454,11 @@
+         let mut batch = Vec::with_capacity(self.write_cache.len());
+         let mut expected_written = 0;
+         for (addr, raw) in self.write_cache.iter_mut() {
+-            self.fs.verified.remove(*addr);
++            // The block on disk will be these bytes.
++            match self.fs.written.remove(addr) {
++                Some(hash) => self.fs.verified.insert(*addr, hash),
++                None => self.fs.verified.remove(*addr),
++            }
+             self.fs.encrypt(raw, *addr);
+             batch.push((self.fs.block + addr.index(), raw.as_slice()));
+             expected_written += raw.len();
+@@ -472,6 +478,7 @@
+             }
+         }
+         self.write_cache.clear();
++        self.fs.written.clear();
+ 
+         // Do nothing if there are no changes to write.
+         //
+@@ -525,6 +532,12 @@
+         let mut from_disk = false;
+         if let Some(raw) = self.write_cache.get(&ptr.addr()) {
+             data.copy_from_slice(raw);
++            // Written by this file system under this hash: no need to hash
++            // it again (most of the cost of a request while changes were
++            // pending, as each read of a changed tree block hashed 4 KiB).
++            if self.fs.written.get(&ptr.addr()) == Some(&ptr.hash()) {
++                return Ok(BlockData::new(ptr.addr(), data));
++            }
+         } else {
+             from_disk = true;
+             let count = unsafe {
+@@ -684,7 +697,9 @@
+ 
+         self.cache_insert(block.addr(), block.data().deref().to_vec());
+ 
+-        Ok(block.create_ptr())
++        let ptr = block.create_ptr();
++        self.fs.written.insert(block.addr(), ptr.hash());
++        Ok(ptr)
+     }
+ 
+     //
+@@ -713,17 +728,16 @@
+             }
+         };
+ 
+-        // Entries read under the committed tree root are cached; a
+-        // transaction that changed the tree reads its own version.
++        // Entries are cached by tree root. The tree's own updates carry
++        // the cache over to their new root (`NodeCache::advance`), so it
++        // also serves transactions with pending changes, which change the
++        // root with every write (before, those walked four tree levels
++        // for every lookup, most of the cost of a request).
+         let root = self.header.tree;
+-        let committed = root.addr() == self.fs.header.tree.addr()
+-            && root.hash() == self.fs.header.tree.hash();
+-        if committed {
+-            if let Some((addr, cached)) = self.fs.node_cache.get(&root, ptr.id()) {
+-                if cached.len() == data.len() {
+-                    data.copy_from_slice(cached);
+-                    return Ok((TreeData::new(ptr.id(), data), *addr));
+-                }
++        if let Some((addr, cached)) = self.fs.node_cache.get(&root, ptr.id()) {
++            if cached.len() == data.len() {
++                data.copy_from_slice(cached);
++                return Ok((TreeData::new(ptr.id(), data), *addr));
+             }
+         }
+ 
+@@ -736,9 +750,7 @@
+ 
+         //TODO: transmute instead of copy?
+         data.copy_from_slice(raw.data());
+-        if committed {
+-            self.fs.node_cache.insert(&root, ptr.id(), raw.addr(), &data);
+-        }
++        self.fs.node_cache.insert(&root, ptr.id(), raw.addr(), &data);
+ 
+         Ok((TreeData::new(ptr.id(), data), raw.addr()))
+     }
+@@ -805,8 +817,15 @@
+                             l3.data_mut()
+                                 .set_branch_full(i3, l2.data().tree_list_is_full());
+                             l3.data_mut().ptrs[i3] = self.sync_block(&mut FsCtx, l2)?;
++                            let old_root = self.header.tree;
+                             self.header.tree = self.sync_block(&mut FsCtx, l3)?;
+                             self.header_changed = true;
++                            self.fs.node_cache.advance(
++                                &old_root,
++                                &self.header.tree,
++                                tree_ptr.id(),
++                                None,
++                            );
+ 
+                             return Ok(tree_ptr);
+                         }
+@@ -875,8 +894,12 @@
+             self.sync_block(&mut FsCtx, l3)?
+         };
+ 
++        let old_root = self.header.tree;
+         self.header.tree = l3_ptr;
+         self.header_changed = true;
++        self.fs
++            .node_cache
++            .advance(&old_root, &self.header.tree, ptr.id(), None);
+         Ok(())
+     }
+ 
+@@ -912,11 +935,19 @@
+ 
+             // Write updates to newly allocated blocks
+             l0.data_mut().ptrs[i0] = self.sync_block(&mut FsCtx, raw)?;
++            let node_addr = l0.data().ptrs[i0].addr();
+             l1.data_mut().ptrs[i1] = self.sync_block(&mut FsCtx, l0)?;
+             l2.data_mut().ptrs[i2] = self.sync_block(&mut FsCtx, l1)?;
+             l3.data_mut().ptrs[i3] = self.sync_block(&mut FsCtx, l2)?;
++            let old_root = self.header.tree;
+             self.header.tree = self.sync_block(&mut FsCtx, l3)?;
+             self.header_changed = true;
++            self.fs.node_cache.advance(
++                &old_root,
++                &self.header.tree,
++                node.id(),
++                Some((node_addr, node.data())),
++            );
+         }
+ 
+         Ok(())

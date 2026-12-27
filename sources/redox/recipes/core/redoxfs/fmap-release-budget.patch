@@ -1,0 +1,118 @@
+--- a/src/mount/redox/resource.rs	2026-12-19 08:15:40.575339978 -0500
++++ b/src/mount/redox/resource.rs	2026-12-19 08:15:59.822297499 -0500
+@@ -57,8 +57,35 @@
+ }
+ 
+ /// The most memory the released buffers may hold (their size, which is the
+-/// files' sizes; only the pages that were read are allocated).
+-const RELEASED_MAX: usize = 96 * 1024 * 1024;
++/// files' sizes; only the pages that were read are allocated). Less when
++/// memory is short: see `released_budget`.
++const RELEASED_MAX: usize = 320 * 1024 * 1024;
++
++/// Free physical memory, in bytes.
++fn free_memory() -> Option<usize> {
++    static FD: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
++    let fd = (*FD.get_or_init(|| {
++        libredox::call::open(
++            "/scheme/memory",
++            libredox::flag::O_RDONLY | libredox::flag::O_CLOEXEC,
++            0,
++        )
++        .ok()
++    }))?;
++    let st = libredox::call::fstatvfs(fd).ok()?;
++    Some((st.f_bfree as usize).saturating_mul(st.f_bsize as usize))
++}
++
++/// How much the released buffers may hold now: a quarter of the free memory,
++/// at most `RELEASED_MAX`. There is no swap and nothing else gives this
++/// memory back, so it must shrink when programs need the memory. Large
++/// libraries (LLVM's are 80 MB each) fit when memory is plentiful; every
++/// clang run read them again when the limit was a fixed 96 MiB.
++fn released_budget(held: usize) -> usize {
++    // Released buffers count as used memory: they are available to us.
++    let free = free_memory().map_or(0, |free| free.saturating_add(held));
++    (free / 4).min(RELEASED_MAX)
++}
+ 
+ pub fn node_stamp(node: &Node) -> u64 {
+     use core::hash::Hasher;
+@@ -97,6 +124,14 @@
+         }
+     }
+ 
++    /// Give memory back if programs have used it up since the last release.
++    pub fn trim_released(&mut self) {
++        if self.released.bytes > 0 {
++            let budget = released_budget(self.released.bytes);
++            self.released.trim(budget);
++        }
++    }
++
+     pub fn has_released(&self, id: u32) -> bool {
+         self.released.entries.contains_key(&id)
+     }
+@@ -585,10 +620,12 @@
+         .ranges
+         .iter()
+         .all(|(_, fmap)| fmap.version == info.version);
++    let budget = released_budget(fmaps.released.bytes);
+     let Some(stamp) = stamp.filter(|_| {
+-        current && !info.base.is_null() && info.size <= RELEASED_MAX / 4
++        current && !info.base.is_null() && info.size <= budget / 2
+     }) else {
+         unmap_info(info);
++        fmaps.released.trim(budget);
+         return;
+     };
+     let released = &mut fmaps.released;
+@@ -601,19 +638,25 @@
+         released.bytes -= old.size;
+         unmap_info(old);
+     }
+-    // Evict the least recently released.
+-    while released.bytes > RELEASED_MAX {
+-        let Some(oldest) = released
+-            .entries
+-            .iter()
+-            .min_by_key(|(_, (_, _, tick))| *tick)
+-            .map(|(id, _)| *id)
+-        else {
+-            break;
+-        };
+-        let (old, _, _) = released.entries.remove(&oldest).unwrap();
+-        released.bytes -= old.size;
+-        unmap_info(old);
++    released.trim(budget);
++}
++
++impl ReleasedFmaps {
++    /// Evict the least recently released until at most `budget` is held.
++    fn trim(&mut self, budget: usize) {
++        while self.bytes > budget {
++            let Some(oldest) = self
++                .entries
++                .iter()
++                .min_by_key(|(_, (_, _, tick))| *tick)
++                .map(|(id, _)| *id)
++            else {
++                break;
++            };
++            let (old, _, _) = self.entries.remove(&oldest).unwrap();
++            self.bytes -= old.size;
++            unmap_info(old);
++        }
+     }
+ }
+ 
+--- a/src/mount/redox/scheme.rs	2026-12-19 08:15:59.809192480 -0500
++++ b/src/mount/redox/scheme.rs	2026-12-19 08:15:59.822779406 -0500
+@@ -459,6 +459,7 @@
+             .ok();
+             self.fmap.restore(node_ptr.id(), stamp);
+         }
++        self.fmap.trim_released();
+         {
+             let fmap_info = self
+                 .fmap

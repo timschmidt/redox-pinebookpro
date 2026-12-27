@@ -1,0 +1,26 @@
+[package]
+description = "Basic, but not essential for system function, UNIX shell utilities"
+
+[source]
+git = "@PBP_ROOT@/extrautils"
+branch = "pinebookpro"
+
+[build]
+template = "custom"
+dependencies = [
+    "xz",
+    "bzip2",
+]
+script = """
+DYNAMIC_INIT
+
+if [ "${COOKBOOK_DYNAMIC}" != "1" ]; then
+    install_flags+=" --features=static"
+fi
+
+cookbook_cargo
+# dmesg comes from uutils-util-linux (level filters, JSON); this one
+# only ran less on /scheme/sys/log. Same-path files of two packages
+# overwrite each other in no fixed order.
+rm -f "${COOKBOOK_STAGE}/usr/bin/dmesg"
+"""

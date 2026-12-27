@@ -1,0 +1,19 @@
+diff --git a/src/mount/redox/mod.rs b/src/mount/redox/mod.rs
+index 0ed4673..4ac8fb1 100644
+--- a/src/mount/redox/mod.rs
++++ b/src/mount/redox/mod.rs
+@@ -40,7 +40,13 @@ where
+     let res = callback(Path::new(&mounted_path));
+ 
+     while IS_UMT.load(Ordering::SeqCst) == 0 {
+-        let req = match socket.next_request(SignalBehavior::Restart)? {
++        // Interruptible, so that SIGTERM (unmount) takes effect at once
++        // rather than when the next request happens to arrive.
++        let req = match socket.next_request(SignalBehavior::Interrupt) {
++            Err(err) if err.errno == syscall::error::EINTR => continue,
++            other => other?,
++        };
++        let req = match req {
+             None => break,
+             Some(req) => {
+                 match req.kind() {

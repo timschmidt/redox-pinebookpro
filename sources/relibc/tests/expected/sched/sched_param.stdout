@@ -1,0 +1,10 @@
+fifo range ok: 1
+rr range ok: 1
+other: 0..0
+bad policy: -1 Invalid argument
+policy is SCHED_OTHER: 1
+getparam: 0 priority 0
+set SCHED_OTHER returns old policy: 1
+setparam 0: 0
+setparam 5: -1 Invalid argument
+fifo 1000: -1 Invalid argument

@@ -1,0 +1,94 @@
+[package]
+description = "SSH and SFTP client: server and tools"
+
+[source]
+tar = "https://cdn.openbsd.org/pub/OpenBSD/OpenSSH/portable/openssh-10.5p1.tar.gz"
+blake3 = "60c9bdc9997dbd78d6011b4d52705fb9cd412104078020832c0f0154403615c1"
+patches = [
+    "redox.patch",
+    # sshd: Redox has no chroot(); the pre-auth child skips it and still
+    # drops to the sshd user.
+    "redox-privsep.patch",
+]
+[build]
+template = "custom"
+dependencies = [
+    "openssl3",
+    "libldns",
+    "libedit",
+    "zlib",
+    "zstd",
+]
+script = """
+DYNAMIC_INIT
+COOKBOOK_CONFIGURE_FLAGS+=(
+    --disable-strip
+    --with-ldns
+    --with-libedit
+    --sysconfdir=/etc/ssh
+)
+export CFLAGS+=" -DSYSTEMD_NOTIFY=1"
+cookbook_configure
+mv "${COOKBOOK_STAGE}"/usr/sbin/sshd "${COOKBOOK_STAGE}"/usr/bin/sshd
+rmdir "${COOKBOOK_STAGE}"/usr/sbin
+
+# Extracted from `make host-key-force`
+# TODO: Postscript to generate this
+# ssh-keygen -t dsa -f "${COOKBOOK_STAGE}"/etc/ssh/ssh_host_dsa_key -N ""
+# ssh-keygen -t rsa -f "${COOKBOOK_STAGE}"/etc/ssh/ssh_host_rsa_key -N ""
+# ssh-keygen -t ed25519 -f "${COOKBOOK_STAGE}"/etc/ssh/ssh_host_ed25519_key -N ""
+# ssh-keygen -t ecdsa -f "${COOKBOOK_STAGE}"/etc/ssh/ssh_host_ecdsa_key -N ""
+
+CONFIG_FILE="${COOKBOOK_STAGE}"/etc/ssh/sshd_config
+
+# ipv6 is not working yet
+sed -i "s/#AddressFamily any/AddressFamily inet/g" "${CONFIG_FILE}"
+
+# The privilege separation directory (sshd-auth runs there as user sshd).
+mkdir -p "${COOKBOOK_STAGE}"/var/empty
+
+# sshd-start: host keys on first use, the sshd user if missing (A/B slot
+# installs keep the old /etc/passwd), then the daemon. At boot it runs only
+# when /etc/ssh/sshd_enabled exists.
+mkdir -p "${COOKBOOK_STAGE}"/usr/lib/init.d
+cat > "${COOKBOOK_STAGE}"/usr/bin/sshd-start <<'SCRIPT'
+#!/usr/bin/env bash
+# sshd-start [boot]: start the OpenSSH server.
+#   touch /etc/ssh/sshd_enabled   start it at every boot
+#   sshd-start                    start it now
+# Root logs in with a key only (~/.ssh/authorized_keys); other users with
+# a key or their password.
+set -e
+if [ "$1" = boot ] && [ ! -e /etc/ssh/sshd_enabled ]; then
+    exit 0
+fi
+if [ "$EUID" != 0 ]; then
+    echo "sshd-start: run as root" >&2
+    exit 1
+fi
+if ! grep -q '^sshd;' /etc/passwd; then
+    echo 'sshd;74;74;Privilege-separated SSH;/var/empty;/usr/bin/false' >> /etc/passwd
+fi
+if ! grep -q '^sshd;' /etc/group; then
+    echo 'sshd;x;74;' >> /etc/group
+fi
+mkdir -p /var/empty
+chmod 755 /var/empty
+ssh-keygen -A
+exec /usr/bin/sshd
+SCRIPT
+chmod 755 "${COOKBOOK_STAGE}"/usr/bin/sshd-start
+cat > "${COOKBOOK_STAGE}"/usr/lib/init.d/45_sshd.service <<'SERVICE'
+# OpenSSH server: only when /etc/ssh/sshd_enabled exists (see sshd-start).
+[unit]
+description = "OpenSSH server"
+requires_weak = [
+    "10_dhcpd.service",
+]
+
+[service]
+cmd = "sshd-start"
+args = ["boot"]
+type = "oneshot_async"
+SERVICE
+"""

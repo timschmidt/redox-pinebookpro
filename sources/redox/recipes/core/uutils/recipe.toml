@@ -1,0 +1,173 @@
+[package]
+description = "General, useful command-line UNIX shell utilities (GNU Coreutils reimplemented in Rust)"
+
+# TODO Fix locale init bug caused by OnceLock combined with thread_local
+# TODO 0.12.0 requires rustix symlink_at
+[source]
+git = "https://github.com/uutils/coreutils"
+rev = "0.11.0"
+patches = [
+  "redox.patch",
+  "date-set.patch",
+  # sync via relibc's sync(), mkfifo via libc mkfifo (rustix has neither
+  # for Redox), groups (uucore's get_groups_gnu was left out on Redox).
+  "redox-sync-mkfifo-groups.patch",
+  # touch -h: filetime goes through File::set_times, unsupported by Rust's
+  # std on Redox; use relibc's utimensat(AT_SYMLINK_NOFOLLOW).
+  "redox-touch-symlink-times.patch",
+  # tty printed the terminal name without a newline (0.11.0).
+  "tty-newline.patch",
+  # timeout -s KILL exited 124, not 137 as GNU: SIGKILL cannot be ignored,
+  # and the group signal was skipped when ignoring it failed.
+  "timeout-kill-group.patch",
+  # uptime on Redox: no utmpx (as Android), uptime from the monotonic
+  # clock, relibc's getloadavg (the kernel's /scheme/sys/loadavg).
+  "redox-uptime.patch",
+  # who, users and pinky: uucore's utmpx through relibc's utmpx.h (the
+  # libc crate has none for Redox); terminals are /scheme paths.
+  "redox-utmpx.patch",
+  # cp -p/-a, touch -r and the like: filetime from the local fork (crates.io's
+  # sets times through std, which refuses on Redox), and cp -a quiet about
+  # extended attributes, which Redox does not have.
+  "redox-preserve.patch",
+  # install: path operations where uucore's safe_traversal (nix *at calls,
+  # missing on Redox) is used elsewhere; -p sets times through filetime.
+  "redox-install.patch",
+  # libc from the local fork: the crate's Redox struct termios had a c_line
+  # byte relibc does not have, so stty -a showed every control character
+  # under the next one's name and stty set the wrong ones.
+  "redox-libc-termios.patch",
+  # id: Redox takes the Linux paths (7-field -P line, no BSD audit).
+  "redox-id.patch",
+]
+
+[build]
+template = "custom"
+dependencies = [
+  "libonig"
+]
+script = """
+DYNAMIC_INIT
+export RUSTONIG_DYNAMIC_LIBONIG=1
+# TODO: upstream changes, consider using feat_require_unix_core if relibc is ready?
+CARGO_PROFILE_RELEASE_LTO=thin cookbook_cargo --no-default-features --features feat_os_unix_redox,kill,nice,nproc,arch,chgrp,groups,logname,mkfifo,mknod,nohup,stty,sync,timeout,tty,uptime,who,users,pinky,chown,install,id,whoami --bin coreutils
+
+BINS=(
+    '['
+    arch
+    b2sum
+    b3sum
+    base32
+    base64
+    basename
+    basenc
+    cat
+    chgrp
+    chmod
+    chown
+    cksum
+    comm
+    cp
+    csplit
+    cut
+    date
+    dd
+    #df not working, use redox coreutils
+    dir
+    dircolors
+    dirname
+    du
+    echo
+    env
+    expand
+    expr
+    factor
+    false
+    fmt
+    fold
+    groups
+    hashsum
+    head
+    id
+    install
+    join
+    kill
+    link
+    ln
+    logname
+    ls
+    md5sum
+    mkdir
+    mkfifo
+    mknod
+    mktemp
+    more
+    mv
+    nice
+    nl
+    nohup
+    nproc
+    numfmt
+    od
+    paste
+    pinky
+    pr
+    printenv
+    printf
+    ptx
+    pwd
+    readlink
+    realpath
+    rm
+    rmdir
+    seq
+    sha1sum
+    sha224sum
+    sha256sum
+    sha3-224sum
+    sha3-256sum
+    sha3-384sum
+    sha3-512sum
+    sha384sum
+    sha3sum
+    sha512sum
+    shake128sum
+    shake256sum
+    shred
+    shuf
+    sleep
+    sort
+    split
+    stat
+    stty
+    sum
+    sync
+    tac
+    tail
+    tee
+    test
+    timeout
+    touch
+    tr
+    true
+    truncate
+    tsort
+    tty
+    uptime
+    uname
+    unexpand
+    uniq
+    unlink
+    users
+    vdir
+    wc
+    who
+    whoami
+    yes
+)
+
+for bin in "${BINS[@]}"
+do
+  ln -sv coreutils "${COOKBOOK_STAGE}/usr/bin/$bin"
+done
+"""

@@ -1,0 +1,55 @@
+diff --git a/src/uu/touch/src/touch.rs b/src/uu/touch/src/touch.rs
+index 1140c5cf4..c92f777d0 100644
+--- a/src/uu/touch/src/touch.rs
++++ b/src/uu/touch/src/touch.rs
+@@ -14,7 +14,7 @@ use clap::{Arg, ArgAction, ArgGroup, ArgMatches, Command};
+ use filetime::FileTime;
+ #[cfg(all(any(not(unix), target_os = "redox"), not(target_os = "wasi")))]
+ use filetime::set_file_times;
+-#[cfg(not(target_os = "wasi"))]
++#[cfg(not(any(target_os = "wasi", target_os = "redox")))]
+ use filetime::set_symlink_file_times;
+ use jiff::civil::Time;
+ use jiff::fmt::strtime;
+@@ -647,6 +647,41 @@ fn update_times(
+ #[cfg(unix)]
+ /// Build a rustix `Timestamps` from the access and modification `FileTime`s,
+ /// preserving the `UTIME_NOW`/`UTIME_OMIT` sentinels in the nanoseconds field.
++/// `touch -h` on Redox: filetime's Redox version goes through
++/// `File::set_times`, which Rust's std does not support there, so call
++/// relibc's `utimensat` with `AT_SYMLINK_NOFOLLOW` (rustix has no Redox
++/// `utimensat`).
++#[cfg(target_os = "redox")]
++fn set_symlink_file_times(path: &Path, atime: FileTime, mtime: FileTime) -> std::io::Result<()> {
++    use std::os::unix::ffi::OsStrExt;
++    let path = std::ffi::CString::new(path.as_os_str().as_bytes())
++        .map_err(|e| Error::new(ErrorKind::InvalidInput, e))?;
++    let times = [
++        libc::timespec {
++            tv_sec: atime.unix_seconds() as _,
++            tv_nsec: atime.nanoseconds() as _,
++        },
++        libc::timespec {
++            tv_sec: mtime.unix_seconds() as _,
++            tv_nsec: mtime.nanoseconds() as _,
++        },
++    ];
++    // SAFETY: `path` is NUL-terminated and `times` holds two timespecs.
++    let rc = unsafe {
++        libc::utimensat(
++            libc::AT_FDCWD,
++            path.as_ptr(),
++            times.as_ptr(),
++            libc::AT_SYMLINK_NOFOLLOW,
++        )
++    };
++    if rc == 0 {
++        Ok(())
++    } else {
++        Err(Error::last_os_error())
++    }
++}
++
+ fn build_timestamps(atime: FileTime, mtime: FileTime) -> Timestamps {
+     Timestamps {
+         last_access: rustix::fs::Timespec {

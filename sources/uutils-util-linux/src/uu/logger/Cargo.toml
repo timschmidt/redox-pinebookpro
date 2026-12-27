@@ -1,0 +1,16 @@
+[package]
+name = "uu_logger"
+version = "0.0.1"
+edition = "2021"
+
+[dependencies]
+uucore = { workspace = true }
+libc = { workspace = true }
+clap = { workspace = true }
+
+[lib]
+path = "src/logger.rs"
+
+[[bin]]
+name = "logger"
+path = "src/main.rs"

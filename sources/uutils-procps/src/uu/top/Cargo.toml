@@ -1,0 +1,48 @@
+[package]
+name = "uu_top"
+description = "top ~ (uutils) Display Linux processes"
+repository = "https://github.com/uutils/procps/tree/main/src/uu/top"
+authors.workspace = true
+categories.workspace = true
+edition.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+license.workspace = true
+version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+bytesize = { workspace = true }
+clap = { workspace = true }
+crossterm = { workspace = true }
+nix = { workspace = true }
+ratatui = { workspace = true, features = ["crossterm"] }
+rustix = { workspace = true }
+sysinfo = { workspace = true }
+uucore = { workspace = true, features = ["signals", "libc"] }
+
+uu_vmstat = { path = "../vmstat" }
+uu_w = { path = "../w" }
+
+# uucore's utmpx and uptime need utmpx and getloadavg, which Redox has not.
+[target.'cfg(not(target_os = "redox"))'.dependencies]
+uucore = { workspace = true, features = ["utmpx", "uptime", "signals", "libc"] }
+
+[target.'cfg(target_os="windows")'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Wdk_System_SystemInformation",
+    "Win32_System_RemoteDesktop",
+] }
+
+
+[target.'cfg(target_os="linux")'.build-dependencies]
+pkg-config = "0.3.31"
+
+[lib]
+path = "src/top.rs"
+
+[[bin]]
+name = "top"
+path = "src/main.rs"

@@ -1,0 +1,185 @@
+#[macro_use]
+extern crate log;
+use std::process;
+
+use anyhow::{anyhow, Context, Result};
+use event::{EventFlags, EventQueue};
+use libredox::flag::O_RDWR;
+use libredox::Fd;
+use redox_scheme::Socket;
+
+use crate::scheme::Smolnetd;
+
+mod error;
+mod link;
+mod logger;
+mod port_set;
+mod router;
+mod scheme;
+
+/// A second handle on this process's namespace, allowed only to list and
+/// open schemes. netstack moves to a null namespace once set up; this
+/// handle lets it open network adapters that appear later (USB).
+fn adapter_namespace() -> Option<Fd> {
+    use libredox::protocol::{NsDup, NsPermissions};
+
+    let namespace = libredox::call::getns()
+        .map_err(|e| warn!("no namespace handle ({e}); adapters added later will not be seen"))
+        .ok()?;
+    let mut request = Vec::from((NsDup::ShrinkPermissions as usize).to_ne_bytes());
+    request.extend_from_slice(&NsPermissions::LIST.bits().to_ne_bytes());
+    libredox::call::dup(namespace, &request)
+        .map(Fd::new)
+        .map_err(|e| warn!("cannot keep a namespace handle ({e}); adapters added later will not be seen"))
+        .ok()
+}
+
+fn run(daemon: daemon::Daemon) -> Result<()> {
+    let namespace = adapter_namespace();
+    if namespace.is_some() {
+        info!("kept a namespace handle to find adapters added later");
+    }
+
+    trace!("opening ip scheme socket");
+    let ip_fd = Socket::nonblock()
+        .map_err(|e| anyhow!("failed to open create ip scheme socket: {:?}", e))?;
+
+    trace!("opening udp scheme socket");
+    let udp_fd =
+        Socket::nonblock().map_err(|e| anyhow!("failed to open udp scheme socket: {:?}", e))?;
+
+    trace!("opening tcp scheme socket");
+    let tcp_fd =
+        Socket::nonblock().map_err(|e| anyhow!("failed to open tcp scheme socket: {:?}", e))?;
+
+    trace!("opening icmp scheme socket");
+    let icmp_fd =
+        Socket::nonblock().map_err(|e| anyhow!("failed to open icmp scheme socket: {:?}", e))?;
+
+    trace!("opening netcfg scheme socket");
+    let netcfg_fd =
+        Socket::nonblock().map_err(|e| anyhow!("failed to open netcfg scheme socket {:?}", e))?;
+
+    let time_path = format!("/scheme/time/{}", syscall::CLOCK_MONOTONIC);
+    let time_fd = Fd::open(&time_path, O_RDWR, 0).context("failed to open /scheme/time")?;
+
+    event::user_data! {
+        enum EventSource {
+            Network,
+            Time,
+            IpScheme,
+            UdpScheme,
+            TcpScheme,
+            IcmpScheme,
+            NetcfgScheme,
+        }
+    }
+
+    let event_queue = EventQueue::<EventSource>::new()
+        .map_err(|e| anyhow!("failed to create event queue: {:?}", e))?;
+
+    daemon.ready();
+
+    event_queue
+        .subscribe(time_fd.raw(), EventSource::Time, EventFlags::READ)
+        .map_err(|e| anyhow!("failed to listen to timer events: {:?}", e))?;
+
+    event_queue
+        .subscribe(ip_fd.inner().raw(), EventSource::IpScheme, EventFlags::READ)
+        .context("failed to listen to ip scheme events")?;
+
+    event_queue
+        .subscribe(
+            udp_fd.inner().raw(),
+            EventSource::UdpScheme,
+            EventFlags::READ,
+        )
+        .context("failed to listen to udp scheme events")?;
+
+    event_queue
+        .subscribe(
+            tcp_fd.inner().raw(),
+            EventSource::TcpScheme,
+            EventFlags::READ,
+        )
+        .context("failed to listen to tcp scheme events")?;
+
+    event_queue
+        .subscribe(
+            icmp_fd.inner().raw(),
+            EventSource::IcmpScheme,
+            EventFlags::READ,
+        )
+        .context("failed to listen to icmp scheme events")?;
+
+    event_queue
+        .subscribe(
+            netcfg_fd.inner().raw(),
+            EventSource::NetcfgScheme,
+            EventFlags::READ,
+        )
+        .context("failed to listen to netcfg scheme events")?;
+
+    let mut smolnetd = Smolnetd::new(
+        namespace,
+        ip_fd,
+        udp_fd,
+        tcp_fd,
+        icmp_fd,
+        time_fd,
+        netcfg_fd,
+    )
+    .context("smolnetd: failed to initialize smolnetd")?;
+
+    // Every adapter wakes the same handler: a poll reads all of them.
+    let watch_new_adapters = |smolnetd: &mut Smolnetd| {
+        for fd in smolnetd.take_new_adapter_fds() {
+            if let Err(e) = event_queue.subscribe(fd, EventSource::Network, EventFlags::READ) {
+                error!("failed to listen to network events: {:?}", e);
+            }
+        }
+    };
+    watch_new_adapters(&mut smolnetd);
+
+    libredox::call::setrens(0, 0).context("smolnetd: failed to enter null namespace")?;
+
+    let all = {
+        use EventSource::*;
+        [Network, Time, IpScheme, UdpScheme, IcmpScheme, NetcfgScheme].map(Ok)
+    };
+
+    for event_res in all
+        .into_iter()
+        .chain(event_queue.iter().map(|r| r.map(|e| e.user_data)))
+    {
+        let _ = match event_res.map_err(|e| anyhow!("event result is error: {:?}", e))? {
+            EventSource::Network => smolnetd.on_network_scheme_event(),
+            EventSource::Time => {
+                let res = smolnetd.on_time_event();
+                watch_new_adapters(&mut smolnetd);
+                res
+            }
+            EventSource::IpScheme => smolnetd.on_ip_scheme_event(),
+            EventSource::UdpScheme => smolnetd.on_udp_scheme_event(),
+            EventSource::TcpScheme => smolnetd.on_tcp_scheme_event(),
+            EventSource::IcmpScheme => smolnetd.on_icmp_scheme_event(),
+            EventSource::NetcfgScheme => smolnetd.on_netcfg_scheme_event(),
+        }
+        .map_err(|e| error!("Received packet error: {:?}", e));
+    }
+    Ok(())
+}
+
+fn main() {
+    daemon::Daemon::new(daemon_runner);
+}
+
+fn daemon_runner(daemon: daemon::Daemon) -> ! {
+    logger::init_logger("smolnetd");
+
+    if let Err(err) = run(daemon) {
+        error!("smoltcpd: {}", err);
+        process::exit(1);
+    }
+    process::exit(0);
+}

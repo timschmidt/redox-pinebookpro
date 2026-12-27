@@ -1,0 +1,23 @@
+# POSIX header spec: https://pubs.opengroup.org/onlinepubs/9799919799/basedefs/ftw.h.html
+#
+# Spec quotations relating to includes:
+# - "The <ftw.h> header shall define the stat structure and the symbolic names
+#   for st_mode and the file type test macros as described in <sys/stat.h>."
+# - "Inclusion of the <ftw.h> header may also make visible all symbols from
+#   <sys/stat.h>."
+# features.h for the #[deprecated] annotation of ftw
+sys_includes = ["features.h", "sys/stat.h"]
+include_guard = "_RELIBC_FTW_H"
+language = "C"
+style = "Tag"
+no_includes = true
+cpp_compat = true
+
+[export]
+include = ["FTW"]
+
+[export.rename]
+"stat" = "struct stat"
+
+[enum]
+prefix_with_name = true

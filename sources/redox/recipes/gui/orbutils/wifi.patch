@@ -1,0 +1,954 @@
+diff --git a/launcher/src/bin/wifi-picker.rs b/launcher/src/bin/wifi-picker.rs
+new file mode 100644
+index 0000000..8d45480
+--- /dev/null
++++ b/launcher/src/bin/wifi-picker.rs
+@@ -0,0 +1,676 @@
++//! Wi-Fi network picker, opened from the taskbar's Wi-Fi icon.
++//!
++//! Lists the networks the Wi-Fi driver sees (`/scheme/wifi`), joins one
++//! (asking for its passphrase when it is protected) and disconnects.
++
++use std::fs::{self, OpenOptions};
++use std::io::{self, Read, Write};
++use std::os::unix::io::AsRawFd;
++use std::time::{Duration, Instant};
++
++use event::{user_data, EventQueue};
++use libredox::data::TimeSpec;
++use libredox::flag;
++use orbclient::{Color, EventOption, Renderer, Window, WindowFlag, K_BKSP, K_ENTER, K_ESC};
++use orbfont::Font;
++
++const BG: Color = Color::rgb(0x1B, 0x1B, 0x1B);
++const ROW_HOVER: Color = Color::rgb(0x36, 0x36, 0x36);
++const BUTTON: Color = Color::rgb(0x2C, 0x2C, 0x2C);
++const TEXT: Color = Color::rgb(0xE7, 0xE7, 0xE7);
++const DIM: Color = Color::rgb(0x9A, 0x9A, 0x9A);
++const ACCENT: Color = Color::rgb(0x5E, 0xB3, 0xF0);
++const ERROR: Color = Color::rgb(0xF0, 0x7A, 0x6E);
++
++const SCHEME: &str = "/scheme/wifi";
++/// Scan again this often while the picker is open.
++const RESCAN: Duration = Duration::from_secs(20);
++
++#[derive(Default)]
++struct Status {
++    state: String,
++    ssid: String,
++    rssi: Option<i32>,
++    scanning: bool,
++}
++
++struct Net {
++    ssid: String,
++    rssi: i32,
++    security: String,
++}
++
++/// Reads a /scheme/wifi file without letting a stuck Wi-Fi driver freeze
++/// the caller: the read runs on a helper thread and is given up after
++/// 300 ms. While a read is still stuck no new one starts, so threads do not
++/// pile up; reads resume once the driver answers again. Returns None when
++/// the driver did not answer in time, Some(None) when the file cannot be
++/// read (no Wi-Fi driver).
++fn read_wifi_file(path: &str) -> Option<Option<String>> {
++    use std::sync::atomic::AtomicBool;
++    static BUSY: AtomicBool = AtomicBool::new(false);
++    if BUSY.swap(true, std::sync::atomic::Ordering::AcqRel) {
++        return None;
++    }
++    let (tx, rx) = std::sync::mpsc::channel();
++    let path = path.to_string();
++    let spawned = std::thread::Builder::new().spawn(move || {
++        let r = std::fs::read_to_string(&path).ok();
++        BUSY.store(false, std::sync::atomic::Ordering::Release);
++        let _ = tx.send(r);
++    });
++    if spawned.is_err() {
++        BUSY.store(false, std::sync::atomic::Ordering::Release);
++        return None;
++    }
++    rx.recv_timeout(std::time::Duration::from_millis(300)).ok()
++}
++
++/// None: the driver did not answer in time.
++fn read_status() -> Option<Option<Status>> {
++    Some(read_wifi_file(&format!("{SCHEME}/status"))?.map(|text| parse_status(&text)))
++}
++
++fn parse_status(text: &str) -> Status {
++    let mut s = Status::default();
++    for line in text.lines() {
++        match line.split_once('=') {
++            Some(("state", v)) => s.state = v.to_string(),
++            Some(("ssid", v)) => s.ssid = v.to_string(),
++            Some(("rssi", v)) => s.rssi = v.parse().ok(),
++            Some(("scanning", v)) => s.scanning = v == "1",
++            _ => {}
++        }
++    }
++    s
++}
++
++/// Networks from the last scan, one entry per name (the strongest). None:
++/// the driver did not answer in time.
++fn read_networks() -> Option<Vec<Net>> {
++    let text = read_wifi_file(&format!("{SCHEME}/scan"))?.unwrap_or_default();
++    let mut nets: Vec<Net> = Vec::new();
++    for line in text.lines() {
++        let f: Vec<&str> = line.splitn(5, '\t').collect();
++        if f.len() < 5 || f[4].is_empty() {
++            continue;
++        }
++        let rssi = f[2].parse().unwrap_or(-100);
++        match nets.iter_mut().find(|n| n.ssid == f[4]) {
++            Some(n) => n.rssi = n.rssi.max(rssi),
++            None => nets.push(Net {
++                ssid: f[4].to_string(),
++                rssi,
++                security: f[3].to_string(),
++            }),
++        }
++    }
++    // Order by signal bars rather than exact strength, so rows do not swap
++    // places on every small change.
++    nets.sort_by(|a, b| bars(b.rssi).cmp(&bars(a.rssi)).then(a.ssid.cmp(&b.ssid)));
++    Some(nets)
++}
++
++fn write_file(name: &str, data: &[u8]) -> io::Result<()> {
++    let mut f = OpenOptions::new()
++        .write(true)
++        .open(format!("{SCHEME}/{name}"))?;
++    f.write_all(data)
++}
++
++/// Starts a scan without waiting for the driver (see read_wifi_file).
++fn start_scan() {
++    let _ = std::thread::Builder::new().spawn(|| {
++        let _ = write_file("scan", b"1");
++    });
++}
++
++/// Signal bars (0 to 4) for a strength in dBm.
++fn bars(rssi: i32) -> u32 {
++    match rssi {
++        r if r >= -55 => 4,
++        r if r >= -65 => 3,
++        r if r >= -75 => 2,
++        r if r >= -90 => 1,
++        _ => 0,
++    }
++}
++
++fn draw_bars(w: &mut Window, x: i32, y: i32, size: i32, n: u32, color: Color) {
++    let bw = (size / 5).max(2);
++    let gap = (bw / 2).max(1);
++    for i in 0..4 {
++        let h = size * (i + 1) / 4;
++        let c = if (i as u32) < n { color } else { Color::rgb(0x4A, 0x4A, 0x4A) };
++        w.rect(x + i * (bw + gap), y + size - h, bw as u32, h as u32, c);
++    }
++}
++
++enum Mode {
++    List,
++    Password {
++        ssid: String,
++        text: String,
++        show: bool,
++        error: Option<String>,
++    },
++}
++
++#[derive(Clone, Copy, PartialEq)]
++enum Hit {
++    None,
++    Row(usize),
++    Rescan,
++    Disconnect,
++    Close,
++    Show,
++    Cancel,
++    Connect,
++}
++
++struct App {
++    window: Window,
++    font: Font,
++    s: i32,
++    status: Option<Status>,
++    nets: Vec<Net>,
++    mode: Mode,
++    scroll: usize,
++    mouse: (i32, i32),
++    hover: Hit,
++    message: Option<String>,
++    last_scan: Instant,
++}
++
++impl App {
++    fn row_h(&self) -> i32 {
++        34 * self.s
++    }
++    fn header_h(&self) -> i32 {
++        52 * self.s
++    }
++    fn footer_h(&self) -> i32 {
++        44 * self.s
++    }
++    fn visible_rows(&self) -> usize {
++        let h = self.window.height() as i32 - self.header_h() - self.footer_h();
++        (h / self.row_h()).max(1) as usize
++    }
++
++    fn text(&mut self, s: &str, size: i32, x: i32, y: i32, color: Color) -> i32 {
++        let t = self.font.render(s, size as f32);
++        t.draw(&mut self.window, x, y, color);
++        t.width() as i32
++    }
++
++    /// `s` cut to fit `max` pixels at `size`, with an ellipsis.
++    fn fit(&self, s: &str, size: i32, max: i32) -> String {
++        if self.font.render(s, size as f32).width() as i32 <= max {
++            return s.to_string();
++        }
++        let mut chars: Vec<char> = s.chars().collect();
++        while !chars.is_empty() {
++            chars.pop();
++            let t: String = chars.iter().collect::<String>() + "…";
++            if self.font.render(&t, size as f32).width() as i32 <= max {
++                return t;
++            }
++        }
++        String::new()
++    }
++
++    /// Buttons along the bottom: (hit, label, x, width).
++    fn buttons(&self) -> Vec<(Hit, &'static str, i32, i32)> {
++        let w = self.window.width() as i32;
++        let bw = (w - 4 * 8 * self.s) / 3;
++        let labels: [(Hit, &str); 3] = match self.mode {
++            Mode::List => [
++                (Hit::Rescan, "Rescan"),
++                (Hit::Disconnect, "Disconnect"),
++                (Hit::Close, "Close"),
++            ],
++            Mode::Password { .. } => [
++                (Hit::Show, "Show"),
++                (Hit::Cancel, "Cancel"),
++                (Hit::Connect, "Connect"),
++            ],
++        };
++        labels
++            .iter()
++            .enumerate()
++            .map(|(i, &(h, l))| (h, l, 8 * self.s + i as i32 * (bw + 8 * self.s), bw))
++            .collect()
++    }
++
++    fn hit(&self, x: i32, y: i32) -> Hit {
++        let h = self.window.height() as i32;
++        let fy = h - self.footer_h();
++        if y >= fy + 6 * self.s && y < h - 6 * self.s {
++            for (hit, _, bx, bw) in self.buttons() {
++                if x >= bx && x < bx + bw {
++                    return hit;
++                }
++            }
++            return Hit::None;
++        }
++        if matches!(self.mode, Mode::List) && y >= self.header_h() && y < fy {
++            let i = self.scroll + ((y - self.header_h()) / self.row_h()) as usize;
++            if i < self.nets.len() {
++                return Hit::Row(i);
++            }
++        }
++        Hit::None
++    }
++
++    fn refresh(&mut self) {
++        // A Wi-Fi driver that does not answer must not freeze the window
++        // (Close has to keep working): keep what is shown and say so.
++        let (Some(status), Some(mut nets)) = (read_status(), read_networks()) else {
++            self.message = Some("The Wi-Fi driver is not responding".to_string());
++            return;
++        };
++        if self.message.as_deref() == Some("The Wi-Fi driver is not responding") {
++            self.message = None;
++        }
++        self.status = status;
++        let current = self
++            .status
++            .as_ref()
++            .filter(|st| st.state == "up" || st.state == "joining")
++            .map(|st| st.ssid.clone());
++        if let Some(pos) = nets.iter().position(|n| Some(&n.ssid) == current.as_ref()) {
++            let n = nets.remove(pos);
++            nets.insert(0, n);
++        }
++        if self.mouse.0 >= 0 && !self.nets.is_empty() {
++            // The pointer is over the window: keep rows where they are, so
++            // a click lands on the row that was aimed at. Update strengths
++            // and add new networks at the end.
++            for old in self.nets.iter_mut() {
++                if let Some(n) = nets.iter().find(|n| n.ssid == old.ssid) {
++                    old.rssi = n.rssi;
++                }
++            }
++            for n in nets {
++                if !self.nets.iter().any(|o| o.ssid == n.ssid) {
++                    self.nets.push(n);
++                }
++            }
++        } else {
++            self.nets = nets;
++        }
++        let max = self.nets.len().saturating_sub(self.visible_rows());
++        self.scroll = self.scroll.min(max);
++        if self.last_scan.elapsed() > RESCAN {
++            self.last_scan = Instant::now();
++            start_scan();
++        }
++    }
++
++    fn draw(&mut self) {
++        let s = self.s;
++        let w = self.window.width() as i32;
++        let h = self.window.height() as i32;
++        self.window.set(BG);
++
++        // Header: connection state.
++        let (line1, line2, color) = match &self.status {
++            None => (
++                "Wi-Fi is not available".to_string(),
++                "The Wi-Fi driver is not running.".to_string(),
++                DIM,
++            ),
++            Some(st) => match st.state.as_str() {
++                "up" => (
++                    format!("Connected to {}", st.ssid),
++                    st.rssi.map(|r| format!("Signal {r} dBm")).unwrap_or_default(),
++                    TEXT,
++                ),
++                "joining" => (format!("Connecting to {}…", st.ssid), String::new(), TEXT),
++                _ if !st.ssid.is_empty() => (
++                    "Not connected".to_string(),
++                    format!("Retrying {}…", st.ssid),
++                    DIM,
++                ),
++                _ => ("Not connected".to_string(), String::new(), DIM),
++            },
++        };
++        let line1 = self.fit(&line1, 17 * s, w - 16 * s);
++        self.text(&line1, 17 * s, 10 * s, 8 * s, color);
++        let line2 = match (&self.message, self.status.as_ref().is_some_and(|s| s.scanning)) {
++            (Some(m), _) => m.clone(),
++            (None, true) if line2.is_empty() => "Scanning…".to_string(),
++            (None, _) => line2,
++        };
++        let c2 = if self.message.is_some() { ERROR } else { DIM };
++        self.text(&line2, 13 * s, 10 * s, 30 * s, c2);
++        self.window.rect(0, self.header_h() - s, w as u32, s as u32, ROW_HOVER);
++
++        match &self.mode {
++            Mode::List => self.draw_list(),
++            Mode::Password { .. } => self.draw_password(),
++        }
++
++        // Footer buttons.
++        let fy = h - self.footer_h();
++        for (hit, label, bx, bw) in self.buttons() {
++            let mut bg = if self.hover == hit { ROW_HOVER } else { BUTTON };
++            let mut label = label.to_string();
++            if hit == Hit::Connect {
++                bg = if self.hover == hit { Color::rgb(0x3D, 0x7F, 0xC0) } else { Color::rgb(0x2F, 0x67, 0x9E) };
++            }
++            if let (Hit::Show, Mode::Password { show: true, .. }) = (hit, &self.mode) {
++                label = "Hide".to_string();
++            }
++            let by = fy + 6 * s;
++            let bh = self.footer_h() - 12 * s;
++            self.window.rect(bx, by, bw as u32, bh as u32, bg);
++            let t = self.font.render(&label, (14 * s) as f32);
++            let tx = bx + (bw - t.width() as i32) / 2;
++            let ty = by + (bh - t.height() as i32) / 2;
++            t.draw(&mut self.window, tx, ty, TEXT);
++        }
++        self.window.sync();
++    }
++
++    fn draw_list(&mut self) {
++        let s = self.s;
++        let w = self.window.width() as i32;
++        let rh = self.row_h();
++        if self.nets.is_empty() {
++            let msg = if self.status.is_some() { "No networks found yet" } else { "" };
++            self.text(msg, 14 * s, 10 * s, self.header_h() + 12 * s, DIM);
++            return;
++        }
++        let current = self
++            .status
++            .as_ref()
++            .filter(|st| st.state == "up" || st.state == "joining")
++            .map(|st| st.ssid.clone());
++        let rows = self.visible_rows();
++        for row in 0..rows {
++            let i = self.scroll + row;
++            let Some(net) = self.nets.get(i) else { break };
++            let (ssid, rssi, secure) = (net.ssid.clone(), net.rssi, net.security != "open");
++            let y = self.header_h() + row as i32 * rh;
++            if self.hover == Hit::Row(i) {
++                self.window.rect(0, y, w as u32, rh as u32, ROW_HOVER);
++            }
++            let active = current.as_deref() == Some(ssid.as_str());
++            let color = if active { ACCENT } else { TEXT };
++            draw_bars(&mut self.window, 10 * s, y + 9 * s, 16 * s, bars(rssi), color);
++            let label = if secure { "secured" } else { "open" };
++            let lw = self.font.render(label, (12 * s) as f32).width() as i32;
++            let name = self.fit(&ssid, 15 * s, w - 50 * s - lw - 16 * s);
++            self.text(&name, 15 * s, 40 * s, y + 8 * s, color);
++            self.text(label, 12 * s, w - lw - 10 * s, y + 11 * s, DIM);
++        }
++        // Scroll indicator.
++        if self.nets.len() > rows {
++            let area = rows as i32 * rh;
++            let bar_h = (area * rows as i32 / self.nets.len() as i32).max(10 * s);
++            let max_scroll = (self.nets.len() - rows) as i32;
++            let bar_y = self.header_h() + (area - bar_h) * self.scroll as i32 / max_scroll.max(1);
++            self.window.rect(w - 4 * s, bar_y, (3 * s) as u32, bar_h as u32, DIM);
++        }
++    }
++
++    fn draw_password(&mut self) {
++        let s = self.s;
++        let w = self.window.width() as i32;
++        let Mode::Password { ssid, text, show, error } = &self.mode else {
++            return;
++        };
++        let (ssid, text, show, error) = (ssid.clone(), text.clone(), *show, error.clone());
++        let y = self.header_h() + 14 * s;
++        let title = self.fit(&format!("Password for {ssid}"), 15 * s, w - 20 * s);
++        self.text(&title, 15 * s, 10 * s, y, TEXT);
++        let fy = y + 28 * s;
++        let fh = 32 * s;
++        self.window.rect(10 * s, fy, (w - 20 * s) as u32, fh as u32, ACCENT);
++        self.window.rect(11 * s, fy + s, (w - 22 * s) as u32, (fh - 2 * s) as u32, BUTTON);
++        let shown: String = if show {
++            text.clone()
++        } else {
++            "•".repeat(text.chars().count())
++        };
++        // Keep the end of long input in view.
++        let max = w - 40 * s;
++        let mut vis: Vec<char> = shown.chars().collect();
++        while !vis.is_empty()
++            && self.font.render(&vis.iter().collect::<String>(), (15 * s) as f32).width() as i32 > max
++        {
++            vis.remove(0);
++        }
++        let vis: String = vis.into_iter().collect();
++        let tw = self.text(&vis, 15 * s, 18 * s, fy + 8 * s, TEXT);
++        // Cursor.
++        self.window.rect(18 * s + tw + 2 * s, fy + 7 * s, (2 * s) as u32, (fh - 14 * s) as u32, TEXT);
++        let hint = error.unwrap_or_else(|| "Enter to connect, Esc to go back".to_string());
++        let hc = if self.mode_error() { ERROR } else { DIM };
++        self.text(&hint, 12 * s, 10 * s, fy + fh + 10 * s, hc);
++    }
++
++    fn mode_error(&self) -> bool {
++        matches!(&self.mode, Mode::Password { error: Some(_), .. })
++    }
++
++    fn choose(&mut self, i: usize) {
++        let Some(net) = self.nets.get(i) else { return };
++        let ssid = net.ssid.clone();
++        match net.security.as_str() {
++            "open" => self.connect(&ssid, None),
++            "WPA2" | "WPA" => {
++                self.mode = Mode::Password {
++                    ssid,
++                    text: String::new(),
++                    show: false,
++                    error: None,
++                }
++            }
++            other => self.message = Some(format!("{other} networks are not supported")),
++        }
++    }
++
++    fn connect(&mut self, ssid: &str, pass: Option<&str>) {
++        let mut req = format!("{ssid}\n");
++        if let Some(p) = pass {
++            req += p;
++            req += "\n";
++        }
++        self.message = match write_file("connect", req.as_bytes()) {
++            Ok(()) => None,
++            Err(err) => Some(format!("Cannot connect: {err}")),
++        };
++        self.mode = Mode::List;
++    }
++
++    fn submit_password(&mut self) {
++        let Mode::Password { ssid, text, error, .. } = &mut self.mode else {
++            return;
++        };
++        let n = text.chars().count();
++        let hex = n == 64 && text.chars().all(|c| c.is_ascii_hexdigit());
++        if !(8..=63).contains(&n) && !hex || !text.is_ascii() {
++            *error = Some("The password must be 8 to 63 characters".to_string());
++            return;
++        }
++        let (ssid, text) = (ssid.clone(), text.clone());
++        self.connect(&ssid, Some(&text));
++    }
++
++    fn click(&mut self, hit: Hit) -> bool {
++        match hit {
++            Hit::Row(i) => self.choose(i),
++            Hit::Rescan => {
++                self.message = None;
++                self.last_scan = Instant::now();
++                start_scan();
++            }
++            Hit::Disconnect => {
++                self.message = write_file("disconnect", b"1")
++                    .err()
++                    .map(|e| format!("Cannot disconnect: {e}"));
++            }
++            Hit::Close => return false,
++            Hit::Show => {
++                if let Mode::Password { show, .. } = &mut self.mode {
++                    *show = !*show;
++                }
++            }
++            Hit::Cancel => self.mode = Mode::List,
++            Hit::Connect => self.submit_password(),
++            Hit::None => {}
++        }
++        true
++    }
++
++    /// Handle a window event; false to quit.
++    fn event(&mut self, ev: EventOption, left: &mut bool) -> bool {
++        match ev {
++            EventOption::Quit(_) => return false,
++            EventOption::Mouse(m) => {
++                self.mouse = (m.x, m.y);
++                self.hover = self.hit(m.x, m.y);
++            }
++            EventOption::Hover(h) if !h.entered => {
++                self.hover = Hit::None;
++                self.mouse = (-1, -1);
++            }
++            EventOption::Button(b) => {
++                let pressed = b.left && !*left;
++                *left = b.left;
++                if pressed {
++                    let hit = self.hit(self.mouse.0, self.mouse.1);
++                    return self.click(hit);
++                }
++            }
++            EventOption::Scroll(sc) => {
++                if matches!(self.mode, Mode::List) {
++                    let max = self.nets.len().saturating_sub(self.visible_rows());
++                    if sc.y > 0 {
++                        self.scroll = self.scroll.saturating_sub(1);
++                    } else if sc.y < 0 {
++                        self.scroll = (self.scroll + 1).min(max);
++                    }
++                    self.hover = self.hit(self.mouse.0, self.mouse.1);
++                }
++            }
++            EventOption::TextInput(t) => {
++                if let Mode::Password { text, error, .. } = &mut self.mode {
++                    if !t.character.is_control() && text.chars().count() < 64 {
++                        text.push(t.character);
++                        *error = None;
++                    }
++                }
++            }
++            EventOption::Key(k) if k.pressed => match &mut self.mode {
++                Mode::Password { text, error, .. } => match k.scancode {
++                    K_ESC => self.mode = Mode::List,
++                    K_ENTER => self.submit_password(),
++                    K_BKSP => {
++                        text.pop();
++                        *error = None;
++                    }
++                    _ => {}
++                },
++                Mode::List => {
++                    if k.scancode == K_ESC {
++                        return false;
++                    }
++                }
++            },
++            _ => {}
++        }
++        true
++    }
++}
++
++fn main() -> Result<(), String> {
++    let (dw, dh) = orbclient::get_display_size()?;
++    let s = (dh as i32 / 1600) + 1;
++    let (w, h) = (340 * s, 420 * s);
++    // Above the taskbar (48 px per scale step), at the right edge where its
++    // Wi-Fi icon is.
++    let x = dw as i32 - w - 8 * s;
++    let y = dh as i32 - 48 * s - h - 8 * s;
++    let window = Window::new_flags(x, y, w as u32, h as u32, "Wi-Fi", &[WindowFlag::Async])
++        .ok_or("cannot open the window")?;
++    let font = Font::find(Some("Sans"), None, None).map_err(|e| format!("no font: {e}"))?;
++
++    let mut app = App {
++        window,
++        font,
++        s,
++        status: None,
++        nets: Vec::new(),
++        mode: Mode::List,
++        scroll: 0,
++        mouse: (-1, -1),
++        hover: Hit::None,
++        message: None,
++        last_scan: Instant::now(),
++    };
++    start_scan();
++    app.refresh();
++    app.draw();
++
++    user_data! {
++        enum Ev {
++            Time,
++            Window,
++        }
++    }
++    let queue = EventQueue::<Ev>::new().map_err(|e| e.to_string())?;
++    let mut timer = fs::File::open(format!("/scheme/time/{}", flag::CLOCK_MONOTONIC))
++        .map_err(|e| e.to_string())?;
++    queue
++        .subscribe(timer.as_raw_fd() as usize, Ev::Time, event::EventFlags::READ)
++        .map_err(|e| e.to_string())?;
++    queue
++        .subscribe(app.window.as_raw_fd() as usize, Ev::Window, event::EventFlags::READ)
++        .map_err(|e| e.to_string())?;
++
++    let mut left = false;
++    let arm = |timer: &mut fs::File| -> io::Result<()> {
++        let mut buf = [0u8; std::mem::size_of::<TimeSpec>()];
++        let n = loop {
++            match timer.read(&mut buf) {
++                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
++                res => break res?,
++            }
++        };
++        if n >= buf.len() {
++            let t = libredox::data::timespec_from_mut_bytes(&mut buf);
++            t.tv_sec += 1;
++            timer.write_all(&buf)?;
++        }
++        Ok(())
++    };
++    arm(&mut timer).map_err(|e| e.to_string())?;
++    for ev in queue {
++        let ev = match ev {
++            Ok(ev) => ev,
++            // Interrupted by a signal: wait again (returning would close
++            // the picker before it showed up).
++            Err(e) if e.errno() == libredox::errno::EINTR => continue,
++            Err(e) => return Err(e.to_string()),
++        };
++        match ev.user_data {
++            Ev::Time => {
++                arm(&mut timer).map_err(|e| e.to_string())?;
++                app.refresh();
++            }
++            Ev::Window => {
++                let events: Vec<_> = app.window.events().collect();
++                for e in events {
++                    if !app.event(e.to_option(), &mut left) {
++                        return Ok(());
++                    }
++                }
++            }
++        }
++        app.draw();
++    }
++    Ok(())
++}
+diff --git a/launcher/src/main.rs b/launcher/src/main.rs
+index 954ed2f..51710cb 100644
+--- a/launcher/src/main.rs
++++ b/launcher/src/main.rs
+@@ -54,6 +54,16 @@ static UI_PATH: &'static str = "/usr/share/ui";
+ #[cfg(not(target_os = "redox"))]
+ static UI_PATH: &'static str = "ui";
+ 
++/// `read`, again when a signal interrupts it.
++fn read_retrying(file: &mut File, buf: &mut [u8]) -> io::Result<usize> {
++    loop {
++        match file.read(buf) {
++            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
++            res => return res,
++        }
++    }
++}
++
+ fn exec_to_command(exec: &str, path_opt: Option<&str>) -> Option<Command> {
+     let args_vec: Vec<String> = shlex::split(exec)?;
+     let mut args = args_vec.iter();
+@@ -269,6 +279,99 @@ struct Bar {
+     selected: i32,
+     selected_window: Window,
+     time: String,
++    /// Wi-Fi link from /scheme/wifi (None without a Wi-Fi driver).
++    wifi: Option<WifiStatus>,
++    /// Left edge of the Wi-Fi icon on the bar, or -1 when not shown.
++    wifi_x: i32,
++    wifi_hover: bool,
++}
++
++#[derive(Clone, PartialEq)]
++struct WifiStatus {
++    state: String,
++    ssid: String,
++    rssi: Option<i32>,
++}
++
++const WIFI_PICKER: &str = "wifi-picker";
++
++fn wifi_icon_size() -> i32 {
++    24 * SCALE.load(Ordering::Relaxed) as i32
++}
++
++/// Reads a /scheme/wifi file without letting a stuck Wi-Fi driver freeze
++/// the caller: the read runs on a helper thread and is given up after
++/// 300 ms. While a read is still stuck no new one starts, so threads do not
++/// pile up; reads resume once the driver answers again. Returns None when
++/// the driver did not answer in time, Some(None) when the file cannot be
++/// read (no Wi-Fi driver).
++fn read_wifi_file(path: &str) -> Option<Option<String>> {
++    use std::sync::atomic::AtomicBool;
++    static BUSY: AtomicBool = AtomicBool::new(false);
++    if BUSY.swap(true, std::sync::atomic::Ordering::AcqRel) {
++        return None;
++    }
++    let (tx, rx) = std::sync::mpsc::channel();
++    let path = path.to_string();
++    let spawned = std::thread::Builder::new().spawn(move || {
++        let r = std::fs::read_to_string(&path).ok();
++        BUSY.store(false, std::sync::atomic::Ordering::Release);
++        let _ = tx.send(r);
++    });
++    if spawned.is_err() {
++        BUSY.store(false, std::sync::atomic::Ordering::Release);
++        return None;
++    }
++    rx.recv_timeout(std::time::Duration::from_millis(300)).ok()
++}
++
++/// None: the driver did not answer in time (keep showing the last status).
++fn read_wifi_status() -> Option<Option<WifiStatus>> {
++    Some(match read_wifi_file("/scheme/wifi/status")? {
++        Some(text) => parse_wifi_status(&text),
++        None => None,
++    })
++}
++
++fn parse_wifi_status(text: &str) -> Option<WifiStatus> {
++    let mut st = WifiStatus {
++        state: String::new(),
++        ssid: String::new(),
++        rssi: None,
++    };
++    for line in text.lines() {
++        match line.split_once('=') {
++            Some(("state", v)) => st.state = v.to_string(),
++            Some(("ssid", v)) => st.ssid = v.to_string(),
++            Some(("rssi", v)) => st.rssi = v.parse().ok(),
++            _ => {}
++        }
++    }
++    Some(st)
++}
++
++impl WifiStatus {
++    /// Filled signal bars, 0 to 4.
++    fn bars(&self) -> i32 {
++        match (self.state.as_str(), self.rssi) {
++            ("up", Some(r)) if r >= -55 => 4,
++            ("up", Some(r)) if r >= -65 => 3,
++            ("up", Some(r)) if r >= -75 => 2,
++            ("up", _) => 1,
++            _ => 0,
++        }
++    }
++
++    fn describe(&self) -> String {
++        match self.state.as_str() {
++            "up" => match self.rssi {
++                Some(r) => format!("Wi-Fi: {} ({} dBm)", self.ssid, r),
++                None => format!("Wi-Fi: {}", self.ssid),
++            },
++            "joining" => format!("Wi-Fi: connecting to {}", self.ssid),
++            _ => "Wi-Fi: not connected".to_string(),
++        }
++    }
+ }
+ 
+ impl Bar {
+@@ -372,6 +475,77 @@ impl Bar {
+             )
+             .expect("launcher: failed to open selected window"),
+             time: String::new(),
++            wifi: read_wifi_status().flatten(),
++            wifi_x: -1,
++            wifi_hover: false,
++        }
++    }
++
++    /// Reread the Wi-Fi status; true when it changed.
++    fn update_wifi(&mut self) -> bool {
++        let Some(wifi) = read_wifi_status() else {
++            return false;
++        };
++        let changed = wifi != self.wifi;
++        self.wifi = wifi;
++        changed
++    }
++
++    /// Open the network picker, or close it if it is open.
++    fn toggle_wifi_picker(&mut self) {
++        if let Some(i) = self.children.iter().position(|(e, _)| e == WIFI_PICKER) {
++            let (_, mut child) = self.children.remove(i);
++            // Closed with its own button but not reaped yet (that happens
++            // once a second): open a new one rather than "close" it.
++            if let Ok(None) = child.try_wait() {
++                let _ = child.kill();
++                let _ = child.wait();
++                return;
++            }
++        }
++        self.spawn(WIFI_PICKER.to_string());
++    }
++
++    fn draw_wifi(&mut self, right: i32) {
++        let Some(wifi) = self.wifi.clone() else {
++            self.wifi_x = -1;
++            return;
++        };
++        let size = wifi_icon_size();
++        let pad = (icon_size() - size) / 2;
++        let x = right - size - 2 * pad;
++        self.wifi_x = x;
++        if self.wifi_hover {
++            self.window
++                .rect(x, 0, (size + 2 * pad) as u32, icon_size() as u32, BAR_HIGHLIGHT_COLOR);
++        }
++        let bw = size / 5;
++        let gap = (size - 4 * bw) / 3;
++        let filled = wifi.bars();
++        let joining = wifi.state == "joining";
++        for i in 0..4 {
++            let h = size * (i + 1) / 4;
++            let color = if joining {
++                Color::rgb(0xC8, 0xA0, 0x40)
++            } else if i < filled {
++                TEXT_HIGHLIGHT_COLOR
++            } else {
++                Color::rgb(0x5A, 0x5A, 0x5A)
++            };
++            self.window
++                .rect(x + pad + i * (bw + gap), pad + size - h, bw as u32, h as u32, color);
++        }
++        if self.wifi_hover {
++            let text = self.font.render(&wifi.describe(), font_size() as f32);
++            let tw = text.width() as i32 + 8;
++            let tx = (x + size + 2 * pad - tw).max(0);
++            self.selected_window.set(Color::rgba(0, 0, 0, 0));
++            self.selected_window
++                .rect(tx, 0, tw as u32, text.height() + 8, BAR_COLOR);
++            text.draw(&mut self.selected_window, tx + 4, 4, TEXT_HIGHLIGHT_COLOR);
++            self.selected_window.sync();
++            let sw_y = self.window.y() - self.selected_window.height() as i32 - 4;
++            self.selected_window.set_pos(0, sw_y);
+         }
+     }
+ 
+@@ -464,6 +638,8 @@ impl Bar {
+         y = (icon_size() - text.height() as i32) / 2;
+         text.draw(&mut self.window, x, y, TEXT_HIGHLIGHT_COLOR);
+ 
++        self.draw_wifi(x - 8);
++
+         self.window.sync();
+     }
+ 
+@@ -604,12 +780,19 @@ fn bar_main(width: u32, height: u32) -> io::Result<()> {
+     let all_events = [Event::Time, Event::Window].into_iter();
+ 
+     'events: for event in all_events
+-        .chain(event_queue.map(|e| e.expect("launcher: failed to get next event").user_data))
++        .chain(event_queue.filter_map(|e| match e {
++            Ok(event) => Some(event.user_data),
++            // A signal (SIGCHLD when an app started from the bar exits)
++            // interrupted the wait: wait again rather than take the
++            // desktop session down.
++            Err(err) if err.errno() == libredox::errno::EINTR => None,
++            Err(err) => panic!("launcher: failed to get next event: {err}"),
++        }))
+     {
+         match event {
+             Event::Time => {
+                 let mut time_buf = [0_u8; core::mem::size_of::<TimeSpec>()];
+-                if time_file.read(&mut time_buf)? < mem::size_of::<TimeSpec>() {
++                if read_retrying(&mut time_file, &mut time_buf)? < mem::size_of::<TimeSpec>() {
+                     continue;
+                 }
+ 
+@@ -652,6 +835,7 @@ fn bar_main(width: u32, height: u32) -> io::Result<()> {
+                 }
+ 
+                 bar.update_time();
++                bar.update_wifi();
+                 bar.draw();
+ 
+                 match libredox::data::timespec_from_mut_bytes(&mut time_buf) {
+@@ -660,7 +844,7 @@ fn bar_main(width: u32, height: u32) -> io::Result<()> {
+                         time.tv_nsec = 0;
+                     }
+                 }
+-                time_file.write(&time_buf)?;
++                time_file.write_all(&time_buf)?;
+             }
+             Event::Window => {
+                 for event in bar.window.events() {
+@@ -764,13 +948,23 @@ fn bar_main(width: u32, height: u32) -> io::Result<()> {
+                             }
+                         }
+ 
+-                        if now_selected != bar.selected {
++                        let wifi_hover = bar.wifi_x >= 0
++                            && mouse_y >= 0
++                            && mouse_x >= bar.wifi_x
++                            && mouse_x < bar.wifi_x + icon_size();
++
++                        if now_selected != bar.selected || wifi_hover != bar.wifi_hover {
+                             bar.selected = now_selected;
++                            bar.wifi_hover = wifi_hover;
+                             let sw_y = bar.height as i32;
+                             bar.selected_window.set_pos(0, sw_y);
+                             bar.draw();
+                         }
+ 
++                        if mouse_left && !last_mouse_left && bar.wifi_hover {
++                            bar.toggle_wifi_picker();
++                        }
++
+                         if mouse_left && !last_mouse_left {
+                             let mut i = 0;
+ 

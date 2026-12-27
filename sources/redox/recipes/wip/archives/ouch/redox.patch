@@ -1,0 +1,11 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 2697e15..494474b 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -104,3 +104,6 @@ strip = false
+ [lints.clippy]
+ type_complexity = "allow"
+ too_many_arguments = "allow"
++
++[patch.crates-io]
++filetime = { git = "file://@PBP_ROOT@/filetime", branch = "pinebookpro-0.2.29" }

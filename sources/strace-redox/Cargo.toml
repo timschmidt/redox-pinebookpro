@@ -1,0 +1,13 @@
+[package]
+name = "strace"
+version = "0.2.0"
+edition = "2021"
+description = "Prints the system calls of a program on Redox (kernel trace sessions)"
+license = "MIT"
+
+[dependencies]
+libc = "0.2"
+libredox = "0.1"
+
+[profile.release]
+lto = true

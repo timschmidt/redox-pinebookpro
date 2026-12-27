@@ -1,0 +1,23 @@
+[package]
+description = "Print lines that match patterns (GNU implementation)"
+
+[source]
+tar = "https://ftp.gnu.org/gnu/grep/grep-3.1.tar.xz"
+blake3 = "46b6e24dfa1b0f309f4eae3c450d612396c8faa6510b53a55f629e4f4c70b4a3"
+patches = ["grep.patch"]
+
+[build]
+template = "custom"
+script = """
+DYNAMIC_INIT
+COOKBOOK_CONFIGURE_FLAGS+=(
+    # relibc's "C" locale is UTF-8: bytes 0x80-0xff on their own are
+    # invalid there, as in any UTF-8 locale. Cross-compiling, gnulib
+    # guesses otherwise and makes its mbrtowc map each such byte to the
+    # code point of the same value. With -i and several patterns grep
+    # then upper-cases 0xb5 (µ) to U+039C, which is two bytes in UTF-8,
+    # and aborts (searchutils.c kwsinit).
+    gl_cv_C_locale_sans_EILSEQ=yes
+)
+cookbook_configure
+"""

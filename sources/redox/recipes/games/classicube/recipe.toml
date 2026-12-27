@@ -1,0 +1,47 @@
+[package]
+description = "Open-source Minecraft Classic client reimplementation"
+
+[source]
+git = "https://github.com/jackpot51/ClassiCube.git"
+
+[build]
+template = "custom"
+dependencies = [
+    "liborbital",
+    "mesa",
+    "sdl2",
+    "zlib",
+]
+script = """
+rsync -av --delete "${COOKBOOK_SOURCE}/" ./
+
+# Fonts moved from /ui/fonts to /usr/share/fonts on Redox; without one the
+# game stops with "Failed to init default font".
+sed -i 's|"/ui/fonts"|"/usr/share/fonts"|' src/Platform_Posix.c
+# Redox's curl package ships libcurl.so only (no .so.4/.so.3); without
+# libcurl the game cannot download its resources.
+sed -i 's|String_FromConst("libcurl.so.3")|String_FromConst("libcurl.so")|' src/Http_Worker.c
+# The sound server answers plain HTTP with 400 now ("400 error when
+# downloading resources"); ask for HTTPS (curl handles it).
+sed -i 's|http://resources.download.minecraft.net|https://resources.download.minecraft.net|' src/Resources.c
+
+"${COOKBOOK_MAKE}" -j "${COOKBOOK_MAKE_JOBS}" -C src redox
+
+mkdir -pv "${COOKBOOK_STAGE}/usr/games/classicube"
+cp -v "src/ClassiCube" "${COOKBOOK_STAGE}/usr/games/classicube"
+
+# Run it in a writable directory: started in $HOME it changes to its own
+# (read-only) directory and cannot save its downloaded assets or options.
+mkdir -pv "${COOKBOOK_STAGE}/usr/bin"
+cat > "${COOKBOOK_STAGE}/usr/bin/classicube" <<'EOF'
+#!/usr/bin/env bash
+mkdir -p "$HOME/.classicube" && cd "$HOME/.classicube" && exec /usr/games/classicube/ClassiCube "$@"
+EOF
+chmod 755 "${COOKBOOK_STAGE}/usr/bin/classicube"
+
+mkdir -pv "${COOKBOOK_STAGE}/usr/share/ui/apps"
+cp -v "${COOKBOOK_RECIPE}/manifest" "${COOKBOOK_STAGE}/usr/share/ui/apps/classicube"
+
+mkdir -pv "${COOKBOOK_STAGE}/usr/share/icons/apps"
+cp -v "${COOKBOOK_SOURCE}/misc/CCicon.png" "${COOKBOOK_STAGE}/usr/share/icons/apps/classicube.png"
+"""

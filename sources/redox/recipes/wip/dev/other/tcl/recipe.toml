@@ -1,0 +1,30 @@
+#TODO compiled but not tested
+[source]
+tar = "http://prdownloads.sourceforge.net/tcl/tcl9.1.0-src.tar.gz"
+blake3 = "a5c4860fdbd9e01f002ab2cf8508f912f43ab218a5035d93cad23d57ac8b8db3"
+patches = [
+    "redox.patch"
+]
+
+[build]
+template = "custom"
+dependencies = ["zlib"]
+script = """
+DYNAMIC_INIT
+# tclZipfs.c includes the bundled zutil.h, whose "zlib.h" is the bundled
+# one; it guards with ZLIB_H and zlib-rs's header with ZLIB_H_, so both
+# were included (redefinition of z_stream_s). Use the system one only.
+export CFLAGS="${CFLAGS} -DZLIB_H"
+COOKBOOK_CONFIGURE="$COOKBOOK_SOURCE/unix/configure"
+COOKBOOK_CONFIGURE_FLAGS+=(
+    ac_cv_func_memcmp_working=yes
+    tcl_cv_strstr_unbroken=
+    tcl_cv_strtoul_unbroken=
+    --disable-zipfs
+)
+cookbook_configure
+# Not for extensions
+sed -i 's/ -DZLIB_H//' "${COOKBOOK_STAGE}/usr/lib/tclConfig.sh"
+# Tcl installs only tclsh9.1; scripts (sqlite3_analyzer, ...) run tclsh.
+ln -sf tclsh9.1 "${COOKBOOK_STAGE}/usr/bin/tclsh"
+"""

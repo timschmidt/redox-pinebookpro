@@ -1,0 +1,19 @@
+[package]
+name = "rk3399-audiod"
+description = "Pinebook Pro (RK3399) audio: ES8316 codec, I2S1 and PL330 DMA"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+audiod = { path = "../../../audiod" }
+common = { path = "../../common" }
+daemon = { path = "../../../daemon" }
+libredox.workspace = true
+log.workspace = true
+redox_event.workspace = true
+redox_syscall = { workspace = true, features = ["std"] }
+redox-scheme.workspace = true
+scheme-utils = { path = "../../../scheme-utils" }
+
+[lints]
+workspace = true

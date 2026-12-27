@@ -1,0 +1,29 @@
+[package]
+description = "High-level graphics function library for SDL (API version 1.2)"
+
+[source]
+tar = "https://sourceforge.net/projects/sdlgfx/files/SDL_gfx-2.0.27.tar.gz"
+blake3 = "6fe0ff88b5084d56e2c9259e50ef2eab14db4c8bc2fa7a4719a3adb4178e266f"
+script = """
+GNU_CONFIG_GET config.sub
+# Not autogen.sh: it expects sdl.m4 in /usr/local and does not install the
+# compile/missing helpers that newer automake requires.
+autotools_recursive_regenerate
+"""
+
+[build]
+template = "custom"
+dependencies = [
+    "sdl1",
+    "liborbital",
+    "libiconv",
+]
+script = """
+DYNAMIC_INIT
+COOKBOOK_CONFIGURE_FLAGS+=(
+  --disable-mmx
+  --disable-sdltest
+  --with-sdl-prefix="${COOKBOOK_SYSROOT}/usr"
+)
+cookbook_configure
+"""

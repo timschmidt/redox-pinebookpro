@@ -1,0 +1,86 @@
+--- a/src/mount/redox/resource.rs
++++ b/src/mount/redox/resource.rs
+@@ -163,6 +163,27 @@
+     ) -> Result<DirentBuf<&'buf mut [u8]>>;
+ }
+ 
++/// `tv_nsec` values of futimens/utimensat: set the time to now, or leave it.
++const UTIME_NOW: i64 = (1 << 30) - 1;
++const UTIME_OMIT: i64 = (1 << 30) - 2;
++
++/// The (seconds, nanoseconds) a futimens time asks for: `None` for
++/// UTIME_OMIT, the current time for UTIME_NOW (both were stored as is: a
++/// NULL `times`, meaning "now", set the time to 1970).
++fn requested_time(time: TimeSpec) -> Result<Option<(u64, u32)>> {
++    match time.tv_nsec as i64 {
++        UTIME_OMIT => Ok(None),
++        UTIME_NOW => {
++            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
++            Ok(Some((now.as_secs(), now.subsec_nanos())))
++        }
++        nsec if (0..1_000_000_000).contains(&nsec) => {
++            Ok(Some((time.tv_sec as u64, nsec as u32)))
++        }
++        _ => Err(Error::new(EINVAL)),
++    }
++}
++
+ pub struct Entry {
+     pub node_ptr: TreePtr<Node>,
+     pub name: String,
+@@ -279,17 +300,19 @@
+                 let mut node_changed = false;
+ 
+                 let old_mtime = node.data().mtime();
+-                let new_mtime = (mtime.tv_sec as u64, mtime.tv_nsec as u32);
+-                if old_mtime != new_mtime {
+-                    node.data_mut().set_mtime(new_mtime.0, new_mtime.1);
+-                    node_changed = true;
++                if let Some(new_mtime) = requested_time(mtime)? {
++                    if old_mtime != new_mtime {
++                        node.data_mut().set_mtime(new_mtime.0, new_mtime.1);
++                        node_changed = true;
++                    }
+                 }
+ 
+                 let old_atime = node.data().atime();
+-                let new_atime = (atime.tv_sec as u64, atime.tv_nsec as u32);
+-                if old_atime != new_atime {
+-                    node.data_mut().set_atime(new_atime.0, new_atime.1);
+-                    node_changed = true;
++                if let Some(new_atime) = requested_time(atime)? {
++                    if old_atime != new_atime {
++                        node.data_mut().set_atime(new_atime.0, new_atime.1);
++                        node_changed = true;
++                    }
+                 }
+ 
+                 if node_changed {
+@@ -800,17 +823,19 @@
+                 let mut node_changed = false;
+ 
+                 let old_mtime = node.data().mtime();
+-                let new_mtime = (mtime.tv_sec as u64, mtime.tv_nsec as u32);
+-                if old_mtime != new_mtime {
+-                    node.data_mut().set_mtime(new_mtime.0, new_mtime.1);
+-                    node_changed = true;
++                if let Some(new_mtime) = requested_time(mtime)? {
++                    if old_mtime != new_mtime {
++                        node.data_mut().set_mtime(new_mtime.0, new_mtime.1);
++                        node_changed = true;
++                    }
+                 }
+ 
+                 let old_atime = node.data().atime();
+-                let new_atime = (atime.tv_sec as u64, atime.tv_nsec as u32);
+-                if old_atime != new_atime {
+-                    node.data_mut().set_atime(new_atime.0, new_atime.1);
+-                    node_changed = true;
++                if let Some(new_atime) = requested_time(atime)? {
++                    if old_atime != new_atime {
++                        node.data_mut().set_atime(new_atime.0, new_atime.1);
++                        node_changed = true;
++                    }
+                 }
+ 
+                 if node_changed {

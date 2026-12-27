@@ -1,0 +1,11 @@
+[package]
+description = "Command-line utility for debugging the system"
+
+# A rewrite for the kernel's trace sessions (procmgr's /scheme/proc/trace/PID):
+# the upstream strace-redox uses proc handles the kernel no longer has.
+[source]
+git = "@PBP_ROOT@/strace-redox"
+branch = "pinebookpro"
+
+[build]
+template = "cargo"

@@ -1,0 +1,18 @@
+--- a/src/mount/redox/resource.rs	2026-12-17 07:09:27.354423350 -0500
++++ b/src/mount/redox/resource.rs	2026-12-17 07:09:27.355578491 -0500
+@@ -634,6 +634,15 @@
+         tx: &mut Transaction<D>,
+     ) -> Result<usize> {
+         //dbg!(&self.fmaps);
++        // A private mapping's writes are copied on write by the kernel and
++        // never reach the file: they need no write access (POSIX allows
++        // PROT_WRITE with MAP_PRIVATE on an O_RDONLY file) and must not be
++        // synced back on munmap.
++        let flags = if flags.contains(syscall::flag::MAP_SHARED) {
++            flags
++        } else {
++            flags & !PROT_WRITE
++        };
+         let accmode = self.flags & O_ACCMODE;
+         if flags.contains(PROT_READ) && !(accmode == O_RDWR || accmode == O_RDONLY) {
+             return Err(Error::new(EBADF));

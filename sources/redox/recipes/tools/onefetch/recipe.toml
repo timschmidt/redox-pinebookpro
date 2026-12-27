@@ -1,0 +1,17 @@
+[package]
+description = "Displays a one-page terminal summary of a Git repository"
+
+[source]
+git = "https://github.com/o2sh/onefetch"
+[build]
+template = "custom"
+script = """
+# Build scripts and proc macros run on the host: don't use the cross compiler
+# for them (psm assembles x86_64 code).
+export CC_x86_64_unknown_linux_gnu=cc
+# ... nor the target-only flags (-mno-outline-atomics in CPPFLAGS): keep
+# them for the target only.
+reexport_flags
+unset CPPFLAGS CFLAGS CXXFLAGS
+cookbook_cargo
+"""

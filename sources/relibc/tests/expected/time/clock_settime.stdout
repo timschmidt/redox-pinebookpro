@@ -1,0 +1,4 @@
+monotonic: -1 Invalid argument
+bad nsec: -1 Invalid argument
+realtime: ok, drift ok: 1
+settimeofday: ok

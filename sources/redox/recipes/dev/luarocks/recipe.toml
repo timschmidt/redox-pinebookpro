@@ -1,0 +1,36 @@
+[package]
+description = "Package manager for Lua programming language"
+
+[source]
+git = "https://github.com/luarocks/luarocks.git"
+shallow_clone = true
+[build]
+template = "custom"
+dependencies = [
+"lua54"
+]
+script = """
+DYNAMIC_INIT
+COOKBOOK_CONFIGURE_FLAGS=(
+    --prefix=/usr
+    --sysconfdir=/etc
+    --with-lua-include=$COOKBOOK_SYSROOT/include
+    --with-lua-bin=$COOKBOOK_SYSROOT/bin
+    --with-lua-lib=$COOKBOOK_SYSROOT/lib
+)
+cd "${COOKBOOK_SOURCE}"
+"${COOKBOOK_CONFIGURE}" "${COOKBOOK_CONFIGURE_FLAGS[@]}"
+# configure finds the version by running the target's lua, which it cannot
+# do here (and --lua-version makes it fail instead).
+sed -i 's/^LUA_VERSION=$/LUA_VERSION=5.4/' config.unix
+grep -qx "LUA_VERSION=5.4" config.unix
+"${COOKBOOK_MAKE}" -j "${COOKBOOK_MAKE_JOBS}" "${COOKBOOK_MAKE_FLAGS[@]}"
+"${COOKBOOK_MAKE}" install DESTDIR="${COOKBOOK_STAGE}" "${COOKBOOK_MAKE_FLAGS[@]}"
+# configure wants the Lua directories on the build machine: point the
+# installed scripts (#!) and configuration at the target's /usr.
+grep -rlF "${COOKBOOK_SYSROOT}" "${COOKBOOK_STAGE}" | xargs -r sed -i "s|${COOKBOOK_SYSROOT}|/usr|g"
+if grep -rqF "${COOKBOOK_SYSROOT}" "${COOKBOOK_STAGE}"; then
+    echo "luarocks: build paths left in the package" >&2
+    exit 1
+fi
+"""

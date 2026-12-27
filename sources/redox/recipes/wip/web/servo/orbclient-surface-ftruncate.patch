@@ -1,0 +1,16 @@
+--- a/src/sys/orbital.rs
++++ b/src/sys/orbital.rs
+@@ -580,8 +580,12 @@
+         self.unmap();
+ 
+         let size = (self.w * self.h) as usize;
++        let fd = self.file().as_raw_fd() as usize;
++        // The shm object starts empty: size it before mapping (as
++        // orbclient 0.4 does), or the mapping fails with ERANGE.
++        let _ = redox::ftruncate(fd, size * mem::size_of::<Color>());
+         let address = redox::mmap(redox::MmapArgs {
+-            fd: self.file().as_raw_fd() as usize,
++            fd,
+             offset: 0,
+             length: size * mem::size_of::<Color>(),
+             flags: flag::MAP_SHARED,

@@ -1,0 +1,4 @@
+name=ClassiCube
+category=Games
+binary=/usr/bin/classicube
+icon=/usr/share/icons/apps/classicube.png

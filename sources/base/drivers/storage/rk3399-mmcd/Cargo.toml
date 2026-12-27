@@ -1,0 +1,19 @@
+[package]
+name = "rk3399-mmcd"
+description = "Rockchip RK3399 SD (DesignWare MSHC) and eMMC (Arasan SDHCI 5.1) storage driver"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+fdt.workspace = true
+log.workspace = true
+common = { path = "../../common" }
+daemon = { path = "../../../daemon" }
+driver-block = { path = "../driver-block" }
+
+libredox.workspace = true
+redox_syscall = { workspace = true, features = ["std"] }
+redox_event.workspace = true
+
+[lints]
+workspace = true

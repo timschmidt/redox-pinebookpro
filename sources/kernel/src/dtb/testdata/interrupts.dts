@@ -1,0 +1,26 @@
+/dts-v1/;
+/ {
+    interrupt-parent = <&gic>;
+    gic: interrupt-controller@fee00000 {
+        compatible = "arm,gic-v3";
+        interrupt-controller;
+        #interrupt-cells = <4>;
+        #address-cells = <0>;
+        interrupts = <1 9 4 0>;
+    };
+    serial@ff1a0000 { interrupts = <0 100 4 0>; };
+    timer { interrupts = <1 13 8 0>, <1 14 8 0>, <1 11 8 0>, <1 10 8 0>; };
+    gpio: gpio {
+        interrupt-controller;
+        #interrupt-cells = <2>;
+        #address-cells = <0>;
+        interrupts = <0 60 4 0>;
+    };
+    bus {
+        interrupt-parent = <&gpio>;
+        device { interrupts = <7 4>; };
+    };
+    extended { interrupts-extended = <&gic 0 100 4 0>, <&gpio 8 1>; };
+    truncated { interrupts = <0 100 4>; };
+    truncated-extended { interrupts-extended = <&gic 0 100>; };
+};

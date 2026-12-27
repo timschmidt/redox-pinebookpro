@@ -1,0 +1,237 @@
+// This file is part of the uutils util-linux package.
+//
+// For the full copyright and license information, please view the LICENSE
+// file that was distributed with this source code.
+// spell-checker:ignore (words) symdir somefakedir
+
+use uutests::at_and_ucmd;
+#[cfg(unix)]
+use uutests::new_ucmd;
+#[cfg(unix)]
+use uutests::util::TestScenario;
+#[cfg(unix)]
+use uutests::util_name;
+
+#[cfg(all(unix, not(target_os = "macos")))]
+use regex::Regex;
+
+#[test]
+#[cfg(unix)]
+fn test_invalid_arg() {
+    new_ucmd!().arg("--definitely-invalid").fails().code_is(1);
+}
+
+#[test]
+#[cfg(all(unix, not(target_os = "macos")))]
+fn test_last() {
+    let regex = Regex::new("still running|still logged in").unwrap();
+    TestScenario::new(util_name!())
+        .ucmd()
+        .arg("--file")
+        .arg("last.input.1")
+        .succeeds()
+        .stdout_matches(&regex);
+}
+
+#[test]
+#[cfg(all(unix, not(target_os = "macos")))]
+fn test_limit_arg() {
+    let line_check = |input: &str| input.lines().count() == 3;
+    new_ucmd!()
+        .arg("--file")
+        .arg("last.input.1")
+        .arg("--limit=1")
+        .succeeds()
+        .stdout_str_check(line_check);
+}
+
+#[test]
+// The -x flag generally adds two rows "shutdown" and "runlevel"
+// "shutdown" cannot be checked for since not every machine will have shutdown
+// "runlevel" only makes sense for Linux systems, so only Linux is included for
+// this test.
+#[cfg(target_os = "linux")]
+#[ignore = "fails on Arch Linux"]
+fn test_system_arg() {
+    new_ucmd!().arg("-x").succeeds().stdout_contains("runlevel");
+}
+
+#[test]
+#[cfg(all(unix, not(target_os = "macos")))]
+fn test_timestamp_format_no_time() {
+    let regex = Regex::new(" [0-9][0-9]:[0-9][0-9] ").unwrap();
+    new_ucmd!()
+        .arg("--file")
+        .arg("last.input.1")
+        .arg("--time-format=notime")
+        .succeeds()
+        .stdout_contains("ferris")
+        .stdout_does_not_match(&regex);
+}
+
+#[test]
+#[cfg(all(unix, not(target_os = "macos")))]
+fn test_timestamp_format_short() {
+    let regex = Regex::new(" [0-9][0-9]:[0-9][0-9] ").unwrap();
+    new_ucmd!()
+        .arg("--file")
+        .arg("last.input.1")
+        .arg("--time-format=short")
+        .succeeds()
+        .stdout_matches(&regex);
+}
+
+#[test]
+#[cfg(all(unix, not(target_os = "macos")))]
+fn test_timestamp_format_full() {
+    let regex = Regex::new(" [0-9][0-9]:[0-9][0-9]:[0-9][0-9] ").unwrap();
+    new_ucmd!()
+        .arg("--file")
+        .arg("last.input.1")
+        .arg("--time-format=full")
+        .succeeds()
+        .stdout_contains("ferris")
+        .stdout_matches(&regex);
+}
+
+// 2024-07-11T19:30:44+08:00
+#[test]
+#[cfg(all(unix, not(target_os = "macos")))]
+fn test_timestamp_format_iso() {
+    let regex =
+        Regex::new(" [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]")
+            .unwrap();
+    new_ucmd!()
+        .arg("--file")
+        .arg("last.input.1")
+        .arg("--time-format=iso")
+        .succeeds()
+        .stdout_contains("ferris")
+        .stdout_matches(&regex);
+}
+
+#[test]
+#[cfg(all(unix, not(target_os = "macos")))]
+fn test_short_invalid_utmp_file() {
+    let (at, mut ucmd) = at_and_ucmd!();
+    let file = "testfile";
+    // Random bytes
+    let data = [
+        4, 5, 6, 16, 8, 13, 2, 12, 5, 3, 11, 5, 1, 13, 1, 1, 0, 9, 5, 5, 2, 8, 4,
+    ];
+    at.write_bytes(file, &data);
+
+    let regex = Regex::new(r"\n\S*\sbegins\s*(Mon|Tue|Wed|Thu|Fri|Sat|Sun)\s*(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s*[0-9][0-9]?\s*[0-9][0-9]:[0-9][0-9]:[0-9][0-9]\s*[0-9]*")
+            .unwrap();
+
+    ucmd.arg(format!("--file={file}"))
+        .succeeds()
+        .stdout_matches(&regex);
+}
+
+#[test]
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "openbsd")))]
+fn test_display_hostname_last_column() {
+    let output_expected = vec![
+        "ferris   tty2         Sat Mar  8 16:29   still logged in  :0",
+        "ferris   tty2         Sat Mar  8 16:24 - 16:29 (00:04)    :0",
+        "reboot   system boot  Sat Mar  8 16:24   still running    6.8.0-55-generic",
+    ];
+
+    let hostlast_arg = "--hostlast";
+    let result = new_ucmd!()
+        .arg("--file")
+        .arg("last.input.1")
+        .arg(hostlast_arg)
+        .arg("-n")
+        .arg("3")
+        .succeeds();
+
+    // Keep only the three 1st lines to compare easier with the expected output (so without the information about the begin date of file)
+    let output_result: Vec<_> = result.stdout_str().lines().take(3).collect();
+
+    assert_eq!(output_expected, output_result);
+}
+
+#[test]
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "openbsd")))]
+fn test_since_only_shows_entries_after_time() {
+    let expected_entry_time = "16:29";
+    let unexpected_entry_time = "16:24";
+
+    let result = new_ucmd!()
+        .arg("--file")
+        .arg("last.input.1")
+        .arg("--since")
+        .arg("2025-03-08 16:28")
+        .succeeds();
+
+    // The "begins" line after the entries shows the first record, 16:24:36
+    let entries = result.stdout_str().split("\n\n").next().unwrap();
+    assert!(entries.contains(expected_entry_time));
+    assert!(!entries.contains(unexpected_entry_time));
+}
+
+#[test]
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "openbsd")))]
+fn test_until_only_shows_entries_before_time() {
+    let expected_entry_time = "16:24";
+    let unexpected_entry_time = "16:29";
+
+    new_ucmd!()
+        .arg("--file")
+        .arg("last.input.1")
+        .arg("--until")
+        .arg("2025-03-08 16:28")
+        .succeeds()
+        .stdout_contains(expected_entry_time)
+        .stdout_does_not_contain(unexpected_entry_time);
+}
+
+#[test]
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "openbsd")))]
+fn test_begins_is_the_first_record_when_records_are_skipped() {
+    for args in [&["-n", "1"][..], &["--since", "2025-03-08 16:28"][..]] {
+        new_ucmd!()
+            .env("TZ", "UTC")
+            .arg("--file")
+            .arg("last.input.1")
+            .args(args)
+            .succeeds()
+            .stdout_contains("last.input.1 begins Sat Mar  8 16:24:36 2025");
+    }
+}
+
+#[test]
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "openbsd")))]
+fn test_time_zone_behind_utc() {
+    // A POSIX TZ string: UTC-6, with no daylight saving time
+    new_ucmd!()
+        .env("TZ", "CST6")
+        .arg("--file")
+        .arg("last.input.1")
+        .succeeds()
+        .stdout_contains("reboot   system boot  6.8.0-55-generic Sat Mar  8 10:24   still running")
+        .stdout_contains("last.input.1 begins Sat Mar  8 10:24:36 2025");
+}
+
+#[test]
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "openbsd")))]
+fn test_timestamp_format_iso_offset_sign() {
+    for (tz, time) in [
+        ("CST6", "2025-03-08T10:24:36-06:00"),
+        ("UTC", "2025-03-08T16:24:36+00:00"),
+        ("JST-9", "2025-03-09T01:24:36+09:00"),
+    ] {
+        new_ucmd!()
+            .env("TZ", tz)
+            .arg("--file")
+            .arg("last.input.1")
+            .arg("--time-format=iso")
+            .succeeds()
+            .stdout_contains(format!(
+                "reboot   system boot  6.8.0-55-generic {time}   still running"
+            ))
+            .stdout_contains(format!("last.input.1 begins {time}"));
+    }
+}

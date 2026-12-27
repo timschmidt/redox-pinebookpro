@@ -1,0 +1,133 @@
+diff --git a/src/uu/uptime/src/platform/unix.rs b/src/uu/uptime/src/platform/unix.rs
+index 21f4b8a83..70de4d0c5 100644
+--- a/src/uu/uptime/src/platform/unix.rs
++++ b/src/uu/uptime/src/platform/unix.rs
+@@ -13,11 +13,11 @@ use clap::{Arg, ArgAction, ArgMatches, Command, ValueHint, builder::ValueParser}
+ use std::ffi::OsString;
+ use std::io::{Write, stdout};
+ use uucore::error::UResult;
+-#[cfg(not(any(target_os = "openbsd", target_os = "android")))]
++#[cfg(not(any(target_os = "openbsd", target_os = "android", target_os = "redox")))]
+ use uucore::libc::time_t;
+ use uucore::translate;
+ use uucore::uptime::get_uptime;
+-#[cfg(not(any(target_os = "openbsd", target_os = "android")))]
++#[cfg(not(any(target_os = "openbsd", target_os = "android", target_os = "redox")))]
+ use uucore::utmpx::{BOOT_TIME, USER_PROCESS, Utmpx};
+ 
+ use crate::{UptimeError, options, print_loadavg, print_nusers, print_time, print_uptime};
+@@ -47,12 +47,12 @@ pub(crate) fn maybe_uptime_from_file(matches: &ArgMatches) -> Option<UResult<()>
+ /// `BOOT_TIME` record where utmpx is available (on OpenBSD, from
+ /// [`get_uptime`] directly).
+ pub(crate) fn system_uptime_seconds() -> UResult<i64> {
+-    #[cfg(not(any(target_os = "openbsd", target_os = "android")))]
++    #[cfg(not(any(target_os = "openbsd", target_os = "android", target_os = "redox")))]
+     {
+         let (boot_time, _) = process_utmpx(None);
+         get_uptime(boot_time)
+     }
+-    #[cfg(any(target_os = "openbsd", target_os = "android"))]
++    #[cfg(any(target_os = "openbsd", target_os = "android", target_os = "redox"))]
+     get_uptime(None)
+ }
+ 
+@@ -114,7 +114,7 @@ fn uptime_with_file(file_path: &OsString) -> UResult<()> {
+     print_time()?;
+     let user_count;
+ 
+-    #[cfg(not(any(target_os = "openbsd", target_os = "android")))]
++    #[cfg(not(any(target_os = "openbsd", target_os = "android", target_os = "redox")))]
+     {
+         let (boot_time, count) = process_utmpx(Some(file_path));
+         if let Some(time) = boot_time {
+@@ -128,7 +128,7 @@ fn uptime_with_file(file_path: &OsString) -> UResult<()> {
+         user_count = count;
+     }
+ 
+-    #[cfg(any(target_os = "openbsd", target_os = "android"))]
++    #[cfg(any(target_os = "openbsd", target_os = "android", target_os = "redox"))]
+     {
+         let upsecs = get_uptime(None)?;
+         if upsecs >= 0 {
+@@ -144,7 +144,7 @@ fn uptime_with_file(file_path: &OsString) -> UResult<()> {
+             user_count =
+                 uucore::uptime::get_nusers(file_path.to_str().expect("invalid utmp path file"));
+         }
+-        #[cfg(target_os = "android")]
++        #[cfg(any(target_os = "android", target_os = "redox"))]
+         {
+             user_count = 0;
+         }
+@@ -156,7 +156,7 @@ fn uptime_with_file(file_path: &OsString) -> UResult<()> {
+     Ok(())
+ }
+ 
+-#[cfg(not(any(target_os = "openbsd", target_os = "android")))]
++#[cfg(not(any(target_os = "openbsd", target_os = "android", target_os = "redox")))]
+ fn process_utmpx(file: Option<&OsString>) -> (Option<time_t>, usize) {
+     let mut nusers = 0;
+     let mut boot_time = None;
+diff --git a/src/uucore/src/lib/features/uptime/unix.rs b/src/uucore/src/lib/features/uptime/unix.rs
+index 686b26fd0..d00287c06 100644
+--- a/src/uucore/src/lib/features/uptime/unix.rs
++++ b/src/uucore/src/lib/features/uptime/unix.rs
+@@ -88,11 +88,21 @@ pub fn get_uptime(_boot_time: Option<time_t>) -> UResult<i64> {
+ /// # Returns
+ ///
+ /// Returns a UResult with the uptime in seconds if successful, otherwise an UptimeError.
++/// Redox: seconds since boot, which its monotonic clock counts.
++#[cfg(target_os = "redox")]
++#[allow(clippy::unnecessary_wraps, reason = "same signature as elsewhere")]
++pub fn get_uptime(_boot_time: Option<time_t>) -> UResult<i64> {
++    use rustix::time::{ClockId, clock_gettime};
++
++    Ok(clock_gettime(ClockId::Monotonic).tv_sec as i64)
++}
++
+ #[cfg(not(any(
+     target_os = "linux",
+     target_os = "android",
+     target_os = "fuchsia",
+     target_os = "openbsd",
++    target_os = "redox",
+ )))]
+ pub fn get_uptime(boot_time: Option<time_t>) -> UResult<i64> {
+     use crate::utmpx::BOOT_TIME;
+@@ -162,7 +172,7 @@ pub fn get_uptime(boot_time: Option<time_t>) -> UResult<i64> {
+ /// # Returns
+ ///
+ /// Returns the number of users currently logged in if successful, otherwise 0.
+-#[cfg(not(any(target_os = "openbsd", target_os = "android")))]
++#[cfg(not(any(target_os = "openbsd", target_os = "android", target_os = "redox")))]
+ // see: https://gitlab.com/procps-ng/procps/-/blob/4740a0efa79cade867cfc7b32955fe0f75bf5173/library/uptime.c#L63-L115
+ pub fn get_nusers() -> usize {
+     use crate::utmpx::USER_PROCESS;
+@@ -208,11 +218,12 @@ pub fn get_nusers(file: &str) -> usize {
+ /// [`super::get_formatted_nusers`]. On OpenBSD the default source is
+ /// `/var/run/utmp`.
+ pub(crate) fn default_nusers() -> usize {
+-    #[cfg(not(any(target_os = "openbsd", target_os = "android")))]
++    #[cfg(not(any(target_os = "openbsd", target_os = "android", target_os = "redox")))]
+     return get_nusers();
+     #[cfg(target_os = "openbsd")]
+     return get_nusers("/var/run/utmp");
+-    #[cfg(target_os = "android")]
++    // No utmp(x) login records.
++    #[cfg(any(target_os = "android", target_os = "redox"))]
+     return 0;
+ }
+ 
+@@ -225,7 +236,13 @@ pub(crate) fn default_nusers() -> usize {
+ #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+ pub fn get_loadavg() -> UResult<(f64, f64, f64)> {
+     use core::ffi::c_double;
++    #[cfg(not(target_os = "redox"))]
+     use libc::getloadavg;
++    // relibc has it; the libc crate does not declare it for Redox.
++    #[cfg(target_os = "redox")]
++    unsafe extern "C" {
++        fn getloadavg(loadavg: *mut c_double, nelem: core::ffi::c_int) -> core::ffi::c_int;
++    }
+ 
+     let mut avg: [c_double; 3] = [0.0; 3];
+     // SAFETY: checked whether it returns -1

@@ -1,0 +1,15 @@
+#TODO compiled but not tested
+[source]
+git = "https://github.com/igor-petruk/scriptisto"
+rev = "511875fe6"
+shallow_clone = true
+patches = [
+    "redox.patch"
+]
+script = """
+# libc 0.2.155 and older declare c_char as i8 on every Redox target, but it is
+# u8 on aarch64 (as core::ffi::c_char), so uzers and exec fail to build.
+cargo update --offline -p libc --precise 0.2.191 || cargo update -p libc --precise 0.2.191
+"""
+[build]
+template = "cargo"

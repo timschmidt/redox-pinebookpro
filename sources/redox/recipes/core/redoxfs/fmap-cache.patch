@@ -1,0 +1,81 @@
+diff --git a/src/mount/redox/resource.rs b/src/mount/redox/resource.rs
+index 3d23532..340773b 100644
+--- a/src/mount/redox/resource.rs
++++ b/src/mount/redox/resource.rs
+@@ -451,13 +451,21 @@ impl FileMmapInfo {
+     pub fn in_use(&self) -> bool {
+         self.open_fds > 0 || self.ranges.iter().any(|(_, fmap)| fmap.rc > 0)
+     }
++}
+ 
+-    pub fn stale(&self) -> bool {
+-        // TODO: should this be any?
+-        // TODO: stale by duration/memory pressure
+-        self.ranges
+-            .iter()
+-            .all(|(_, fmap)| fmap.version != self.version)
++/// Drops the cached pages of a node that is no longer open or mapped.
++///
++/// They must not outlive that: nothing would invalidate them when the node
++/// is deleted and its id reused by a new file (which would then be mapped
++/// with the old file's contents) or when it is truncated.
++pub fn release_fmap(fmaps: &mut Fmaps, id: u32) {
++    let Some(info) = fmaps.remove(&id) else {
++        return;
++    };
++    if !info.base.is_null() {
++        if let Err(e) = unsafe { libredox::call::munmap(info.base as *mut _, info.size) } {
++            log::error!("Munmap error {e}");
++        }
+     }
+ }
+ 
+@@ -516,6 +524,14 @@ impl<D: Disk> Resource<D> for FileResource {
+         }
+         if let Some(fmap_info) = fmaps.get_mut(&self.node_ptr.id()) {
+             if !fmap_info.base.is_null() {
++                // The cache holds whole pages: never return what lies past
++                // the end of the file.
++                let size = block_on(tx.read_tree(self.node_ptr))?.data().size();
++                if offset >= size {
++                    return Ok(0);
++                }
++                let len = buf.len().min((size - offset) as usize);
++                let buf = &mut buf[..len];
+                 let requested_end = offset + buf.len() as u64;
+                 let mut next_offset = offset;
+                 let mut cacheable = true;
+@@ -727,16 +742,7 @@ impl<D: Disk> Resource<D> for FileResource {
+             // Notify filesystem of close
+             block_on(tx.on_close_node(self.node_ptr))?;
+ 
+-            // if this fmap version is outdated it's no use
+-            if fmap_info.stale() {
+-                let fmap = fmaps
+-                    .remove(&self.node_ptr.id())
+-                    .expect("fmap_info must exist");
+-
+-                if let Err(e) = unsafe { libredox::call::munmap(fmap.base as *mut _, fmap.size) } {
+-                    log::error!("Munmap error {e}");
+-                }
+-            }
++            release_fmap(fmaps, self.node_ptr.id());
+         }
+ 
+         Ok(())
+diff --git a/src/mount/redox/scheme.rs b/src/mount/redox/scheme.rs
+index a140e59..e497a45 100644
+--- a/src/mount/redox/scheme.rs
++++ b/src/mount/redox/scheme.rs
+@@ -1190,10 +1190,7 @@ impl<'sock, D: Disk> SchemeSync for FileScheme<'sock, D> {
+                 log::error!("failed to close node {}: {}", node_ptr.id(), err);
+             }
+ 
+-            /*TODO: leaks memory, but why?
+-            // Remove from fmap list
+-            self.fmap.remove(&node_ptr.id());
+-            */
++            super::resource::release_fmap(&mut self.fmap, node_ptr.id());
+         }
+     }
+ 

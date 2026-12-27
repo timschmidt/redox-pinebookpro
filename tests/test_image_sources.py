@@ -1,0 +1,75 @@
+"""Exercise the public source tree in a new build directory without the network."""
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import tomllib
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+SETUP = ROOT / "scripts/setup-pinebookpro.py"
+
+
+def git(path, *args):
+    return subprocess.check_output(["git", "-C", path, *args], text=True).strip()
+
+
+class ImageSources(unittest.TestCase):
+    def test_fresh_setup(self):
+        with tempfile.TemporaryDirectory() as directory:
+            dest = Path(directory).resolve()
+            subprocess.run([sys.executable, SETUP, dest], check=True)
+            redox = dest / "redox"
+            for compiler in ("gcc", "g++"):
+                alias = dest / ".build/bin" / ("x86_64-linux-gnu-" + compiler)
+                if alias.is_symlink():
+                    subprocess.run([alias, "--version"], check=True, stdout=subprocess.DEVNULL)
+            snapshots = json.loads((ROOT / "sources/revisions.json").read_text())
+            for name, meta in snapshots.items():
+                # These forks have path substitutions, expanded gitlinks or added locks.
+                if name in {"redox", "extrautils", "uutils-procps", "relibc", "strace-redox"}:
+                    continue
+                parent, _, child = name.partition("/")
+                self.assertEqual(git(dest / parent, "rev-parse", "HEAD:" + child),
+                                 meta["tree"], name)
+
+            full = tomllib.loads((redox / "config/aarch64/pinebookpro/full.toml").read_text())
+            self.assertIn("BOARD=pinebookpro", (redox / ".config").read_text())
+            self.assertIn("ARCH=aarch64", (redox / ".config").read_text())
+            locks = tomllib.loads((redox / "cookbook.lock").read_text())["recipes"]
+            for name in ("installer", "redoxfs"):
+                recipe = redox / "recipes/core" / name / "recipe.toml"
+                self.assertEqual(tomllib.loads(recipe.read_text())["source"]["rev"],
+                                 locks[name]["gitrev"])
+
+            origins = set()
+            for recipe in (redox / "recipes").rglob("recipe.toml"):
+                if 'git = "/' not in recipe.read_text():
+                    continue
+                source = tomllib.loads(recipe.read_text())["source"]
+                origin = Path(source["git"])
+                self.assertEqual(origin.parent, dest)
+                self.assertEqual(source["branch"], git(origin, "branch", "--show-current"))
+                self.assertEqual(full["packages"][recipe.parent.name], "source")
+                origins.add(origin.name)
+            self.assertEqual(origins, {n for n in snapshots if "/" not in n} -
+                             {"redox", "filetime", "filetime-0.2.24", "libc", "sysinfo"})
+
+            for fork, dep in (("extrautils", "filetime-0.2.24"), ("uutils-procps", "sysinfo")):
+                url = (dest / dep).as_uri()
+                self.assertIn(url, (dest / fork / "Cargo.toml").read_text())
+                self.assertIn(url + "?branch=pinebookpro#" + git(dest / dep, "rev-parse", "HEAD"),
+                              (dest / fork / "Cargo.lock").read_text())
+            for patch in ("redox-preserve.patch", "redox-libc-termios.patch"):
+                text = (redox / "recipes/core/uutils" / patch).read_text()
+                self.assertIn((dest / "filetime").as_uri(), text)
+            self.assertIn((dest / "libc").as_uri(), text)
+
+            repeat = subprocess.run([sys.executable, SETUP, dest], capture_output=True, text=True)
+            self.assertNotEqual(repeat.returncode, 0)
+            self.assertIn("Refusing to replace", repeat.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

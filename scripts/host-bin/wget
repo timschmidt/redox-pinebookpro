@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# wget2 (Fedora) rejects output paths containing "..", which the cookbook
+# uses for recipes that share a source (e.g. ncursesw -> ../ncurses).
+# Normalize the -O argument and run the system wget.
+args=()
+while [ $# -gt 0 ]; do
+    if [ "$1" = "-O" ] && [ $# -gt 1 ]; then
+        args+=("-O" "$(realpath -m -- "$2")")
+        shift 2
+        continue
+    fi
+    args+=("$1")
+    shift
+done
+exec /usr/bin/wget "${args[@]}"

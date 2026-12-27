@@ -1,0 +1,25 @@
+# C header spec: ISO C11 7.28 Unicode utilities <uchar.h>
+#
+# - "The header <uchar.h> declares types and functions for manipulating
+#   Unicode characters." It defines mbstate_t and size_t as <wchar.h> does.
+sys_includes = ["stddef.h", "stdint.h", "wchar.h"]
+include_guard = "_RELIBC_UCHAR_H"
+after_includes = """
+#ifndef __cplusplus
+typedef uint_least16_t char16_t;
+typedef uint_least32_t char32_t;
+#endif
+
+#define __STDC_UTF_16__ 1
+#define __STDC_UTF_32__ 1
+"""
+language = "C"
+style = "Tag"
+no_includes = true
+cpp_compat = true
+
+[export]
+exclude = ["char16_t", "char32_t"]
+
+[enum]
+prefix_with_name = true

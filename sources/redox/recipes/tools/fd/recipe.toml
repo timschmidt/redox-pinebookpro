@@ -1,0 +1,15 @@
+[package]
+description = "User-friendly alternative to UNIX \"find\", written in Rust"
+
+[source]
+git = "https://github.com/sharkdp/fd.git"
+rev = "b2a287b3993768e0ec52f0852916917f23fb2a38" # v10.5.2
+# --owner by name: nix has no User/Group on Redox; use relibc's
+# getpwnam_r/getgrnam_r through libc.
+patches = ["redox-owner.patch"]
+
+[build]
+template = "cargo"
+# Without jemalloc (the default use-jemalloc feature), which does not build
+# for Redox; the system allocator is used instead.
+cargoflags = ["--no-default-features", "--features", "completions"]

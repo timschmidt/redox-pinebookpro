@@ -1,0 +1,24 @@
+[package]
+description = "Tool for filtering and transforming text (GNU version)"
+
+[source]
+tar = "https://ftp.gnu.org/gnu/sed/sed-4.4.tar.xz"
+blake3 = "a88c12b2b4304e53e3c7ae2eb0499d02e28873c1b9e1a6871e5347c6886a1ecd"
+patches = [
+    "sed.patch"
+]
+
+[build]
+template = "custom"
+script = """
+DYNAMIC_INIT
+COOKBOOK_CONFIGURE_FLAGS+=(
+    # Cross-compiling, gnulib guesses wrong about relibc (see gnu-grep and
+    # diffutils): its "C" locale is UTF-8, and gettimeofday/tzset don't
+    # clobber localtime's buffer.
+    gl_cv_C_locale_sans_EILSEQ=yes
+    gl_cv_func_gettimeofday_clobber=no
+    gl_cv_func_tzset_clobber=no
+)
+cookbook_configure
+"""

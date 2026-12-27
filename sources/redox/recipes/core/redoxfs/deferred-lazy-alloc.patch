@@ -1,0 +1,109 @@
+diff -ruN a/src/transaction.rs b/src/transaction.rs
+--- a/src/transaction.rs	2026-12-18 12:56:39.842027946 -0500
++++ b/src/transaction.rs	2026-12-18 14:12:45.887997907 -0500
+@@ -84,6 +84,16 @@
+     /// its changes to `write_cache`, newest last (the previous contents of
+     /// a block, or None if it was not there).
+     undo: Option<Vec<(BlockAddr, Option<Vec<u8>>)>>,
++    /// The allocator state before the current step first allocated or
++    /// freed a block (taken then: copying the allocator for every request,
++    /// most of which only read, was a measurable part of each).
++    alloc_saved: Option<AllocSaved>,
++}
++
++struct AllocSaved {
++    allocator: Option<Allocator>,
++    allocator_log: VecDeque<AllocEntry>,
++    deallocate_len: usize,
+ }
+ 
+ /// The state of a transaction that was left uncommitted, so that later
+@@ -112,9 +122,6 @@
+ pub(crate) struct Checkpoint {
+     header: Header,
+     header_changed: bool,
+-    allocator: Option<Allocator>,
+-    allocator_log: VecDeque<AllocEntry>,
+-    deallocate_len: usize,
+ }
+ 
+ impl<'a, D: Disk> Transaction<'a, D> {
+@@ -132,6 +139,7 @@
+                 write_cache: p.write_cache,
+                 changes: 0,
+                 undo: None,
++                alloc_saved: None,
+             },
+             None => {
+                 let header = fs.header;
+@@ -145,6 +153,7 @@
+                     write_cache: BTreeMap::new(),
+                     changes: 0,
+                     undo: None,
++                    alloc_saved: None,
+                 }
+             }
+         }
+@@ -163,6 +172,7 @@
+     /// undoes it).
+     pub(crate) fn checkpoint(&mut self) -> Option<Checkpoint> {
+         self.changes = 0;
++        self.alloc_saved = None;
+         if self.is_empty() {
+             self.undo = None;
+             return None;
+@@ -171,12 +181,20 @@
+         Some(Checkpoint {
+             header: self.header,
+             header_changed: self.header_changed,
+-            allocator: self.allocator.clone(),
+-            allocator_log: self.allocator_log.clone(),
+-            deallocate_len: self.deallocate.len(),
+         })
+     }
+ 
++    /// Before the current step first changes the allocator state.
++    fn save_alloc(&mut self) {
++        if self.undo.is_some() && self.alloc_saved.is_none() {
++            self.alloc_saved = Some(AllocSaved {
++                allocator: self.allocator.clone(),
++                allocator_log: self.allocator_log.clone(),
++                deallocate_len: self.deallocate.len(),
++            });
++        }
++    }
++
+     /// Undo the current step.
+     pub(crate) fn rollback(&mut self, checkpoint: Checkpoint) {
+         for (addr, old) in self.undo.take().unwrap_or_default().into_iter().rev() {
+@@ -191,9 +209,11 @@
+         }
+         self.header = checkpoint.header;
+         self.header_changed = checkpoint.header_changed;
+-        self.allocator = checkpoint.allocator;
+-        self.allocator_log = checkpoint.allocator_log;
+-        self.deallocate.truncate(checkpoint.deallocate_len);
++        if let Some(saved) = self.alloc_saved.take() {
++            self.allocator = saved.allocator;
++            self.allocator_log = saved.allocator_log;
++            self.deallocate.truncate(saved.deallocate_len);
++        }
+         self.changes = 0;
+     }
+ 
+@@ -265,6 +285,7 @@
+         meta: BlockMeta,
+     ) -> Result<BlockAddr> {
+         self.changes += 1;
++        self.save_alloc();
+         match self.allocator_mut().allocate(meta) {
+             Some(addr) => {
+                 self.allocator_log.push_back(AllocEntry::allocate(addr));
+@@ -284,6 +305,7 @@
+         // Remove from write_cache if it is there, since it no longer needs to be written
+         //TODO: for larger blocks do we need to check for sub-blocks in here?
+         self.changes += 1;
++        self.save_alloc();
+         self.cache_remove(addr);
+ 
+         // Search and remove the last matching entry in allocator_log

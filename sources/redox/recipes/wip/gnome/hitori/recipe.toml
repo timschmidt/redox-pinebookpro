@@ -1,0 +1,14 @@
+#TODO test
+[source]
+tar = "https://download.gnome.org/sources/hitori/44/hitori-44.0.tar.xz"
+script = """
+# The help pages need itstool on the build machine; Redox has no help viewer.
+sed -i "/subdir('help')/d" meson.build
+"""
+[build]
+template = "meson"
+dependencies = [
+    "glib",
+    "gtk3",
+    "cairo",
+]

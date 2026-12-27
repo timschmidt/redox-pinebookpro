@@ -1,0 +1,12 @@
+[unit]
+description = "OHCI/EHCI USB host controller driver (device tree generic-ohci/generic-ehci)"
+condition_architecture = ["aarch64"]
+requires_weak = ["00_devoverlay.service"]
+
+[service]
+# Without arguments ohcid drives every enabled generic-ohci and generic-ehci node of the
+# device tree (one process per controller, EHCI first) and exits quietly if there is none.
+# It lives in the rootfs because the USB class drivers it spawns (usbhidd, usbhubd,
+# usbscsid) are in /usr/lib/drivers.
+cmd = "/usr/lib/drivers/ohcid"
+type = "notify"

@@ -1,0 +1,21 @@
+#TODO fix bad wayland performance
+[source]
+git = "https://github.com/jackpot51/softbuffer.git"
+branch = "redox-wayland"
+shallow_clone = true
+[build]
+dependencies = [
+    "libwayland"
+]
+template = "custom"
+script = """
+DYNAMIC_INIT
+# The target-specific variable: a plain RUSTFLAGS would override the
+# DYNAMIC_INIT flags (and link statically).
+export "${REDOXER_RUSTFLAGS_KEY}=${!REDOXER_RUSTFLAGS_KEY} -lffi"
+cookbook_cargo_examples animation rectangle winit
+"""
+
+[package]
+# winit loads libxkbcommon.so.0 at run time (xkbcommon-dl).
+dependencies = ["libxkbcommon"]

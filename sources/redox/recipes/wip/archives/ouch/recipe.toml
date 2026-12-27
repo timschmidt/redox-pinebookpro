@@ -1,0 +1,15 @@
+# ouch: compress and decompress zip, 7z, tar and tar.{gz,xz,bz2,zst,lz4,sz,br}
+# and the single-file formats. Without unrar (unrar-ng-sys does not build
+# for Redox) and bzip3 (C); everything else is Rust but zstd.
+[source]
+git = "https://github.com/ouch-org/ouch"
+rev = "3c3518a5a9e0f91e6f67dea9bacd321e731a4d3d"
+# filetime from the local fork: crates.io's sets times through std, which
+# refuses on Redox, so extraction failed.
+patches = ["redox.patch"]
+
+[build]
+template = "custom"
+script = """
+cookbook_cargo --no-default-features --features use_zlib,use_zstd_thin
+"""

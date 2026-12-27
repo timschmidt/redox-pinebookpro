@@ -1,0 +1,15 @@
+[source]
+git = "https://chromium.googlesource.com/libyuv/libyuv"
+branch = "stable"
+shallow_clone = true
+
+[build]
+template = "custom"
+script = """
+# libyuv's aarch64 NEON inline assembly is written for clang; GNU as
+# rejects it ("mov v0.8h, v4.8h", "ld1 {v4.16b},[x3,80]"). Use the
+# portable C paths.
+export CFLAGS="${CFLAGS} -DLIBYUV_DISABLE_NEON"
+export CXXFLAGS="${CXXFLAGS} -DLIBYUV_DISABLE_NEON"
+cookbook_cmake
+"""

@@ -1,0 +1,31 @@
+diff --git a/redox-rt/src/arch/aarch64.rs b/redox-rt/src/arch/aarch64.rs
+index c10a304..0cc51cb 100644
+--- a/redox-rt/src/arch/aarch64.rs
++++ b/redox-rt/src/arch/aarch64.rs
+@@ -333,7 +333,8 @@ asmfunction!(__relibc_internal_sigentry: ["
+     stp x2, x3, [sp, #-16]!
+ 
+     ldp x2, x3, [x0, #{tcb_sa_off} + {sa_tmp_x1_x2}]
+-    stp x2, x3, [sp, #-16]!
++    // ArchIntRegs and the restore sequence store x2 before x1.
++    stp x3, x2, [sp, #-16]!
+     ldp x3, x4, [x0, #{tcb_sa_off} + {sa_tmp_x3_x4}]
+     stp x4, x3, [sp, #-16]!
+     ldp x5, x6, [x0, #{tcb_sa_off} + {sa_tmp_x5_x6}]
+diff --git a/src/ld_so/dso.rs b/src/ld_so/dso.rs
+index 21849f4..417c578 100644
+--- a/src/ld_so/dso.rs
++++ b/src/ld_so/dso.rs
+@@ -1209,6 +1209,12 @@ impl DSO {
+         } else {
+             *resolver = __tlsdesc_static as *const () as usize;
+             *descriptor = sym + tls_offset + reloc.addend.unwrap_or_default();
++            #[cfg(target_arch = "aarch64")]
++            {
++                // TP points to the 16-byte ABI header immediately before TLS.
++                // DTV entries and master.offset refer to the TLS allocation.
++                *descriptor += 16;
++            }
+         }
+     }
+ 

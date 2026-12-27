@@ -1,0 +1,26 @@
+[package]
+name = "ohcid"
+description = "OHCI (USB 1.1) and EHCI (USB 2.0) host controller driver for device tree platforms"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[dependencies]
+fdt.workspace = true
+libredox.workspace = true
+log.workspace = true
+redox_event.workspace = true
+redox-scheme.workspace = true
+redox_syscall.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+
+common = { path = "../../common" }
+config = { path = "../../../config" }
+daemon = { path = "../../../daemon" }
+scheme-utils = { path = "../../../scheme-utils" }
+xhcid = { path = "../xhcid" }
+
+[lints]
+workspace = true

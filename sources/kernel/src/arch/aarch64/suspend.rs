@@ -1,0 +1,533 @@
+//! System suspend through PSCI SYSTEM_SUSPEND.
+//!
+//! SYSTEM_SUSPEND must come from the last running CPU. The initiating CPU
+//! therefore parks the others first: a Park IPI makes each save its
+//! registers and call CPU_OFF from the interrupt handler. Then the
+//! initiator saves its own registers and calls SYSTEM_SUSPEND. Firmware
+//! keeps memory in self-refresh and resumes the initiator at the AP
+//! trampoline, which restores the translation regime and enters
+//! `__aarch64_resume_entry`; that restores the saved registers and returns
+//! from `__aarch64_power_down` a second time, with 0. The initiator then
+//! powers the other CPUs back on through the same path. Each CPU re-runs
+//! its local GIC and timer setup, which the power-down lost. To the rest of
+//! the kernel, a parked CPU merely spent a long time in an interrupt.
+//!
+//! Devices outside the kernel (display, storage, USB, ...) are the drivers'
+//! business: on RK3399, TF-A powers most peripheral domains down.
+
+use core::{
+    arch::{asm, global_asm},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+};
+
+use alloc::{format, vec::Vec};
+use syscall::{
+    error::{Error, EBUSY, EIO, EOPNOTSUPP},
+    Result,
+};
+
+use crate::{
+    arch::device::{
+        cpu::{boot, registers::control_regs},
+        psci,
+    },
+    cpu_set::LogicalCpuId,
+    percpu::PercpuBlock,
+    sync::CleanLockToken,
+};
+
+/// Registers saved by `__aarch64_power_down`: x19-x30, sp, fpcr, fpsr, then
+/// q0-q31 from offset 128.
+#[repr(C, align(16))]
+struct PowerContext {
+    regs: [u64; 16],
+    q: [u128; 32],
+}
+
+impl PowerContext {
+    const fn new() -> Self {
+        Self {
+            regs: [0; 16],
+            q: [0; 32],
+        }
+    }
+}
+
+global_asm!(
+    r#"
+    .arch_extension fp
+    .arch_extension simd
+    .section .text.aarch64_suspend, "ax"
+    .balign 16
+
+    // x0 = context, x1 = PSCI function, x2-x4 = arguments, x5 = 1 for HVC.
+    // Returns the firmware's error, or 0 once resumed.
+    .global __aarch64_power_down
+__aarch64_power_down:
+    stp x19, x20, [x0, #0]
+    stp x21, x22, [x0, #16]
+    stp x23, x24, [x0, #32]
+    stp x25, x26, [x0, #48]
+    stp x27, x28, [x0, #64]
+    stp x29, x30, [x0, #80]
+    mov x9, sp
+    str x9, [x0, #96]
+    mrs x9, fpcr
+    str x9, [x0, #104]
+    mrs x9, fpsr
+    str x9, [x0, #112]
+    add x9, x0, #128
+    stp q0, q1, [x9, #0]
+    stp q2, q3, [x9, #32]
+    stp q4, q5, [x9, #64]
+    stp q6, q7, [x9, #96]
+    stp q8, q9, [x9, #128]
+    stp q10, q11, [x9, #160]
+    stp q12, q13, [x9, #192]
+    stp q14, q15, [x9, #224]
+    stp q16, q17, [x9, #256]
+    stp q18, q19, [x9, #288]
+    stp q20, q21, [x9, #320]
+    stp q22, q23, [x9, #352]
+    stp q24, q25, [x9, #384]
+    stp q26, q27, [x9, #416]
+    stp q28, q29, [x9, #448]
+    stp q30, q31, [x9, #480]
+    dsb sy
+    mov x0, x1
+    mov x1, x2
+    mov x2, x3
+    mov x3, x4
+    cbnz x5, 1f
+    // SMC #0 (see psci.rs for why this is encoded by hand). SMCCC keeps
+    // x18-x30 and sp, so a refused call returns straight to the caller.
+    .inst 0xd4000003
+    ret
+1:  hvc #0
+    ret
+
+    // Entered from the AP trampoline with the MMU on: x0 = boot arguments.
+    .global __aarch64_resume_entry
+__aarch64_resume_entry:
+    ldr x1, [x0, #{resume_ctx}]
+    ldr x9, [x1, #104]
+    msr fpcr, x9
+    ldr x9, [x1, #112]
+    msr fpsr, x9
+    add x9, x1, #128
+    ldp q0, q1, [x9, #0]
+    ldp q2, q3, [x9, #32]
+    ldp q4, q5, [x9, #64]
+    ldp q6, q7, [x9, #96]
+    ldp q8, q9, [x9, #128]
+    ldp q10, q11, [x9, #160]
+    ldp q12, q13, [x9, #192]
+    ldp q14, q15, [x9, #224]
+    ldp q16, q17, [x9, #256]
+    ldp q18, q19, [x9, #288]
+    ldp q20, q21, [x9, #320]
+    ldp q22, q23, [x9, #352]
+    ldp q24, q25, [x9, #384]
+    ldp q26, q27, [x9, #416]
+    ldp q28, q29, [x9, #448]
+    ldp q30, q31, [x9, #480]
+    ldp x19, x20, [x1, #0]
+    ldp x21, x22, [x1, #16]
+    ldp x23, x24, [x1, #32]
+    ldp x25, x26, [x1, #48]
+    ldp x27, x28, [x1, #64]
+    ldp x29, x30, [x1, #80]
+    ldr x9, [x1, #96]
+    mov sp, x9
+    mov x0, #0
+    ret
+    .previous
+"#,
+    resume_ctx = const boot::RESUME_CTX_OFFSET,
+);
+
+unsafe extern "C" {
+    fn __aarch64_power_down(
+        ctx: *mut PowerContext,
+        function: u64,
+        arg0: u64,
+        arg1: u64,
+        arg2: u64,
+        hvc: u64,
+    ) -> i64;
+    fn __aarch64_resume_entry();
+}
+
+/// EL1 registers that a power-down loses and the trampoline does not set.
+struct SysRegs {
+    ttbr0: u64,
+    tpidr_el0: u64,
+    tpidrro_el0: u64,
+    sp_el0: u64,
+    cntkctl: u64,
+    mdscr: u64,
+    contextidr: u64,
+}
+
+impl SysRegs {
+    fn save() -> Self {
+        let (sp_el0, cntkctl, mdscr, contextidr): (u64, u64, u64, u64);
+        unsafe {
+            asm!(
+                "mrs {}, sp_el0",
+                "mrs {}, cntkctl_el1",
+                "mrs {}, mdscr_el1",
+                "mrs {}, contextidr_el1",
+                out(reg) sp_el0,
+                out(reg) cntkctl,
+                out(reg) mdscr,
+                out(reg) contextidr,
+                options(nomem, nostack)
+            );
+            Self {
+                ttbr0: control_regs::ttbr0_el1(),
+                tpidr_el0: control_regs::tpidr_el0(),
+                tpidrro_el0: control_regs::tpidrro_el0(),
+                sp_el0,
+                cntkctl,
+                mdscr,
+                contextidr,
+            }
+        }
+    }
+
+    unsafe fn restore(&self) {
+        unsafe {
+            asm!(
+                "msr sp_el0, {}",
+                "msr cntkctl_el1, {}",
+                "msr mdscr_el1, {}",
+                "msr contextidr_el1, {}",
+                in(reg) self.sp_el0,
+                in(reg) self.cntkctl,
+                in(reg) self.mdscr,
+                in(reg) self.contextidr,
+                options(nomem, nostack)
+            );
+            control_regs::tpidr_el0_write(self.tpidr_el0);
+            control_regs::tpidrro_el0_write(self.tpidrro_el0);
+            // The trampoline left the identity map in TTBR0.
+            control_regs::ttbr0_el1_write(self.ttbr0);
+            asm!("dsb ish", "tlbi vmalle1", "dsb ish", "isb", options(nostack));
+        }
+    }
+}
+
+/// Powers the current CPU down with `function` and comes back here.
+/// `args` builds the call's arguments from the resume entry and context ID.
+/// Ok after resuming (or when firmware returned at once without losing
+/// state), Err with the firmware's code if it refused. Interrupts must be
+/// masked.
+unsafe fn power_down(function: u32, args: impl FnOnce(usize, usize) -> [u64; 3]) -> core::result::Result<(), i64> {
+    let hvc = psci::uses_hvc().ok_or(-1i64)?;
+    let mut ctx = PowerContext::new();
+    let sys = SysRegs::save();
+    let ctx_ptr = &mut ctx as *mut PowerContext;
+    let (entry, ctx_id) = unsafe { boot::prepare_resume(__aarch64_resume_entry as *const () as usize, ctx_ptr as usize) }
+        .ok_or(-1i64)?;
+    let [a0, a1, a2] = args(entry, ctx_id);
+    stage(2);
+    let result = unsafe { __aarch64_power_down(ctx_ptr, u64::from(function), a0, a1, a2, u64::from(hvc)) };
+    stage(3);
+    let system = function == psci::PSCI_SYSTEM_SUSPEND_64;
+    if system {
+        led_signal(0, LED_GREEN.load(Ordering::Relaxed));
+        use core::fmt::Write;
+        let _ = writeln!(crate::arch::device::hangdiag::Raw, "suspend: resume entry reached ({})", result as i32);
+    }
+    unsafe { sys.restore() };
+    if result as i32 != 0 {
+        return Err(i64::from(result as i32));
+    }
+    reinit_local();
+    if system {
+        led_signal(LED_RED.load(Ordering::Relaxed), 0);
+    }
+    Ok(())
+}
+
+/// Local interrupt state the power-down lost.
+fn reinit_local() {
+    if let Err(error) = crate::arch::device::irqchip::init_ap() {
+        error!("resume: local GIC init failed: {:?}", error);
+    }
+    if let Err(error) = crate::arch::device::generic_timer::init_ap() {
+        error!("resume: local timer init failed: {:?}", error);
+    }
+    // SGIs that were pending were dropped with the redistributor state.
+    PercpuBlock::current().maybe_handle_tlb_shootdown();
+}
+
+/// Diagnostic LEDs (`led=PHYS,RED,GREEN` in the suspend request): a GPIO
+/// data register and its bits. The requester lights red before suspending;
+/// the kernel lights green on resume entry and turns red off once local
+/// state is restored, so a hang shows where it happened.
+static LED_REG: AtomicUsize = AtomicUsize::new(0);
+static LED_RED: AtomicUsize = AtomicUsize::new(0);
+static LED_GREEN: AtomicUsize = AtomicUsize::new(0);
+
+fn led_signal(clear: usize, set: usize) {
+    let reg = LED_REG.load(Ordering::Relaxed);
+    if reg != 0 {
+        unsafe {
+            let v = core::ptr::read_volatile(reg as *const u32);
+            core::ptr::write_volatile(reg as *mut u32, (v & !(clear as u32)) | set as u32);
+        }
+    }
+}
+
+fn parse_led(arg: &[u8]) -> Option<(usize, usize, usize)> {
+    let text = core::str::from_utf8(arg).ok()?;
+    let spec = text.split_ascii_whitespace().find_map(|w| w.strip_prefix("led="))?;
+    let mut it = spec.split(',').map(|v| {
+        let v = v.trim();
+        match v.strip_prefix("0x") {
+            Some(h) => usize::from_str_radix(h, 16).ok(),
+            None => v.parse().ok(),
+        }
+    });
+    let (phys, red, green) = (it.next()??, it.next()??, it.next()??);
+    (red < 32 && green < 32).then_some((phys, 1 << red, 1 << green))
+}
+
+/// Completed system suspends; drivers poll `/scheme/sys/resume_count` to
+/// notice that their hardware lost its state.
+static RESUME_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+pub fn resume_count(_token: &mut CleanLockToken) -> Result<Vec<u8>> {
+    Ok(format!("{}\n", RESUME_COUNT.load(Ordering::Acquire)).into_bytes())
+}
+
+static PARK_REQUESTED: AtomicBool = AtomicBool::new(false);
+static SUSPENDING: AtomicBool = AtomicBool::new(false);
+static PARKED: AtomicUsize = AtomicUsize::new(0);
+static RESUMED: AtomicUsize = AtomicUsize::new(0);
+static PARK_FAILED: AtomicUsize = AtomicUsize::new(0);
+
+/// Per-CPU progress, for diagnosing a CPU that does not come back:
+/// 1 park IPI taken, 2 powering off, 3 back in Rust, 4 local state restored.
+static STAGE: [AtomicUsize; 16] = [const { AtomicUsize::new(0) }; 16];
+/// Last CPU_ON result per CPU (0 ok, 1 not attempted, else -code).
+static CPU_ON_RESULT: [AtomicUsize; 16] = [const { AtomicUsize::new(0) }; 16];
+
+fn stage(n: usize) {
+    if let Some(s) = STAGE.get(PercpuBlock::current().cpu_id.get() as usize) {
+        s.store(n, Ordering::Release);
+    }
+}
+
+/// Park IPI: power this CPU off until the initiator turns it back on.
+pub(crate) fn park_this_cpu(token: &mut CleanLockToken) {
+    if !PARK_REQUESTED.load(Ordering::Acquire) {
+        return;
+    }
+    stage(1);
+    let result = unsafe {
+        power_down(psci::PSCI_CPU_OFF, |_, _| {
+            PARKED.fetch_add(1, Ordering::AcqRel);
+            [0, 0, 0]
+        })
+    };
+    if result.is_err() {
+        PARK_FAILED.fetch_add(1, Ordering::AcqRel);
+    }
+    stage(4);
+    RESUMED.fetch_add(1, Ordering::AcqRel);
+    crate::context::switch::drain_ipi_context_wakeups(token);
+}
+
+fn ticks() -> u64 {
+    unsafe { control_regs::cntvct_el0() }
+}
+
+fn wait_until(timeout_ms: u64, mut done: impl FnMut() -> bool) -> bool {
+    let freq = u64::from(unsafe { control_regs::cntfrq_el0() });
+    let start = ticks();
+    while !done() {
+        if ticks().wrapping_sub(start) > freq * timeout_ms / 1000 {
+            return false;
+        }
+        core::hint::spin_loop();
+    }
+    true
+}
+
+/// Turns parked CPUs back on; returns how many came back.
+fn unpark(cpus: &[(LogicalCpuId, u64)]) -> usize {
+    // AFFINITY_INFO says OFF once firmware has committed to the power-down,
+    // which can still be in progress (on RK3399 a CPU_ON that races the big
+    // cluster's power-down leaves the core ON_PENDING for good). Give it time.
+    wait_until(20, || false);
+    let mut started = 0;
+    for &(cpu, mpidr) in cpus {
+        let slot = &CPU_ON_RESULT[(cpu.get() as usize).min(15)];
+        slot.store(1, Ordering::Relaxed);
+        if !matches!(psci::affinity_info(mpidr), Ok(1)) {
+            continue; // never went off
+        }
+        let Some((entry, ctx_id)) = boot::resume_target(cpu) else {
+            continue;
+        };
+        match psci::cpu_on(mpidr, entry, ctx_id) {
+            Ok(()) => {
+                slot.store(0, Ordering::Relaxed);
+                started += 1;
+            }
+            Err(psci::CpuOnError::Firmware(code)) => slot.store(code.unsigned_abs() as usize, Ordering::Relaxed),
+            Err(_) => slot.store(999, Ordering::Relaxed),
+        }
+    }
+    let expected = PARKED.load(Ordering::Acquire);
+    wait_until(2000, || RESUMED.load(Ordering::Acquire) >= expected);
+    started
+}
+
+/// Suspends the system to RAM until a wake-up source fires (root writes to
+/// `/scheme/sys/suspend`). Returns once the system runs again.
+///
+/// Writing `park-test` parks and restarts the other CPUs without suspending.
+pub fn system_suspend(arg: &[u8], token: &mut CleanLockToken) -> Result<usize> {
+    let park_test = arg.trim_ascii() == b"park-test";
+    if let Some((phys, red, green)) = parse_led(arg) {
+        if LED_REG.load(Ordering::Relaxed) == 0 {
+            let page = unsafe { crate::memory::map_device_memory(rmm::PhysicalAddress::new(phys & !0xfff), 0x1000) };
+            LED_REG.store(page.data() + (phys & 0xfff), Ordering::Relaxed);
+        }
+        LED_RED.store(red, Ordering::Relaxed);
+        LED_GREEN.store(green, Ordering::Relaxed);
+    }
+    if !psci::supports(psci::PSCI_SYSTEM_SUSPEND_64) || psci::uses_hvc().is_none() {
+        return Err(Error::new(EOPNOTSUPP));
+    }
+    if SUSPENDING.swap(true, Ordering::AcqRel) {
+        return Err(Error::new(EBUSY));
+    }
+    // Firmware resumes the system on the boot CPU (Linux also suspends from
+    // CPU 0), so move this context there first.
+    let context = crate::context::current().clone();
+    let old_affinity = {
+        let mut guard = context.write(token.token());
+        let old = guard.sched_affinity.to_raw();
+        guard.sched_affinity = crate::cpu_set::LogicalCpuSet::empty();
+        guard.sched_affinity.atomic_set(LogicalCpuId::BSP);
+        old
+    };
+    while crate::cpu_id() != LogicalCpuId::BSP {
+        crate::context::switch(token);
+    }
+    let outcome = suspend_on_bsp(park_test, token);
+    context
+        .write(token.token())
+        .sched_affinity
+        .override_from(&old_affinity);
+    SUSPENDING.store(false, Ordering::Release);
+    // The result is the write count: report the whole argument as written,
+    // so a writer does not repeat the rest (and suspend again).
+    outcome.map(|_| arg.len())
+}
+
+fn suspend_on_bsp(park_test: bool, token: &mut CleanLockToken) -> Result<usize> {
+    let me = PercpuBlock::current().cpu_id;
+    // Allocate and log before parking: a parked CPU may hold a lock.
+    let others: Vec<(LogicalCpuId, u64)> = crate::percpu::all_percpu_blocks()
+        .filter(|cpu| cpu.cpu_id != me)
+        .map(|cpu| {
+            (
+                cpu.cpu_id,
+                cpu.misc_arch_info.gic_affinity.load(Ordering::Acquire),
+            )
+        })
+        .collect();
+    info!("suspend: on CPU {}, parking {} CPUs", me, others.len());
+
+    let daif: u64;
+    unsafe { asm!("mrs {}, daif", "msr daifset, #3", out(reg) daif, options(nomem, nostack)) };
+    PARKED.store(0, Ordering::Release);
+    RESUMED.store(0, Ordering::Release);
+    PARK_FAILED.store(0, Ordering::Release);
+    PARK_REQUESTED.store(true, Ordering::Release);
+    crate::ipi::ipi(crate::ipi::IpiKind::Park, crate::ipi::IpiTarget::Other);
+
+    let all_off = wait_until(1000, || {
+        PARKED.load(Ordering::Acquire) == others.len()
+            && others
+                .iter()
+                .all(|&(_, mpidr)| matches!(psci::affinity_info(mpidr), Ok(1)))
+    });
+    let mut outcome = Err(Error::new(EBUSY));
+    let mut asleep_ticks = 0;
+    if all_off && park_test {
+        outcome = Ok(0);
+    } else if all_off {
+        use core::fmt::Write;
+        let mut raw = crate::arch::device::hangdiag::Raw;
+        let before = ticks();
+        let result = unsafe {
+            power_down(psci::PSCI_SYSTEM_SUSPEND_64, |entry, ctx_id| {
+                // Lock-free: a parked CPU may hold the console lock.
+                let _ = writeln!(raw, "suspend: SYSTEM_SUSPEND entry={:#x} ctx={:#x}", entry, ctx_id);
+                [entry as u64, ctx_id as u64, 0]
+            })
+        };
+        let _ = writeln!(raw, "suspend: back from SYSTEM_SUSPEND: {:?}", result);
+        asleep_ticks = ticks().wrapping_sub(before);
+        if result.is_ok() {
+            crate::arch::device::watchdog::resume();
+            RESUME_COUNT.fetch_add(1, Ordering::AcqRel);
+            outcome = Ok(0);
+        } else {
+            outcome = Err(Error::new(EIO));
+        }
+        // Report after the other CPUs are back (logging takes locks).
+        PARK_FAILED.fetch_add(if result.is_err() { 1000 } else { 0 }, Ordering::AcqRel);
+    }
+    PARK_REQUESTED.store(false, Ordering::Release);
+    let restarted = unpark(&others);
+    unsafe { asm!("msr daif, {}", in(reg) daif, options(nomem, nostack)) };
+
+    for &(cpu, mpidr) in &others {
+        let i = (cpu.get() as usize).min(15);
+        let st = STAGE[i].load(Ordering::Acquire);
+        if st != 4 {
+            warn!(
+                "suspend: CPU {} stuck at stage {}: CPU_ON result {}, affinity {:?}",
+                cpu,
+                st,
+                CPU_ON_RESULT[i].load(Ordering::Relaxed),
+                psci::affinity_info(mpidr)
+            );
+        }
+        STAGE[i].store(0, Ordering::Release);
+    }
+    let freq = u64::from(unsafe { control_regs::cntfrq_el0() }).max(1);
+    let failed = PARK_FAILED.load(Ordering::Acquire);
+    match &outcome {
+        Ok(_) => {
+            info!(
+            "suspend: resumed after {} ms of counter time; {} of {} CPUs restarted",
+            asleep_ticks * 1000 / freq,
+            RESUMED.load(Ordering::Acquire),
+            others.len()
+            );
+        }
+        Err(_) if !all_off => {
+            warn!(
+            "suspend: only {} of {} CPUs parked ({} refused); {} restarted",
+            PARKED.load(Ordering::Acquire),
+            others.len(),
+            failed,
+            restarted
+            );
+        }
+        Err(_) => {
+            warn!("suspend: SYSTEM_SUSPEND refused; {} CPUs restarted", restarted);
+        }
+    }
+    let _ = token;
+    outcome
+}

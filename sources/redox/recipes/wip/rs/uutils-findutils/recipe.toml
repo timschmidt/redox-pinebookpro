@@ -1,0 +1,13 @@
+[package]
+description = "find and xargs (uutils implementation)"
+
+[source]
+git = "@PBP_ROOT@/uutils-findutils"
+branch = "pinebookpro"
+
+[build]
+template = "cargo"
+cargoflags = [
+    "--bin find",
+    "--bin xargs",
+]

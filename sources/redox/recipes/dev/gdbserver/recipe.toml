@@ -1,0 +1,11 @@
+[package]
+description = "GDB server for remote debugging"
+
+# A rewrite for the kernel's trace sessions and aarch64 hardware breakpoints:
+# the upstream gdbserver uses proc handles the kernel no longer has.
+[source]
+git = "@PBP_ROOT@/gdbserver-redox"
+branch = "pinebookpro"
+
+[build]
+template = "cargo"

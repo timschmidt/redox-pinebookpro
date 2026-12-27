@@ -1,0 +1,10 @@
+# RK3399 SPI NOR flash (Pinebook Pro: 16 MiB GD25Q128 on SPI1, where U-Boot
+# can live). Serves /scheme/spinor/{info,flash}. Exits quietly on machines
+# without a jedec,spi-nor flash on a Rockchip SPI controller.
+[unit]
+description = "RK3399 SPI NOR flash"
+condition_architecture = ["aarch64"]
+
+[service]
+cmd = "/usr/lib/drivers/rk3399-spinord"
+type = "notify"

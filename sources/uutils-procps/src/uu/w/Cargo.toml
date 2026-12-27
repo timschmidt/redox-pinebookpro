@@ -1,0 +1,30 @@
+[package]
+name = "uu_w"
+description = "w ~ (uutils) Show who is logged on and what they are doing"
+repository = "https://github.com/uutils/procps/tree/main/src/uu/w"
+authors.workspace = true
+categories.workspace = true
+edition.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+license.workspace = true
+version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+uucore = { workspace = true, features = ["libc"] }
+clap = { workspace = true }
+jiff = { workspace = true }
+
+# uucore's utmpx and uptime need utmpx and getloadavg, which Redox has not.
+[target.'cfg(not(target_os = "redox"))'.dependencies]
+uucore = { workspace = true, features = ["utmpx", "uptime", "libc"] }
+
+[lib]
+path = "src/w.rs"
+
+[[bin]]
+name = "w"
+path = "src/main.rs"

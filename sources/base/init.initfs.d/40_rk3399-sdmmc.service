@@ -1,0 +1,11 @@
+[unit]
+description = "RK3399 SD card driver (DesignWare MSHC)"
+requires_weak = ["10_inputd.service", "10_lived.service", "20_graphics.target"]
+condition_architecture = ["aarch64"]
+
+[service]
+cmd = "rk3399-mmcd"
+# U-Boot's device tree limits the slot to 20 MHz (Linux's: 150 MHz); run
+# the card at high speed (50 MHz) like Linux.
+args = ["sd", "--max-khz", "50000"]
+type = "notify"

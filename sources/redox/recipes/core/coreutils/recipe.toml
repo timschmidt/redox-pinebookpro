@@ -1,0 +1,15 @@
+[package]
+description = "Core UNIX shell utilities"
+
+[source]
+git = "https://gitlab.redox-os.org/redox-os/coreutils.git"
+
+[build]
+template = "custom"
+script = """
+cookbook_cargo
+# free comes from uutils-procps, uptime and chown from uutils (procps' and
+# GNU's options and output, load averages). Same-path files of two
+# packages overwrite each other in no fixed order.
+rm -f "${COOKBOOK_STAGE}/usr/bin/free" "${COOKBOOK_STAGE}/usr/bin/uptime" "${COOKBOOK_STAGE}/usr/bin/chown"
+"""

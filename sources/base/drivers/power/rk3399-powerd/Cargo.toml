@@ -1,0 +1,21 @@
+[package]
+name = "rk3399-powerd"
+description = "Pinebook Pro (RK3399) power daemon: RK808 RTC, CW2015 fuel gauge, DC-in detect"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+fdt.workspace = true
+libc.workspace = true
+log.workspace = true
+common = { path = "../../common" }
+daemon = { path = "../../../daemon" }
+scheme-utils = { path = "../../../scheme-utils" }
+
+libredox.workspace = true
+redox_event.workspace = true
+redox_syscall = { workspace = true, features = ["std"] }
+redox-scheme.workspace = true
+
+[lints]
+workspace = true

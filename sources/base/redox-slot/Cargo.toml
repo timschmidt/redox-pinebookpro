@@ -1,0 +1,20 @@
+[package]
+name = "redox-slot"
+description = "A/B system slots: status, trial boots, installing updates, and converting a single-system disk"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[dependencies]
+# Random bytes from /scheme/rand (see main.rs): the initfs has no /dev/urandom.
+getrandom = "0.4"
+fatfs = { path = "../fsd/fatfs", default-features = false, features = ["std", "alloc"] }
+pollster = "1"
+# Same revision as the system's redoxfs (recipes/core/redoxfs), so the
+# on-disk format matches.
+redoxfs = { git = "https://gitlab.redox-os.org/redox-os/redoxfs.git", rev = "581378a4d6f4e2750478c1d010a65cdaca24cf03", default-features = false, features = ["std", "log"] }
+redox_syscall = { version = "0.9.5", features = ["std"] }
+
+# Not part of the base workspace: redoxfs needs the redox-rings revision of
+# its own lock file (Cargo.lock here starts from redoxfs's).
+[workspace]

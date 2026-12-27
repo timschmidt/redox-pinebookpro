@@ -1,0 +1,30 @@
+--- a/src/mount/redox/scheme.rs
++++ b/src/mount/redox/scheme.rs
+@@ -147,6 +147,7 @@
+         full_path: RedoxReference<'a>,
+         node: TreeData<Node>,
+         nodes: &mut SmallVec<[(TreeData<Node>, String); 16]>,
++        create: bool,
+     ) -> Result<ResolveResult<'a, RedoxReference<'a>>> {
+         // Links followed here and by path_nodes share one budget (40, as
+         // on Linux), so a loop ends in ELOOP.
+@@ -207,6 +208,11 @@
+                     node = next_node;
+                     working_dir = target_reference.dirname()
+                 }
++                // A dangling link: O_CREAT makes its target, as on Linux
++                // (the parent exists; open creates the name there).
++                ResolveResult::Normal(None) if create => {
++                    return Ok(ResolveResult::Normal(target_reference.into_owned()));
++                }
+                 ResolveResult::Normal(None) => return Err(Error::new(ENOENT)),
+                 // Should have appended the remaining path
+                 ResolveResult::External(redox_path) => {
+@@ -312,6 +318,7 @@
+                             path,
+                             node,
+                             &mut resolve_nodes,
++                            flags & O_CREAT == O_CREAT,
+                         )
+                     }))?;
+                     return match resolved {

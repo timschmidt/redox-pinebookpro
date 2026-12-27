@@ -1,0 +1,16 @@
+# Pinebook Pro Wi-Fi (BCM43456 on SDIO0). Registers network.wifi before the
+# network stack starts and joins the network in /etc/net/wifi.conf
+# (ssid=NAME, psk=PASSPHRASE; omit psk for an open network; optional
+# power_save=off for low incoming latency at some battery cost). Needs the
+# brcmfmac43456 firmware in /usr/lib/firmware/brcm. Also provides
+# /scheme/wifi (status, scan results, connect/disconnect, which rewrite
+# wifi.conf) for the taskbar's Wi-Fi picker. Exits quietly on machines
+# without the SDIO Wi-Fi controller.
+[unit]
+description = "RK3399 SDIO Wi-Fi (BCM43456)"
+condition_architecture = ["aarch64"]
+requires_weak = ["00_devoverlay.service"]
+
+[service]
+cmd = "/usr/lib/drivers/rk3399-wifid"
+type = "notify"

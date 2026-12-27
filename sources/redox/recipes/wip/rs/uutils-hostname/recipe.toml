@@ -1,0 +1,12 @@
+[package]
+description = "hostname (uutils implementation)"
+
+[source]
+git = "@PBP_ROOT@/uutils-hostname"
+branch = "pinebookpro"
+
+[build]
+template = "cargo"
+cargoflags = [
+    "--bin hostname",
+]

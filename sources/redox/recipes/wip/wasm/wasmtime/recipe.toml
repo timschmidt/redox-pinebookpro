@@ -1,0 +1,13 @@
+# TODO upstream what we can: see https://gitlab.redox-os.org/redox-os/redox/-/work_items/1839
+# TODO upgrade to v49.0.2 (curently on v49.0.0)
+[source]
+git = "https://github.com/auronandace/wasmtime"
+branch = "redox-49"
+shallow_clone = true
+# Trap handling on aarch64 Redox: read and set registers in the signal frame.
+patches = [
+    "redox-aarch64-signals.patch",
+]
+
+[build]
+template = "cargo"

@@ -1,0 +1,10 @@
+# Pinebook Pro audio: ES8316 codec, RK3399 I2S1 and PL330 DMA. Serves
+# /scheme/audiohw for audiod. Exits quietly on other machines.
+[unit]
+description = "RK3399 audio (ES8316, I2S1)"
+condition_architecture = ["aarch64"]
+requires_weak = ["00_devoverlay.service"]
+
+[service]
+cmd = "/usr/lib/drivers/rk3399-audiod"
+type = "notify"

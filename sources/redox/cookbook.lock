@@ -1,0 +1,429 @@
+[recipes."binutils"]
+gitrev = "d26234f8841c23c6c284f2892dfab5fde1c731ef"
+
+[recipes."contain"]
+gitrev = "d04331ec8badc56be7616f08121659ec1fd39201"
+
+[recipes."coreutils"]
+gitrev = "575a46d3b624ad9cd222c9e3250073e9269c3462"
+
+[recipes."installer"]
+gitrev = "16d39fe1f20f15fc97fa3aaa216ac7e449637d41"
+
+[recipes."ion"]
+gitrev = "e9b3ca48b7ab6444498d5c3aa902d471ce29f759"
+
+[recipes."pkgar"]
+gitrev = "8d06c088b5a300b3875a8c970047147d8771b42d"
+
+[recipes."profiled"]
+gitrev = "1c3a42e197fe504d761b427c120c103e102c7eac"
+
+[recipes."redoxfs"]
+gitrev = "581378a4d6f4e2750478c1d010a65cdaca24cf03"
+
+[recipes."uutils"]
+gitrev = "bf65901e1ed82963436844c2cf8e796ba9158c65"
+
+[recipes."cosmic-edit"]
+gitrev = "ec8375c65090ee9547885a2d9bf94a6630f5fbd9"
+
+[recipes."cosmic-files"]
+gitrev = "a9bc7c11e5e09a8b4d4463662ed597b95dde7f56"
+
+[recipes."cosmic-monitor"]
+gitrev = "41302aae87edd69ae07de173cfa62d9e95278c86"
+
+[recipes."cosmic-reader"]
+gitrev = "34e36871d628cb35db7dcf89d6066593c2568382"
+
+[recipes."cosmic-term"]
+gitrev = "fec18d4ab10f53a27c8b997cae354c6ae9d630a6"
+
+[recipes."cosmic-text"]
+gitrev = "f9a7e68750a19b0128723791143f7851954b8fa8"
+
+[recipes."ca-certificates"]
+gitrev = "6c166474d83f918c407843c11d0ca86b69acc220"
+
+[recipes."generaluser-gs"]
+gitrev = "231d3a3854ba1d73ec3dd0b1e377a627a8d3a115"
+
+[recipes."cmatrix"]
+gitrev = "5c082c64a1296859a11bee60c8c086655953a416"
+
+[recipes."cpal"]
+gitrev = "5c5479af3c91cc2c3d3c9793ce76461ebf9746f6"
+
+[recipes."exampled"]
+gitrev = "3f6ae3a664cad3125da4e554d994a3755d5070f2"
+
+[recipes."glutin"]
+gitrev = "f7813e855d3f14c08537055d8661ca4f7caf84e6"
+
+[recipes."iced"]
+gitrev = "300fa97ee2bcc2a39239ecc780eee0bf31a82b9f"
+
+[recipes."orbclient"]
+gitrev = "861606ee7aaca28e87dc2836f228e7b6b203dec4"
+
+[recipes."pixelcannon"]
+gitrev = "bbd55b22aa8ecbd5c5a6fcb676655d377bef7390"
+
+[recipes."softbuffer"]
+gitrev = "5804516bca5c6c38ce490811a961d2e05ba059e8"
+
+[recipes."winit"]
+gitrev = "7b64401dd16c4b486a8080dd6cb4d00470fbb3a7"
+
+[recipes."binutils-gdb"]
+gitrev = "6b9878dc383725297a3ce162f70337c97a457ceb"
+
+[recipes."gcc13"]
+gitrev = "f7a389f59c648bdfff59729fa8128c02f73d1d25"
+
+[recipes."gitoxide"]
+gitrev = "10c58bb56597d9335611da121aac21f9b09b6e5b"
+
+[recipes."lci"]
+gitrev = "60060dd6b0851f047eab5c4150dfb3283eae41bb"
+
+[recipes."libtool"]
+gitrev = "95108dbce567d36c2c051fc4861da056b4235bfe"
+
+[recipes."llvm21"]
+gitrev = "9c9daa44c511740a37eff408c46c2553885625ca"
+
+[recipes."luajit"]
+gitrev = "a4f56a459a588ae768801074b46ba0adcfb49eb1"
+
+[recipes."luarocks"]
+gitrev = "85bfe36c812465b2f377877939d884a4db829a25"
+
+[recipes."flycast"]
+gitrev = "392a429e8b040b3e5bf6696cb4f984274fc44123"
+
+[recipes."libretro-super"]
+gitrev = "f1f4d0e419500587176cf680afded9c5724d42a1"
+
+[recipes."rs-nes"]
+gitrev = "f0f2f6c6ee0a0e171ee378069f44ba302677c344"
+
+[recipes."rust64"]
+gitrev = "de3e3f230c7d60425dcee26bbafc5065df876e44"
+
+[recipes."rustual-boy"]
+gitrev = "4ae449ef6678f5ccd8411ed5d7be9fecd444d2c3"
+
+[recipes."rvvm"]
+gitrev = "47c7c7ac46f7aa0c2c5cb28a76907c6f42a47089"
+
+[recipes."classicube"]
+gitrev = "ab447bcfb60979604485b30cf315b23c58c00a6f"
+
+[recipes."freedoom"]
+gitrev = "3dc9d9a20e3af641f957e8e0e3f722b8f203a233"
+
+[recipes."gigalomania"]
+gitrev = "2bd9b16868f457e711821d8152ad26352ecdba23"
+
+[recipes."openjk"]
+gitrev = "2f62a35ab28be4d023518d9a8a877f9097c515ab"
+
+[recipes."openttd"]
+gitrev = "231402fb4bea0a0d6a16cef90764d9e7aa699c53"
+
+[recipes."openttd-opengfx"]
+gitrev = "d6100426364d03f1c0f1799ba140582c5a6db724"
+
+[recipes."openttd-openmsx"]
+gitrev = "f72529a9b3f57e30c38756dd106e1e31d011b3ed"
+
+[recipes."openttd-opensfx"]
+gitrev = "18c9c741ebcd0172454aee0a365fd5cba698d469"
+
+[recipes."opentyrian"]
+gitrev = "5a9d8daa2811347bec3a0c42f8da87682378f3cb"
+
+[recipes."quakespasm"]
+gitrev = "cc32abe09ed417ce3be10af300d2dc2f686349ba"
+
+[recipes."redox-games"]
+gitrev = "59415174ba230f2c0ddf64f799fd4a67cd5fce4a"
+
+[recipes."procedural-wallpapers-rs"]
+gitrev = "eb7644d6f599f5a396d3b92cce7fda40f95edc78"
+
+[recipes."orbdata"]
+gitrev = "58d1140176430f222ac0749c8b83349f2c4da916"
+
+[recipes."orbital"]
+gitrev = "5dd55e2b97cf0992768b5710250141d8d9d1e0c6"
+
+[recipes."orbutils"]
+gitrev = "380995d3e29453dbc6e8a30b39fccf085b07f6ee"
+
+[recipes."json-c"]
+gitrev = "05180c1fa385eb39274cf0a17223da1b82832773"
+
+[recipes."libbrotli"]
+gitrev = "db24a98aed38a16de78cc05ca15cdd8dc2a0d92d"
+
+[recipes."libonig"]
+gitrev = "f95747b462de672b6f8dbdeb478245ddf061ca53"
+
+[recipes."luv"]
+gitrev = "e97e75262339e791180f9c2663e8260e702cc80b"
+
+[recipes."mesa"]
+gitrev = "a88108f67adb5899a2109b718a644426a0233eea"
+
+[recipes."redox-fatfs"]
+gitrev = "b033abf0dba8ecae1a50f5bbbe01f569efbf1310"
+
+[recipes."sdl2"]
+gitrev = "7e78d2d9683732a1dbc17f35f3047c55cf381a82"
+
+[recipes."simple-http-server"]
+gitrev = "114d00e975184b9bd18ffb75fe026c251ff59dde"
+
+[recipes."book"]
+gitrev = "855911332072f0a478fc9abb2be57d2b446fcf21"
+
+[recipes."freepats"]
+gitrev = "e9426beffe6906e45dc73e7a1ab728934cf9c0ea"
+
+[recipes."rodioplay"]
+gitrev = "cbfa34ceb8c6d900c997d10c95e87890e282c58a"
+
+[recipes."timidity"]
+gitrev = "4b8f9c96600f7613fcc2a05cf5d4723d089f9d86"
+
+[recipes."fish-shell"]
+gitrev = "54e8ad7e90a8213c01ba58de0640223bee6846d6"
+
+[recipes."nushell"]
+gitrev = "172a070a4bbeff15a289813bc73d4628a3032210"
+
+[recipes."acid"]
+gitrev = "7bac8bcf0f4022f5de4b9ab0cd6dcd306d464f2e"
+
+[recipes."benchmarks"]
+gitrev = "1679f62c10cde56b138d9623aab3a66214183143"
+
+[recipes."openposixtestsuite"]
+gitrev = "9f38b0ed50520123dec8a56f44f816735efdd6b2"
+
+[recipes."os-test"]
+gitrev = "d6d57f004b0d4530bbd9d1f010c9a2568aa6295f"
+
+[recipes."redox-posix-tests"]
+gitrev = "89ebda859db982fd15054820fa2acc55ddd1857c"
+
+[recipes."helix"]
+gitrev = "8fabaaecbd46d7afe611d4583ff67a08c76a09c4"
+
+[recipes."sodium"]
+gitrev = "cfd87df29ce56cd30bebf049d10e74ad1e70b059"
+
+[recipes."cleye"]
+gitrev = "284f278b37cf9b165bbc65610d932f62cc0f8e94"
+
+[recipes."fd"]
+gitrev = "b2a287b3993768e0ec52f0852916917f23fb2a38"
+
+[recipes."hf"]
+gitrev = "31ccda433a4738844c095c22e198c76f8e68f14e"
+
+[recipes."lsd"]
+gitrev = "84aee403b2317a18a43bf90c3899ce3091328a41"
+
+[recipes."onefetch"]
+gitrev = "d81467c8db5412d9f59f983a6a648b2ea41f2d13"
+
+[recipes."perg"]
+gitrev = "e206fab6bbd9c363c686fa7503d318304e48ddbe"
+
+[recipes."periodictable"]
+gitrev = "ced405243de6ef7cf21fca54868f1d03ea2177a2"
+
+[recipes."powerline"]
+gitrev = "43d7dff16824a4bdd3338114bda36c1d09ec997d"
+
+[recipes."shellharden"]
+gitrev = "bd24c99d5d1e76452b6d0749404837c1c95d923c"
+
+[recipes."shellstorm"]
+gitrev = "5cc988e32485135b32334a4fdbc5fcc7edad4fb6"
+
+[recipes."tokei"]
+gitrev = "c14f744716272fadeb27a74443cdffa0af35f82f"
+
+[recipes."uutils-grep"]
+gitrev = "ee8d7cd8795e6864f4622c004a7d0d43317f0625"
+
+[recipes."zoxide"]
+gitrev = "155acd3c836306a662b02983e4b77bcfe3a5e9dd"
+
+[recipes."ouch"]
+gitrev = "3c3518a5a9e0f91e6f67dea9bacd321e731a4d3d"
+
+[recipes."ferris-says"]
+gitrev = "ef3de61852f2710a54fbe3d8ddc28a18ba61bbd8"
+
+[recipes."pipes-rs"]
+gitrev = "0183e472181ed14d8ce316b74ec2dbe83d28e3cc"
+
+[recipes."ratatui"]
+gitrev = "1c3dbd1ff4fad2696543bf332a7e413d1bb69988"
+
+[recipes."ratzilla"]
+gitrev = "2f6f7eff05d966b9e9efcbacbca0027991123b5a"
+
+[recipes."rsille"]
+gitrev = "1fbe81189d9ac3be6fdc1e609569e22542f7b3b3"
+
+[recipes."rust-cairo-demo"]
+gitrev = "a9c2c908efaf4534ba8a9ac187712f7b40dc7a20"
+
+[recipes."rusty-rain"]
+gitrev = "dac8154ee35abc1bc9554c5647b2d9d1c5f8cf43"
+
+[recipes."simdjson-rs"]
+gitrev = "00a71f6a931f7f365c23d7fc8d1f84ad693304d3"
+
+[recipes."spinners"]
+gitrev = "f4aa1abddd6c8edc645093f7ab4c7eba6fc1d428"
+
+[recipes."stars-sdl"]
+gitrev = "5304bab243573c5aa09fb5c98fe34dff98f59675"
+
+[recipes."taffy"]
+gitrev = "6552ae5054ca75803adb724dccb2df611c01de94"
+
+[recipes."meson"]
+gitrev = "70598bb7825f0f804fb31ec2795de5e79e7692a0"
+
+[recipes."lazygit"]
+gitrev = "3ffbd428c39b4ac5f1212995b4f0f3d375f3f40d"
+
+[recipes."go"]
+gitrev = "cb13d39c731cc7c793c8b23047547b67980115ee"
+
+[recipes."cbindgen"]
+gitrev = "2b757a22bab77981e5d414d554db7a5d6109e727"
+
+[recipes."scriptisto"]
+gitrev = "511875fe60172f6d8ffa8bfe8eb24355fab9573c"
+
+[recipes."mdbook"]
+gitrev = "fa459cce6a11308d9e8e522ea98e7e194dc8ce65"
+
+[recipes."boxedwine"]
+gitrev = "bc50fe303ceb5c8597a493b2e893b1bde67bd7df"
+
+[recipes."twozero48"]
+gitrev = "0ff183d2105c7c5bfb800bba57d2470670558af7"
+
+[recipes."syobonaction"]
+gitrev = "77ca2c128784512eca10e24a453ca19c270a8af4"
+
+[recipes."spadesx"]
+gitrev = "58d04ac585d76f5acc61fb5ac7d15097b1485d1e"
+
+[recipes."balatro-tui"]
+gitrev = "01bbb9ac1b62f6dba4c9c737329034e82d30c81d"
+
+[recipes."chess-tui"]
+gitrev = "f8cfba93379e392a8bef04b0f921e5c06b13735b"
+
+[recipes."rusty-checkers"]
+gitrev = "4f5347f0553bcc42c4a1aa01ba78f34cea286b45"
+
+[recipes."tic-tac-toe-rs"]
+gitrev = "615c67c1f45ba02e26ff4930b813f0af3f4e26df"
+
+[recipes."minizip-ng"]
+gitrev = "7b2387161c542fa9f427352dcdef76097d0d692b"
+
+[recipes."gtk3"]
+gitrev = "401ce6cc09b6527cd6057454d8acf856eb454ab0"
+
+[recipes."exiv2"]
+gitrev = "2cd987a731236037b6b78cbff897d08685a8ef49"
+
+[recipes."libavif"]
+gitrev = "d145e1a32af2915779b27e3b0521b6db08dd6bb8"
+
+[recipes."libfdk-aac"]
+gitrev = "716f4394641d53f0d79c9ddac3fa93b03a49f278"
+
+[recipes."libhwy"]
+gitrev = "2607d3b5b0113992fe84d3848859eae13b3b52c1"
+
+[recipes."libjxl"]
+gitrev = "5a7da83447212fe4900fc29ce97430b881caa67e"
+
+[recipes."libyuf"]
+gitrev = "eb6e7bb63738e29efd82ea3cf2a115238a89fa51"
+
+[recipes."openjpeg"]
+gitrev = "6c4a29b00211eb0430fa0e5e890f1ce5c80f409f"
+
+[recipes."libldns"]
+gitrev = "06466f0a20dc298a9dd6f444c15fa568398fff3c"
+
+[recipes."libhyphen"]
+gitrev = "fe407bbb325b27ebad75a198ca7c74c84388b582"
+
+[recipes."poly2tri-c"]
+gitrev = "5ac75d6f09e4de35ef33289c69bc1d46c2a04970"
+
+[recipes."raylib"]
+gitrev = "dbc56a87da87d973a9c5baa4e7438a9d20121d28"
+
+[recipes."inih"]
+gitrev = "26254ee9de7681f8825433415443e7116ff24b98"
+
+[recipes."htop"]
+gitrev = "7eb4e621ae47099555ea8de14e395b19cf456b1f"
+
+[recipes."arti"]
+gitrev = "ce8bc6e0998bd5a4efdf06dd62dce53c98ea1087"
+
+[recipes."nspr"]
+gitrev = "3a6553ea1781f83ceb1d2c9c1ed0d88f8c5b18f4"
+
+[recipes."yadb"]
+gitrev = "7c44a7876f7d2d98d14c6968a2af8c779d8004a7"
+
+[recipes."neovim"]
+gitrev = "0cb6dde5eecc7bbae7762c5703628f95e6148621"
+
+[recipes."qemu"]
+gitrev = "0cff3de4a7f5a1a27b828321dd29f7b62e459700"
+
+[recipes."wasmtime"]
+gitrev = "f22ec5530361e94127dd6c3a885c7eb30d2a64bf"
+
+[recipes."smallvil"]
+gitrev = "13488e2fc469841763495f89db832429534d82f5"
+
+[recipes."softbuffer-wayland"]
+gitrev = "dd2011e055bacef44b01e3c79d15c48cbf92afc5"
+
+[recipes."wayland-rs"]
+gitrev = "eb316399a4d8747ba27b5dce221a3bd04bf666e2"
+
+[recipes."winit-wayland"]
+gitrev = "c7f3326350d4935a4d8ac29c3f2c6da6f81896e8"
+
+[recipes."firefox"]
+gitrev = "beb6126fad007f25741d8f0af7bab5b9af9546b4"
+
+[recipes."servo"]
+gitrev = "c5aff46ed8b62a00c5522472544a1c23e19a710e"
+
+[recipes."zola"]
+gitrev = "ffb8327c438934011d70db3b2d3bb9ff2d55f7ce"
+

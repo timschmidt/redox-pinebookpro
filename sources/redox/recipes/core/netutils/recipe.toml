@@ -1,0 +1,14 @@
+[package]
+description = "Basic command-line networking utilities: ping, nc, ifconfig, dns, host, nslookup"
+
+# A branch of netutils with host and nslookup (and dns without its panic).
+[source]
+git = "@PBP_ROOT@/netutils"
+branch = "pinebookpro"
+
+[build]
+template = "custom"
+script = """
+cookbook_cargo
+ln -sf host "${COOKBOOK_STAGE}/usr/bin/nslookup"
+"""

@@ -1,0 +1,17 @@
+[package]
+description = "Command-line UNIX tools for managing users and groups"
+
+# A branch of userutils whose login writes login records (utmpx).
+[source]
+git = "@PBP_ROOT@/userutils"
+branch = "pinebookpro"
+
+[build]
+template = "custom"
+script = """
+DYNAMIC_INIT
+cookbook_cargo
+cp -rv "${COOKBOOK_SOURCE}/res" "${COOKBOOK_STAGE}/etc"
+# id and whoami come from uutils (GNU-compatible: id USER, groups=, -G).
+rm -f "${COOKBOOK_STAGE}/usr/bin/id"
+"""

@@ -1,0 +1,23 @@
+[package]
+name = "rk3399-btd"
+description = "Pinebook Pro (RK3399) Bluetooth: Broadcom BCM4345C5 (AP6256) HCI over UART0"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+nanoaudio-core = "0.1.1"
+nanoaudio-sbc = "0.1.1"
+common = { path = "../../common" }
+daemon = { path = "../../../daemon" }
+fdt.workspace = true
+inputd = { path = "../../inputd" }
+orbclient.workspace = true
+libredox.workspace = true
+log.workspace = true
+redox_event.workspace = true
+redox-scheme.workspace = true
+redox_syscall = { workspace = true, features = ["std"] }
+scheme-utils = { path = "../../../scheme-utils" }
+
+[lints]
+workspace = true

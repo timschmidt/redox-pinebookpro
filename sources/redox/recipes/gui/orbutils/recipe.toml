@@ -1,0 +1,26 @@
+[package]
+description = "Orbital utilities"
+
+[source]
+git = "https://gitlab.redox-os.org/redox-os/orbutils.git"
+# The revision wifi.patch is made against.
+rev = "380995d3e29453dbc6e8a30b39fccf085b07f6ee"
+# Taskbar Wi-Fi icon and the wifi-picker network chooser (/scheme/wifi from
+# rk3399-wifid).
+# camera.patch: the Camera app for /scheme/camera (uvcd).
+# utmp.patch: orblogin writes login records (who, w, last) for graphical
+# sessions, on the line "orbital".
+patches = ["wifi.patch", "camera.patch", "utmp.patch"]
+
+[build]
+template = "custom"
+script = """
+DYNAMIC_INIT
+mkdir -pv "${COOKBOOK_STAGE}/usr/share/ui"
+cp -rv "${COOKBOOK_SOURCE}/apps" "${COOKBOOK_STAGE}/usr/share/ui/apps"
+mkdir -pv "${COOKBOOK_STAGE}/usr/share/applications"
+cp -v "${COOKBOOK_SOURCE}/desktop/"*.desktop "${COOKBOOK_STAGE}/usr/share/applications/"
+
+COOKBOOK_CARGO_PATH="orbutils" cookbook_cargo
+COOKBOOK_CARGO_PATH="launcher" cookbook_cargo
+"""

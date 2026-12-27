@@ -1,0 +1,203 @@
+diff --git a/src/uu/pinky/src/platform/unix.rs b/src/uu/pinky/src/platform/unix.rs
+index e0831da05..dfbd6c315 100644
+--- a/src/uu/pinky/src/platform/unix.rs
++++ b/src/uu/pinky/src/platform/unix.rs
+@@ -173,7 +173,8 @@ fn gecos_to_fullname(pw: &Passwd) -> Option<String> {
+ 
+ impl Pinky {
+     fn write_entry(&self, writer: &mut impl Write, ut: &UtmpxRecord) -> io::Result<()> {
+-        let mut pts_path = PathBuf::from("/dev");
++        // Redox's terminals are scheme paths (pty/3 is /scheme/pty/3).
++        let mut pts_path = PathBuf::from(if cfg!(target_os = "redox") { "/scheme" } else { "/dev" });
+         pts_path.push(ut.tty_device().as_str());
+ 
+         let mesg;
+diff --git a/src/uu/who/src/platform/unix.rs b/src/uu/who/src/platform/unix.rs
+index 6f632088f..ad30df91b 100644
+--- a/src/uu/who/src/platform/unix.rs
++++ b/src/uu/who/src/platform/unix.rs
+@@ -187,7 +187,12 @@ fn time_string(ut: &UtmpxRecord) -> String {
+ 
+ fn current_tty() -> String {
+     rustix::termios::ttyname(std::io::stdin(), Vec::with_capacity(16))
+-        .map(|s| s.to_string_lossy().trim_start_matches("/dev/").to_owned())
++        .map(|s| {
++            s.to_string_lossy()
++                .trim_start_matches("/dev/")
++                .trim_start_matches("/scheme/")
++                .to_owned()
++        })
+         .unwrap_or_default()
+ }
+ 
+@@ -372,7 +377,8 @@ impl Who {
+     }
+ 
+     fn print_user(&self, ut: &UtmpxRecord) -> UResult<()> {
+-        let mut p = PathBuf::from("/dev");
++        // Redox's terminals are scheme paths (pty/3 is /scheme/pty/3).
++        let mut p = PathBuf::from(if cfg!(target_os = "redox") { "/scheme" } else { "/dev" });
+         p.push(ut.tty_device().as_str());
+         let mesg;
+         let last_change;
+@@ -380,10 +386,16 @@ impl Who {
+             #[cfg(all(
+                 not(target_vendor = "apple"),
+                 not(target_os = "android"),
+-                not(target_os = "freebsd")
++                not(target_os = "freebsd"),
++                not(target_os = "redox")
+             ))]
+             let iwgrp = S_IWGRP;
+-            #[cfg(any(target_vendor = "apple", target_os = "android", target_os = "freebsd"))]
++            #[cfg(any(
++                target_vendor = "apple",
++                target_os = "android",
++                target_os = "freebsd",
++                target_os = "redox"
++            ))]
+             let iwgrp = S_IWGRP as u32;
+             mesg = if meta.mode() & iwgrp == 0 { '-' } else { '+' };
+             last_change = meta.atime();
+diff --git a/src/uucore/src/lib/features.rs b/src/uucore/src/lib/features.rs
+index c35b076c9..91201c3f6 100644
+--- a/src/uucore/src/lib/features.rs
++++ b/src/uucore/src/lib/features.rs
+@@ -129,7 +129,6 @@ pub mod systemd_logind;
+     not(target_os = "android"),
+     not(target_os = "fuchsia"),
+     not(target_os = "openbsd"),
+-    not(target_os = "redox"),
+     feature = "utmpx"
+ ))]
+ pub mod utmpx;
+diff --git a/src/uucore/src/lib/features/utmpx.rs b/src/uucore/src/lib/features/utmpx.rs
+index 183a54d1e..f196d919d 100644
+--- a/src/uucore/src/lib/features/utmpx.rs
++++ b/src/uucore/src/lib/features/utmpx.rs
+@@ -49,13 +49,60 @@ pub use self::ut::*;
+ // See the FAQ at https://wiki.musl-libc.org/faq#Q:-Why-is-the-utmp/wtmp-functionality-only-implemented-as-stubs?
+ // Musl implements only stubs for the utmp functions, and the libc crate issues a deprecation warning about this.
+ // However, calling these stubs is the correct approach to maintain consistent behavior with GNU coreutils.
++#[cfg(not(target_os = "redox"))]
+ #[cfg_attr(target_env = "musl", allow(deprecated))]
+ pub use libc::endutxent;
++#[cfg(not(target_os = "redox"))]
+ #[cfg_attr(target_env = "musl", allow(deprecated))]
+ pub use libc::getutxent;
++#[cfg(not(target_os = "redox"))]
+ #[cfg_attr(target_env = "musl", allow(deprecated))]
+ pub use libc::setutxent;
++#[cfg(not(target_os = "redox"))]
+ use libc::utmpx;
++#[cfg(target_os = "redox")]
++pub use self::redox_utmpx::{endutxent, getutxent, setutxent, utmpx, utmpxname};
++
++/// relibc's utmpx.h (the libc crate has no utmpx for Redox).
++#[cfg(target_os = "redox")]
++#[allow(non_camel_case_types)]
++mod redox_utmpx {
++    use std::ffi::{c_char, c_int, c_long, c_short};
++
++    #[repr(C)]
++    pub struct exit_status {
++        pub e_termination: c_short,
++        pub e_exit: c_short,
++    }
++
++    #[repr(C)]
++    pub struct timeval {
++        pub tv_sec: i64,
++        pub tv_usec: c_long,
++    }
++
++    #[repr(C)]
++    pub struct utmpx {
++        pub ut_type: c_short,
++        pub ut_pid: c_int,
++        pub ut_line: [c_char; 32],
++        pub ut_id: [c_char; 4],
++        pub ut_user: [c_char; 32],
++        pub ut_host: [c_char; 256],
++        pub ut_exit: exit_status,
++        pub ut_session: c_long,
++        pub ut_tv: timeval,
++        pub ut_addr_v6: [c_int; 4],
++        pub __unused: [c_char; 20],
++    }
++
++    unsafe extern "C" {
++        pub fn setutxent();
++        pub fn endutxent();
++        pub fn getutxent() -> *mut utmpx;
++        pub fn utmpxname(file: *const c_char) -> c_int;
++    }
++}
+ #[cfg(any(
+     target_vendor = "apple",
+     target_os = "linux",
+@@ -72,6 +119,7 @@ pub unsafe extern "C" fn utmpxname(_file: *const core::ffi::c_char) -> core::ffi
+     0
+ }
+ 
++#[cfg(not(target_os = "redox"))]
+ use crate::libc; // import macros from `../../macros.rs`
+ 
+ // In case the c_char array doesn't end with NULL
+@@ -184,6 +232,27 @@ mod ut {
+     pub const USER_PROCESS: i16 = libc::USER_PROCESS as i16;
+ }
+ 
++#[cfg(target_os = "redox")]
++mod ut {
++    pub static DEFAULT_FILE: &str = "/var/run/utmp";
++
++    pub const UT_LINESIZE: usize = 32;
++    pub const UT_NAMESIZE: usize = 32;
++    pub const UT_IDSIZE: usize = 4;
++    pub const UT_HOSTSIZE: usize = 256;
++
++    pub const EMPTY: i16 = 0;
++    pub const RUN_LVL: i16 = 1;
++    pub const BOOT_TIME: i16 = 2;
++    pub const NEW_TIME: i16 = 3;
++    pub const OLD_TIME: i16 = 4;
++    pub const INIT_PROCESS: i16 = 5;
++    pub const LOGIN_PROCESS: i16 = 6;
++    pub const USER_PROCESS: i16 = 7;
++    pub const DEAD_PROCESS: i16 = 8;
++    pub const ACCOUNTING: i16 = 9;
++}
++
+ #[cfg(target_os = "cygwin")]
+ mod ut {
+     pub static DEFAULT_FILE: &str = "";
+@@ -268,14 +337,14 @@ impl Utmpx {
+     /// A.K.A. ut.ut_exit
+     ///
+     /// Return (e_termination, e_exit)
+-    #[cfg(target_os = "linux")]
++    #[cfg(any(target_os = "linux", target_os = "redox"))]
+     pub fn exit_status(&self) -> (i16, i16) {
+         (self.inner.ut_exit.e_termination, self.inner.ut_exit.e_exit)
+     }
+     /// A.K.A. ut.ut_exit
+     ///
+     /// Return (0, 0) on Non-Linux platform
+-    #[cfg(not(target_os = "linux"))]
++    #[cfg(not(any(target_os = "linux", target_os = "redox")))]
+     pub fn exit_status(&self) -> (i16, i16) {
+         (0, 0)
+     }
+diff --git a/src/uucore/src/lib/lib.rs b/src/uucore/src/lib/lib.rs
+index df560c376..fbecc1509 100644
+--- a/src/uucore/src/lib/lib.rs
++++ b/src/uucore/src/lib/lib.rs
+@@ -134,7 +134,6 @@ pub use crate::features::signals;
+     not(target_os = "android"),
+     not(target_os = "fuchsia"),
+     not(target_os = "openbsd"),
+-    not(target_os = "redox"),
+     feature = "utmpx"
+ ))]
+ pub use crate::features::utmpx;

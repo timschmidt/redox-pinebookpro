@@ -1,0 +1,20 @@
+[package]
+name = "fsd"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "FAT, exFAT and ext2/3/4 file systems for removable media, started by mountd"
+
+[dependencies]
+ext4-view = "1.0"
+fatfs = { path = "fatfs", default-features = false, features = ["std", "alloc"] }
+libc.workspace = true
+libredox = { workspace = true, features = ["call"] }
+log.workspace = true
+env_logger.workspace = true
+redox_syscall.workspace = true
+redox-scheme.workspace = true
+scheme-utils = { path = "../scheme-utils" }
+
+[lints]
+workspace = true

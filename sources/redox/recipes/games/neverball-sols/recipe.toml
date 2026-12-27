@@ -1,0 +1,32 @@
+[package]
+description = "Levels for Neverball"
+
+[source]
+same_as = "../neverball"
+
+[build]
+dependencies = [
+    "libjpeg",
+    "libogg",
+]
+template = "custom"
+script = """
+DYNAMIC_INIT
+
+rsync -av --delete "${COOKBOOK_SOURCE}/" ./
+
+# mapc uses SDL2 only for its headers (SDL_endian.h) and links no SDL
+# library. Without host SDL2 development files, use the headers of the sdl2
+# recipe's source.
+SDL_CPPFLAGS="$(pkg-config sdl2 --cflags 2>/dev/null || true)"
+if [ -z "${SDL_CPPFLAGS}" ]
+then
+    SDL_CPPFLAGS="-I${COOKBOOK_ROOT}/recipes/libs/sdl2/source/include"
+fi
+
+"${COOKBOOK_MAKE}" -j"${COOKBOOK_MAKE_JOBS}" ENABLE_FS=stdio PKG_CONFIG="pkg-config" CC="cc" SDL_CPPFLAGS="${SDL_CPPFLAGS}" mapc sols
+
+# Copy assets
+mkdir -p "${COOKBOOK_STAGE}/usr/games/neverball"
+cp -rv data "${COOKBOOK_STAGE}/usr/games/neverball"
+"""

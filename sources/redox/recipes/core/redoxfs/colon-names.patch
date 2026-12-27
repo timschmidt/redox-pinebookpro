@@ -1,0 +1,15 @@
+--- a/src/transaction.rs	2026-12-20 15:05:43.272374634 -0500
++++ b/src/transaction.rs	2026-12-20 15:05:43.286479386 -0500
+@@ -1783,10 +1783,8 @@
+     }
+ 
+     async fn check_name(&mut self, parent_ptr: &TreePtr<Node>, name: &str) -> Result<()> {
+-        if name.contains(':') {
+-            return Err(Error::new(EINVAL));
+-        }
+-
++        // ':' is allowed: paths are /scheme/NAME/..., and a name like
++        // "12:00.log" or Maildir's "id:2,S" is an ordinary name.
+         if name.len() > DIR_ENTRY_MAX_LENGTH {
+             return Err(Error::new(EINVAL));
+         }

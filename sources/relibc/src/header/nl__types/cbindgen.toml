@@ -1,0 +1,21 @@
+# POSIX header spec: https://pubs.opengroup.org/onlinepubs/9799919799/basedefs/nl_types.h.html
+#
+# Spec quotations relating to includes: none.
+include_guard = "_RELIBC_NL_TYPES_H"
+after_includes = """
+#include <bits/size-t.h>
+
+typedef void *nl_catd;
+// As langinfo.h has it.
+typedef size_t nl_item;
+"""
+language = "C"
+style = "Tag"
+no_includes = true
+cpp_compat = true
+
+[export]
+exclude = ["nl_catd", "nl_item"]
+
+[enum]
+prefix_with_name = true

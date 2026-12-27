@@ -1,0 +1,23 @@
+[package]
+description = "Modern user-friendly terminal shell"
+
+[source]
+git = "https://github.com/fish-shell/fish-shell"
+rev = "54e8ad7e90a8213c01ba58de0640223bee6846d6"
+patches = ["redox.patch"]
+
+[build]
+template = "custom"
+dependencies = ["gettext", "ncursesw", "pcre"]
+script = """
+DYNAMIC_INIT
+
+# The default feature (embed-data) also embeds the man pages, which need
+# sphinx. Without it fish reads its own scripts from PREFIX/share/fish
+# (installed below): PREFIX must be set, or fish looks in
+# ~/.local/share/fish/install and refuses to read any configuration.
+export PREFIX=/usr
+cookbook_cargo --no-default-features
+mkdir -p "${COOKBOOK_STAGE}/usr/share/fish"
+rsync -a "${COOKBOOK_SOURCE}/share/" "${COOKBOOK_STAGE}/usr/share/fish/"
+"""

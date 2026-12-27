@@ -1,0 +1,12 @@
+--- a/core/linux/context.cpp	2026-12-24 12:41:53.156690185 -0500
++++ b/core/linux/context.cpp	2026-12-24 12:41:53.157805118 -0500
+@@ -73,6 +73,9 @@
+ 	#elif defined(__OpenBSD__)
+ 		bicopy<ToSegfault>(hostctx->pc, MCTX(->sc_elr));
+ 		bicopy<ToSegfault>(hostctx->x0, MCTX(->sc_x[0]));
++	#elif defined(__redox__)
++		bicopy<ToSegfault>(hostctx->pc, MCTX(.pc));
++		bicopy<ToSegfault>(hostctx->x0, MCTX(.x0));
+  	#else
+  		bicopy<ToSegfault>(hostctx->pc, MCTX(.pc));
+  		bicopy<ToSegfault>(hostctx->x0, MCTX(.regs[0]));

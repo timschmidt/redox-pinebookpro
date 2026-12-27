@@ -1,0 +1,44 @@
+#TODO fix bad performance
+[source]
+git = "https://github.com/jackpot51/smithay"
+branch = "redox"
+shallow_clone = true
+[build]
+template = "custom"
+dependencies = [
+    "libffi",
+    "libwayland",
+    "libxkbcommon",
+]
+script = """
+DYNAMIC_INIT
+
+# winit (jackpot51 redox-0.30, Orbital backend): a redraw requested while handling
+# RedrawRequested was redrawn in the same loop, so smallvil, which requests the next
+# frame from its redraw handler, never left winit and never served its clients.
+# Build against a patched copy of the locked revision.
+WINIT_GIT="https://github.com/jackpot51/winit.git"
+WINIT_REV="$(sed -n "s|^source = \\"git+${WINIT_GIT}?branch=redox-0.30#\\(.*\\)\\"$|\\1|p" "${COOKBOOK_SOURCE}/Cargo.lock" | head -n1)"
+[ -n "${WINIT_REV}" ] || { echo "winit revision not found in Cargo.lock" >&2; exit 1; }
+WINIT_DIR="${COOKBOOK_BUILD}/winit-${WINIT_REV}"
+if [ ! -f "${WINIT_DIR}/.redox-patched" ]; then
+    rm -rf "${WINIT_DIR:?}"
+    git clone -q "${WINIT_GIT}" "${WINIT_DIR}"
+    git -C "${WINIT_DIR}" checkout -q "${WINIT_REV}"
+    patch -d "${WINIT_DIR}" -p1 < "${COOKBOOK_RECIPE}/winit-orbital-redraw.patch"
+    touch "${WINIT_DIR}/.redox-patched"
+fi
+# smithay's Cargo.toml patches crates-io winit to the git branch; this overrides that.
+WINIT_PATCH="patch.crates-io.winit.path='${WINIT_DIR}'"
+# Point Cargo.lock at the copy (drops the source lines of its crates only).
+# Cargo.lock is not tracked in this source: keep the original to put back.
+[ -f "${COOKBOOK_BUILD}/Cargo.lock.orig" ] || cp "${COOKBOOK_SOURCE}/Cargo.lock" "${COOKBOOK_BUILD}/Cargo.lock.orig"
+(cd "${COOKBOOK_SOURCE}" && cargo metadata --format-version 1 --config "${WINIT_PATCH}" > /dev/null)
+COOKBOOK_CARGO_FLAGS+=(--config "${WINIT_PATCH}")
+cookbook_cargo_packages smallvil
+cp "${COOKBOOK_BUILD}/Cargo.lock.orig" "${COOKBOOK_SOURCE}/Cargo.lock"
+"""
+
+[package]
+# smithay loads libEGL.so.1 at run time (Mesa's Redox EGL platform).
+dependencies = ["mesa"]

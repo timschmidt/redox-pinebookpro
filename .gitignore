@@ -17,3 +17,10 @@ backups/
 /uutils-hostname/
 /uutils-procps/
 /sysinfo/
+/gdbserver-redox/
+/libc/
+/netutils/
+/strace-redox/
+/userutils/
+/uutils-awk/
+/filetime-0.2.24/

@@ -1,0 +1,13 @@
+# A trial boot of an A/B system slot (see redox-slot) counts as good once
+# the system got this far: it becomes the default slot. Without A/B slots,
+# or on a normal boot, this does nothing.
+[unit]
+description = "Confirm A/B system slot"
+requires_weak = [
+    "30_console.target",
+]
+
+[service]
+cmd = "redox-slot"
+args = ["mark-good"]
+type = "oneshot"

@@ -1,0 +1,39 @@
+[package]
+description = "procps tools (uutils implementation): top, free, w, pgrep, pkill, killall, pidof, watch and others"
+
+# A branch of uutils procps with Redox support (sysinfo's Redox backend,
+# free/top/w, top -b); it includes the former redox.patch.
+[source]
+git = "@PBP_ROOT@/uutils-procps"
+branch = "pinebookpro"
+
+[build]
+template = "custom"
+script = """
+DYNAMIC_INIT
+
+# pmap, pwdx, slabtop and sysctl read Linux's /proc (vmstat has a Redox port).
+BINS=(
+    free
+    hugetop
+    killall
+    pgrep
+    pidof
+    pidwait
+    pkill
+    skill
+    snice
+    tload
+    top
+    vmstat
+    w
+    watch
+)
+
+(IFS=,; CARGO_PROFILE_RELEASE_LTO=thin cookbook_cargo --no-default-features --features "${BINS[*]}")
+
+for bin in "${BINS[@]}"
+do
+  ln -sv procps "${COOKBOOK_STAGE}/usr/bin/$bin"
+done
+"""

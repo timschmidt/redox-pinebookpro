@@ -1,0 +1,276 @@
+//! USB-C port of the Pinebook Pro: FUSB302 CC controller plus the port's
+//! VBUS switch (`vbus_5vout`, GPIO1_A3).
+//!
+//! The FUSB302 toggles between source and sink by itself (DRP). When it
+//! settles as a sink a charger or host is attached and nothing more is done
+//! (the charger hardware takes VBUS as it comes). When it settles as a
+//! source, VBUS is switched on only if
+//!   - a measurement confirms a sink's Rd on that CC line (above the Ra
+//!     level of a cable or accessory, below the vRd limit), and
+//!   - nothing else drives VBUS already (VBUSOK clear),
+//! so that 5 V is never pushed into a charger. VBUS goes off again as soon
+//! as the sink's Rd disappears. Polled from the daemon's tick.
+//!
+//! USB data then runs at high speed through the DWC3 at fe800000 (xhcid);
+//! SuperSpeed needs the Type-C PHY set up for the plug orientation, which
+//! is not done here.
+
+use std::fmt::Write as _;
+use std::thread::sleep;
+use std::time::Duration;
+
+use log::{info, warn};
+
+use crate::i2c::I2c;
+use crate::mmio::Mmio;
+
+pub const FUSB302_ADDR: u8 = 0x22;
+
+const DEVICE_ID: u8 = 0x01;
+const SWITCHES0: u8 = 0x02;
+const MEASURE: u8 = 0x04;
+const CONTROL0: u8 = 0x06;
+const CONTROL2: u8 = 0x08;
+const MASK: u8 = 0x0a;
+const POWER: u8 = 0x0b;
+const RESET: u8 = 0x0c;
+const MASKA: u8 = 0x0e;
+const MASKB: u8 = 0x0f;
+const STATUS1A: u8 = 0x3d;
+const STATUS0: u8 = 0x40;
+
+const SW0_PDWN1: u8 = 1 << 0;
+const SW0_PDWN2: u8 = 1 << 1;
+const SW0_MEAS_CC1: u8 = 1 << 2;
+const SW0_MEAS_CC2: u8 = 1 << 3;
+const SW0_PU_EN1: u8 = 1 << 6;
+const SW0_PU_EN2: u8 = 1 << 7;
+
+const STATUS0_VBUSOK: u8 = 1 << 7;
+const STATUS0_COMP: u8 = 1 << 5;
+
+/// Comparator thresholds (MEASURE.MDAC, 42 mV steps) for a default-current
+/// source: below ~1.6 V is Rd (or Ra), below ~0.2 V is Ra.
+const MDAC_RD: u8 = 38;
+const MDAC_RA: u8 = 4;
+
+/// GPIO1, pin A3: the port's 5 V output switch (active high).
+const GPIO1_BASE: usize = 0xff73_0000;
+const VBUS_PIN: u32 = 3;
+const GPIO_DR: usize = 0x00;
+const GPIO_DDR: usize = 0x04;
+
+const POLL_TICKS: u32 = 5;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum State {
+    /// Toggling between source and sink, nothing attached.
+    Toggling,
+    /// Supplying VBUS to a sink on CC1 (false) or CC2 (true).
+    Source { cc2: bool },
+    /// A source (charger, host) is attached.
+    Sink { cc2: bool, missing: u8 },
+}
+
+pub struct TypeC {
+    i2c: I2c,
+    gpio: Mmio,
+    state: State,
+    ticks: u32,
+    /// Consecutive source detections that did not check out (accessories,
+    /// a charger's VBUS): back off so the log is not flooded.
+    rejects: u32,
+    device_id: u8,
+}
+
+impl TypeC {
+    pub fn new(i2c: I2c) -> Result<Self, String> {
+        let device_id = i2c
+            .read_reg(FUSB302_ADDR, DEVICE_ID)
+            .map_err(|err| format!("FUSB302 not answering: {err}"))?;
+        if device_id >> 4 != 0x8 && device_id >> 4 != 0x9 {
+            return Err(format!("unexpected FUSB302 device id {device_id:#04x}"));
+        }
+        let gpio = Mmio::map(GPIO1_BASE, 0x100, true)?;
+        let mut this = Self { i2c, gpio, state: State::Toggling, ticks: 0, rejects: 0, device_id };
+        this.vbus(false);
+        this.w(RESET, 0x01)?; // software reset: registers to defaults
+        this.w(POWER, 0x07)?; // bandgap, receiver, measure block
+        this.w(CONTROL0, 0x24)?; // default USB current, interrupts masked (polled)
+        this.w(MASK, 0xff)?;
+        this.w(MASKA, 0xff)?;
+        this.w(MASKB, 0x01)?;
+        this.start_toggling()?;
+        info!("USB-C: FUSB302 (id {device_id:#04x}) toggling between source and sink");
+        Ok(this)
+    }
+
+    fn w(&self, reg: u8, val: u8) -> Result<(), String> {
+        self.i2c
+            .write(FUSB302_ADDR, &[reg, val])
+            .map_err(|err| format!("FUSB302 write {reg:#04x}: {err}"))
+    }
+
+    fn r(&self, reg: u8) -> Result<u8, String> {
+        self.i2c
+            .read_reg(FUSB302_ADDR, reg)
+            .map_err(|err| format!("FUSB302 read {reg:#04x}: {err}"))
+    }
+
+    fn vbus(&self, on: bool) {
+        let bit = 1 << VBUS_PIN;
+        self.gpio
+            .w32(GPIO_DR, if on { self.gpio.r32(GPIO_DR) | bit } else { self.gpio.r32(GPIO_DR) & !bit });
+        self.gpio.w32(GPIO_DDR, self.gpio.r32(GPIO_DDR) | bit);
+    }
+
+    fn vbus_on(&self) -> bool {
+        self.gpio.r32(GPIO_DDR) & self.gpio.r32(GPIO_DR) & (1 << VBUS_PIN) != 0
+    }
+
+    fn start_toggling(&mut self) -> Result<(), String> {
+        self.w(CONTROL2, 0x00)?;
+        // The toggle state machine drives the pulls itself.
+        self.w(SWITCHES0, 0x00)?;
+        self.w(CONTROL2, 0x03)?; // DRP, toggle on
+        self.state = State::Toggling;
+        Ok(())
+    }
+
+    /// Comparator result on the measured CC line against `mdac`: true when
+    /// the line is above the threshold.
+    fn above(&self, mdac: u8) -> Result<bool, String> {
+        self.w(MEASURE, mdac)?;
+        sleep(Duration::from_micros(500));
+        Ok(self.r(STATUS0)? & STATUS0_COMP != 0)
+    }
+
+    pub fn tick(&mut self) {
+        self.ticks = self.ticks.wrapping_add(1);
+        if self.ticks % POLL_TICKS != 0 {
+            return;
+        }
+        if let Err(err) = self.poll() {
+            warn!("USB-C: {err}; VBUS off, restarting detection");
+            self.vbus(false);
+            let _ = self.start_toggling();
+        }
+    }
+
+    fn poll(&mut self) -> Result<(), String> {
+        match self.state {
+            State::Toggling => {
+                if self.rejects > 3 && self.ticks % (POLL_TICKS * 20) != 0 {
+                    return Ok(());
+                }
+                let togss = (self.r(STATUS1A)? >> 3) & 7;
+                match togss {
+                    1 | 2 => self.try_source(togss == 2),
+                    5 | 6 => {
+                        let cc2 = togss == 6;
+                        self.w(CONTROL2, 0x00)?;
+                        let meas = if cc2 { SW0_MEAS_CC2 } else { SW0_MEAS_CC1 };
+                        self.w(SWITCHES0, SW0_PDWN1 | SW0_PDWN2 | meas)?;
+                        info!("USB-C: power source attached (CC{})", if cc2 { 2 } else { 1 });
+                        self.state = State::Sink { cc2, missing: 0 };
+                        self.rejects = 0;
+                        Ok(())
+                    }
+                    7 => {
+                        self.rejects += 1;
+                        self.start_toggling()
+                    }
+                    _ => Ok(()),
+                }
+            }
+            State::Source { .. } => {
+                // A sink's Rd keeps the line below the vRd limit.
+                if self.above(MDAC_RD)? {
+                    self.vbus(false);
+                    info!("USB-C: device removed, VBUS off");
+                    self.start_toggling()?;
+                }
+                Ok(())
+            }
+            State::Sink { cc2, missing } => {
+                if self.r(STATUS0)? & STATUS0_VBUSOK != 0 {
+                    self.state = State::Sink { cc2, missing: 0 };
+                } else if missing >= 2 {
+                    info!("USB-C: power source removed");
+                    self.start_toggling()?;
+                } else {
+                    self.state = State::Sink { cc2, missing: missing + 1 };
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// The toggle logic saw a pull-down while sourcing: check it, then
+    /// switch VBUS on.
+    fn try_source(&mut self, cc2: bool) -> Result<(), String> {
+        self.w(CONTROL2, 0x00)?;
+        let sw = if cc2 { SW0_PU_EN2 | SW0_MEAS_CC2 } else { SW0_PU_EN1 | SW0_MEAS_CC1 };
+        self.w(SWITCHES0, sw)?;
+        sleep(Duration::from_millis(2));
+        let below_rd = !self.above(MDAC_RD)?;
+        let above_ra = self.above(MDAC_RA)?;
+        let vbus_present = self.r(STATUS0)? & STATUS0_VBUSOK != 0;
+        let cc = if cc2 { 2 } else { 1 };
+        if below_rd && above_ra && !vbus_present {
+            self.vbus(true);
+            info!("USB-C: device attached (CC{cc}), VBUS on");
+            self.state = State::Source { cc2 };
+            self.rejects = 0;
+            return Ok(());
+        }
+        if self.rejects < 3 {
+            info!(
+                "USB-C: not powering the port (CC{cc}: Rd {below_rd}, above Ra {above_ra}, VBUS already present {vbus_present})"
+            );
+        }
+        self.rejects += 1;
+        self.start_toggling()
+    }
+
+    /// Simulate unplugging and replugging: VBUS off and no CC pulls for a
+    /// second (the partner sees a detach, a bus-powered device resets),
+    /// then detection starts over.
+    pub fn replug(&mut self) -> Result<(), String> {
+        info!("USB-C: replug requested, port off for 1 s");
+        self.vbus(false);
+        self.w(CONTROL2, 0x00)?;
+        self.w(SWITCHES0, 0x00)?;
+        sleep(Duration::from_secs(1));
+        self.rejects = 0;
+        self.start_toggling()
+    }
+
+    /// Switch VBUS off (shutdown, suspend).
+    pub fn stop(&mut self) {
+        if self.vbus_on() {
+            info!("USB-C: VBUS off");
+        }
+        self.vbus(false);
+    }
+
+    pub fn text(&self) -> String {
+        let mut s = String::new();
+        let state = match self.state {
+            State::Toggling => "nothing attached".to_string(),
+            State::Source { cc2 } => format!("device attached (CC{}), supplying VBUS", if cc2 { 2 } else { 1 }),
+            State::Sink { cc2, .. } => format!("power source attached (CC{})", if cc2 { 2 } else { 1 }),
+        };
+        let _ = writeln!(s, "state={state}");
+        // CC1 is the plug's normal orientation (Linux TYPEC_ORIENTATION_NORMAL).
+        if let State::Source { cc2 } | State::Sink { cc2, .. } = self.state {
+            let _ = writeln!(s, "orientation={}", if cc2 { "reverse" } else { "normal" });
+        }
+        let _ = writeln!(s, "vbus_out={}", if self.vbus_on() { 1 } else { 0 });
+        if let Ok(st) = self.r(STATUS0) {
+            let _ = writeln!(s, "vbus_present={}", if st & STATUS0_VBUSOK != 0 { 1 } else { 0 });
+        }
+        let _ = writeln!(s, "fusb302_id={:#04x}", self.device_id);
+        s
+    }
+}

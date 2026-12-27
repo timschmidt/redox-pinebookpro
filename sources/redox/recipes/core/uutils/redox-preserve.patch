@@ -1,0 +1,45 @@
+diff -ru a/Cargo.toml b/Cargo.toml
+--- a/Cargo.toml	2026-12-17 18:02:40.366790749 -0500
++++ b/Cargo.toml	2026-12-17 18:02:40.368603817 -0500
+@@ -798,3 +798,6 @@
+ inherits = "release"
+ panic = "unwind"
+ debug = true
++
++[patch.crates-io]
++filetime = { git = "file://@PBP_ROOT@/filetime", branch = "pinebookpro-0.2.29" }
+diff -ru a/src/uu/cp/src/cp.rs b/src/uu/cp/src/cp.rs
+--- a/src/uu/cp/src/cp.rs	2026-12-17 18:02:40.373790837 -0500
++++ b/src/uu/cp/src/cp.rs	2026-12-17 18:02:40.375772173 -0500
+@@ -1386,7 +1386,9 @@
+ 
+     match error {
+         CpError::IoErr(e) | CpError::IoErrContext(e, _) | CpError::SelinuxContextIoErr(e, _) => {
+-            e.raw_os_error() == Some(EOPNOTSUPP)
++            // xattr reports platforms without extended attributes (Redox)
++            // as Unsupported, with no errno.
++            e.raw_os_error() == Some(EOPNOTSUPP) || e.kind() == io::ErrorKind::Unsupported
+         }
+         _ => false,
+     }
+diff -ru a/src/uucore/src/lib/features/fsxattr.rs b/src/uucore/src/lib/features/fsxattr.rs
+--- a/src/uucore/src/lib/features/fsxattr.rs	2026-12-17 18:02:40.379790914 -0500
++++ b/src/uucore/src/lib/features/fsxattr.rs	2026-12-17 18:02:40.381859315 -0500
+@@ -17,10 +17,13 @@
+ /// distinct on the BSDs).
+ #[cfg(unix)]
+ fn is_xattr_unsupported(err: &std::io::Error) -> bool {
+-    matches!(
+-        err.raw_os_error(),
+-        Some(e) if e == libc::ENOTSUP || e == libc::EOPNOTSUPP
+-    )
++    // xattr reports platforms without extended attributes (Redox) as
++    // Unsupported, with no errno.
++    err.kind() == std::io::ErrorKind::Unsupported
++        || matches!(
++            err.raw_os_error(),
++            Some(e) if e == libc::ENOTSUP || e == libc::EOPNOTSUPP
++        )
+ }
+ 
+ #[cfg(not(unix))]

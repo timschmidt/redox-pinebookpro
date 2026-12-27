@@ -1,0 +1,11 @@
+# Removable media (SD cards, USB storage). Nothing is mounted until a user
+# asks: `mountd list`, `mountd mount ID`, or the file manager.
+[unit]
+description = "Removable media"
+requires_weak = [
+    "00_base.target",
+]
+
+[service]
+cmd = "mountd"
+type = { scheme = "mount" }

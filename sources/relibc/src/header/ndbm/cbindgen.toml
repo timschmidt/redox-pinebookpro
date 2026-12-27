@@ -1,0 +1,21 @@
+# POSIX header spec: https://pubs.opengroup.org/onlinepubs/9799919799/basedefs/ndbm.h.html
+#
+# Spec quotations relating to includes:
+# - "The <ndbm.h> header shall define the size_t type as described in <stddef.h>."
+# - "The <ndbm.h> header shall define the mode_t type through typedef, as
+#   described in <sys/types.h>."
+after_includes = """
+#include <bits/size-t.h> // for size_t from stddef.h
+#include <bits/mode-t.h> // for mode_t from sys/types.h
+"""
+include_guard = "_RELIBC_NDBM_H"
+language = "C"
+style = "Type"
+no_includes = true
+cpp_compat = true
+
+[export]
+include = ["datum"]
+
+[enum]
+prefix_with_name = true

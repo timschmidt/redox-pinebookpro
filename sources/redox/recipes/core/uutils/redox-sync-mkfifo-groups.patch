@@ -1,0 +1,80 @@
+diff --git a/src/uu/mkfifo/Cargo.toml b/src/uu/mkfifo/Cargo.toml
+index 909c834c8..6dc082ab7 100644
+--- a/src/uu/mkfifo/Cargo.toml
++++ b/src/uu/mkfifo/Cargo.toml
+@@ -24,7 +24,7 @@ fluent = { workspace = true }
+ [target.'cfg(unix)'.dependencies]
+ rustix = { workspace = true, features = ["fs", "process"] }
+ 
+-[target.'cfg(target_vendor = "apple")'.dependencies]
++[target.'cfg(any(target_vendor = "apple", target_os = "redox"))'.dependencies]
+ libc = { workspace = true }
+ 
+ [features]
+diff --git a/src/uu/mkfifo/src/mkfifo.rs b/src/uu/mkfifo/src/mkfifo.rs
+index a28151cb4..5d23819a6 100644
+--- a/src/uu/mkfifo/src/mkfifo.rs
++++ b/src/uu/mkfifo/src/mkfifo.rs
+@@ -150,16 +150,16 @@ pub fn uu_app() -> Command {
+         )
+ }
+ 
+-// `rustix::fs::mkfifoat` is unavailable on Apple targets, so fall back to
+-// libc's path-based `mkfifo` there. Both rely on the caller having cleared
++// `rustix::fs::mkfifoat` is unavailable on Apple targets and Redox, so fall
++// back to libc's path-based `mkfifo` there. Both rely on the caller having cleared
+ // the umask so the requested mode is applied atomically (see issue #10020).
+-#[cfg(not(target_vendor = "apple"))]
++#[cfg(not(any(target_vendor = "apple", target_os = "redox")))]
+ fn create_fifo(path: &str, mode: u32) -> std::io::Result<()> {
+     use rustix::fs;
+     fs::mkfifoat(fs::CWD, path, Mode::from_bits_truncate(mode as fs::RawMode)).map_err(Into::into)
+ }
+ 
+-#[cfg(target_vendor = "apple")]
++#[cfg(any(target_vendor = "apple", target_os = "redox"))]
+ fn create_fifo(path: &str, mode: u32) -> std::io::Result<()> {
+     use std::ffi::CString;
+     let c_path =
+diff --git a/src/uu/sync/src/sync.rs b/src/uu/sync/src/sync.rs
+index 0599e8578..0ce25b2ea 100644
+--- a/src/uu/sync/src/sync.rs
++++ b/src/uu/sync/src/sync.rs
+@@ -38,6 +38,15 @@ mod platform {
+         reason = "fn sig must match on all platforms"
+     )]
+     pub fn do_sync() -> UResult<()> {
++        // rustix has no sync() for Redox; relibc's flushes the filesystems.
++        #[cfg(target_os = "redox")]
++        {
++            unsafe extern "C" {
++                fn sync();
++            }
++            unsafe { sync() };
++        }
++        #[cfg(not(target_os = "redox"))]
+         rustix::fs::sync();
+         Ok(())
+     }
+diff --git a/src/uucore/src/lib/features/entries.rs b/src/uucore/src/lib/features/entries.rs
+index 976e6237a..03edb198b 100644
+--- a/src/uucore/src/lib/features/entries.rs
++++ b/src/uucore/src/lib/features/entries.rs
+@@ -80,7 +80,7 @@ unsafe extern "C" {
+ /// > groups is the same (in the mathematical sense of ``set''). (The
+ /// > history of a process and its parents could affect the details of
+ /// > the result.)
+-#[cfg(all(unix, not(target_os = "redox"), feature = "process"))]
++#[cfg(all(unix, feature = "process"))]
+ pub fn get_groups_gnu(arg_id: Option<u32>) -> IOResult<Vec<rustix::process::RawGid>> {
+     let groups = rustix::process::getgroups()
+         .map(|g| g.into_iter().map(rustix::fs::Gid::as_raw).collect())?;
+@@ -88,7 +88,7 @@ pub fn get_groups_gnu(arg_id: Option<u32>) -> IOResult<Vec<rustix::process::RawG
+     Ok(sort_groups(groups, egid))
+ }
+ 
+-#[cfg(all(unix, not(target_os = "redox"), feature = "process"))]
++#[cfg(all(unix, feature = "process"))]
+ fn sort_groups(mut groups: Vec<gid_t>, egid: gid_t) -> Vec<gid_t> {
+     if let Some(index) = groups.iter().position(|&x| x == egid) {
+         groups[..=index].rotate_right(1);

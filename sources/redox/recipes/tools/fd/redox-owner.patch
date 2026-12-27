@@ -1,0 +1,90 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index cfd0d05..85c54fd 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -60,8 +60,8 @@ features = ["nu-ansi-term"]
+ [target.'cfg(unix)'.dependencies]
+ nix = { version = "0.31.1", default-features = false, features = ["signal", "user", "hostname"] }
+ 
+-[target.'cfg(all(unix, not(target_os = "redox")))'.dependencies]
+-libc = "0.2"
++[target.'cfg(unix)'.dependencies.libc]
++version = "0.2"
+ 
+ # FIXME: Re-enable jemalloc on macOS
+ # jemalloc is currently disabled on macOS due to a bug in jemalloc in combination with macOS
+diff --git a/src/filter/owner.rs b/src/filter/owner.rs
+index 66b7f9d..ab7e9fd 100644
+--- a/src/filter/owner.rs
++++ b/src/filter/owner.rs
+@@ -1,7 +1,50 @@
+ use anyhow::{Result, anyhow};
++#[cfg(not(target_os = "redox"))]
+ use nix::unistd::{Group, User};
+ use std::fs;
+ 
++#[cfg(not(target_os = "redox"))]
++fn uid_by_name(name: &str) -> Result<Option<u32>> {
++    Ok(User::from_name(name)?.map(|user| user.uid.as_raw()))
++}
++
++#[cfg(not(target_os = "redox"))]
++fn gid_by_name(name: &str) -> Result<Option<u32>> {
++    Ok(Group::from_name(name)?.map(|group| group.gid.as_raw()))
++}
++
++// nix leaves User and Group out on Redox; relibc has getpwnam_r and
++// getgrnam_r.
++#[cfg(target_os = "redox")]
++fn uid_by_name(name: &str) -> Result<Option<u32>> {
++    let name = std::ffi::CString::new(name)?;
++    let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
++    let mut buf = vec![0 as libc::c_char; 4096];
++    let mut res = std::ptr::null_mut();
++    let rc = unsafe {
++        libc::getpwnam_r(name.as_ptr(), &mut pwd, buf.as_mut_ptr(), buf.len(), &mut res)
++    };
++    if rc != 0 {
++        return Err(std::io::Error::from_raw_os_error(rc).into());
++    }
++    Ok((!res.is_null()).then(|| pwd.pw_uid as u32))
++}
++
++#[cfg(target_os = "redox")]
++fn gid_by_name(name: &str) -> Result<Option<u32>> {
++    let name = std::ffi::CString::new(name)?;
++    let mut grp: libc::group = unsafe { std::mem::zeroed() };
++    let mut buf = vec![0 as libc::c_char; 4096];
++    let mut res = std::ptr::null_mut();
++    let rc = unsafe {
++        libc::getgrnam_r(name.as_ptr(), &mut grp, buf.as_mut_ptr(), buf.len(), &mut res)
++    };
++    if rc != 0 {
++        return Err(std::io::Error::from_raw_os_error(rc).into());
++    }
++    Ok((!res.is_null()).then(|| grp.gr_gid as u32))
++}
++
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub struct OwnerFilter {
+     uid: Check<u32>,
+@@ -39,8 +82,7 @@ impl OwnerFilter {
+             if let Ok(uid) = s.parse() {
+                 Ok(uid)
+             } else {
+-                User::from_name(s)?
+-                    .map(|user| user.uid.as_raw())
++                uid_by_name(s)?
+                     .ok_or_else(|| anyhow!("'{}' is not a recognized user name", s))
+             }
+         })?;
+@@ -48,8 +90,7 @@ impl OwnerFilter {
+             if let Ok(gid) = s.parse() {
+                 Ok(gid)
+             } else {
+-                Group::from_name(s)?
+-                    .map(|group| group.gid.as_raw())
++                gid_by_name(s)?
+                     .ok_or_else(|| anyhow!("'{}' is not a recognized group name", s))
+             }
+         })?;

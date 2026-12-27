@@ -1,0 +1,115 @@
+[source]
+git = "https://gitlab.redox-os.org/redox-os/servo.git"
+branch = "redox-0.7.0"
+shallow_clone = true
+
+[build]
+template = "custom"
+dependencies = [
+    "expat",
+    "fontconfig",
+    "freetype2",
+    "libpng",
+    "mesa",
+    "zlib",
+]
+script = """
+DYNAMIC_INIT
+
+cp -v "${COOKBOOK_RECIPE}/.servobuild" "${COOKBOOK_SOURCE}/.servobuild"
+
+# jemalloc specific configuration
+export JEMALLOC_SYS_WITH_LG_PAGE=16
+
+if [[ "$REDOXER_USE_CLANG" != "1" && "$REDOXER_USE_CLANG" != "true" ]]; then
+    export CC="${GNU_TARGET}-gcc"
+    export CXX="${GNU_TARGET}-g++"
+    export HOST_CC="gcc"
+    export HOST_CXX="g++"
+else
+    export CC="${GNU_TARGET}-clang"
+    export CXX="${GNU_TARGET}-clang++ -stdlib=libstdc++"
+    export HOST_CC="clang"
+    export HOST_CXX="clang++"
+fi
+export TARGET_CC="$CC"
+export TARGET_CXX="$CXX"
+export MOZJS_FROM_SOURCE=1
+
+# to force libz-sys build.rs to do dylib link
+export LIBZ_SYS_STATIC=0
+export CFLAGS="-L${COOKBOOK_SYSROOT}/usr/lib"
+reexport_flags
+
+# pkg-config crate can only recognize one path to pkgconfig
+export PKG_CONFIG_PATH_${TARGET//-/_}="${COOKBOOK_SYSROOT}/lib/pkgconfig"
+export PKG_CONFIG_SYSROOT_DIR_${TARGET//-/_}="${COOKBOOK_SYSROOT}"
+# rsync -a -v ${COOKBOOK_SYSROOT}/usr/share/pkgconfig/*.pc ${COOKBOOK_SYSROOT}/lib/pkgconfig/
+
+# aws-lc: it has no AArch64 CPU feature detection for Redox (no
+# OPENSSL_cpuid_setup); use the compile-time capabilities (NEON) instead.
+if [ "${TARGET%%-*}" = "aarch64" ]; then
+    export AWS_LC_SYS_CFLAGS_${TARGET//-/_}="-DOPENSSL_STATIC_ARMCAP"
+fi
+
+# bindgen: use the toolchain's libclang. The host one would load the
+# toolchain's libLLVM (same soname, fewer targets) from LD_LIBRARY_PATH.
+export LIBCLANG_PATH="${COOKBOOK_HOST_SYSROOT}lib"
+
+#Mozjs specifics
+export CCACHE="$CC_WRAPPER"
+unset CC_WRAPPER
+export CARGO_MAKEFLAGS="-j $COOKBOOK_MAKE_JOBS"
+
+# SpiderMonkey (mozjs_sys) from a patched copy of the redox-0.26.4 branch:
+# the branch only knows x86_64 Redox signal contexts and has no AArch64
+# instruction cache flush for Redox.
+MOZJS_URL="https://github.com/willnode/mozjs"
+MOZJS_REV="a6d0e04decf4fe5fc2fd55e2ce3149e1568c2f3d"
+MOZJS_DIR="${COOKBOOK_BUILD}/mozjs"
+if [ ! -f "${MOZJS_DIR}/.redox-patched-${MOZJS_REV}" ]; then
+    rm -rf "${MOZJS_DIR:?}"
+    git clone --filter=blob:none --no-checkout "${MOZJS_URL}" "${MOZJS_DIR}"
+    git -C "${MOZJS_DIR}" checkout -q "${MOZJS_REV}"
+    patch -d "${MOZJS_DIR}" -p1 < "${COOKBOOK_RECIPE}/mozjs-redox-aarch64.patch"
+    touch "${MOZJS_DIR}/.redox-patched-${MOZJS_REV}"
+fi
+MOZJS_PATCH="patch.'${MOZJS_URL}'.mozjs_sys.path='${MOZJS_DIR}/mozjs-sys'"
+
+# orbclient 0.3.55 (surfman's redox surfaces, winit): Surface::remap mapped
+# its shm object without sizing it, so every surfman software surface
+# (servoshell --headless) panicked with ERANGE. 0.4 sizes it first.
+ORB_VER="0.3.55"
+ORB_SHA="5df339f526ea9a60e371768d50efc2f2508c7203290731565d1f7a6f71d21747" # Cargo.lock checksum
+ORB_DIR="${COOKBOOK_BUILD}/orbclient-${ORB_VER}"
+if [ ! -f "${ORB_DIR}/.redox-patched" ]; then
+    rm -rf "${ORB_DIR:?}"
+    curl -sSfL -o "${COOKBOOK_BUILD}/orbclient.crate" "https://static.crates.io/crates/orbclient/orbclient-${ORB_VER}.crate"
+    echo "${ORB_SHA}  ${COOKBOOK_BUILD}/orbclient.crate" | sha256sum -c -
+    tar -xzf "${COOKBOOK_BUILD}/orbclient.crate" -C "${COOKBOOK_BUILD}"
+    patch -d "${ORB_DIR}" -p1 < "${COOKBOOK_RECIPE}/orbclient-surface-ftruncate.patch"
+    touch "${ORB_DIR}/.redox-patched"
+fi
+ORB_PATCH="patch.crates-io.orbclient.path='${ORB_DIR}'"
+
+# Point Cargo.lock at the copies (drops the source lines of their crates only)
+(cd "${COOKBOOK_SOURCE}" && cargo metadata --offline --format-version 1 --config "${MOZJS_PATCH}" --config "${ORB_PATCH}" > /dev/null)
+COOKBOOK_CARGO_FLAGS+=(--config "${MOZJS_PATCH}" --config "${ORB_PATCH}")
+
+COOKBOOK_CARGO_PATH="ports/servoshell" cookbook_cargo
+git -C "${COOKBOOK_SOURCE}" checkout Cargo.lock
+
+# resources packaging
+mkdir -p "${COOKBOOK_STAGE}/usr/lib/servo/bin" "${COOKBOOK_STAGE}/usr/share/applications"
+mv "${COOKBOOK_STAGE}/usr/bin/servoshell" "${COOKBOOK_STAGE}/usr/lib/servo/bin/"
+rsync -a -v "${COOKBOOK_SOURCE}/resources" "${COOKBOOK_STAGE}/usr/lib/servo/"
+cp "${COOKBOOK_RECIPE}/servo.desktop" "${COOKBOOK_STAGE}/usr/share/applications/servo.desktop"
+cp "${COOKBOOK_RECIPE}/servo.sh" "${COOKBOOK_STAGE}/usr/bin/servo"
+"""
+
+[package]
+dependencies = [
+    "libgcc",
+    "libstdcxx",
+    "mesa",
+]

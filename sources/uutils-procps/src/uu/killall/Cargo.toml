@@ -1,0 +1,29 @@
+[package]
+name = "uu_killall"
+description = "killall ~ (uutils) Kills processes by name."
+repository = "https://github.com/uutils/procps/tree/main/src/uu/killall"
+authors.workspace = true
+categories.workspace = true
+edition.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+license.workspace = true
+version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+uucore = { workspace = true, features = ["entries"] }
+clap = { workspace = true }
+regex = { workspace = true }
+rustix = { workspace = true, features = ["process"] }
+
+uu_pgrep = { path = "../pgrep" }
+
+[lib]
+path = "src/killall.rs"
+
+[[bin]]
+name = "killall"
+path = "src/main.rs"

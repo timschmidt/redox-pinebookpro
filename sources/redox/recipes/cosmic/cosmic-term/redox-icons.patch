@@ -1,0 +1,30 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 63d291a..5baa460 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1417,12 +1417,10 @@ dependencies = [
+ [[package]]
+ name = "cosmic-freedesktop-icons"
+ version = "0.4.0"
+-source = "git+https://github.com/pop-os/freedesktop-icons#ab4c57b8e416c6af9297cb04d101889896fd9a92"
+ dependencies = [
+  "bstr",
+  "btoi",
+  "memchr",
+- "memmap2 0.9.12",
+  "thiserror 2.0.21",
+  "tracing",
+  "xdg",
+diff --git a/Cargo.toml b/Cargo.toml
+index 36f64ae..9b62b0d 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -84,3 +84,8 @@ debug = true
+ # cosmic-theme = { git = "https://github.com/pop-os/libcosmic//", branch = "theme-v2" }
+ # iced_futures = { git = "https://github.com/pop-os/libcosmic//", branch = "theme-v2" }
+ # iced_winit = { git = "https://github.com/pop-os/libcosmic//", branch = "theme-v2" }
++
++# Redox: icon lookups from cached directory listings (vendored in the
++# cosmic-files recipe).
++[patch."https://github.com/pop-os/freedesktop-icons"]
++cosmic-freedesktop-icons = { path = "../../cosmic-files/freedesktop-icons" }

@@ -1,0 +1,11 @@
+[package]
+name = "devmem"
+description = "Read or write a 32-bit physical (MMIO) register, for driver bring-up"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+common = { path = "../drivers/common" }
+
+[lints]
+workspace = true

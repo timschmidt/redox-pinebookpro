@@ -1,0 +1,12 @@
+# Pinebook Pro power daemon: sets the system clock from the RK808 RTC and
+# serves /scheme/power/{battery,ac,rtc,poweroff} (CW2015 fuel gauge, DC-in
+# detect GPIO). Exits quietly on machines that are not RK3399 based and never
+# blocks boot when hardware is missing.
+[unit]
+description = "RK3399 power daemon (RK808 RTC, CW2015 fuel gauge, DC-in)"
+condition_architecture = ["aarch64"]
+requires_weak = ["00_devoverlay.service"]
+
+[service]
+cmd = "/usr/lib/drivers/rk3399-powerd"
+type = "notify"

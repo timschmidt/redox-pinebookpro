@@ -1,0 +1,5 @@
+thread: first 21, after set 5
+thread: first 21, after set 5
+early thread: first 21, after set 6
+main: 21
+main: after set 9

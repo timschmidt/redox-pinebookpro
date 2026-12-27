@@ -1,0 +1,33 @@
+#TODO: version 2.59 and newer require cargo-c
+[source]
+tar = "https://download.gnome.org/sources/librsvg/2.58/librsvg-2.58.5.tar.xz"
+blake3 = "15ccac6309992ced51128825e9c3ebeb041705aeb8371507ffc4cebb6a1e4ce5"
+script = """
+autotools_recursive_regenerate
+# libc before 0.2.155 declares c_char as i8 on all Redox targets; it is
+# u8 on aarch64 (as core::ffi::c_char), so the glib bindings fail to build.
+cargo update --offline -p libc --precise 0.2.191 || cargo update -p libc --precise 0.2.191
+"""
+
+[build]
+dependencies = [
+    "cairo",
+    "freetype2",
+    "gdk-pixbuf",
+    "glib",
+    "harfbuzz",
+    "libffi",
+    "libxml2",
+    "pango",
+]
+template = "custom"
+script = """
+DYNAMIC_INIT
+# The build machine's gdk-pixbuf-query-loaders cannot load the target's
+# loader module: the target writes loaders.cache at boot
+# (gdk-pixbuf-query-loaders --update-cache).
+export GDK_PIXBUF_QUERYLOADERS=true
+cookbook_configure --disable-introspection
+mv ${COOKBOOK_STAGE}/${COOKBOOK_SYSROOT}/usr/lib/gdk-pixbuf-2.0 ${COOKBOOK_STAGE}/usr/lib/gdk-pixbuf-2.0
+rm -f ${COOKBOOK_STAGE}/usr/lib/gdk-pixbuf-2.0/2.10.0/loaders.cache
+"""

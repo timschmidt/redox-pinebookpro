@@ -1,0 +1,15 @@
+--- a/src/mount/redox/scheme.rs
++++ b/src/mount/redox/scheme.rs
+@@ -265,6 +265,12 @@
+             ResolveResult::Normal(Some((node, _node_name))) => {
+                 if flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL {
+                     return Err(Error::new(EEXIST));
++                } else if node.data().is_dir()
++                    && flags & O_CREAT == O_CREAT
++                    && flags & O_DIRECTORY == 0
++                {
++                    // O_CREAT asks for a regular file.
++                    return Err(Error::new(EISDIR));
+                 } else if node.data().is_dir() {
+                     if flags & O_ACCMODE == O_RDONLY {
+                         if !node.data().permission(uid, gid, Node::MODE_READ) {

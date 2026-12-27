@@ -1,0 +1,39 @@
+diff -ruN a/bfd/config.bfd b/bfd/config.bfd
+--- source/bfd/config.bfd	2026-12-24 12:15:06.818245576 -0500
++++ source-new/bfd/config.bfd	2026-12-24 12:15:06.834356529 -0500
+@@ -259,6 +259,11 @@
+     targ_selvecs="aarch64_elf64_le_vec aarch64_elf32_le_vec aarch64_elf32_be_vec arm_elf32_be_vec arm_elf32_le_vec"
+     want64=true
+     ;;
++  aarch64-*-redox*)
++    targ_defvec=aarch64_elf64_le_vec
++    targ_selvecs="aarch64_elf64_be_vec arm_elf32_le_vec arm_elf32_be_vec"
++    want64=true
++    ;;
+   aarch64-*-freebsd*)
+     targ_defvec=aarch64_elf64_le_vec
+     targ_selvecs="aarch64_elf64_be_vec arm_elf32_le_vec arm_elf32_be_vec"
+diff -ruN a/gas/configure.tgt b/gas/configure.tgt
+--- source/gas/configure.tgt	2026-12-24 12:15:06.816995682 -0500
++++ source-new/gas/configure.tgt	2026-12-24 12:15:06.834180821 -0500
+@@ -127,6 +127,7 @@
+ # Note: This table is alpha-sorted, please try to keep it that way.
+ case ${generic_target} in
+   aarch64*-*-elf*)			fmt=elf;;
++  aarch64*-*-redox*)			fmt=elf;;
+   aarch64*-*-fuchsia*)			fmt=elf;;
+   aarch64*-*-haiku*)			fmt=elf em=haiku ;;
+   aarch64*-*-genode*)			fmt=elf;;
+diff -ruN a/ld/configure.tgt b/ld/configure.tgt
+--- source/ld/configure.tgt	2026-12-24 12:15:06.819418125 -0500
++++ source-new/ld/configure.tgt	2026-12-24 12:15:06.834538717 -0500
+@@ -92,6 +92,9 @@
+ aarch64-*-cloudabi*)	targ_emul=aarch64cloudabi
+ 			targ_extra_emuls=aarch64cloudabib
+ 			;;
++aarch64-*-redox*)	targ_emul=aarch64elf
++			targ_extra_emuls="aarch64elfb armelf armelfb"
++			;;
+ aarch64-*-freebsd*)	targ_emul=aarch64fbsd
+ 			targ_extra_emuls="aarch64fbsdb aarch64elf"
+ 			;;

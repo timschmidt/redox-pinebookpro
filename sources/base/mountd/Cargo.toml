@@ -1,0 +1,20 @@
+[package]
+name = "mountd"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Lists removable volumes and mounts them when a user asks"
+
+[dependencies]
+daemon = { path = "../daemon" }
+libc.workspace = true
+libredox = { workspace = true, features = ["call"] }
+log.workspace = true
+env_logger.workspace = true
+redox_event.workspace = true
+redox_syscall.workspace = true
+redox-scheme.workspace = true
+scheme-utils = { path = "../scheme-utils" }
+
+[lints]
+workspace = true

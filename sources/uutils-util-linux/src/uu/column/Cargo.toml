@@ -1,0 +1,17 @@
+[package]
+name = "uu_column"
+version = "0.0.1"
+edition = "2021"
+
+[dependencies]
+uucore = { workspace = true }
+clap = { workspace = true }
+libc = { workspace = true }
+unicode-width = { workspace = true }
+
+[lib]
+path = "src/column.rs"
+
+[[bin]]
+name = "column"
+path = "src/main.rs"

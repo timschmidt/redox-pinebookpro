@@ -1,0 +1,39 @@
+[source]
+same_as = "../../../libs/mesa"
+
+[build]
+template = "custom"
+dependencies = [
+    "expat",
+    "libdrm",
+    "libx11",
+    "libxcb",
+    "libxext",
+    "libxfixes",
+    "libxrandr",
+    "libxshmfence",
+    "libxxf86vm",
+    "llvm21",
+    "zlib",
+]
+dev-dependencies = [
+    "llvm21.dev",
+]
+
+script = """
+DYNAMIC_INIT
+
+# The xlib GLX (llvmpipe inside libGL) in both builds: with -Dglx=dri,
+# libGL loads /usr/lib/dri/swrast_dri.so and uses libglapi, which the
+# Orbital mesa package installs too, built differently, so GLX programs
+# crashed. This package now installs only libGL and gl.pc.
+COOKBOOK_MESON_FLAGS+=(-Dglx=xlib -Dshared-glapi=disabled -Dgbm=disabled)
+
+cookbook_meson \
+    -Degl=disabled \
+    -Dllvm=enabled \
+    -Dgles1=disabled \
+    -Dgles2=disabled \
+    -Dplatforms=x11 \
+    -Dshader-cache=disabled
+"""

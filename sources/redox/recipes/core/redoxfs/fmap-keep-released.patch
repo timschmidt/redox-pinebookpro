@@ -1,0 +1,213 @@
+diff -ruN a/src/mount/redox/resource.rs b/src/mount/redox/resource.rs
+--- a/src/mount/redox/resource.rs	2026-12-18 14:13:45.256518435 -0500
++++ b/src/mount/redox/resource.rs	2026-12-18 14:27:44.224441193 -0500
+@@ -17,7 +17,90 @@
+ 
+ use crate::{BLOCK_SIZE, Disk, Node, Transaction, TreePtr};
+ 
+-pub type Fmaps = BTreeMap<u32, FileMmapInfo>;
++/// The page buffers of the nodes that are open or mapped, plus a few of
++/// recently released ones (`released`).
++#[derive(Default)]
++pub struct Fmaps {
++    map: BTreeMap<u32, FileMmapInfo>,
++    released: ReleasedFmaps,
++}
++
++impl core::ops::Deref for Fmaps {
++    type Target = BTreeMap<u32, FileMmapInfo>;
++    fn deref(&self) -> &Self::Target {
++        &self.map
++    }
++}
++
++impl core::ops::DerefMut for Fmaps {
++    fn deref_mut(&mut self) -> &mut Self::Target {
++        &mut self.map
++    }
++}
++
++/// Buffers of nodes no longer open or mapped, kept so that mapping the
++/// same file again (running a program again, its libraries) does not read
++/// it again: that was most of the cost of starting a program whose binary
++/// wasn't already running (exec took 17.5 ms instead of 10 for a small
++/// static program).
++///
++/// A buffer is used again only if the node is unchanged since the buffer
++/// was released: `node_stamp` hashes all of the node but its access time,
++/// including the size, times and block pointers (whose hashes cover the
++/// data), so any write, truncation, or deletion and reuse of the node id
++/// makes it differ.
++#[derive(Default)]
++struct ReleasedFmaps {
++    entries: BTreeMap<u32, (FileMmapInfo, u64, u64)>,
++    bytes: usize,
++    tick: u64,
++}
++
++/// The most memory the released buffers may hold (their size, which is the
++/// files' sizes; only the pages that were read are allocated).
++const RELEASED_MAX: usize = 96 * 1024 * 1024;
++
++pub fn node_stamp(node: &Node) -> u64 {
++    use core::hash::Hasher;
++    let bytes: &[u8] = node;
++    let start = core::mem::offset_of!(Node, atime);
++    let end = core::mem::offset_of!(Node, record_level);
++    let mut hasher = seahash::SeaHasher::new();
++    hasher.write(&bytes[..start]);
++    hasher.write(&bytes[end..]);
++    hasher.finish()
++}
++
++fn unmap_info(info: FileMmapInfo) {
++    if !info.base.is_null() {
++        if let Err(e) = unsafe { libredox::call::munmap(info.base as *mut _, info.size) } {
++            log::error!("Munmap error {e}");
++        }
++    }
++}
++
++impl Fmaps {
++    /// Before a node that has no entry is opened: brings back its released
++    /// buffer if the node (`stamp`) has not changed since.
++    pub fn restore(&mut self, id: u32, stamp: Option<u64>) {
++        if self.map.contains_key(&id) {
++            return;
++        }
++        let Some((info, saved, _)) = self.released.entries.remove(&id) else {
++            return;
++        };
++        self.released.bytes -= info.size;
++        if stamp == Some(saved) {
++            self.map.insert(id, info);
++        } else {
++            unmap_info(info);
++        }
++    }
++
++    pub fn has_released(&self, id: u32) -> bool {
++        self.released.entries.contains_key(&id)
++    }
++}
+ 
+ pub trait Resource<D: Disk> {
+     fn parent_ptr_opt(&self) -> Option<TreePtr<Node>>;
+@@ -481,14 +564,47 @@
+ /// They must not outlive that: nothing would invalidate them when the node
+ /// is deleted and its id reused by a new file (which would then be mapped
+ /// with the old file's contents) or when it is truncated.
+-pub fn release_fmap(fmaps: &mut Fmaps, id: u32) {
+-    let Some(info) = fmaps.remove(&id) else {
++///
++/// `stamp` is `node_stamp` of the node as it is now, if it still exists: the
++/// buffer is then kept for a while (see `ReleasedFmaps`), unless parts of it
++/// are older than writes to the file.
++pub fn release_fmap(fmaps: &mut Fmaps, id: u32, stamp: Option<u64>) {
++    let Some(info) = fmaps.map.remove(&id) else {
+         return;
+     };
+-    if !info.base.is_null() {
+-        if let Err(e) = unsafe { libredox::call::munmap(info.base as *mut _, info.size) } {
+-            log::error!("Munmap error {e}");
+-        }
++    let current = info
++        .ranges
++        .iter()
++        .all(|(_, fmap)| fmap.version == info.version);
++    let Some(stamp) = stamp.filter(|_| {
++        current && !info.base.is_null() && info.size <= RELEASED_MAX / 4
++    }) else {
++        unmap_info(info);
++        return;
++    };
++    let released = &mut fmaps.released;
++    released.tick += 1;
++    released.bytes += info.size;
++    if let Some((old, _, _)) = released
++        .entries
++        .insert(id, (info, stamp, released.tick))
++    {
++        released.bytes -= old.size;
++        unmap_info(old);
++    }
++    // Evict the least recently released.
++    while released.bytes > RELEASED_MAX {
++        let Some(oldest) = released
++            .entries
++            .iter()
++            .min_by_key(|(_, (_, _, tick))| *tick)
++            .map(|(id, _)| *id)
++        else {
++            break;
++        };
++        let (old, _, _) = released.entries.remove(&oldest).unwrap();
++        released.bytes -= old.size;
++        unmap_info(old);
+     }
+ }
+ 
+@@ -780,10 +896,14 @@
+ 
+         // Allow release of node if not in use anymore
+         if !fmap_info.in_use() {
++            let stamp = block_on(tx.read_tree(self.node_ptr))
++                .ok()
++                .filter(|node| node.data().links() > 0)
++                .map(|node| node_stamp(node.data()));
+             // Notify filesystem of close
+             block_on(tx.on_close_node(self.node_ptr))?;
+ 
+-            release_fmap(fmaps, self.node_ptr.id());
++            release_fmap(fmaps, self.node_ptr.id(), stamp);
+         }
+ 
+         Ok(())
+diff -ruN a/src/mount/redox/scheme.rs b/src/mount/redox/scheme.rs
+--- a/src/mount/redox/scheme.rs	2026-12-18 14:13:45.264410174 -0500
++++ b/src/mount/redox/scheme.rs	2026-12-18 14:27:44.224797189 -0500
+@@ -120,7 +120,7 @@
+             socket,
+             next_id: AtomicUsize::new(1),
+             handles: BTreeMap::new(),
+-            fmap: BTreeMap::new(),
++            fmap: Default::default(),
+             other_scheme_fd_map: BTreeMap::new(),
+             fifo_root: libredox::Fd::open(
+                 "/scheme/pipe/scheme-root",
+@@ -452,6 +452,13 @@
+         };
+ 
+         let node_ptr = handle.resource().unwrap().node_ptr();
++        if self.fmap.has_released(node_ptr.id()) {
++            let stamp = block_on(self.fs.tx_deferred(async |tx| {
++                Ok(super::resource::node_stamp(tx.read_tree(node_ptr).await?.data()))
++            }))
++            .ok();
++            self.fmap.restore(node_ptr.id(), stamp);
++        }
+         {
+             let fmap_info = self
+                 .fmap
+@@ -1219,11 +1226,19 @@
+         // Check if node no longer in use
+         if !file_info.in_use() {
+             // Notify filesystem of close
+-            if let Err(err) = block_on(self.fs.tx_deferred(async |tx| tx.on_close_node(node_ptr).await)) {
++            let mut stamp = None;
++            if let Err(err) = block_on(self.fs.tx_deferred(async |tx| {
++                if let Ok(node) = tx.read_tree(node_ptr).await
++                    && node.data().links() > 0
++                {
++                    stamp = Some(super::resource::node_stamp(node.data()));
++                }
++                tx.on_close_node(node_ptr).await
++            })) {
+                 log::error!("failed to close node {}: {}", node_ptr.id(), err);
+             }
+ 
+-            super::resource::release_fmap(&mut self.fmap, node_ptr.id());
++            super::resource::release_fmap(&mut self.fmap, node_ptr.id(), stamp);
+         }
+     }
+ 

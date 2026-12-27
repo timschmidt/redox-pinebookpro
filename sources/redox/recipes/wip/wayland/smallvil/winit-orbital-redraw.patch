@@ -1,0 +1,18 @@
+--- a/src/platform_impl/orbital/event_loop.rs	2026-12-25 19:52:46.332650028 -0500
++++ b/src/platform_impl/orbital/event_loop.rs	2026-12-25 19:52:46.379052089 -0500
+@@ -625,10 +625,11 @@
+         }
+ 
+         // To avoid deadlocks the redraws lock is not held during event processing.
+-        while let Some(window_id) = {
+-            let mut redraws = self.window_target.p.redraws.lock().unwrap();
+-            redraws.pop_front()
+-        } {
++        // Only the windows queued so far are redrawn: a redraw requested while handling
++        // RedrawRequested is for the next iteration (request_redraw wakes the event socket),
++        // otherwise a window that redraws every frame keeps this loop from ever returning.
++        let redraws = std::mem::take(&mut *self.window_target.p.redraws.lock().unwrap());
++        for window_id in redraws {
+             event_handler(
+                 event::Event::WindowEvent {
+                     window_id: RootWindowId(window_id),

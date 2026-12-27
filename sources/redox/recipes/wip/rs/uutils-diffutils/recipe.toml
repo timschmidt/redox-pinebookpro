@@ -1,0 +1,17 @@
+[package]
+description = "Compare files line by line (diff, diff3, sdiff) and byte by byte (cmp), uutils implementation"
+
+[source]
+git = "@PBP_ROOT@/uutils-diffutils"
+branch = "pinebookpro"
+
+[build]
+template = "custom"
+script = """
+cookbook_cargo
+# One binary; it runs diff, diff3, sdiff or cmp by the name it is called by.
+for bin in diff diff3 sdiff cmp
+do
+  ln -sv diffutils "${COOKBOOK_STAGE}/usr/bin/$bin"
+done
+"""

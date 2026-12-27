@@ -1,0 +1,18 @@
+[package]
+description = "util-linux tools (uutils implementation): cal, dmesg, flock, hexdump, last, logger, look, rev, renice, script, setsid, whereis and others"
+
+[source]
+git = "@PBP_ROOT@/uutils-util-linux"
+branch = "pinebookpro"
+
+[build]
+template = "custom"
+script = """
+# The tools that do not depend on Linux's /proc, /sys or system calls.
+BINS=(cal column dmesg flock getopt hexdump last logger look lscpu mcookie mesg nologin rename renice rev script setpgid setsid uuidgen whereis)
+cookbook_cargo --no-default-features --features "${BINS[*]}"
+for bin in "${BINS[@]}"
+do
+  ln -sv util-linux "${COOKBOOK_STAGE}/usr/bin/$bin"
+done
+"""

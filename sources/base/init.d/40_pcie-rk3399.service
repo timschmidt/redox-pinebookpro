@@ -1,0 +1,17 @@
+# The RK3399 PCIe root complex (Pinebook Pro NVMe adapter). Started last and
+# without waiting: a device that stops answering stalls the CPU that asks,
+# nothing at boot depends on it, and an A/B trial boot is confirmed first.
+# pcid and nvmed skip the device for one boot after a probe that never
+# finished (/var/lib/pcid). Does nothing on other systems.
+[unit]
+description = "RK3399 PCIe devices"
+requires_weak = [
+    "00_pcid-spawner.service",
+    "30_console.target",
+    "35_redox-slot-good.service",
+]
+
+[service]
+cmd = "pcid-spawner"
+args = ["--rk3399"]
+type = "oneshot_async"

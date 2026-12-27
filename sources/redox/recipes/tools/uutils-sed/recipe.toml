@@ -1,0 +1,8 @@
+[package]
+description = "Tool for filtering and transforming text (uutils implementation)"
+
+[source]
+git = "@PBP_ROOT@/uutils-sed"
+branch = "pinebookpro"
+[build]
+template = "cargo"

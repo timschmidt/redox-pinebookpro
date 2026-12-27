@@ -1,0 +1,7 @@
+--- a/Cargo.toml	2026-12-18 01:07:50.104859357 -0500
++++ b/Cargo.toml	2026-12-18 01:07:50.106231673 -0500
+@@ -801,3 +801,4 @@
+ 
+ [patch.crates-io]
+ filetime = { git = "file://@PBP_ROOT@/filetime", branch = "pinebookpro-0.2.29" }
++libc = { git = "file://@PBP_ROOT@/libc", branch = "pinebookpro-0.2.189" }

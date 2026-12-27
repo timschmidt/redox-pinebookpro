@@ -55,59 +55,89 @@ boot menu waits 3 s, and the bootloader loads the kernel and initfs in
 | System tests (`acid`) | Redox's `acid` suite (the prebuilt `recipes/tests/acid-bins`) runs on the machine: processes, signals, job control, threads, TLS, pipes, Unix sockets and fd passing pass. Fixed along the way: `pthread_exit` on the main thread unmapped the main stack (other threads crashed), and `sendmsg` on a datagram `socketpair` blocked forever. Threads used to leak: every thread left two handles open (its own, and the one it ends itself through, which also kept the dead thread's kernel state alive), threads detached after they had exited (what Rust does with each `JoinHandle` it drops) were never freed, and a freed thread left its TLS mapped. Thread creation and `fork` got slower with every thread a process or the system had ever made, until long runs (`thread_spawn`, fork loops) stalled the machine and `fork` failed with EEXIST. Now 12,000 threads in one process cost 2–3 ms per round of four throughout, and the fork benchmarks run repeatedly without errors. The remaining failures are not about the port: they use scheme paths this tree no longer has (`thisproc:`, `shm:`, `open(":name")`), hard-coded fd numbers, or fixed timeouts shorter than an exec on this machine (`/usr/bin/true` takes about 150 ms). `fork_exec_tree_bench` (1,023 concurrent copies of the 10.9 MB `coreutils`) passes now that exec maps programs from their file; its tree takes about 30 s, and the process manager's work per process grows with the number of live processes (open). `thread_spawn` needs over 1,000 s by design (10,000 rounds that each sleep 100 ms). |
 | Not yet supported | USB-C power delivery negotiation and DisplayPort alt mode, waking from suspend. |
 
-## Repositories
+## Building an image
 
-Each component is a separate git checkout with a `pinebookpro` branch:
-`kernel/`, `bootloader/`, `base/` (drivers and init), `relibc/`, `extrautils/`
-(`less`, `gzip`, `tar` and other Rust utilities), `uutils-diffutils/` (`diff`,
-`sdiff`, `cmp`), `uutils-sed/`, `uutils-findutils/` (`find`, `xargs`),
-`uutils-util-linux/` (`cal`, `dmesg`, `hexdump`, `renice`, ...),
-`uutils-procps/` (`top`, `free`, `w`, `pgrep`, `pkill`, `watch`, ...),
-`uutils-hostname/`, `uutils-awk/` (`awk`; local changes for personal use, not
-sent upstream), and `redox/` (the build system). `grep` is uutils grep as
-published. The `filetime/` and `sysinfo/` forks are libraries that extrautils
-and uutils-procps use. Prefer Rust
-utilities and fix them in place (see `CLAUDE.md`). The core recipes in
-`redox/recipes/core/*/recipe.toml` clone those local branches once and do not
-re-fetch them. After committing,
-update the recipe's copy and rebuild it before building an image:
+Use an x86-64 Linux host with Git, Python 3.11+, a case-sensitive filesystem
+with symlink support, working FUSE and internet access. Allow at least
+120 GiB of free space for a full build. Choose a checkout path containing
+only letters, digits, slashes, dots, hyphens and underscores.
+
+```sh
+git clone https://github.com/timschmidt/redox-pinebookpro.git
+cd redox-pinebookpro
+python3 scripts/setup-pinebookpro.py
+```
+
+On a new build host, review and run `(cd redox && ./native_bootstrap.sh -d)`
+to install native dependencies. This can invoke sudo and install Rust tools.
+Make sure `rustup`, `just`, `cbindgen`, `nasm` (or Yasm), GNU Make, GCC,
+curl, wget, patch, pkg-config and FUSE development files are installed.
+The Rust toolchain file selects nightly-2026-05-24. Run the actual build
+as your regular user with access to `/dev/fuse`.
+
+```sh
+# From the checkout root. Needed for full if autoreconf2.69 is missing.
+scripts/build-autoconf-2.69.sh
+
+cd redox
+export PATH="$PWD/../.build/bin:$PATH"
+# Choose one image.
+make build/aarch64/minimal/harddrive.img CONFIG_NAME=minimal   # console, 512 MiB
+make build/aarch64/desktop/harddrive.img CONFIG_NAME=desktop   # Orbital, 1 GiB
+make build/aarch64/full/harddrive.img CONFIG_NAME=full         # eMMC system, 8 GiB
+```
+
+After building, run `../scripts/check-initfs.sh` from `redox/` to verify
+that the filesystem server in initfs matches the RedoxFS recipe. If
+it reports a stale copy, run `make cr.base CONFIG_NAME=full` (adjust the
+profile as needed) and repeat the image build.
+
+**Use full to reproduce the development system.** Its package list and
+installed files are in `redox/config/aarch64/pinebookpro/full.toml`.
+It builds the board forks, patched utilities and graphics stack, and
+includes the desktop, development tools, applications, games and SD card
+mount. The smaller profiles build the same kernel, bootloader, base,
+relibc, RedoxFS and board firmware recipes but use more upstream binaries.
+
+The build downloads cross-compilers from static.redox-os.org, upstream
+packages, Git and Cargo dependencies, source archives and firmware.
+`redox/cookbook.lock` records Git revisions from the development build.
+Upstream binary packages and compiler downloads can change, so image
+hashes can differ. `harddrive.img` contains the UEFI loader and a persistent
+Redox filesystem. It needs an existing UEFI-capable U-Boot on the board
+(see [Firmware](#firmware)). `make live CONFIG_NAME=minimal` builds a
+RAM-backed variant. Either loader toggles live mode with `l` at its prompt.
+
+## Source layout and updates
+
+`sources/` contains the build system and board forks, including both
+filetime versions and relibc's openlibm and dlmalloc-rs sources.
+`sources/revisions.json` records the original commits and trees before
+path substitution, submodule expansion and build configuration changes.
+The older `upstream-*.json` files support the bring-up scripts.
+
+Setup creates independent Git repositories beside `sources/` for Cookbook
+to clone. It substitutes local paths in recipes, patches and Cargo files,
+and updates the local dependency IDs in the lockfiles. Run it once per
+fresh checkout. It refuses to replace existing development trees.
+To try another snapshot without disturbing those trees, run
+`python3 scripts/setup-pinebookpro.py /absolute/path/to/new-build` and
+build from that directory's `redox/`. Run the Autoconf helper in the
+original checkout and include its `.build/bin` in PATH if needed.
+
+Changes in the generated checkouts stay local. To publish a change, update
+the corresponding tracked source under `sources/` and record its origin in
+`sources/revisions.json`. Preserve the `@PBP_ROOT@` placeholders. Test a
+fresh setup with `python3 tests/test_image_sources.py`. For a local
+development iteration after committing in `base/`, run from `redox/`:
 
 ```sh
 git -C recipes/core/base/source pull --ff-only origin pinebookpro
-make cr.base
+make cr.base CONFIG_NAME=full
+make build/aarch64/full/harddrive.img CONFIG_NAME=full
 ```
 
-## Building an image
-
-From `redox/` (`.config` selects `ARCH=aarch64 BOARD=pinebookpro`; GUI
-packages come prebuilt from the upstream aarch64 repository):
-
-```sh
-export PATH="$PWD/../.build/bin:$PATH"
-make build/aarch64/desktop/harddrive.img CONFIG_NAME=desktop   # Orbital, 1 GiB
-make build/aarch64/minimal/harddrive.img                        # console only
-make build/aarch64/full/harddrive.img CONFIG_NAME=full          # everything, 4 GiB
-```
-
-`full` (`config/aarch64/pinebookpro/full.toml`) is the eMMC install: the
-desktop plus the applications that build for aarch64 (COSMIC apps
-including COSMIC Reader, NetSurf, nushell, Python, games such as
-Neverball/Neverputt, PrBoom/Freedoom, DOSBox, Sopwith and Syobon Action,
-demos), and the SD card mount described below.
-
-`harddrive.img` uses the regular bootloader, so the root on disk is
-persistent. `make live` builds the live variant, which copies the root into
-RAM. Either bootloader toggles live mode with `l` at its 3-second prompt.
-
-If the desktop build fails because `libxkbcommon` is missing, the prebuilt
-orbital needs it, but its recipe is under `wip/`, so the cook step skips it.
-Fetch it once:
-
-```sh
-TARGET=aarch64-unknown-redox GNU_TARGET=aarch64-unknown-redox \
-COOKBOOK_HOST_SYSROOT="$PWD/prefix/aarch64-unknown-redox/sysroot/" \
-./target/release/repo cook --repo-binary --with-package-deps libxkbcommon
-```
+## Booting from SD
 
 To run an image from an SD card instead, write it to the card (e.g. `dd`),
 insert it and power on; U-Boot boots it before the eMMC system.

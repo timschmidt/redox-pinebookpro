@@ -1,0 +1,25 @@
+# fatfs 0.3.6 (https://github.com/rafalh/rust-fatfs, MIT), vendored for fsd
+# with fixes to directory entries that fsck.fat and other systems treat as
+# corruption: new directories' "." and ".." got long file name entries in
+# front of them; ".." of a top-level directory on FAT32 pointed at the root
+# cluster instead of 0; and a directory moved to another parent kept its
+# old "..". Unused optional dependencies (chrono, core_io) and the
+# dev-dependencies are dropped.
+[package]
+name = "fatfs"
+version = "0.3.6"
+license = "MIT"
+description = "FAT filesystem library."
+
+[dependencies]
+bitflags = "1.0"
+byteorder = { version = "1", default-features = false }
+log = "0.4"
+
+[features]
+default = ["std", "alloc"]
+std = ["byteorder/std"]
+alloc = []
+
+[lints.rust]
+unexpected_cfgs = "allow"

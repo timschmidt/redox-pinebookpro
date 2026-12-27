@@ -1,0 +1,12 @@
+# Pinebook Pro Bluetooth (BCM4345C5 on UART0). Loads the patch RAM firmware
+# from /usr/lib/firmware/brcm and serves /scheme/bluetooth. Started after
+# the Wi-Fi driver, which shares a GPIO bank (WL_REG_ON/BT_REG_ON) with it.
+# Exits quietly on machines without the UART Bluetooth controller.
+[unit]
+description = "RK3399 UART Bluetooth (BCM4345C5)"
+condition_architecture = ["aarch64"]
+requires_weak = ["09_rk3399-wifid.service"]
+
+[service]
+cmd = "/usr/lib/drivers/rk3399-btd"
+type = "notify"

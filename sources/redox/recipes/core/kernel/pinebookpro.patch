@@ -1,0 +1,2438 @@
+diff --git a/src/acpi/madt/arch/aarch64.rs b/src/acpi/madt/arch/aarch64.rs
+index 2e45f28..016f9d4 100644
+--- a/src/acpi/madt/arch/aarch64.rs
++++ b/src/acpi/madt/arch/aarch64.rs
+@@ -5,7 +5,7 @@ use super::{Madt, MadtEntry};
+ use crate::{
+     arch::device::irqchip::{
+         gic::{GenericInterruptController, GicCpuIf, GicDistIf},
+-        gicv3::{GicV3, GicV3CpuIf},
++        gicv3::GicV3,
+     },
+     dtb::irqchip::{IrqChipItem, IRQ_CHIP},
+     memory::{map_device_memory, PhysicalAddress, PAGE_SIZE},
+@@ -14,6 +14,7 @@ use crate::{
+ pub(super) fn init(madt: Madt) {
+     let mut gicd_opt = None;
+     let mut giccs = Vec::new();
++    let mut gicrs = Vec::new();
+     for madt_entry in madt.iter() {
+         debug!("      {:#x?}", madt_entry);
+         match madt_entry {
+@@ -27,6 +28,7 @@ pub(super) fn init(madt: Madt) {
+                     gicd_opt = Some(gicd);
+                 }
+             }
++            MadtEntry::Gicr(gicr) => gicrs.push(gicr),
+             _ => {}
+         }
+     }
+@@ -34,15 +36,14 @@ pub(super) fn init(madt: Madt) {
+         warn!("No GICD found");
+         return;
+     };
+-    let mut gic_dist_if = GicDistIf::default();
+-    unsafe {
+-        let phys = PhysicalAddress::new(gicd.physical_base_address as usize);
+-        let virt = map_device_memory(phys, PAGE_SIZE);
+-        gic_dist_if.init(virt.data());
+-    };
+-    info!("{:#x?}", gic_dist_if);
+     match gicd.gic_version {
+         1 | 2 => {
++            let mut gic_dist_if = GicDistIf::default();
++            unsafe {
++                let phys = PhysicalAddress::new(gicd.physical_base_address as usize);
++                let virt = map_device_memory(phys, PAGE_SIZE);
++                gic_dist_if.init(virt.data());
++            }
+             #[allow(clippy::never_loop)]
+             for gicc in giccs {
+                 let mut gic_cpu_if = GicCpuIf::default();
+@@ -69,28 +70,42 @@ pub(super) fn init(madt: Madt) {
+             }
+         }
+         3 => {
+-            #[allow(clippy::never_loop)]
+-            for gicc in giccs {
+-                let mut gic_cpu_if = GicV3CpuIf;
+-                unsafe { gic_cpu_if.init() };
+-                info!("{:#x?}", gic_cpu_if);
+-                let gic = GicV3 {
+-                    gic_dist_if,
+-                    gic_cpu_if,
+-                    //TODO: get GICRs
+-                    gicrs: Vec::new(),
+-                    irq_range: (0, 0),
+-                };
+-                let chip = IrqChipItem {
+-                    phandle: PHandle::new(0),
+-                    parents: Vec::new(),
+-                    children: Vec::new(),
+-                    ic: Box::new(gic),
+-                };
+-                unsafe { IRQ_CHIP.irq_chip_list.chips.push(chip) };
+-                //TODO: support more GICCs
+-                break;
++            // GICv3 needs the complete 64 KiB distributor and both frames
++            // of each redistributor. Do not initialize it through GICv2.
++            let dist_phys = PhysicalAddress::new(gicd.physical_base_address as usize);
++            let distributor = unsafe { map_device_memory(dist_phys, 0x1_0000) };
++            let mut regions = Vec::new();
++            if !gicrs.is_empty() {
++                for gicr in gicrs {
++                    let address = gicr.discovery_range_base_address as usize;
++                    let size = gicr.discovery_range_length as usize;
++                    if address == 0 || size < 0x2_0000 || address.checked_add(size).is_none() {
++                        error!("invalid ACPI GIC redistributor range");
++                        return;
++                    }
++                    let virt = unsafe { map_device_memory(PhysicalAddress::new(address), size) };
++                    regions.push((virt.data(), size));
++                }
++            } else {
++                // Older firmware can describe a single redistributor per
++                // processor in GICC rather than using discovery ranges.
++                for gicc in giccs {
++                    if gicc.flags & 1 == 0 || gicc.gicr_base_address == 0 {
++                        continue;
++                    }
++                    let phys = PhysicalAddress::new(gicc.gicr_base_address as usize);
++                    let virt = unsafe { map_device_memory(phys, 0x2_0000) };
++                    regions.push((virt.data(), 0x2_0000));
++                }
+             }
++            let gic = GicV3::with_regions((distributor.data(), 0x1_0000), regions);
++            let chip = IrqChipItem {
++                phandle: PHandle::new(0),
++                parents: Vec::new(),
++                children: Vec::new(),
++                ic: Box::new(gic),
++            };
++            unsafe { IRQ_CHIP.irq_chip_list.chips.push(chip) };
+         }
+         _ => {
+             warn!("unsupported GIC version {}", gicd.gic_version);
+diff --git a/src/acpi/madt/mod.rs b/src/acpi/madt/mod.rs
+index 3159b9c..c5eab66 100644
+--- a/src/acpi/madt/mod.rs
++++ b/src/acpi/madt/mod.rs
+@@ -146,6 +146,15 @@ pub struct MadtGicd {
+     _reserved2: [u8; 3],
+ }
+ 
++/// MADT GIC redistributor discovery range (type 0xE).
++#[derive(Clone, Copy, Debug)]
++#[repr(C, packed)]
++pub struct MadtGicr {
++    _reserved: u16,
++    pub discovery_range_base_address: u64,
++    pub discovery_range_length: u32,
++}
++
+ /// MADT Entries
+ #[derive(Debug)]
+ #[allow(dead_code)]
+@@ -160,6 +169,8 @@ pub enum MadtEntry {
+     InvalidGicc(usize),
+     Gicd(&'static MadtGicd),
+     InvalidGicd(usize),
++    Gicr(&'static MadtGicr),
++    InvalidGicr(usize),
+     Unknown(u8),
+ }
+ 
+@@ -224,6 +235,15 @@ impl Iterator for MadtIter {
+                             MadtEntry::InvalidGicd(entry_len)
+                         }
+                     }
++                    0xE => {
++                        if entry_len >= size_of::<MadtGicr>() + 2 {
++                            MadtEntry::Gicr(unsafe {
++                                &*((self.sdt.data_address() + self.i + 2) as *const MadtGicr)
++                            })
++                        } else {
++                            MadtEntry::InvalidGicr(entry_len)
++                        }
++                    }
+                     _ => MadtEntry::Unknown(entry_type),
+                 };
+ 
+diff --git a/src/arch/aarch64/device/cpu/boot.rs b/src/arch/aarch64/device/cpu/boot.rs
+index becbb31..d20d234 100644
+--- a/src/arch/aarch64/device/cpu/boot.rs
++++ b/src/arch/aarch64/device/cpu/boot.rs
+@@ -109,6 +109,17 @@ __aarch64_ap_trampoline_start:
+     msr cptr_el2, x12
+     msr hstr_el2, xzr
+     msr mdcr_el2, xzr
++    // A powered-on PE may not inherit the BSP's ICC_SRE_EL2 settings.
++    // Allow the EL1 system-register interface on CPUs which implement it.
++    mrs x13, id_aa64pfr0_el1
++    ubfx x13, x13, #24, #4
++    cbz x13, .Lap_el2_sre_done
++    mrs x13, icc_sre_el2
++    orr x13, x13, #1
++    orr x13, x13, #8
++    msr icc_sre_el2, x13
++    isb
++.Lap_el2_sre_done:
+     adr x12, .Lap_at_el1
+     msr elr_el2, x12
+     mov x12, #0x3c5
+@@ -198,12 +209,11 @@ impl PreparedBootSlot {
+         unsafe { &*(virt as *const BootArgs) }
+     }
+ 
+-    fn gic_target_mask(&self) -> u8 {
++    fn irq_target(&self) -> Option<crate::arch::device::irqchip::CpuTarget> {
+         let virt = RmmA::phys_to_virt(self.percpu.get().base()).data();
+-        unsafe { &*(virt as *const crate::percpu::PercpuBlock) }
+-            .misc_arch_info
+-            .gic_target_mask
+-            .load(Ordering::Acquire)
++        crate::arch::device::irqchip::target_for(unsafe {
++            &*(virt as *const crate::percpu::PercpuBlock)
++        })
+     }
+ }
+ 
+@@ -473,22 +483,15 @@ pub(super) fn start_secondaries() {
+     let Some(resources) = BOOT_RESOURCES.get() else {
+         return;
+     };
+-    let Some(gic_capacity) = crate::arch::device::irqchip::cpu_capacity() else {
+-        error!("CPU activation unavailable: PSCI secondary boot currently requires GICv2");
+-        return;
+-    };
+-    if resources.slots.len() + 1 > gic_capacity {
++    let cpus = core::iter::once(unsafe { control_regs::mpidr() })
++        .chain(resources.slots.iter().map(|slot| slot.mpidr));
++    if let Err(error) = crate::arch::device::irqchip::validate_cpus(cpus) {
+         error!(
+-            "CPU activation unavailable: topology requires {} CPUs but GICv2 exposes {} interfaces",
+-            resources.slots.len() + 1,
+-            gic_capacity
++            "CPU activation unavailable: interrupt-controller topology: {:?}",
++            error
+         );
+         return;
+     }
+-    if crate::arch::device::irqchip::current_cpu_target_mask().is_none() {
+-        error!("CPU activation unavailable: BSP has no directed-SGI target mask");
+-        return;
+-    }
+     if !crate::arch::device::generic_timer::ready() {
+         error!("CPU activation unavailable: architected timer is not initialized");
+         return;
+@@ -529,11 +532,16 @@ pub(super) fn start_secondaries() {
+             match args.state.load(Ordering::Acquire) {
+                 STATE_READY => break,
+                 STATE_LOCAL_READY if !self_test_sgi_sent => {
+-                    let target_mask = slot.gic_target_mask();
+-                    if let Err(error) = crate::arch::device::irqchip::send_sgi(
+-                        crate::arch::ipi::IpiKind::Wakeup as u8,
+-                        Some(target_mask),
+-                    ) {
++                    let result = slot
++                        .irq_target()
++                        .ok_or_else(|| syscall::Error::new(syscall::error::ENODEV))
++                        .and_then(|target| {
++                            crate::arch::device::irqchip::send_sgi(
++                                crate::arch::ipi::IpiKind::Wakeup as u8,
++                                Some(target),
++                            )
++                        });
++                    if let Err(error) = result {
+                         args.state.store(STATE_ABORTED, Ordering::Release);
+                         unsafe { asm!("sev", options(nostack)) };
+                         error!(
+diff --git a/src/arch/aarch64/device/generic_timer.rs b/src/arch/aarch64/device/generic_timer.rs
+index 4eeec25..95b115d 100644
+--- a/src/arch/aarch64/device/generic_timer.rs
++++ b/src/arch/aarch64/device/generic_timer.rs
+@@ -51,13 +51,13 @@ pub unsafe fn init(fdt: &Fdt<'_>) {
+         return;
+     };
+     let irq_index = if use_virtual { 2 } else { 1 };
+-    let Some(irq) = get_interrupt(&node, irq_index) else {
++    let Some(irq) = get_interrupt(fdt, &node, irq_index) else {
+         error!("architected timer is missing interrupt index {}", irq_index);
+         return;
+     };
+     debug!("architected timer irq = {:?}", irq);
+ 
+-    let Some(ic_idx) = ic_for_chip(fdt, &node) else {
++    let Some(ic_idx) = ic_for_chip(fdt, &node, irq_index) else {
+         error!("failed to find interrupt parent for architected timer");
+         return;
+     };
+diff --git a/src/arch/aarch64/device/irqchip/gicv3.rs b/src/arch/aarch64/device/irqchip/gicv3.rs
+index fb435b8..d4fe5d5 100644
+--- a/src/arch/aarch64/device/irqchip/gicv3.rs
++++ b/src/arch/aarch64/device/irqchip/gicv3.rs
+@@ -1,8 +1,17 @@
+ use alloc::vec::Vec;
+-use core::arch::asm;
++use core::{
++    ptr::{read_volatile, write_volatile},
++    sync::atomic::Ordering,
++};
++use spin::Once;
+ 
+-use super::{gic::GicDistIf, InterruptController};
++use super::{
++    gicv3_cpu,
++    gicv3_regs::{RegisterIo, Registers, MPIDR_AFFINITY_MASK},
++    gicv3_sgi, InterruptController,
++};
+ use crate::{
++    arch::device::cpu::registers::control_regs,
+     dtb::{
+         irqchip::{InterruptHandler, IrqCell, IrqDesc},
+         translate_mmio_address, Fdt,
+@@ -10,69 +19,221 @@ use crate::{
+     sync::CleanLockToken,
+ };
+ use syscall::{
+-    error::{Error, EINVAL},
++    error::{Error, EINVAL, ENODEV},
+     Result,
+ };
+ 
++#[derive(Debug)]
++struct Mmio;
++
++impl RegisterIo for Mmio {
++    fn read32(&self, address: usize) -> u32 {
++        unsafe { read_volatile(address as *const u32) }
++    }
++    fn read64(&self, address: usize) -> u64 {
++        unsafe { read_volatile(address as *const u64) }
++    }
++    fn write32(&self, address: usize, value: u32) {
++        unsafe { write_volatile(address as *mut u32, value) }
++    }
++    fn write64(&self, address: usize, value: u64) {
++        unsafe { write_volatile(address as *mut u64, value) }
++    }
++    fn barrier(&self) {
++        unsafe { core::arch::asm!("dsb sy", options(nostack, preserves_flags)) }
++    }
++}
++
++struct Shared {
++    distributor: (usize, usize),
++    redistributors: Vec<(usize, usize)>,
++    stride: Option<usize>,
++    irq_base: usize,
++    irq_count: u32,
++    rss: bool,
++}
++
++// Immutable controller geometry. Interrupt acknowledge/EOI and per-CPU
++// initialization must not borrow the BSP's mutable IRQ_CHIP trait object.
++static SHARED: Once<Shared> = Once::new();
++
++pub(crate) fn active() -> bool {
++    SHARED.get().is_some()
++}
++
++fn discover_cpu(mpidr: u64) -> Result<Registers<Mmio>> {
++    let shared = SHARED.get().ok_or(Error::new(ENODEV))?;
++    Registers::discover(
++        Mmio,
++        shared.distributor,
++        &shared.redistributors,
++        shared.stride,
++        mpidr,
++    )
++    .map_err(|_| Error::new(EINVAL))
++}
++
++pub(crate) fn check_cpu(mpidr: u64) -> Result<()> {
++    discover_cpu(mpidr)?;
++    let shared = SHARED.get().ok_or(Error::new(ENODEV))?;
++    gicv3_sgi::encode(
++        0,
++        Some(mpidr),
++        shared.rss && gicv3_cpu::supports_range_selector(),
++    )
++    .map(|_| ())
++    .map_err(|_| Error::new(EINVAL))
++}
++
++fn publish_local(registers: &Registers<Mmio>, mpidr: u64) {
++    let misc = &crate::percpu::PercpuBlock::current().misc_arch_info;
++    misc.gic_affinity
++        .store(mpidr & MPIDR_AFFINITY_MASK, Ordering::Release);
++    misc.gic_redistributor
++        .store(registers.redistributor, Ordering::Release);
++}
++
++pub(crate) fn target_for(cpu: &crate::percpu::PercpuBlock) -> Option<u64> {
++    (cpu.misc_arch_info.gic_redistributor.load(Ordering::Acquire) != 0)
++        .then(|| cpu.misc_arch_info.gic_affinity.load(Ordering::Acquire))
++}
++
++fn local_registers() -> Result<Registers<Mmio>> {
++    let shared = SHARED.get().ok_or(Error::new(ENODEV))?;
++    let base = crate::percpu::PercpuBlock::current()
++        .misc_arch_info
++        .gic_redistributor
++        .load(Ordering::Acquire);
++    if base == 0 {
++        return Err(Error::new(ENODEV));
++    }
++    // publish_local validated this address against GICR_TYPER on this PE.
++    Ok(unsafe { Registers::from_local(Mmio, shared.distributor.0, base, shared.irq_count) })
++}
++
++pub(crate) fn init_current_cpu() -> Result<()> {
++    unsafe {
++        gicv3_cpu::enable_system_registers().map_err(|_| Error::new(EINVAL))?;
++    }
++    let mpidr = unsafe { control_regs::mpidr() };
++    let registers = discover_cpu(mpidr)?;
++    registers
++        .init_redistributor()
++        .map_err(|_| Error::new(EINVAL))?;
++    unsafe {
++        gicv3_cpu::init();
++    }
++    for sgi in 0..2 {
++        registers
++            .set_enabled(sgi, true)
++            .map_err(|_| Error::new(EINVAL))?;
++    }
++    publish_local(&registers, mpidr);
++    Ok(())
++}
++
++pub(crate) fn enable_local_irq(hwirq: u32) -> Result<()> {
++    if hwirq >= 32 {
++        return Err(Error::new(EINVAL));
++    }
++    local_registers()?
++        .set_enabled(hwirq, true)
++        .map_err(|_| Error::new(EINVAL))
++}
++
++pub(crate) fn virq_for(hwirq: u32) -> Option<usize> {
++    let shared = SHARED.get()?;
++    (hwirq < shared.irq_count).then_some(shared.irq_base + hwirq as usize)
++}
++
++pub(crate) fn send_sgi(sgi: u8, target: Option<u64>) -> Result<()> {
++    let shared = SHARED.get().ok_or(Error::new(ENODEV))?;
++    let value = gicv3_sgi::encode(
++        sgi,
++        target,
++        shared.rss && gicv3_cpu::supports_range_selector(),
++    )
++    .map_err(|_| Error::new(EINVAL))?;
++    gicv3_cpu::send_sgi(value);
++    Ok(())
++}
++
+ #[derive(Debug)]
+ pub struct GicV3 {
+-    pub gic_dist_if: GicDistIf,
+-    pub gic_cpu_if: GicV3CpuIf,
+-    pub gicrs: Vec<(usize, usize)>,
+-    //TODO: GICC, GICH, GICV?
+-    pub irq_range: (usize, usize),
++    distributor: (usize, usize),
++    redistributors: Vec<(usize, usize)>,
++    stride: Option<usize>,
++    registers: Option<Registers<Mmio>>,
++    irq_range: (usize, usize),
+ }
+ 
+ impl GicV3 {
+     pub fn new() -> Self {
+-        GicV3 {
+-            gic_dist_if: GicDistIf::default(),
+-            gic_cpu_if: GicV3CpuIf,
+-            gicrs: Vec::new(),
++        Self::with_regions((0, 0), Vec::new())
++    }
++
++    // ACPI callers provide ranges mapped with device attributes. DT callers
++    // use the physmap, whose controller ranges are registered during startup.
++    pub(crate) fn with_regions(
++        distributor: (usize, usize),
++        redistributors: Vec<(usize, usize)>,
++    ) -> Self {
++        Self {
++            distributor,
++            redistributors,
++            stride: None,
++            registers: None,
+             irq_range: (0, 0),
+         }
+     }
+ 
+-    pub fn parse(&mut self, fdt: &Fdt) -> Result<()> {
+-        let Some(node) = fdt.all_compatible(&["arm,gic-v3"]).next() else {
+-            return Err(Error::new(EINVAL));
++    fn parse(&mut self, fdt: &Fdt) -> Result<()> {
++        let node = fdt
++            .all_compatible(&["arm,gic-v3"])
++            .next()
++            .ok_or(Error::new(EINVAL))?;
++        let count = match node.raw_property("#redistributor-regions") {
++            Some(p) => p.as_value::<u32>().map_err(|_| Error::new(EINVAL))? as usize,
++            None => 1,
+         };
+-
+-        // Clear current registers
+-        //TODO: deinit?
+-        self.gic_dist_if.address = 0;
+-        self.gicrs.clear();
+-
+-        // Get number of GICRs
+-        let gicrs = node
+-            .raw_property("#redistributor-regions")
+-            .and_then(|prop| prop.as_value::<u32>().ok())
+-            .unwrap_or(1);
+-
+-        // Read registers
+-        let chunks = node.reg().unwrap();
+-        if let Some(gicd) = chunks.iter::<usize, usize>().next()
+-            && let Ok(gicd) = gicd
+-            && let Some(addr) = translate_mmio_address(fdt, &node, &gicd)
+-        {
+-            unsafe {
+-                self.gic_dist_if.init(crate::PHYS_OFFSET + addr);
+-            }
++        if count == 0 {
++            return Err(Error::new(EINVAL));
+         }
+-        for _ in 0..gicrs {
+-            if let Some(gicr) = chunks.iter::<usize, usize>().next()
+-                && let Ok(gicr) = gicr
+-            {
+-                self.gicrs
+-                    .push((translate_mmio_address(fdt, &node, &gicr).unwrap(), gicr.len));
+-            }
++        self.stride = match node.raw_property("redistributor-stride") {
++            Some(p) => Some(
++                usize::try_from(p.as_value::<u64>().map_err(|_| Error::new(EINVAL))?)
++                    .map_err(|_| Error::new(EINVAL))?,
++            ),
++            None => None,
++        };
++        let reg = node.reg().ok_or(Error::new(EINVAL))?;
++        // Consume one iterator: the distributor is first, followed by each
++        // redistributor region. Optional GICC/GICH/GICV ranges come last.
++        let mut ranges = reg.iter::<usize, usize>();
++        let mut next_range = || -> Result<(usize, usize)> {
++            let region = ranges
++                .next()
++                .ok_or(Error::new(EINVAL))?
++                .map_err(|_| Error::new(EINVAL))?;
++            let physical = translate_mmio_address(fdt, &node, &region).ok_or(Error::new(EINVAL))?;
++            let address = crate::PHYS_OFFSET
++                .checked_add(physical)
++                .ok_or(Error::new(EINVAL))?;
++            address.checked_add(region.len).ok_or(Error::new(EINVAL))?;
++            Ok((address, region.len))
++        };
++        self.distributor = next_range()?;
++        self.redistributors.clear();
++        for _ in 0..count {
++            self.redistributors.push(next_range()?);
+         }
++        Ok(())
++    }
+ 
+-        if self.gic_dist_if.address == 0 || self.gicrs.is_empty() {
+-            Err(Error::new(EINVAL))
+-        } else {
+-            Ok(())
+-        }
++    fn registers(&self) -> &Registers<Mmio> {
++        self.registers
++            .as_ref()
++            .expect("GICv3 has not been initialized")
+     }
+ }
+ 
+@@ -83,122 +244,114 @@ impl InterruptHandler for GicV3 {
+ impl InterruptController for GicV3 {
+     fn irq_init(
+         &mut self,
+-        fdt_opt: Option<&Fdt>,
+-        irq_desc: &mut [IrqDesc; 1024],
+-        ic_idx: usize,
+-        irq_idx: &mut usize,
++        fdt: Option<&Fdt>,
++        desc: &mut [IrqDesc; 1024],
++        chip: usize,
++        next: &mut usize,
+     ) -> Result<()> {
+-        if let Some(fdt) = fdt_opt {
++        if let Some(fdt) = fdt {
+             self.parse(fdt)?;
+         }
+-        info!("{:X?}", self);
+-
++        let mpidr = unsafe { control_regs::mpidr() };
++        let registers = Registers::discover(
++            Mmio,
++            self.distributor,
++            &self.redistributors,
++            self.stride,
++            mpidr,
++        )
++        .map_err(|err| {
++            error!("GICv3 discovery failed: {:?}", err);
++            Error::new(EINVAL)
++        })?;
++        let end = next
++            .checked_add(registers.irq_count as usize)
++            .filter(|&end| end <= desc.len())
++            .ok_or(Error::new(EINVAL))?;
++        // Check SRE before issuing any other ICC system-register accesses.
+         unsafe {
+-            self.gic_cpu_if.init();
++            gicv3_cpu::enable_system_registers().map_err(|()| {
++                error!("GICv3 system register interface blocked by firmware");
++                Error::new(EINVAL)
++            })?;
+         }
+-        let idx = *irq_idx;
+-        let cnt = if self.gic_dist_if.nirqs > 1024 {
+-            1024
+-        } else {
+-            self.gic_dist_if.nirqs as usize
+-        };
+-        let mut i: usize = 0;
+-        //only support linear irq map now.
+-        while i < cnt && (idx + i < 1024) {
+-            irq_desc[idx + i].basic.ic_idx = ic_idx;
+-            irq_desc[idx + i].basic.ic_irq = i as u32;
+-            irq_desc[idx + i].basic.used = true;
+-
+-            i += 1;
++        registers
++            .init_distributor(mpidr)
++            .and_then(|()| registers.init_redistributor())
++            .map_err(|err| {
++                error!("GICv3 register initialization failed: {:?}", err);
++                Error::new(EINVAL)
++            })?;
++        unsafe {
++            gicv3_cpu::init();
+         }
+-
+-        info!("gic irq_range = ({}, {})", idx, idx + cnt);
+-        self.irq_range = (idx, idx + cnt);
+-        *irq_idx = idx + cnt;
++        for sgi in 0..2 {
++            registers
++                .set_enabled(sgi, true)
++                .map_err(|_| Error::new(EINVAL))?;
++        }
++        for (hwirq, entry) in desc[*next..end].iter_mut().enumerate() {
++            entry.basic.ic_idx = chip;
++            entry.basic.ic_irq = hwirq as u32;
++            entry.basic.used = true;
++        }
++        info!(
++            "GICv3: {} IRQs, boot MPIDR={:#x}, GICR={:#x}, irq_range=({}, {})",
++            registers.irq_count, mpidr, registers.redistributor, *next, end
++        );
++        self.irq_range = (*next, end);
++        SHARED.call_once(|| Shared {
++            distributor: self.distributor,
++            redistributors: self.redistributors.clone(),
++            stride: self.stride,
++            irq_base: *next,
++            irq_count: registers.irq_count,
++            rss: Mmio.read32(self.distributor.0 + 4) & (1 << 26) != 0,
++        });
++        publish_local(&registers, mpidr);
++        self.registers = Some(registers);
++        *next = end;
+         Ok(())
+     }
++
+     fn irq_ack(&mut self) -> u32 {
+-        let irq_num = unsafe { self.gic_cpu_if.irq_ack() };
+-        irq_num
++        gicv3_cpu::acknowledge()
+     }
+-    fn irq_eoi(&mut self, irq_num: u32) {
+-        unsafe { self.gic_cpu_if.irq_eoi(irq_num) }
++    fn irq_eoi(&mut self, irq: u32) {
++        gicv3_cpu::end(irq);
+     }
+-    fn irq_enable(&mut self, irq_num: u32) {
+-        unsafe { self.gic_dist_if.irq_enable(irq_num) }
++
++    fn irq_enable(&mut self, irq: u32) {
++        self.registers()
++            .set_enabled(irq, true)
++            .expect("invalid GICv3 enable");
+     }
+-    fn irq_disable(&mut self, irq_num: u32) {
+-        unsafe { self.gic_dist_if.irq_disable(irq_num) }
++    fn irq_disable(&mut self, irq: u32) {
++        self.registers()
++            .set_enabled(irq, false)
++            .expect("invalid GICv3 disable");
+     }
+-    fn irq_configure(&mut self, irq_data: IrqCell) -> Result<()> {
+-        let (irq, flags) = match irq_data {
+-            IrqCell::L3(0, irq, flags) => (irq, flags), // SPI
++    fn irq_configure(&mut self, irq: IrqCell) -> Result<()> {
++        let (kind, id, flags) = irq.gic_v3().ok_or(Error::new(EINVAL))?;
++        let offset = match kind {
++            0 if id < 988 => 32,
++            1 if id < 16 => 16,
+             _ => return Err(Error::new(EINVAL)),
+         };
+-        let hwirq = irq.checked_add(32).ok_or_else(|| Error::new(EINVAL))?;
+-        unsafe { self.gic_dist_if.irq_configure(hwirq, flags) }
++        self.registers()
++            .configure(id + offset, flags)
++            .map_err(|_| Error::new(EINVAL))
+     }
+-    fn irq_xlate(&self, irq_data: IrqCell) -> Result<usize> {
+-        let off = match irq_data {
+-            IrqCell::L3(0, irq, _flags) => irq as usize + 32, // SPI
+-            IrqCell::L3(1, irq, _flags) => irq as usize + 16, // PPI
++    fn irq_xlate(&self, irq: IrqCell) -> Result<usize> {
++        let (kind, id, _) = irq.gic_v3().ok_or(Error::new(EINVAL))?;
++        let hwirq = match kind {
++            0 if id < 988 => id + 32,
++            1 if id < 16 => id + 16,
+             _ => return Err(Error::new(EINVAL)),
+         };
+-        return Ok(off + self.irq_range.0);
++        self.irq_to_virq(hwirq).ok_or(Error::new(EINVAL))
+     }
+     fn irq_to_virq(&self, hwirq: u32) -> Option<usize> {
+-        if hwirq >= self.gic_dist_if.nirqs {
+-            None
+-        } else {
+-            Some(self.irq_range.0 + hwirq as usize)
+-        }
+-    }
+-}
+-
+-#[derive(Debug)]
+-pub struct GicV3CpuIf;
+-
+-impl GicV3CpuIf {
+-    pub unsafe fn init(&mut self) {
+-        unsafe {
+-            // Enable system register access
+-            {
+-                let value = 1_usize;
+-                asm!("msr icc_sre_el1, {}", in(reg) value);
+-            }
+-            // Set control register
+-            {
+-                let value = 0_usize;
+-                asm!("msr icc_ctlr_el1, {}", in(reg) value);
+-            }
+-            // Enable non-secure group 1
+-            {
+-                let value = 1_usize;
+-                asm!("msr icc_igrpen1_el1, {}", in(reg) value);
+-            }
+-            // Set CPU0's Interrupt Priority Mask
+-            {
+-                let value = 0xFF_usize;
+-                asm!("msr icc_pmr_el1, {}", in(reg) value);
+-            }
+-        }
+-    }
+-
+-    unsafe fn irq_ack(&mut self) -> u32 {
+-        unsafe {
+-            let mut irq: usize;
+-            asm!("mrs {}, icc_iar1_el1", out(reg) irq);
+-            irq &= 0x1ff;
+-            if irq == 1023 {
+-                panic!("irq_ack: got ID 1023!!!");
+-            }
+-            irq as u32
+-        }
+-    }
+-
+-    unsafe fn irq_eoi(&mut self, irq: u32) {
+-        unsafe {
+-            asm!("msr icc_eoir1_el1, {}", in(reg) irq as usize);
+-        }
++        (hwirq < self.registers().irq_count).then_some(self.irq_range.0 + hwirq as usize)
+     }
+ }
+diff --git a/src/arch/aarch64/device/irqchip/irq_bcm2835.rs b/src/arch/aarch64/device/irqchip/irq_bcm2835.rs
+index ed9a9b2..29a3850 100644
+--- a/src/arch/aarch64/device/irqchip/irq_bcm2835.rs
++++ b/src/arch/aarch64/device/irqchip/irq_bcm2835.rs
+@@ -74,7 +74,10 @@ impl Bcm2835ArmInterruptController {
+             return Err(Error::new(EINVAL));
+         }
+     }
+-    unsafe fn parse_inner(fdt: &Fdt, node: &FdtNode) -> Result<(usize, usize, Option<usize>)> {
++    unsafe fn parse_inner<'a>(
++        fdt: &Fdt<'a>,
++        node: &FdtNode<'a>,
++    ) -> Result<(usize, usize, Option<usize>)> {
+         unsafe {
+             //assert address_cells == 0x1, size_cells == 0x1
+             let mem = node
+@@ -90,7 +93,7 @@ impl Bcm2835ArmInterruptController {
+ 
+             if let Some(interrupt_parent) = node.raw_property("interrupt-parent") {
+                 let phandle = PHandle::new(interrupt_parent.as_value::<u32>().unwrap());
+-                let irq = get_interrupt(node, 0).unwrap();
++                let irq = get_interrupt(fdt, node, 0).unwrap();
+                 let ic_idx = IRQ_CHIP.phandle_to_ic_idx(phandle).unwrap();
+                 //PHYS_NONSECURE_PPI only
+                 let virq = IRQ_CHIP.irq_chip_list.chips[ic_idx]
+diff --git a/src/arch/aarch64/device/irqchip/mod.rs b/src/arch/aarch64/device/irqchip/mod.rs
+index 0148906..afb5f29 100644
+--- a/src/arch/aarch64/device/irqchip/mod.rs
++++ b/src/arch/aarch64/device/irqchip/mod.rs
+@@ -7,6 +7,9 @@ use fdt::properties::PHandle;
+ 
+ pub(crate) mod gic;
+ pub(crate) mod gicv3;
++mod gicv3_cpu;
++mod gicv3_regs;
++mod gicv3_sgi;
+ mod irq_bcm2835;
+ mod irq_bcm2836;
+ mod null;
+@@ -27,26 +30,16 @@ pub(crate) fn new_irqchip(ic_str: &str) -> Option<Box<dyn InterruptController>>
+     }
+ }
+ 
+-pub(crate) fn ic_for_chip(fdt: &Fdt, node: &FdtNode) -> Option<usize> {
+-    if let Some(_) = node.raw_property("interrupts-extended") {
+-        error!("multi-parented device not supported");
+-        None
+-    } else if let Some(irqc_phandle) = node
+-        .raw_property("interrupt-parent")
+-        .or(fdt.find_node("/").unwrap().raw_property("interrupt-parent"))
+-        .and_then(|f| f.as_value::<u32>().ok())
+-    {
+-        unsafe { IRQ_CHIP.phandle_to_ic_idx(PHandle::new(irqc_phandle)) }
+-    } else {
+-        error!("no irq parent found");
+-        None
+-    }
++pub(crate) fn ic_for_chip<'a>(fdt: &Fdt<'a>, node: &FdtNode<'a>, index: usize) -> Option<usize> {
++    let (parent, _) = crate::dtb::interrupts::get(fdt, *node, index)?;
++    let phandle = parent.property::<PHandle>()?;
++    unsafe { IRQ_CHIP.phandle_to_ic_idx(phandle) }
+ }
+ 
+ pub(crate) fn init_ap() -> syscall::Result<()> {
+-    // Secondary CPU activation currently supports the memory-mapped GICv2
+-    // interface. GICv3 remains on the safe single-CPU fallback path.
+-    if gic::active() {
++    if gicv3::active() {
++        gicv3::init_current_cpu()
++    } else if gic::active() {
+         gic::init_current_cpu()?;
+         gic::current_cpu_target_mask()
+             .map(|_| ())
+@@ -56,16 +49,49 @@ pub(crate) fn init_ap() -> syscall::Result<()> {
+     }
+ }
+ 
+-pub(crate) fn cpu_capacity() -> Option<usize> {
+-    gic::cpu_capacity()
++#[derive(Clone, Copy, Debug)]
++pub(crate) enum CpuTarget {
++    GicV2(u8),
++    GicV3(u64),
+ }
+ 
+-pub(crate) fn current_cpu_target_mask() -> Option<u8> {
+-    gic::active().then(gic::current_cpu_target_mask).flatten()
++pub(crate) fn target_for(cpu: &crate::percpu::PercpuBlock) -> Option<CpuTarget> {
++    if gicv3::active() {
++        gicv3::target_for(cpu).map(CpuTarget::GicV3)
++    } else if gic::active() {
++        let mask = cpu
++            .misc_arch_info
++            .gic_target_mask
++            .load(core::sync::atomic::Ordering::Acquire);
++        (mask != 0).then_some(CpuTarget::GicV2(mask))
++    } else {
++        None
++    }
++}
++
++pub(crate) fn validate_cpus(cpus: impl Iterator<Item = u64>) -> syscall::Result<()> {
++    use syscall::{
++        error::{EINVAL, ENODEV},
++        Error,
++    };
++    if gicv3::active() {
++        for mpidr in cpus {
++            gicv3::check_cpu(mpidr)?;
++        }
++        Ok(())
++    } else {
++        let capacity = gic::cpu_capacity().ok_or(Error::new(ENODEV))?;
++        if cpus.count() > capacity || gic::current_cpu_target_mask().is_none() {
++            return Err(Error::new(EINVAL));
++        }
++        Ok(())
++    }
+ }
+ 
+ pub(crate) fn enable_local_irq(hwirq: u32) -> syscall::Result<()> {
+-    if gic::active() {
++    if gicv3::active() {
++        gicv3::enable_local_irq(hwirq)
++    } else if gic::active() {
+         gic::enable_local_irq(hwirq)
+     } else {
+         Err(syscall::Error::new(syscall::error::ENODEV))
+@@ -73,6 +99,10 @@ pub(crate) fn enable_local_irq(hwirq: u32) -> syscall::Result<()> {
+ }
+ 
+ pub(crate) fn acknowledge_root() -> (u32, u32, Option<usize>) {
++    if gicv3::active() {
++        let hwirq = gicv3_cpu::acknowledge();
++        return (hwirq, hwirq, gicv3::virq_for(hwirq));
++    }
+     if let Some(raw) = gic::acknowledge_local() {
+         let hwirq = raw & 0x3ff;
+         return (raw, hwirq, gic::virq_for(raw));
+@@ -88,6 +118,10 @@ pub(crate) fn acknowledge_root() -> (u32, u32, Option<usize>) {
+ }
+ 
+ pub(crate) fn end_root(raw_iar: u32) {
++    if gicv3::active() {
++        gicv3_cpu::end(raw_iar);
++        return;
++    }
+     if gic::end_local(raw_iar) {
+         return;
+     }
+@@ -99,6 +133,39 @@ pub(crate) fn end_root(raw_iar: u32) {
+     }
+ }
+ 
+-pub(crate) fn send_sgi(sgi: u8, target_mask: Option<u8>) -> syscall::Result<()> {
+-    gic::send_sgi(sgi, target_mask)
++pub(crate) fn send_sgi(sgi: u8, target: Option<CpuTarget>) -> syscall::Result<()> {
++    use syscall::{
++        error::{EINVAL, ENODEV},
++        Error,
++    };
++    if sgi >= 16 {
++        return Err(Error::new(EINVAL));
++    }
++    if gicv3::active() {
++        match target {
++            Some(CpuTarget::GicV3(mpidr)) => gicv3::send_sgi(sgi, Some(mpidr)),
++            Some(CpuTarget::GicV2(_)) => Err(Error::new(EINVAL)),
++            None => {
++                // Address only published CPUs. IRM=1 would also hit a PE
++                // still polling its boot SGI/timer self-test.
++                let online = crate::cpu_count();
++                for id in 0..online {
++                    let id = crate::cpu_set::LogicalCpuId::new(id);
++                    if id == crate::cpu_id() {
++                        continue;
++                    }
++                    let cpu = crate::percpu::get_percpu_block(id).ok_or(Error::new(ENODEV))?;
++                    let mpidr = gicv3::target_for(cpu).ok_or(Error::new(ENODEV))?;
++                    gicv3::send_sgi(sgi, Some(mpidr))?;
++                }
++                Ok(())
++            }
++        }
++    } else {
++        match target {
++            Some(CpuTarget::GicV2(mask)) => gic::send_sgi(sgi, Some(mask)),
++            Some(CpuTarget::GicV3(_)) => Err(Error::new(EINVAL)),
++            None => gic::send_sgi(sgi, None),
++        }
++    }
+ }
+diff --git a/src/arch/aarch64/device/mod.rs b/src/arch/aarch64/device/mod.rs
+index cdaf24f..d9305ff 100644
+--- a/src/arch/aarch64/device/mod.rs
++++ b/src/arch/aarch64/device/mod.rs
+@@ -1,4 +1,4 @@
+-use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
++use core::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
+ 
+ pub mod cpu;
+ pub mod generic_timer;
+@@ -59,12 +59,16 @@ pub unsafe fn init_devicetree(fdt: &Fdt) {
+ 
+ pub struct ArchPercpuMisc {
+     pub gic_target_mask: AtomicU8,
++    pub gic_affinity: AtomicU64,
++    pub gic_redistributor: AtomicUsize,
+ }
+ 
+ impl ArchPercpuMisc {
+     pub const fn default() -> Self {
+         Self {
+             gic_target_mask: AtomicU8::new(0),
++            gic_affinity: AtomicU64::new(0),
++            gic_redistributor: AtomicUsize::new(0),
+         }
+     }
+ }
+diff --git a/src/arch/aarch64/device/serial.rs b/src/arch/aarch64/device/serial.rs
+index 122c541..19cc6eb 100644
+--- a/src/arch/aarch64/device/serial.rs
++++ b/src/arch/aarch64/device/serial.rs
+@@ -32,11 +32,11 @@ pub unsafe fn init(fdt: &Fdt<'_>) {
+             error!("diagnostic serial port not found in devicetree");
+             return;
+         };
+-        let Some(irq) = get_interrupt(&node, 0) else {
++        let Some(irq) = get_interrupt(fdt, &node, 0) else {
+             error!("diagnostic serial port interrupt not found");
+             return;
+         };
+-        let Some(ic_idx) = ic_for_chip(&fdt, &node) else {
++        let Some(ic_idx) = ic_for_chip(fdt, &node, 0) else {
+             error!("serial port irq parent not found");
+             return;
+         };
+diff --git a/src/arch/aarch64/interrupt/exception.rs b/src/arch/aarch64/interrupt/exception.rs
+index 793a619..6d7ff78 100644
+--- a/src/arch/aarch64/interrupt/exception.rs
++++ b/src/arch/aarch64/interrupt/exception.rs
+@@ -196,6 +196,10 @@ exception_stack!(synchronous_exception_at_el0, |stack| {
+                     scratch.x5, &mut token,
+                 );
+                 stack.scratch.x0 = ret;
++                // Signal delivery saves x0 for the userspace trampoline.
++                // It must see the completed syscall result, including when
++                // SYS_YIELD is used to notice pending/spurious signals.
++                crate::context::signal::signal_handler(&mut token);
+             }
+ 
+             ty => {
+diff --git a/src/arch/aarch64/ipi.rs b/src/arch/aarch64/ipi.rs
+index 1c3e789..4045e0c 100644
+--- a/src/arch/aarch64/ipi.rs
++++ b/src/arch/aarch64/ipi.rs
+@@ -1,5 +1,3 @@
+-use core::sync::atomic::Ordering;
+-
+ use crate::{
+     context::switch::drain_ipi_context_wakeups, percpu::PercpuBlock, sync::CleanLockToken,
+ };
+@@ -38,11 +36,10 @@ pub fn ipi_single(kind: IpiKind, target: &PercpuBlock) {
+         return;
+     }
+ 
+-    let target_mask = target
+-        .misc_arch_info
+-        .gic_target_mask
+-        .load(Ordering::Acquire);
+-    if let Err(error) = crate::arch::device::irqchip::send_sgi(kind as u8, Some(target_mask)) {
++    let result = crate::arch::device::irqchip::target_for(target)
++        .ok_or_else(|| syscall::Error::new(syscall::error::ENODEV))
++        .and_then(|target| crate::arch::device::irqchip::send_sgi(kind as u8, Some(target)));
++    if let Err(error) = result {
+         warn!(
+             "failed to send {:?} IPI to logical {}: {:?}",
+             kind, target.cpu_id, error
+diff --git a/src/arch/aarch64/start.rs b/src/arch/aarch64/start.rs
+index ee6f9cf..a890b05 100644
+--- a/src/arch/aarch64/start.rs
++++ b/src/arch/aarch64/start.rs
+@@ -67,9 +67,6 @@ unsafe extern "C" fn start(args_ptr: *const KernelArgs) -> ! {
+         let bootstrap = {
+             let args = args_ptr.read();
+ 
+-            // Set up graphical debug
+-            graphical_debug::init(args.env());
+-
+             // Get hardware descriptor data
+             //TODO: use env {DTB,RSDT}_{BASE,SIZE}?
+             let hwdesc_data = if args.hwdesc_base != 0 {
+@@ -91,6 +88,10 @@ unsafe extern "C" fn start(args_ptr: *const KernelArgs) -> ! {
+             info!("Redox OS starting...");
+             args.print();
+ 
++            // Establish the firmware console before touching the display.
++            // A framebuffer fault must not hide all early boot diagnostics.
++            graphical_debug::init(args.env());
++
+             // Initialize RMM
+             let bump_allocator = crate::startup::memory::init(&args, None, None);
+ 
+diff --git a/src/arch/riscv64/device/serial.rs b/src/arch/riscv64/device/serial.rs
+index f098152..a71c0ab 100644
+--- a/src/arch/riscv64/device/serial.rs
++++ b/src/arch/riscv64/device/serial.rs
+@@ -29,7 +29,7 @@ impl InterruptHandler for Com1Irq {
+ pub unsafe fn init(fdt: &Fdt) -> Option<()> {
+     unsafe {
+         if let Some(node) = fdt.all_compatible(&["ns16550a", "snps,dw-apb-uart"]).next() {
+-            let intr = get_interrupt(&node, 0).unwrap();
++            let intr = get_interrupt(fdt, &node, 0).unwrap();
+             let interrupt_parent = interrupt_parent(fdt, node)?;
+             let phandle = interrupt_parent.property::<PHandle>()?;
+             let ic_idx = IRQ_CHIP.phandle_to_ic_idx(phandle)?;
+diff --git a/src/devices/mod.rs b/src/devices/mod.rs
+index dc47568..ac92a30 100644
+--- a/src/devices/mod.rs
++++ b/src/devices/mod.rs
+@@ -2,5 +2,6 @@
+ pub mod graphical_debug;
+ pub mod serial;
+ pub mod uart_16550;
++pub mod uart_dw_apb;
+ pub mod uart_meson;
+ pub mod uart_pl011;
+diff --git a/src/devices/serial.rs b/src/devices/serial.rs
+index 1b3435d..a0cf638 100644
+--- a/src/devices/serial.rs
++++ b/src/devices/serial.rs
+@@ -3,7 +3,7 @@ use syscall::MmioPtr;
+ use syscall::Pio;
+ 
+ use crate::{
+-    devices::{uart_16550, uart_meson, uart_pl011},
++    devices::{uart_16550, uart_dw_apb, uart_meson, uart_pl011},
+     scheme::debug::{debug_input, debug_notify},
+     sync::CleanLockToken,
+ };
+@@ -15,6 +15,7 @@ pub enum SerialKind {
+     Ns16550Pio(uart_16550::SerialPort<Pio<u8>>),
+     Ns16550u8(uart_16550::SerialPort<MmioPtr<u8>>),
+     Ns16550u32(uart_16550::SerialPort<MmioPtr<u32>>),
++    DwApb(uart_dw_apb::SerialPort),
+     Meson(uart_meson::SerialPort),
+     Pl011(uart_pl011::SerialPort),
+ }
+@@ -38,6 +39,7 @@ impl SerialKind {
+             Self::Ns16550Pio(_) => {}
+             Self::Ns16550u8(_) => {}
+             Self::Ns16550u32(_) => {}
++            Self::DwApb(inner) => inner.enable_irq(),
+             Self::Meson(inner) => inner.enable_irq(),
+             Self::Pl011(inner) => inner.enable_irq(),
+         }
+@@ -66,6 +68,12 @@ impl SerialKind {
+                 }
+                 debug_notify(token);
+             }
++            Self::DwApb(inner) => {
++                while let Some(c) = inner.receive() {
++                    debug_input(c, token);
++                }
++                debug_notify(token);
++            }
+             Self::Meson(inner) => inner.receive(token),
+             Self::Pl011(inner) => inner.receive(token),
+         }
+@@ -78,6 +86,7 @@ impl SerialKind {
+             Self::Ns16550Pio(inner) => inner.write(buf),
+             Self::Ns16550u8(inner) => inner.write(buf),
+             Self::Ns16550u32(inner) => inner.write(buf),
++            Self::DwApb(inner) => inner.write(buf),
+             Self::Meson(inner) => inner.write(buf),
+             Self::Pl011(inner) => inner.write(buf),
+         }
+diff --git a/src/dtb/irqchip.rs b/src/dtb/irqchip.rs
+index b320d1f..201f467 100644
+--- a/src/dtb/irqchip.rs
++++ b/src/dtb/irqchip.rs
+@@ -4,37 +4,14 @@ use crate::{
+     sync::CleanLockToken,
+ };
+ use alloc::{boxed::Box, vec::Vec};
+-use fdt::properties::{
+-    interrupts::{InterruptCells, InterruptSpecifier, Interrupts},
+-    Compatible, PHandle,
+-};
++use fdt::properties::{interrupts::InterruptCells, Compatible, PHandle};
+ use syscall::{Error, Result, EINVAL};
+ 
+ pub trait InterruptHandler {
+     fn irq_handler(&mut self, irq: u32, token: &mut CleanLockToken);
+ }
+ 
+-#[derive(Debug, Copy, Clone)]
+-#[allow(dead_code)]
+-pub enum IrqCell {
+-    L1(u32),
+-    L2(u32, u32),
+-    L3(u32, u32, u32),
+-}
+-
+-impl IrqCell {
+-    pub(super) fn from_interrupt_specifier(
+-        interrupt_specifier: InterruptSpecifier<'_>,
+-    ) -> Option<Self> {
+-        let mut iter = interrupt_specifier.iter();
+-        match (iter.next(), iter.next(), iter.next(), iter.next()) {
+-            (Some(a), None, None, None) => Some(IrqCell::L1(a)),
+-            (Some(a), Some(b), None, None) => Some(IrqCell::L2(a, b)),
+-            (Some(a), Some(b), Some(c), None) => Some(IrqCell::L3(a, b, c)),
+-            _ => None,
+-        }
+-    }
+-}
++pub use super::irqcell::IrqCell;
+ 
+ pub trait InterruptController: InterruptHandler {
+     fn irq_init(
+@@ -125,51 +102,28 @@ impl IrqChipList {
+                     match addr {
+                         IrqCell::L1(u32::MAX)
+                         | IrqCell::L2(u32::MAX, _)
+-                        | IrqCell::L3(u32::MAX, _, _) => None,
++                        | IrqCell::L3(u32::MAX, _, _)
++                        | IrqCell::L4(u32::MAX, _, _, _) => None,
+                         _ => Some(addr),
+                     }
+                 }
+ 
+-                if let Some(interrupts) = node.property::<Interrupts>() {
+-                    match interrupts {
+-                        Interrupts::Legacy(interrupts) => {
+-                            let parent_phandle =
+-                                interrupts.interrupt_parent().property::<PHandle>().unwrap();
+-                            debug!("interrupt-parent = 0x{:08x}", parent_phandle.as_u32());
+-                            debug!("interrupts begin:");
+-                            for interrupt in interrupts.iter() {
+-                                if let Some(parent_interrupt) =
+-                                    IrqCell::from_interrupt_specifier(interrupt)
+-                                {
+-                                    debug!("{:?}, ", parent_interrupt);
+-                                    item.parents.push(IrqConnection {
+-                                        parent_phandle,
+-                                        parent: 0,
+-                                        parent_interrupt: gate_interrupt_address(parent_interrupt),
+-                                    });
+-                                }
+-                            }
+-                            debug!("interrupts end");
+-                        }
+-                        Interrupts::Extended(interrupts) => {
+-                            for interrupt in interrupts.iter() {
+-                                if let Some(parent_phandle) =
+-                                    interrupt.interrupt_parent().property::<PHandle>()
+-                                    && let Some(parent_interrupt) =
+-                                        IrqCell::from_interrupt_specifier(
+-                                            interrupt.interrupt_specifier(),
+-                                        )
+-                                {
+-                                    debug!("{:?}, ", parent_interrupt);
+-                                    item.parents.push(IrqConnection {
+-                                        parent_phandle,
+-                                        parent: 0,
+-                                        parent_interrupt: gate_interrupt_address(parent_interrupt),
+-                                    });
+-                                }
+-                            }
+-                        }
++                let mut index = 0;
++                while let Some((parent, irq)) = super::interrupts::get(fdt, node, index) {
++                    index += 1;
++                    // A root GIC's maintenance PPI names the GIC itself.
++                    // It is not a cascade edge in the controller graph.
++                    if parent.id() == node.id() {
++                        continue;
+                     }
++                    let Some(parent_phandle) = parent.property::<PHandle>() else {
++                        continue;
++                    };
++                    item.parents.push(IrqConnection {
++                        parent_phandle,
++                        parent: 0,
++                        parent_interrupt: gate_interrupt_address(irq),
++                    });
+                 }
+ 
+                 self.chips.push(item);
+@@ -305,12 +259,8 @@ impl IrqChipCore {
+     }
+ 
+     pub fn irq_xlate(&self, ic_idx: usize, irq_data: &[u32]) -> Result<usize, Error> {
+-        let irq_data = match irq_data.len() {
+-            1 => IrqCell::L1(irq_data[0]),
+-            2 => IrqCell::L2(irq_data[0], irq_data[1]),
+-            3 => IrqCell::L3(irq_data[0], irq_data[1], irq_data[2]),
+-            _ => return Err(Error::new(EINVAL)),
+-        };
++        let irq_data =
++            IrqCell::from_cells(irq_data.iter().copied()).ok_or_else(|| Error::new(EINVAL))?;
+         self.irq_chip_list.chips[ic_idx].ic.irq_xlate(irq_data)
+     }
+ 
+diff --git a/src/dtb/mod.rs b/src/dtb/mod.rs
+index 8c3e79f..58c0212 100644
+--- a/src/dtb/mod.rs
++++ b/src/dtb/mod.rs
+@@ -1,4 +1,8 @@
+ #[cfg(dtb)]
++pub(crate) mod interrupts;
++#[cfg_attr(not(dtb), allow(dead_code))]
++mod irqcell;
++#[cfg(dtb)]
+ pub mod irqchip;
+ pub mod serial;
+ 
+@@ -6,8 +10,6 @@ pub mod serial;
+ use crate::dtb::irqchip::IrqCell;
+ use crate::startup::memory::{register_memory_region, BootloaderMemoryKind};
+ use core::slice;
+-#[cfg(dtb)]
+-use fdt::properties::interrupts::Interrupts;
+ use fdt::{
+     properties::{
+         cells::{AddressCells, CellSizes, SizeCells},
+@@ -578,33 +580,14 @@ pub fn get_mmio_address(
+     Some(mapped_addr)
+ }
+ 
+-#[cfg_attr(not(dtb), expect(dead_code))]
++#[cfg(dtb)]
+ pub fn interrupt_parent<'a>(fdt: &Fdt<'a>, node: FdtNode<'a>) -> Option<FdtNode<'a>> {
+-    // FIXME traverse device tree up
+-    node.property::<InterruptParent>()
+-        .or_else(|| {
+-            fdt.find_node("/soc")
+-                .and_then(|soc| soc.property::<InterruptParent>())
+-        })
+-        .or_else(|| {
+-            fdt.find_node("/")
+-                .and_then(|node| node.property::<InterruptParent>())
+-        })
+-        .map(|parent| (*parent).clone())
++    interrupts::parent(fdt, node)
+ }
+ 
+ #[cfg(dtb)]
+-pub fn get_interrupt(node: &FdtNode, idx: usize) -> Option<IrqCell> {
+-    let interrupts = node.property::<Interrupts>()?;
+-    match interrupts {
+-        Interrupts::Legacy(interrupts) => interrupts
+-            .iter()
+-            .nth(idx)
+-            .and_then(IrqCell::from_interrupt_specifier),
+-        Interrupts::Extended(interrupts) => interrupts.iter().nth(idx).and_then(|interrupt| {
+-            IrqCell::from_interrupt_specifier(interrupt.interrupt_specifier())
+-        }),
+-    }
++pub fn get_interrupt<'a>(fdt: &Fdt<'a>, node: &FdtNode<'a>, idx: usize) -> Option<IrqCell> {
++    interrupts::get(fdt, *node, idx).map(|(_, irq)| irq)
+ }
+ 
+ pub fn diag_uart_node<'a>(dtb: &Fdt<'a>) -> Option<FdtNode<'a>> {
+diff --git a/src/dtb/serial.rs b/src/dtb/serial.rs
+index f006d88..80dd383 100644
+--- a/src/dtb/serial.rs
++++ b/src/dtb/serial.rs
+@@ -3,7 +3,7 @@ use spin::Mutex;
+ use syscall::MmioPtr;
+ 
+ use crate::{
+-    devices::{serial::SerialKind, uart_16550, uart_meson, uart_pl011},
++    devices::{serial::SerialKind, uart_16550, uart_dw_apb, uart_meson, uart_pl011},
+     dtb::{diag_uart_params, diag_uart_range, Fdt, FdtNode},
+     memory::{RmmA, RmmArch},
+ };
+@@ -92,12 +92,29 @@ pub unsafe fn init_early(dtb: &Fdt<'_>) {
+                     Some(SerialKind::Ns16550u32(serial_port))
+                 }
+             } else if compatible.compatible_with("snps,dw-apb-uart") {
+-                //TODO: get actual register size from device tree
+-                let mut serial_port = uart_16550::SerialPort::<MmioPtr<u32>>::new(virt);
+-                if !skip_init {
+-                    let _ = serial_port.init();
++                let Some(node) = crate::dtb::diag_uart_node(dtb) else {
++                    return;
++                };
++                let property = |name| {
++                    node.raw_property(name)
++                        .and_then(|value| value.as_value::<u32>().ok())
++                };
++                // This driver implements the RK3399's 32-bit/stride-4 layout.
++                // Reject other layouts rather than accessing the wrong registers.
++                if property("reg-io-width").unwrap_or(1) != 4
++                    || property("reg-shift").unwrap_or(0) != 2
++                    || size < uart_dw_apb::REGISTER_SIZE
++                    || !virt.is_multiple_of(size_of::<u32>())
++                {
++                    warn!("unsupported DesignWare UART register layout");
++                    return;
++                }
++                let mut serial_port = uart_dw_apb::SerialPort::new(virt);
++                if serial_port.init_early().is_err() {
++                    warn!("DesignWare UART firmware left DLAB set");
++                    return;
+                 }
+-                Some(SerialKind::Ns16550u32(serial_port))
++                Some(SerialKind::DwApb(serial_port))
+             } else if uart_meson::is_compatible(compatible) {
+                 if size < MESON_UART_REGISTER_SIZE || !virt.is_multiple_of(size_of::<u32>()) {
+                     warn!(
+diff --git a/src/syscall/time.rs b/src/syscall/time.rs
+index 6904463..63c9b2f 100644
+--- a/src/syscall/time.rs
++++ b/src/syscall/time.rs
+@@ -81,6 +81,10 @@ pub fn nanosleep(
+ pub fn sched_yield(token: &mut CleanLockToken) -> Result<()> {
+     context::switch(token);
+     // TODO: Do this check in userspace
++    // AArch64 saves x0 in Sigcontrol when redirecting to a signal handler.
++    // Its exception return path must install the syscall result first, or
++    // sigreturn restores the syscall's old x0 over the successful result.
++    #[cfg(not(target_arch = "aarch64"))]
+     context::signal::signal_handler(token);
+     Ok(())
+ }
+diff --git a/src/devices/uart_dw_apb.rs b/src/devices/uart_dw_apb.rs
+new file mode 100644
+index 0000000..c3ed746
+--- /dev/null
++++ b/src/devices/uart_dw_apb.rs
+@@ -0,0 +1,138 @@
++//! Firmware-initialized DesignWare APB console, with 32-bit registers at stride 4.
++//!
++//! Keep the firmware baud clock, divisor, line format and pinmux. In particular,
++//! RK3399 uses a programmable CRU clock and cannot use the PC's 115200 divisor.
++
++use core::ptr::{read_volatile, write_volatile};
++
++const DATA: usize = 0x00;
++const IER: usize = 0x04;
++const IIR: usize = 0x08;
++const LCR: usize = 0x0c;
++const LSR: usize = 0x14;
++const USR: usize = 0x7c;
++const DLAB: u32 = 1 << 7;
++const DATA_READY: u32 = 1;
++const THR_EMPTY: u32 = 1 << 5;
++
++pub const REGISTER_SIZE: usize = USR + size_of::<u32>();
++
++pub struct SerialPort {
++    base: usize,
++}
++
++impl SerialPort {
++    /// # Safety
++    /// `base` must map at least REGISTER_SIZE bytes of exclusively owned,
++    /// aligned device memory for a clocked, firmware-configured DW APB UART.
++    pub unsafe fn new(base: usize) -> Self {
++        Self { base }
++    }
++
++    fn read(&self, offset: usize) -> u32 {
++        unsafe { read_volatile((self.base + offset) as *const u32) }
++    }
++
++    fn write_reg(&mut self, offset: usize, value: u32) {
++        unsafe { write_volatile((self.base + offset) as *mut u32, value) }
++    }
++
++    pub fn init_early(&mut self) -> Result<(), ()> {
++        // DLAB aliases DATA and IER to the baud divisor registers. Do not
++        // change LCR to recover: DW may reject that write while busy.
++        if self.read(LCR) & DLAB != 0 {
++            return Err(());
++        }
++        // RX interrupts must wait until the kernel's interrupt handler exists.
++        self.write_reg(IER, 0);
++        self.ack_busy();
++        Ok(())
++    }
++
++    pub fn enable_irq(&mut self) {
++        // Receive-data and receive-timeout interrupts, without TX interrupts.
++        self.write_reg(IER, 1);
++    }
++
++    fn ack_busy(&self) {
++        // DW's busy-detect interrupt (IIR=7) is cleared by reading USR.
++        // A normal 16550 LSR/RBR drain alone leaves this interrupt asserted.
++        if self.read(IIR) & 0x0f == 7 {
++            let _ = self.read(USR);
++        }
++    }
++
++    pub fn receive(&mut self) -> Option<u8> {
++        self.ack_busy();
++        (self.read(LSR) & DATA_READY != 0).then(|| self.read(DATA) as u8)
++    }
++
++    fn send(&mut self, byte: u8) {
++        while self.read(LSR) & THR_EMPTY == 0 {
++            core::hint::spin_loop();
++        }
++        self.write_reg(DATA, u32::from(byte));
++    }
++
++    pub fn write(&mut self, bytes: &[u8]) {
++        for &byte in bytes {
++            match byte {
++                8 | 0x7f => {
++                    self.send(8);
++                    self.send(b' ');
++                    self.send(8);
++                }
++                b'\n' => {
++                    self.send(b'\r');
++                    self.send(b'\n');
++                }
++                _ => self.send(byte),
++            }
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn handoff_preserves_firmware_line_and_clock_configuration() {
++        let mut registers = [0xa5a5_0000u32; REGISTER_SIZE / 4];
++        registers[LCR / 4] = 3;
++        let before = registers;
++        let mut port = unsafe { SerialPort::new(registers.as_mut_ptr() as usize) };
++        port.init_early().unwrap();
++        assert_eq!(registers[IER / 4], 0);
++        for index in 0..registers.len() {
++            if index != IER / 4 {
++                assert_eq!(registers[index], before[index]);
++            }
++        }
++        port.enable_irq();
++        assert_eq!(registers[IER / 4], 1);
++    }
++
++    #[test]
++    fn refuses_divisor_alias_without_touching_hardware() {
++        let mut registers = [0x1357u32; REGISTER_SIZE / 4];
++        registers[LCR / 4] = DLAB | 3;
++        let before = registers;
++        let mut port = unsafe { SerialPort::new(registers.as_mut_ptr() as usize) };
++        assert_eq!(port.init_early(), Err(()));
++        assert_eq!(registers, before);
++    }
++
++    #[test]
++    fn transmits_and_polls_receive_at_dw_register_offsets() {
++        let mut registers = [0u32; REGISTER_SIZE / 4];
++        registers[LSR / 4] = THR_EMPTY;
++        let mut port = unsafe { SerialPort::new(registers.as_mut_ptr() as usize) };
++        assert_eq!(port.receive(), None);
++        port.write(b"Z");
++        assert_eq!(registers[DATA / 4], u32::from(b'Z'));
++        port.write_reg(LSR, THR_EMPTY | DATA_READY);
++        port.write_reg(DATA, 0x141);
++        assert_eq!(port.receive(), Some(b'A'));
++    }
++}
+diff --git a/src/dtb/irqcell.rs b/src/dtb/irqcell.rs
+new file mode 100644
+index 0000000..49762da
+--- /dev/null
++++ b/src/dtb/irqcell.rs
+@@ -0,0 +1,72 @@
++/// Device-tree interrupt specifiers. The fourth GICv3 cell is a PPI affinity
++/// partition phandle; zero means there is no partition restriction.
++#[derive(Debug, Copy, Clone, PartialEq, Eq)]
++#[allow(dead_code)]
++pub enum IrqCell {
++    L1(u32),
++    L2(u32, u32),
++    L3(u32, u32, u32),
++    L4(u32, u32, u32, u32),
++}
++
++impl IrqCell {
++    pub(super) fn from_cells(mut cells: impl Iterator<Item = u32>) -> Option<Self> {
++        match (
++            cells.next(),
++            cells.next(),
++            cells.next(),
++            cells.next(),
++            cells.next(),
++        ) {
++            (Some(a), None, None, None, None) => Some(Self::L1(a)),
++            (Some(a), Some(b), None, None, None) => Some(Self::L2(a, b)),
++            (Some(a), Some(b), Some(c), None, None) => Some(Self::L3(a, b, c)),
++            (Some(a), Some(b), Some(c), Some(d), None) => Some(Self::L4(a, b, c, d)),
++            _ => None,
++        }
++    }
++
++    /// A three-cell GIC binding, or a GICv3 binding without a PPI partition.
++    /// Partitioned PPIs require CPU affinity handling that is not implemented.
++    pub(crate) fn gic_v3(self) -> Option<(u32, u32, u32)> {
++        match self {
++            Self::L3(kind, irq, flags) | Self::L4(kind, irq, flags, 0) => Some((kind, irq, flags)),
++            _ => None,
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::IrqCell;
++
++    #[test]
++    fn accepts_rk3399_uart_and_timer_four_cell_specifiers() {
++        let uart = IrqCell::from_cells([0, 100, 4, 0].into_iter()).unwrap();
++        let timer = IrqCell::from_cells([1, 11, 8, 0].into_iter()).unwrap();
++        assert_eq!(uart.gic_v3(), Some((0, 100, 4)));
++        assert_eq!(timer.gic_v3(), Some((1, 11, 8)));
++    }
++
++    #[test]
++    fn preserves_legacy_specifiers_and_rejects_invalid_lengths() {
++        assert_eq!(IrqCell::from_cells([7].into_iter()), Some(IrqCell::L1(7)));
++        assert_eq!(
++            IrqCell::from_cells([7, 4].into_iter()),
++            Some(IrqCell::L2(7, 4))
++        );
++        assert_eq!(
++            IrqCell::from_cells([0, 100, 4].into_iter())
++                .unwrap()
++                .gic_v3(),
++            Some((0, 100, 4))
++        );
++        assert_eq!(IrqCell::from_cells([].into_iter()), None);
++        assert_eq!(IrqCell::from_cells([0, 100, 4, 0, 0].into_iter()), None);
++    }
++
++    #[test]
++    fn rejects_partitioned_ppi_instead_of_discarding_affinity() {
++        assert_eq!(IrqCell::L4(1, 11, 8, 42).gic_v3(), None);
++    }
++}
+diff --git a/src/arch/aarch64/device/irqchip/gicv3_regs.rs b/src/arch/aarch64/device/irqchip/gicv3_regs.rs
+new file mode 100644
+index 0000000..024bf33
+--- /dev/null
++++ b/src/arch/aarch64/device/irqchip/gicv3_regs.rs
+@@ -0,0 +1,487 @@
++//! GICv3 register programming for non-secure EL1, without LPI/ITS support.
++//! Kept independent of system registers so the MMIO sequence can be tested.
++
++pub(crate) const FRAME_SIZE: usize = 0x1_0000;
++pub(crate) const REDIST_SIZE: usize = 2 * FRAME_SIZE;
++const CTLR: usize = 0;
++const TYPER: usize = 4;
++const PIDR2: usize = 0xffe8;
++const IGROUPR: usize = 0x80;
++const ISENABLER: usize = 0x100;
++const ICENABLER: usize = 0x180;
++const ICPENDR: usize = 0x280;
++const ICACTIVER: usize = 0x380;
++const IPRIORITYR: usize = 0x400;
++const ICFGR: usize = 0xc00;
++const IROUTER: usize = 0x6000;
++const GICR_TYPER: usize = 8;
++const GICR_WAKER: usize = 0x14;
++const ARE_NS: u32 = 1 << 4;
++const DS: u32 = 1 << 6;
++const DIST_RWP: u32 = 1 << 31;
++const REDIST_RWP: u32 = 1 << 3;
++const PROCESSOR_SLEEP: u32 = 1 << 1;
++const CHILDREN_ASLEEP: u32 = 1 << 2;
++const LAST: u64 = 1 << 4;
++const VLPIS: u64 = 1 << 1;
++const POLL_LIMIT: usize = 100_000;
++pub(crate) const MPIDR_AFFINITY_MASK: u64 = 0xff00_ffff_ff;
++
++pub(crate) trait RegisterIo {
++    fn read32(&self, address: usize) -> u32;
++    fn read64(&self, address: usize) -> u64;
++    fn write32(&self, address: usize, value: u32);
++    fn write64(&self, address: usize, value: u64);
++    fn barrier(&self);
++}
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub(crate) enum RegisterError {
++    InvalidRange,
++    UnsupportedVersion,
++    MissingRedistributor,
++    InvalidInterrupt,
++    Timeout,
++}
++
++pub(crate) fn affinity(mpidr: u64) -> u32 {
++    ((mpidr >> 8) & 0xff00_0000) as u32 | (mpidr & 0x00ff_ffff) as u32
++}
++
++#[derive(Debug)]
++pub(crate) struct Registers<I> {
++    io: I,
++    pub(crate) distributor: usize,
++    pub(crate) redistributor: usize,
++    pub(crate) irq_count: u32,
++}
++
++impl<I: RegisterIo> Registers<I> {
++    /// Reconstruct an already discovered CPU-local view. The caller retains
++    /// the validated MMIO ranges and ensures this is the executing PE's GICR.
++    pub(crate) unsafe fn from_local(
++        io: I,
++        distributor: usize,
++        redistributor: usize,
++        irq_count: u32,
++    ) -> Self {
++        Self {
++            io,
++            distributor,
++            redistributor,
++            irq_count,
++        }
++    }
++
++    pub(crate) fn discover(
++        io: I,
++        distributor: (usize, usize),
++        regions: &[(usize, usize)],
++        stride: Option<usize>,
++        mpidr: u64,
++    ) -> Result<Self, RegisterError> {
++        let valid_range = |base: usize, size: usize, minimum: usize| {
++            base != 0
++                && base.is_multiple_of(8)
++                && size >= minimum
++                && base.checked_add(size).is_some()
++        };
++        if !valid_range(distributor.0, distributor.1, FRAME_SIZE)
++            || stride.is_some_and(|s| s < REDIST_SIZE || !s.is_multiple_of(FRAME_SIZE))
++        {
++            return Err(RegisterError::InvalidRange);
++        }
++        if !matches!(io.read32(distributor.0 + PIDR2) & 0xf0, 0x30 | 0x40) {
++            return Err(RegisterError::UnsupportedVersion);
++        }
++        let mut found = None;
++        for &(base, size) in regions {
++            if !valid_range(base, size, REDIST_SIZE) {
++                return Err(RegisterError::InvalidRange);
++            }
++            let mut offset = 0;
++            while offset <= size - REDIST_SIZE {
++                let current = base + offset;
++                if !matches!(io.read32(current + PIDR2) & 0xf0, 0x30 | 0x40) {
++                    return Err(RegisterError::UnsupportedVersion);
++                }
++                let typer = io.read64(current + GICR_TYPER);
++                if (typer >> 32) as u32 == affinity(mpidr) {
++                    found = Some(current);
++                    break;
++                }
++                if typer & LAST != 0 {
++                    break;
++                }
++                let minimum_stride = if typer & VLPIS != 0 {
++                    4 * FRAME_SIZE
++                } else {
++                    REDIST_SIZE
++                };
++                let step = stride.unwrap_or(minimum_stride);
++                if step < minimum_stride {
++                    return Err(RegisterError::InvalidRange);
++                }
++                let Some(next) = offset.checked_add(step) else {
++                    break;
++                };
++                offset = next;
++            }
++            if found.is_some() {
++                break;
++            }
++        }
++        let redistributor = found.ok_or(RegisterError::MissingRedistributor)?;
++        let irq_count = (((io.read32(distributor.0 + TYPER) & 0x1f) + 1) * 32).min(1020);
++        Ok(Self {
++            io,
++            distributor: distributor.0,
++            redistributor,
++            irq_count,
++        })
++    }
++
++    fn wait_clear(&self, address: usize, mask: u32) -> Result<(), RegisterError> {
++        for _ in 0..POLL_LIMIT {
++            if self.io.read32(address) & mask == 0 {
++                return Ok(());
++            }
++            core::hint::spin_loop();
++        }
++        Err(RegisterError::Timeout)
++    }
++
++    pub(crate) fn init_distributor(&self, boot_mpidr: u64) -> Result<(), RegisterError> {
++        let base = self.distributor;
++        // Disable group delivery before setting ARE. Preserve the security
++        // configuration and any already-enabled affinity routing.
++        let control = self.io.read32(base + CTLR) & (DS | ARE_NS);
++        self.io.write32(base + CTLR, control);
++        self.wait_clear(base + CTLR, DIST_RWP)?;
++        self.io.write32(base + CTLR, control | ARE_NS);
++        self.wait_clear(base + CTLR, DIST_RWP)?;
++        if self.io.read32(base + CTLR) & ARE_NS == 0 {
++            return Err(RegisterError::UnsupportedVersion);
++        }
++        for irq in (32..self.irq_count).step_by(32) {
++            let word = (irq / 32) as usize * 4;
++            self.io.write32(base + ICENABLER + word, u32::MAX);
++            self.io.write32(base + ICPENDR + word, u32::MAX);
++            self.io.write32(base + ICACTIVER + word, u32::MAX);
++            self.io.write32(base + IGROUPR + word, u32::MAX);
++        }
++        self.wait_clear(base + CTLR, DIST_RWP)?;
++        for irq in (32..self.irq_count).step_by(16) {
++            self.io.write32(base + ICFGR + (irq / 16) as usize * 4, 0);
++        }
++        for irq in (32..self.irq_count).step_by(4) {
++            self.io
++                .write32(base + IPRIORITYR + irq as usize, 0xa0a0_a0a0);
++        }
++        // IROUTER contains MPIDR affinity fields in their original positions.
++        // GICR_TYPER's packed affinity value is not an IROUTER value.
++        for irq in 32..self.irq_count {
++            self.io.write64(
++                base + IROUTER + irq as usize * 8,
++                boot_mpidr & MPIDR_AFFINITY_MASK,
++            );
++        }
++        self.io.barrier();
++        self.io.write32(base + CTLR, control | ARE_NS | 3);
++        self.wait_clear(base + CTLR, DIST_RWP)
++    }
++
++    pub(crate) fn init_redistributor(&self) -> Result<(), RegisterError> {
++        let base = self.redistributor;
++        let waker = self.io.read32(base + GICR_WAKER);
++        self.io.write32(base + GICR_WAKER, waker & !PROCESSOR_SLEEP);
++        self.wait_clear(base + GICR_WAKER, CHILDREN_ASLEEP)?;
++        let sgi = base + FRAME_SIZE;
++        self.io.write32(sgi + ICENABLER, u32::MAX);
++        self.wait_clear(base + CTLR, REDIST_RWP)?;
++        self.io.write32(sgi + ICPENDR, u32::MAX);
++        self.io.write32(sgi + ICACTIVER, u32::MAX);
++        self.io.write32(sgi + IGROUPR, u32::MAX);
++        for irq in (0..32).step_by(4) {
++            self.io.write32(sgi + IPRIORITYR + irq, 0xa0a0_a0a0);
++        }
++        // SGIs have fixed edge triggering; only reset the PPI configuration.
++        self.io.write32(sgi + ICFGR + 4, 0);
++        self.io.barrier();
++        self.wait_clear(base + CTLR, REDIST_RWP)
++    }
++
++    fn interrupt_base(&self, irq: u32) -> Result<usize, RegisterError> {
++        if irq >= self.irq_count {
++            return Err(RegisterError::InvalidInterrupt);
++        }
++        Ok(if irq < 32 {
++            self.redistributor + FRAME_SIZE
++        } else {
++            self.distributor
++        })
++    }
++
++    pub(crate) fn set_enabled(&self, irq: u32, enabled: bool) -> Result<(), RegisterError> {
++        let base = self.interrupt_base(irq)?;
++        // These registers are write-one-to-set/clear. A read/modify/write can
++        // change other interrupts and is unnecessary.
++        self.io.write32(
++            base + if enabled { ISENABLER } else { ICENABLER } + (irq / 32) as usize * 4,
++            1 << (irq % 32),
++        );
++        self.io.barrier();
++        if !enabled {
++            if irq < 32 {
++                self.wait_clear(self.redistributor + CTLR, REDIST_RWP)?;
++            } else {
++                self.wait_clear(self.distributor + CTLR, DIST_RWP)?;
++            }
++        }
++        Ok(())
++    }
++
++    pub(crate) fn configure(&self, irq: u32, flags: u32) -> Result<(), RegisterError> {
++        let base = self.interrupt_base(irq)?;
++        if irq < 16 {
++            return Err(RegisterError::InvalidInterrupt);
++        }
++        let edge = match flags & 0xf {
++            1 => true,
++            4 => false,
++            8 if irq < 32 => false, // architected PPI polarity is fixed
++            _ => return Err(RegisterError::InvalidInterrupt),
++        };
++        let address = base + ICFGR + (irq / 16) as usize * 4;
++        let shift = (irq % 16) * 2;
++        let value = self.io.read32(address) & !(3 << shift);
++        self.io
++            .write32(address, value | (u32::from(edge) << (shift + 1)));
++        self.io.barrier();
++        Ok(())
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::{cell::RefCell, collections::BTreeMap};
++
++    const DIST: usize = 0xfee0_0000;
++    const REDIST: usize = 0xfef0_0000;
++
++    #[derive(Default, Debug)]
++    struct FakeIo {
++        values: RefCell<BTreeMap<usize, u64>>,
++        writes: RefCell<std::vec::Vec<(usize, u64)>>,
++        stuck_waker: bool,
++        stuck_rwp: bool,
++    }
++    impl RegisterIo for FakeIo {
++        fn read32(&self, address: usize) -> u32 {
++            let value = self.read64(address) as u32;
++            if address == DIST && self.stuck_rwp {
++                value | DIST_RWP
++            } else {
++                value
++            }
++        }
++        fn read64(&self, address: usize) -> u64 {
++            *self.values.borrow().get(&address).unwrap_or(&0)
++        }
++        fn write32(&self, address: usize, value: u32) {
++            let value = if address == REDIST + GICR_WAKER && !self.stuck_waker {
++                value & !CHILDREN_ASLEEP
++            } else {
++                value
++            };
++            self.write64(address, u64::from(value));
++        }
++        fn write64(&self, address: usize, value: u64) {
++            self.writes.borrow_mut().push((address, value));
++            self.values.borrow_mut().insert(address, value);
++        }
++        fn barrier(&self) {}
++    }
++    fn hardware() -> FakeIo {
++        let io = FakeIo::default();
++        {
++            let mut values = io.values.borrow_mut();
++            values.insert(DIST + PIDR2, 0x30);
++            values.insert(DIST + TYPER, 5); // 192 interrupt IDs
++                                            // RK3399 has four little cores and two big cores, in two clusters.
++            for (index, mpidr) in [0, 1, 2, 3, 0x100, 0x101].into_iter().enumerate() {
++                values.insert(REDIST + index * REDIST_SIZE + PIDR2, 0x30);
++                values.insert(
++                    REDIST + index * REDIST_SIZE + GICR_TYPER,
++                    (u64::from(affinity(mpidr)) << 32) | if index == 5 { LAST } else { 0 },
++                );
++            }
++        }
++        io
++    }
++    fn registers(io: FakeIo, mpidr: u64) -> Registers<FakeIo> {
++        Registers::discover(
++            io,
++            (DIST, FRAME_SIZE),
++            &[(REDIST, 6 * REDIST_SIZE)],
++            None,
++            mpidr,
++        )
++        .unwrap()
++    }
++
++    #[test]
++    fn finds_each_rk3399_core_by_affinity_instead_of_cpu_index() {
++        for (index, mpidr) in [0, 1, 2, 3, 0x100, 0x101].into_iter().enumerate() {
++            let regs = registers(hardware(), mpidr);
++            assert_eq!(regs.redistributor, REDIST + index * REDIST_SIZE);
++            assert_eq!(regs.irq_count, 192);
++        }
++        assert_eq!(affinity(0x12_8034_5678), 0x1234_5678);
++    }
++
++    #[test]
++    fn distributor_routes_spis_by_full_affinity_without_v2_target_registers() {
++        let regs = registers(hardware(), 0x101);
++        regs.init_distributor(0x101).unwrap();
++        assert_eq!(regs.io.read64(DIST + IROUTER + 132 * 8), 0x101);
++        assert_eq!(regs.io.read32(DIST), ARE_NS | 3);
++        let writes = regs.io.writes.borrow();
++        assert!(!writes
++            .iter()
++            .any(|&(address, _)| (DIST + 0x800..DIST + 0xc00).contains(&address)));
++        assert!(!writes.iter().any(|&(address, _)| address == DIST + 0xf00));
++        assert!(writes.contains(&(DIST + IGROUPR + 16, u64::from(u32::MAX))));
++    }
++
++    #[test]
++    fn local_timer_enable_uses_sgi_frame_and_uart_enable_uses_distributor() {
++        let regs = registers(hardware(), 0);
++        regs.init_redistributor().unwrap();
++        regs.set_enabled(27, true).unwrap();
++        regs.set_enabled(132, true).unwrap();
++        let writes = regs.io.writes.borrow();
++        assert!(writes.contains(&(REDIST + FRAME_SIZE + ISENABLER, 1 << 27)));
++        assert!(writes.contains(&(DIST + ISENABLER + 16, 1 << 4)));
++        assert!(!writes
++            .iter()
++            .any(|&(address, _)| address == DIST + ISENABLER));
++    }
++
++    #[test]
++    fn disabling_one_interrupt_does_not_copy_other_enabled_bits() {
++        let regs = registers(hardware(), 0);
++        regs.io
++            .values
++            .borrow_mut()
++            .insert(DIST + ICENABLER + 16, u64::from(u32::MAX));
++        regs.set_enabled(132, false).unwrap();
++        assert_eq!(
++            regs.io.writes.borrow().last(),
++            Some(&(DIST + ICENABLER + 16, 1 << 4))
++        );
++    }
++
++    #[test]
++    fn trigger_configuration_preserves_neighboring_interrupts() {
++        let regs = registers(hardware(), 0);
++        let address = DIST + ICFGR + 32;
++        regs.io
++            .values
++            .borrow_mut()
++            .insert(address, u64::from(u32::MAX));
++        regs.configure(132, 4).unwrap();
++        assert_eq!(regs.io.read32(address), u32::MAX & !(3 << 8));
++        regs.configure(132, 1).unwrap();
++        assert_eq!(regs.io.read32(address), (u32::MAX & !(3 << 8)) | (2 << 8));
++        assert_eq!(regs.configure(132, 8), Err(RegisterError::InvalidInterrupt));
++        assert_eq!(
++            regs.set_enabled(192, true),
++            Err(RegisterError::InvalidInterrupt)
++        );
++        regs.configure(27, 8).unwrap();
++    }
++
++    #[test]
++    fn rejects_truncated_regions_bad_versions_and_missing_affinity() {
++        assert!(matches!(
++            Registers::discover(hardware(), (DIST, 4096), &[], None, 0),
++            Err(RegisterError::InvalidRange)
++        ));
++        assert!(matches!(
++            Registers::discover(
++                hardware(),
++                (DIST, FRAME_SIZE),
++                &[(REDIST, FRAME_SIZE)],
++                None,
++                0
++            ),
++            Err(RegisterError::InvalidRange)
++        ));
++        assert!(matches!(
++            Registers::discover(
++                hardware(),
++                (DIST, FRAME_SIZE),
++                &[(REDIST, 6 * REDIST_SIZE)],
++                None,
++                0x102
++            ),
++            Err(RegisterError::MissingRedistributor)
++        ));
++        let io = hardware();
++        io.values.borrow_mut().insert(REDIST + PIDR2, 0x20);
++        assert!(matches!(
++            Registers::discover(io, (DIST, FRAME_SIZE), &[(REDIST, REDIST_SIZE)], None, 0),
++            Err(RegisterError::UnsupportedVersion)
++        ));
++    }
++
++    #[test]
++    fn honors_last_frame_and_explicit_stride() {
++        let io = hardware();
++        io.values.borrow_mut().insert(REDIST + GICR_TYPER, LAST);
++        assert!(matches!(
++            Registers::discover(
++                io,
++                (DIST, FRAME_SIZE),
++                &[(REDIST, 6 * REDIST_SIZE)],
++                None,
++                1
++            ),
++            Err(RegisterError::MissingRedistributor)
++        ));
++        let io = hardware();
++        let next = REDIST + 4 * FRAME_SIZE;
++        io.values
++            .borrow_mut()
++            .insert(next + GICR_TYPER, (0x100 << 32) | LAST);
++        let regs = Registers::discover(
++            io,
++            (DIST, FRAME_SIZE),
++            &[(REDIST, 6 * REDIST_SIZE)],
++            Some(4 * FRAME_SIZE),
++            0x100,
++        )
++        .unwrap();
++        assert_eq!(regs.redistributor, next);
++    }
++
++    #[test]
++    fn redistributor_wakeup_and_distributor_rwp_time_out() {
++        let mut io = hardware();
++        io.stuck_waker = true;
++        io.values.borrow_mut().insert(
++            REDIST + GICR_WAKER,
++            u64::from(PROCESSOR_SLEEP | CHILDREN_ASLEEP),
++        );
++        let regs = registers(io, 0);
++        assert_eq!(regs.init_redistributor(), Err(RegisterError::Timeout));
++        let mut io = hardware();
++        io.stuck_rwp = true;
++        assert_eq!(
++            registers(io, 0).init_distributor(0),
++            Err(RegisterError::Timeout)
++        );
++    }
++}
+diff --git a/src/arch/aarch64/device/irqchip/gicv3_cpu.rs b/src/arch/aarch64/device/irqchip/gicv3_cpu.rs
+new file mode 100644
+index 0000000..6b432e3
+--- /dev/null
++++ b/src/arch/aarch64/device/irqchip/gicv3_cpu.rs
+@@ -0,0 +1,74 @@
++//! Non-secure EL1 GICv3 CPU interface. Local DAIF.I must be masked during init.
++use core::arch::asm;
++
++pub(crate) unsafe fn enable_system_registers() -> Result<(), ()> {
++    let mut sre: u64;
++    unsafe {
++        asm!("mrs {}, icc_sre_el1", out(reg) sre, options(nostack, preserves_flags));
++        sre |= 1;
++        asm!("msr icc_sre_el1, {}", "isb", in(reg) sre, options(nostack, preserves_flags));
++        asm!("mrs {}, icc_sre_el1", out(reg) sre, options(nostack, preserves_flags));
++    }
++    if sre & 1 == 0 {
++        return Err(());
++    }
++    Ok(())
++}
++
++pub(crate) unsafe fn init() {
++    let ctlr: u64;
++    unsafe {
++        asm!("msr icc_igrpen1_el1, xzr", "isb", "mrs {}, icc_ctlr_el1", out(reg) ctlr, options(nostack, preserves_flags));
++        // Firmware can leave stale priority state. The number of implemented
++        // active-priority registers follows ICC_CTLR_EL1.PRIbits.
++        let priority_bits = ((ctlr >> 8) & 7) + 1;
++        asm!("msr icc_ap1r0_el1, xzr", options(nostack, preserves_flags));
++        if priority_bits > 5 {
++            asm!("msr icc_ap1r1_el1, xzr", options(nostack, preserves_flags));
++        }
++        if priority_bits > 6 {
++            asm!(
++                "msr icc_ap1r2_el1, xzr",
++                "msr icc_ap1r3_el1, xzr",
++                options(nostack, preserves_flags)
++            );
++        }
++        // EOImode=0: EOIR both drops priority and deactivates the interrupt.
++        asm!("msr icc_ctlr_el1, xzr", "msr icc_bpr1_el1, xzr", "msr icc_pmr_el1, {}",
++            "isb", "msr icc_igrpen1_el1, {}", "isb",
++            in(reg) 0xffu64, in(reg) 1u64, options(nostack, preserves_flags));
++    }
++}
++
++pub(crate) fn acknowledge() -> u32 {
++    let iar: u64;
++    unsafe {
++        asm!("mrs {}, icc_iar1_el1", "dsb sy", out(reg) iar, options(nostack, preserves_flags));
++    }
++    // INTID occupies 24 bits. In particular, retain special IDs 1020..1023.
++    (iar & 0x00ff_ffff) as u32
++}
++
++pub(crate) fn end(irq: u32) {
++    if irq >= 1020 {
++        return;
++    }
++    unsafe {
++        asm!("dsb sy", "msr icc_eoir1_el1, {}", "isb", in(reg) u64::from(irq), options(nostack, preserves_flags));
++    }
++}
++
++pub(crate) fn supports_range_selector() -> bool {
++    let ctlr: u64;
++    unsafe {
++        asm!("mrs {}, icc_ctlr_el1", out(reg) ctlr, options(nostack, preserves_flags));
++    }
++    ctlr & (1 << 18) != 0
++}
++
++pub(crate) fn send_sgi(value: u64) {
++    unsafe {
++        asm!("dsb ishst", "msr icc_sgi1r_el1, {}", "isb",
++            in(reg) value, options(nostack, preserves_flags));
++    }
++}
+diff --git a/src/arch/aarch64/device/irqchip/gicv3_sgi.rs b/src/arch/aarch64/device/irqchip/gicv3_sgi.rs
+new file mode 100644
+index 0000000..212fe67
+--- /dev/null
++++ b/src/arch/aarch64/device/irqchip/gicv3_sgi.rs
+@@ -0,0 +1,60 @@
++//! ICC_SGI1R_EL1 encoding, independent of privileged instructions.
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) enum SgiError {
++    InvalidId,
++    RangeSelectorUnsupported,
++}
++
++pub(crate) fn encode(sgi: u8, target: Option<u64>, rss: bool) -> Result<u64, SgiError> {
++    if sgi >= 16 {
++        return Err(SgiError::InvalidId);
++    }
++    let id = u64::from(sgi) << 24;
++    let Some(mpidr) = target else {
++        return Ok(id | (1 << 40));
++    };
++    let range = (mpidr >> 4) & 0xf;
++    if range != 0 && !rss {
++        return Err(SgiError::RangeSelectorUnsupported);
++    }
++    Ok(id
++        | ((mpidr >> 32) & 0xff) << 48
++        | range << 44
++        | ((mpidr >> 16) & 0xff) << 32
++        | ((mpidr >> 8) & 0xff) << 16
++        | (1 << (mpidr & 0xf)))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn targets_pinebook_clusters_and_ignores_mpidr_flags() {
++        assert_eq!(encode(0, Some(0x8000_0003), false), Ok(1 << 3));
++        assert_eq!(
++            encode(1, Some(0x8000_0101), false),
++            Ok((1 << 24) | (1 << 16) | 2)
++        );
++    }
++
++    #[test]
++    fn retains_all_affinity_levels_and_range_selector() {
++        let mpidr = 0x12_0034_5621;
++        assert_eq!(
++            encode(15, Some(mpidr), true),
++            Ok(0x12 << 48 | 2 << 44 | 0x34 << 32 | 15 << 24 | 0x56 << 16 | 2)
++        );
++        assert_eq!(
++            encode(0, Some(mpidr), false),
++            Err(SgiError::RangeSelectorUnsupported)
++        );
++    }
++
++    #[test]
++    fn broadcasts_other_cpus_and_rejects_invalid_sgi() {
++        assert_eq!(encode(1, None, false), Ok((1 << 40) | (1 << 24)));
++        assert_eq!(encode(16, Some(0), true), Err(SgiError::InvalidId));
++    }
++}
+diff --git a/src/dtb/interrupts.rs b/src/dtb/interrupts.rs
+new file mode 100644
+index 0000000..f301c2c
+--- /dev/null
++++ b/src/dtb/interrupts.rs
+@@ -0,0 +1,122 @@
++//! Resolve inherited interrupt parents without the pinned fdt parser's
++//! immediate-parent fallback. Root-level RK3399/QEMU devices inherit the
++//! root's interrupt-parent property, not the root node as their controller.
++use super::{irqcell::IrqCell, Fdt, FdtNode};
++use fdt::properties::PHandle;
++
++pub(crate) fn parent<'a>(fdt: &Fdt<'a>, node: FdtNode<'a>) -> Option<FdtNode<'a>> {
++    let mut current = node;
++    loop {
++        if let Some(property) = current.raw_property("interrupt-parent") {
++            let handle = property.as_value::<u32>().ok()?;
++            return fdt.root().resolve_phandle(PHandle::new(handle));
++        }
++        current = current.parent()?;
++        if current.raw_property("interrupt-controller").is_some() {
++            return Some(current);
++        }
++    }
++}
++
++fn cell_count(node: FdtNode<'_>) -> Option<usize> {
++    let count = node
++        .raw_property("#interrupt-cells")?
++        .as_value::<u32>()
++        .ok()?;
++    (1..=4).contains(&count).then_some(count as usize)
++}
++
++pub(crate) fn get<'a>(
++    fdt: &Fdt<'a>,
++    node: FdtNode<'a>,
++    index: usize,
++) -> Option<(FdtNode<'a>, IrqCell)> {
++    // interrupts-extended takes precedence and names each parent explicitly.
++    if let Some(property) = node.raw_property("interrupts-extended") {
++        if property.value.len() % 4 != 0 {
++            return None;
++        }
++        let mut cells = property
++            .value
++            .chunks_exact(4)
++            .map(|bytes| u32::from_be_bytes(bytes.try_into().unwrap()));
++        let mut current = 0;
++        while let Some(handle) = cells.next() {
++            let parent = fdt.root().resolve_phandle(PHandle::new(handle))?;
++            let count = cell_count(parent)?;
++            if cells.len() < count {
++                return None;
++            }
++            let irq = IrqCell::from_cells(cells.by_ref().take(count))?;
++            if current == index {
++                return Some((parent, irq));
++            }
++            current += 1;
++        }
++        return None;
++    }
++    let property = node.raw_property("interrupts")?;
++    let parent = parent(fdt, node)?;
++    let stride = cell_count(parent)? * 4;
++    if property.value.len() % stride != 0 {
++        return None;
++    }
++    let start = index.checked_mul(stride)?;
++    let bytes = property.value.get(start..start.checked_add(stride)?)?;
++    let cells = bytes
++        .chunks_exact(4)
++        .map(|bytes| u32::from_be_bytes(bytes.try_into().unwrap()));
++    Some((parent, IrqCell::from_cells(cells)?))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn fixture() -> std::vec::Vec<u32> {
++        include_bytes!("testdata/interrupts.dtb")
++            .chunks_exact(4)
++            .map(|bytes| u32::from_ne_bytes(bytes.try_into().unwrap()))
++            .collect()
++    }
++
++    #[test]
++    fn root_level_uart_and_timer_inherit_root_interrupt_parent() {
++        let data = fixture();
++        let fdt = Fdt::new(&data).unwrap();
++        let uart = fdt.find_node("/serial@ff1a0000").unwrap();
++        let timer = fdt.find_node("/timer").unwrap();
++        let gic = fdt.find_node("/interrupt-controller@fee00000").unwrap();
++        let (controller, irq) = get(&fdt, uart, 0).unwrap();
++        assert_eq!(controller.id(), gic.id());
++        assert_eq!(irq, IrqCell::L4(0, 100, 4, 0));
++        assert_eq!(get(&fdt, timer, 2).unwrap().1, IrqCell::L4(1, 11, 8, 0));
++        assert!(get(&fdt, timer, 4).is_none());
++    }
++
++    #[test]
++    fn nested_bus_override_and_extended_interrupts_use_correct_controller() {
++        let data = fixture();
++        let fdt = Fdt::new(&data).unwrap();
++        let gpio = fdt.find_node("/gpio").unwrap();
++        let nested = fdt.find_node("/bus/device").unwrap();
++        let (controller, irq) = get(&fdt, nested, 0).unwrap();
++        assert_eq!(controller.id(), gpio.id());
++        assert_eq!(irq, IrqCell::L2(7, 4));
++        let extended = fdt.find_node("/extended").unwrap();
++        assert_eq!(get(&fdt, extended, 0).unwrap().1, IrqCell::L4(0, 100, 4, 0));
++        let (controller, irq) = get(&fdt, extended, 1).unwrap();
++        assert_eq!(controller.id(), gpio.id());
++        assert_eq!(irq, IrqCell::L2(8, 1));
++    }
++
++    #[test]
++    fn maintenance_ppi_resolves_to_self_and_malformed_specifier_is_rejected() {
++        let data = fixture();
++        let fdt = Fdt::new(&data).unwrap();
++        let gic = fdt.find_node("/interrupt-controller@fee00000").unwrap();
++        assert_eq!(get(&fdt, gic, 0).unwrap().0.id(), gic.id());
++        assert!(get(&fdt, fdt.find_node("/truncated").unwrap(), 0).is_none());
++        assert!(get(&fdt, fdt.find_node("/truncated-extended").unwrap(), 0).is_none());
++    }
++}
+diff --git a/src/dtb/testdata/interrupts.dts b/src/dtb/testdata/interrupts.dts
+new file mode 100644
+index 0000000..ea9f1ea
+--- /dev/null
++++ b/src/dtb/testdata/interrupts.dts
+@@ -0,0 +1,26 @@
++/dts-v1/;
++/ {
++    interrupt-parent = <&gic>;
++    gic: interrupt-controller@fee00000 {
++        compatible = "arm,gic-v3";
++        interrupt-controller;
++        #interrupt-cells = <4>;
++        #address-cells = <0>;
++        interrupts = <1 9 4 0>;
++    };
++    serial@ff1a0000 { interrupts = <0 100 4 0>; };
++    timer { interrupts = <1 13 8 0>, <1 14 8 0>, <1 11 8 0>, <1 10 8 0>; };
++    gpio: gpio {
++        interrupt-controller;
++        #interrupt-cells = <2>;
++        #address-cells = <0>;
++        interrupts = <0 60 4 0>;
++    };
++    bus {
++        interrupt-parent = <&gpio>;
++        device { interrupts = <7 4>; };
++    };
++    extended { interrupts-extended = <&gic 0 100 4 0>, <&gpio 8 1>; };
++    truncated { interrupts = <0 100 4>; };
++    truncated-extended { interrupts-extended = <&gic 0 100>; };
++};
+diff --git a/src/dtb/testdata/interrupts.dtb b/src/dtb/testdata/interrupts.dtb
+new file mode 100644
+index 0000000000000000000000000000000000000000..6a5025b120a698fcaadfc92a9a9a8099393d7c8b
+GIT binary patch
+literal 832
+zcmZuvyG{c!5S%1P5FiM83Zyg?oJ2%JL2=>_=xLn0O|Wz?*-n(t;Ik<C5q<%o@!2^i
+zVw$_%ot@cT`Fr;J159!N&%pQ#z&(H)0N3cT1IC}>KgB2n696aSpSh84oEWp|TvoJ=
+zGi_Cg$yXweL{DVT1$~sMAJ)3awoksmJaG%`br(TD`n(1XW6t<SPXN<oj>vrvwK2a|
+zj8;{?S}jzZB-J3wM8o$uU5n`r$>p7*-weQ6n1%jVM=|$H>*q=Awbz|)LqD~N<Gsm?
+zyZpB|@si9Ox!jw*-e<Y7<i#4{^QCNcAwFh}vvRl7pttXros*^%-i9FeF5D`<f#bVT
+zi#6}#%%&-nivsMw3|>U+J>+HwuCa&Q)HBXF9o}50j5H2KTX)LoWhEGD!+XR$$x2mO
+X%vD($u{P_&ec7V>P)(WY*kQOooC#!R
+
+literal 0
+HcmV?d00001
+

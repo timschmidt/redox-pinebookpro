@@ -1,0 +1,224 @@
+--- a/src/transaction.rs
++++ b/src/transaction.rs
+@@ -1871,8 +1871,36 @@
+             // This is at most `record_level` due to the way `len` is computed.
+             let level = BlockLevel::for_bytes((j + len) as u64);
+ 
+-            let record = unsafe { self.read_record(record_ptr, level).await? };
+-            buf[bytes_read..bytes_read + len].copy_from_slice(&record.data()[j..j + len]);
++            if record_ptr.addr().decomp_level().is_some() {
++                // Compressed record: decompress it once and keep it, then
++                // copy out only the requested range.
++                let (addr, hash) = (record_ptr.addr(), record_ptr.hash());
++                if self.fs.records.get(addr, hash).is_none() {
++                    let record = unsafe { self.read_record(record_ptr, BlockLevel(0)).await? };
++                    let (_addr, raw) = unsafe { record.into_parts() };
++                    self.fs.records.insert(addr, hash, raw.0.into_boxed_slice());
++                }
++                let out = &mut buf[bytes_read..bytes_read + len];
++                match self.fs.records.get(addr, hash) {
++                    Some(data) => {
++                        // Bytes past the end of the stored record read as zero,
++                        // as read_record pads them.
++                        let avail = data.len().saturating_sub(j).min(len);
++                        if avail > 0 {
++                            out[..avail].copy_from_slice(&data[j..j + avail]);
++                        }
++                        out[avail..].fill(0);
++                    }
++                    None => {
++                        // Too large to cache: read it the old way.
++                        let record = unsafe { self.read_record(record_ptr, level).await? };
++                        out.copy_from_slice(&record.data()[j..j + len]);
++                    }
++                }
++            } else {
++                let record = unsafe { self.read_record(record_ptr, level).await? };
++                buf[bytes_read..bytes_read + len].copy_from_slice(&record.data()[j..j + len]);
++            }
+ 
+             bytes_read += len;
+             offset += len as u64;
+--- a/src/read_cache.rs
++++ b/src/read_cache.rs
+@@ -5,7 +5,10 @@
+ //! of the disk cache and verified against its hash. Requests that only read
+ //! mostly revisit the same blocks.
+ 
+-use alloc::{boxed::Box, collections::BTreeMap};
++use alloc::{
++    boxed::Box,
++    collections::{BTreeMap, VecDeque},
++};
+ 
+ use crate::{BlockAddr, BlockPtr, Tree};
+ 
+@@ -72,3 +75,51 @@
+         self.0.remove(&addr);
+     }
+ }
++
++/// Decompressed records are kept up to this many bytes in total.
++const RECORD_CACHE_BYTES: usize = 16 << 20;
++
++/// Decompressed contents of compressed records, by the pointer they were
++/// read through.
++///
++/// File data is stored in records of up to 128 KiB, compressed with lz4
++/// whenever that saves space (nearly always for executables). Every read,
++/// however small, used to decompress the whole record: a 1-byte read cost a
++/// full decompression, and 4 KiB sequential reads decompressed each record 32
++/// times. The hash in the key names the stored contents, so an address that
++/// is freed and reused for other data misses instead of returning stale data.
++#[derive(Default)]
++pub(crate) struct RecordCache {
++    entries: BTreeMap<(BlockAddr, u64), Box<[u8]>>,
++    order: VecDeque<(BlockAddr, u64)>,
++    bytes: usize,
++}
++
++impl RecordCache {
++    #[cfg(test)]
++    pub(crate) fn is_empty(&self) -> bool {
++        self.entries.is_empty()
++    }
++
++    pub(crate) fn get(&self, addr: BlockAddr, hash: u64) -> Option<&[u8]> {
++        self.entries.get(&(addr, hash)).map(|data| &data[..])
++    }
++
++    pub(crate) fn insert(&mut self, addr: BlockAddr, hash: u64, data: Box<[u8]>) {
++        let key = (addr, hash);
++        if data.len() > RECORD_CACHE_BYTES || self.entries.contains_key(&key) {
++            return;
++        }
++        while self.bytes + data.len() > RECORD_CACHE_BYTES {
++            let Some(old) = self.order.pop_front() else {
++                break;
++            };
++            if let Some(old_data) = self.entries.remove(&old) {
++                self.bytes -= old_data.len();
++            }
++        }
++        self.bytes += data.len();
++        self.order.push_back(key);
++        self.entries.insert(key, data);
++    }
++}
+--- a/src/filesystem.rs
++++ b/src/filesystem.rs
+@@ -7,7 +7,7 @@
+ use xts_mode::{Xts128, get_tweak_default};
+ 
+ #[cfg(feature = "std")]
+-use crate::read_cache::{NodeCache, VerifiedBlocks};
++use crate::read_cache::{NodeCache, RecordCache, VerifiedBlocks};
+ use crate::{AllocEntry, AllocList, BlockData, BlockTrait, Key, KeySlot, Node, Salt, TreeList};
+ use crate::{
+     Allocator, BLOCK_SIZE, BlockAddr, BlockLevel, BlockMeta, Disk, HEADER_RING, Header,
+@@ -32,6 +32,7 @@
+     pub node_usages: BTreeMap<u32, u64>,
+     pub(crate) node_cache: NodeCache,
+     pub(crate) verified: VerifiedBlocks,
++    pub(crate) records: RecordCache,
+ }
+ 
+ impl<D: Disk> FileSystem<D> {
+@@ -102,6 +103,7 @@
+                 node_usages: BTreeMap::new(),
+                 node_cache: NodeCache::default(),
+                 verified: VerifiedBlocks::default(),
++                records: RecordCache::default(),
+             };
+ 
+             unsafe { fs.reset_allocator().await? };
+@@ -187,6 +189,7 @@
+             node_usages: BTreeMap::new(),
+             node_cache: NodeCache::default(),
+             verified: VerifiedBlocks::default(),
++            records: RecordCache::default(),
+         };
+ 
+         // Write header generation zero
+--- a/src/tests.rs
++++ b/src/tests.rs
+@@ -1171,6 +1171,79 @@
+ }
+ 
+ #[pollster::test]
++async fn compressed_records_read_in_pieces_and_after_overwrite() {
++    with_redoxfs(async |mut fs| {
++        let root = TreePtr::<Node>::root();
++        let node = fs
++            .tx(async |tx| tx.create_node(root, "c", Node::MODE_FILE | 0o644, 1, 0).await)
++            .await
++            .unwrap();
++        let ptr = node.ptr();
++        // Compressible and position-dependent: three and a half 128 KiB
++        // records, so they are stored lz4-compressed.
++        let make = |seed: u8| -> Vec<u8> {
++            (0..(448 * 1024))
++                .map(|i: usize| ((i / 1000) as u8).wrapping_add(seed))
++                .collect()
++        };
++        let read_all = async |fs: &mut FileSystem<DiskSparse>, chunk: usize| -> Vec<u8> {
++            fs.tx(async |tx| {
++                let mut out = Vec::new();
++                let mut buf = vec![0u8; chunk];
++                loop {
++                    let n = tx.read_node(ptr, out.len() as u64, &mut buf, 1, 0).await?;
++                    if n == 0 {
++                        break;
++                    }
++                    out.extend_from_slice(&buf[..n]);
++                }
++                Ok(out)
++            })
++            .await
++            .unwrap()
++        };
++
++        let first = make(0);
++        fs.tx(async |tx| tx.write_node(ptr, 0, &first, 1, 0).await)
++            .await
++            .unwrap();
++        for chunk in [1, 4093, 4096, 65536, 1 << 20] {
++            assert!(read_all(&mut fs, chunk).await == first, "chunk {chunk}");
++        }
++
++        // Overwrite part of the second record: the cached copy must not be
++        // returned for it.
++        let patch = vec![0xA5u8; 5000];
++        fs.tx(async |tx| tx.write_node(ptr, 130_000, &patch, 1, 0).await)
++            .await
++            .unwrap();
++        let mut expected = first.clone();
++        expected[130_000..135_000].copy_from_slice(&patch);
++        for chunk in [4096, 1 << 20] {
++            assert!(read_all(&mut fs, chunk).await == expected, "chunk {chunk} after overwrite");
++        }
++
++        // Truncate into the third record and extend again: the tail reads zero.
++        fs.tx(async |tx| tx.truncate_node(ptr, 300_000, 1, 0).await)
++            .await
++            .unwrap();
++        fs.tx(async |tx| tx.truncate_node(ptr, 400_000, 1, 0).await)
++            .await
++            .unwrap();
++        expected.truncate(300_000);
++        expected.resize(400_000, 0);
++        let got = read_all(&mut fs, 4096).await;
++        if got != expected {
++            let first_bad = got.iter().zip(&expected).position(|(a, b)| a != b);
++            let last_bad = got.iter().zip(&expected).rposition(|(a, b)| a != b);
++            panic!("after truncate: len {} vs {}, differs {:?}..{:?}", got.len(), expected.len(), first_bad, last_bad);
++        }
++        assert!(!fs.records.is_empty(), "compressed records should have been cached");
++    })
++    .await;
++}
++
++#[pollster::test]
+ async fn truncate_frees_partial_last_record() {
+     with_redoxfs(async |mut fs| {
+         let root = TreePtr::<Node>::root();

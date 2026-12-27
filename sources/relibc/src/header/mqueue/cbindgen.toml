@@ -1,0 +1,22 @@
+# POSIX header spec: https://pubs.opengroup.org/onlinepubs/9799919799/basedefs/mqueue.h.html
+#
+# - "The <mqueue.h> header shall define the pthread_attr_t, size_t, and ssize_t types as described in <sys/types.h>."
+# - "The <mqueue.h> header shall define the struct timespec structure as described in <time.h>."
+# - "The <mqueue.h> header shall define the struct sigevent structure as described in <signal.h>."
+# - "Inclusion of the <mqueue.h> header may make visible symbols defined in the headers <fcntl.h>, <signal.h>, and <time.h>."
+sys_includes = ["signal.h", "fcntl.h"]
+after_includes = """
+#include <bits/ssize-t.h> // for ssize_t from sys/types.h
+"""
+include_guard = "_RELIBC_MQUEUE_H"
+language = "C"
+style = "Tag"
+no_includes = true
+cpp_compat = true
+
+[enum]
+prefix_with_name = true
+
+[export.rename]
+"sigevent" = "struct sigevent"
+"timespec" = "struct timespec"

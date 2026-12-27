@@ -1,0 +1,57 @@
+#TODO working with workarounds on SIGCHLD
+#TODO no documentation
+[source]
+git = "https://github.com/neovim/neovim"
+rev = "0cb6dde5eecc7bbae7762c5703628f95e6148621" # nightly 0.13
+shallow_clone = true
+patches = [
+  "redox.patch"
+]
+
+[build]
+template = "custom"
+dependencies = [
+    "libiconv",
+    "libuv",
+    "luv",
+    "lpeg",
+    "tree-sitter",
+    "target:gettext",
+    "unibilium",
+    "utf8proc",
+]
+dev-dependencies = [
+  "host:luajit",
+  "host:patchelf",
+]
+script = """
+DYNAMIC_INIT
+
+# the only official way to cross compile in future is via zig
+# https://github.com/neovim/neovim/issues/19579
+# the only problem is to compile libnlua.so in host, so we do it here
+
+COOKBOOK_CMAKE_FLAGS+=(-DLUA_GEN_PRG=luajit)
+export DEPS_BUILD_DIR=$COOKBOOK_SYSROOT/usr
+(export COOKBOOK_NINJA=true && cookbook_cmake) 
+
+# Let ninja build its own (target) nlua0 first, then replace it with the
+# host build: being newer, it is kept. Otherwise a rebuild after a sysroot
+# change (relibc) overwrites the host library and the generators fail
+# ("error loading module 'nlua0'").
+"${COOKBOOK_NINJA}" -j"${COOKBOOK_MAKE_JOBS}" nlua0
+mkdir -p lib
+# nlua0 also needs mpack and LPeg for the host (what src/nvim/CMakeLists.txt
+# links into it); LPeg comes from the lpeg recipe's source (lpeg is a target dependency, so it is fetched).
+LPEG_SRC="${COOKBOOK_ROOT}/recipes/wip/libs/lua/lpeg/source"
+${CC_WRAPPER} gcc -shared -fPIC -I${COOKBOOK_SOURCE}/src -I./cmake.config ${COOKBOOK_SOURCE}/src/nlua0.c ${COOKBOOK_SOURCE}/src/mpack/*.c "${LPEG_SRC}"/lp*.c -I"${LPEG_SRC}" \
+  -o ./lib/libnlua0.so -lluajit-5.1 -I${COOKBOOK_TOOLCHAIN}/include/luajit-2.1 -L${COOKBOOK_TOOLCHAIN}/lib
+
+"${COOKBOOK_NINJA}" -j"${COOKBOOK_MAKE_JOBS}"
+DESTDIR="${COOKBOOK_STAGE}" "${COOKBOOK_NINJA}" install -j"${COOKBOOK_MAKE_JOBS}"
+
+# Lpeg is absolute path https://github.com/neovim/neovim/issues/23395
+patchelf --replace-needed \
+  "${COOKBOOK_SYSROOT}/usr/lib/liblpeg.so" \
+  'liblpeg.so.1' ${COOKBOOK_STAGE}/usr/bin/nvim
+"""

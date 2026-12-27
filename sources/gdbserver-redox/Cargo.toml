@@ -1,0 +1,12 @@
+[package]
+name = "gdbserver"
+version = "0.2.0"
+edition = "2021"
+description = "GDB remote server for Redox (kernel trace sessions, hardware breakpoints)"
+license = "MIT"
+
+[dependencies]
+libc = "0.2"
+
+[profile.release]
+lto = true

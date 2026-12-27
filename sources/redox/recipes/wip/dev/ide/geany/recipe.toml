@@ -1,0 +1,19 @@
+#TODO test
+# build instructions: https://github.com/geany/geany#installation-from-sources
+[source]
+tar = "https://download.geany.org/geany-2.1.tar.bz2"
+[build]
+template = "custom"
+dependencies = [
+    "gtk3",
+    "pango",
+    "glib",
+    "atk",
+    #"geany-plugins",
+]
+script = """
+DYNAMIC_INIT
+# libintl uses libiconv, which the link does not name.
+export LIBS="-liconv"
+cookbook_configure
+"""

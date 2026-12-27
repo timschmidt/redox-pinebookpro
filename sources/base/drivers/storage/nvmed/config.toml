@@ -1,0 +1,8 @@
+# NVMe behind a host bridge that pcid starts from the rootfs (the RK3399).
+# Elsewhere the initfs spawner already runs nvmed for these and this entry
+# finds the device in use.
+[[drivers]]
+name = "NVME storage"
+class = 1
+subclass = 8
+command = ["/scheme/initfs/lib/drivers/nvmed"]

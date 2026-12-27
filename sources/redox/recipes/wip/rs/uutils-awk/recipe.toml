@@ -1,0 +1,12 @@
+[source]
+git = "@PBP_ROOT@/uutils-awk"
+branch = "pinebookpro"
+
+[build]
+template = "custom"
+script = """
+cookbook_cargo
+# Installed under its own name: gawk's package also has /usr/bin/awk (a
+# symlink to gawk). The image config points /usr/bin/awk here.
+mv -v "${COOKBOOK_STAGE}/usr/bin/awk" "${COOKBOOK_STAGE}/usr/bin/uutils-awk"
+"""

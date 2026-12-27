@@ -1,0 +1,19 @@
+[package]
+description = "Print lines that match patterns (uutils implementation)"
+
+[source]
+git = "https://github.com/uutils/grep"
+shallow_clone = true
+
+[build]
+template = "custom"
+script = """
+cookbook_cargo
+# egrep and fgrep, as the scripts GNU grep installs.
+for pair in egrep:-E fgrep:-F
+do
+  name="${pair%%:*}"
+  printf '#!/bin/sh\\nexec grep %s "$@"\\n' "${pair#*:}" > "${COOKBOOK_STAGE}/usr/bin/${name}"
+  chmod 755 "${COOKBOOK_STAGE}/usr/bin/${name}"
+done
+"""

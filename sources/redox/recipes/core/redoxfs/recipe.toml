@@ -1,0 +1,106 @@
+[package]
+description = "Official filesystem of the Redox project"
+
+[source]
+git = "https://gitlab.redox-os.org/redox-os/redoxfs.git"
+rev = "581378a4d6f4e2750478c1d010a65cdaca24cf03"
+# Unmount at once on SIGTERM (mountd), not on the next request.
+# Drop mapped-page caches when files close: stale pages were reused for new
+# files and reads past EOF returned cache padding.
+# Free a partial last record on truncate (regrowing exposed old data).
+# Keep decompressed records: every read decompressed a whole 128 KiB record.
+# futimens: UTIME_NOW sets the current time, UTIME_OMIT keeps the old one
+# (both were stored as times; touching a file set it to 1970).
+patches = [
+    "unmount-on-sigterm.patch",
+    "fmap-cache.patch",
+    "read-cache.patch",
+    "truncate-last-record.patch",
+    "record-cache.patch",
+    "utimens-now-omit.patch",
+    # FIFO nodes (mkfifo): opens become opens of a kernel pipe-scheme FIFO.
+    "fifo.patch",
+    # MAP_PRIVATE + PROT_WRITE of an O_RDONLY file (POSIX allows it).
+    "fmap-private-write.patch",
+    # flock()/F_OFD_SETLK locks are released when their file is closed.
+    "lock-release-on-close.patch",
+    # Reserve a whole file's map buffer at once: growing it moved it.
+    "fmap-reserve-file.patch",
+    # File writes share one transaction, committed within about a second,
+    # at 4 MiB, on fsync or at the next metadata change: each write was a
+    # whole copy-on-write commit (~3.4 ms on the eMMC, whatever its size).
+    "deferred-commit.patch",
+    # Every request is deferred (not only writes); fsync still commits.
+    "deferred-metadata.patch",
+    # Copy the allocator for a step's rollback only once it allocates.
+    "deferred-lazy-alloc.patch",
+    # Keep the page buffers of recently closed files for the next mapping.
+    "fmap-keep-released.patch",
+    # Writing back a shared mapping must not extend the file to whole pages.
+    "fmap-sync-eof.patch",
+    # While changes are pending: keep the node cache across tree updates,
+    # and don't re-hash blocks from the write cache.
+    "pending-request-caches.patch",
+    # Keep released mapping buffers up to a quarter of free memory (at most
+    # 320 MiB), so LLVM's 80 MB libraries stay cached between clang runs.
+    "fmap-release-budget.patch",
+    # Replay the allocation log by aligned runs, with O(log n) buddy lookups:
+    # opening a 29 GiB file system replayed millions of single blocks, each
+    # with a linear scan (1.35 s in the bootloader's copy).
+    "alloc-replay-runs.patch",
+    # Follow a symlink in the middle of a path by splicing its target into
+    # the rest of the path, not by a nested lookup (each level took over
+    # 128 KiB of the 1 MiB stack: linkX -> linkX/inside overflowed it and
+    # the file system died); ELOOP after 40 links. ENOTDIR (was EIO) for a
+    # path that goes on through a symlink to a file. Absolute targets
+    # /scheme/NAME/... on this file system are walked from after NAME.
+    "symlink-loop.patch",
+    # Names may contain ':' (a leftover of scheme:path, which /scheme/NAME
+    # paths no longer use): mkdir "C:" and "12:00.log" failed with EINVAL.
+    "colon-names.patch",
+    # open(O_CREAT) through a dangling symlink creates the link's target,
+    # as on Linux (it was ENOENT: CPython zipfile/tarfile
+    # test_overwrite_broken_file_symlink_as_file).
+    "symlink-create.patch",
+    # Opens of a FIFO tell the kernel the file's identity (this scheme's
+    # id, node, mode, owner): fstat of the open FIFO matches lstat of its
+    # path (CPython shutil.rmtree and os.fwalk compare them).
+    "fifo-identity.patch",
+    # A directory's mtime changes when an entry is added, removed or renamed.
+    "dir-mtime.patch",
+    # open(dir, O_CREAT) without O_DIRECTORY is EISDIR, as on Linux (it
+    # opened the directory).
+    "creat-dir-eisdir.patch",
+]
+
+# Host and target share a checkout. Let Cookbook reset the new file
+# along with tracked files before applying the patch series again.
+script = "git add --intent-to-add src/read_cache.rs"
+
+[build]
+template = "custom"
+script = """
+# redox-scheme 0.12.0 (the lock table) with redox-scheme-getlock.patch:
+# F_GETLK reported any overlapping lock (the caller's own, or a shared lock
+# against a shared request) and lengths one byte short. Build against a
+# patched copy of the locked version.
+RS_VERSION=0.12.0
+RS_DIR="${COOKBOOK_BUILD}/redox-scheme-${RS_VERSION}"
+if [ ! -f "${RS_DIR}/.redox-patched" ]; then
+    (cd "${COOKBOOK_SOURCE}" && cargo fetch --locked)
+    RS_SRC="$(ls -d "${CARGO_HOME:-${HOME}/.cargo}"/registry/src/*/redox-scheme-${RS_VERSION} | head -n1)"
+    [ -d "${RS_SRC}" ] || { echo "redox-scheme ${RS_VERSION} source not found" >&2; exit 1; }
+    rm -rf "${RS_DIR:?}"
+    cp -r "${RS_SRC}" "${RS_DIR}"
+    patch -d "${RS_DIR}" -p1 < "${COOKBOOK_RECIPE}/redox-scheme-getlock.patch"
+    touch "${RS_DIR}/.redox-patched"
+fi
+RS_PATCH="patch.crates-io.redox-scheme.path='${RS_DIR}'"
+# Point Cargo.lock (tracked, no patch changes it) at the copy, and put it back afterwards.
+git -C "${COOKBOOK_SOURCE}" checkout -q Cargo.lock
+(cd "${COOKBOOK_SOURCE}" && cargo metadata --format-version 1 --config "${RS_PATCH}" > /dev/null)
+COOKBOOK_CARGO_FLAGS+=(--config "${RS_PATCH}")
+# Must be statically linked
+cookbook_cargo
+git -C "${COOKBOOK_SOURCE}" checkout -q Cargo.lock
+"""

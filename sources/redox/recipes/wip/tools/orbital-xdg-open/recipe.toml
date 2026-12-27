@@ -1,0 +1,12 @@
+#TODO promote
+# A Redox xdg-open for programs that open URLs or files (Claude Code runs it
+# for its login page): URLs go to NetSurf, files to the Orbital launcher.
+[build]
+template = "custom"
+script = """
+mkdir -p "${COOKBOOK_STAGE}/usr/bin"
+install -m 755 "${COOKBOOK_RECIPE}/xdg-open" "${COOKBOOK_STAGE}/usr/bin/xdg-open"
+"""
+
+[package]
+description = "xdg-open for Orbital: URLs in NetSurf, files with the launcher"

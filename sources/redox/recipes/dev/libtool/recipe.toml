@@ -1,0 +1,41 @@
+[package]
+description = "Tools for working with shared libraries"
+
+#TODO can build, not tested
+[source]
+git = "https://gitlab.redox-os.org/redox-os/libtool"
+branch = "v2.5.4-redox"
+shallow_clone = true
+
+[build]
+template = "custom"
+script = """
+DYNAMIC_INIT
+
+# libtool saves absolute path to sysroot which contains nothing
+unset CFLAGS
+
+cp -r "${COOKBOOK_SOURCE}"/. ./
+./bootstrap \
+    --skip-po \
+    --force \
+    --gnulib-srcdir=./gnulib
+COOKBOOK_CONFIGURE="./configure"
+cookbook_configure
+
+# The generated libtool names the cross compiler's directories and tools;
+# on Redox gcc's files are in /usr/lib/gcc, the C library's in /usr/lib,
+# and the tools have their plain names (binutils has no prefixed ones).
+H="${COOKBOOK_HOST_SYSROOT%/}"
+sed -i \\
+    -e "s|${H}/bin/../lib/gcc/${GNU_TARGET}/[0-9.]*/../../../../${GNU_TARGET}/lib|/usr/lib|g" \\
+    -e "s|${H}/bin/../lib/gcc|/usr/lib/gcc|g" \\
+    -e "s|${H}/lib/gcc|/usr/lib/gcc|g" \\
+    -e "s|${H}/${GNU_TARGET}/lib|/usr/lib|g" \\
+    -e "s|^\\([A-Za-z_]*\\)=\\\"${GNU_TARGET}-|\\1=\\\"|" \\
+    "${COOKBOOK_STAGE}/usr/bin/libtool"
+if grep -qaF "${H}" "${COOKBOOK_STAGE}/usr/bin/libtool"; then
+    echo "libtool: host paths left" >&2
+    exit 1
+fi
+"""

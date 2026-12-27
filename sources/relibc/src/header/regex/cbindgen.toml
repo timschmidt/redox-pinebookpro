@@ -1,0 +1,18 @@
+# POSIX header spec: https://pubs.opengroup.org/onlinepubs/9799919799/basedefs/regex.h.html
+#
+# Spec quotations relating to includes:
+# - "The <regex.h> header shall define the size_t type as described in <sys/types.h>."
+# - "regoff_t Signed integer type capable of representing the largest value
+#   that can be stored in either a ptrdiff_t type or a ssize_t type."
+after_includes = """
+#include <bits/size-t.h> // for size_t from sys/types.h
+#include <bits/ssize-t.h> // for regoff_t
+"""
+include_guard = "_RELIBC_REGEX_H"
+language = "C"
+style = "Type"
+no_includes = true
+cpp_compat = true
+
+[enum]
+prefix_with_name = true

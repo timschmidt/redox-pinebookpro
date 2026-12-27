@@ -1,0 +1,41 @@
+--- a/src/video/orbital/SDL_orbitalvideo.c
++++ b/src/video/orbital/SDL_orbitalvideo.c
+@@ -75,7 +75,12 @@
+     SDL_VideoDevice *_this = SDL_GetVideoDevice();
+     SDL_VideoData *video_data = (SDL_VideoData *)_this->driverdata;
+     assert(video_data != NULL);
+-    orb_window_set_mouse_relative(video_data->orb_window, enabled == SDL_TRUE);
++    /* SDL_Quit turns relative mode off after the window may be gone
++       (raylib destroys its window first); liborbital takes the window by
++       reference, so a NULL one is undefined behaviour (it hung). */
++    if (video_data->orb_window != NULL) {
++        orb_window_set_mouse_relative(video_data->orb_window, enabled == SDL_TRUE);
++    }
+ 	return 0;
+ }
+ 
+--- a/src/video/orbital/SDL_orbitalwindow.c
++++ b/src/video/orbital/SDL_orbitalwindow.c
+@@ -162,7 +162,9 @@
+ void ORBITAL_SetWindowMouseGrab(_THIS, SDL_Window* window, SDL_bool grabbed) {
+     SDL_VideoData *video_data = (SDL_VideoData *)_this->driverdata;
+     assert(video_data != NULL);
+-    orb_window_set_mouse_grab(video_data->orb_window, grabbed == SDL_TRUE);
++    if (video_data->orb_window != NULL) {
++        orb_window_set_mouse_grab(video_data->orb_window, grabbed == SDL_TRUE);
++    }
+ }
+ 
+ void ORBITAL_DestroyWindow(_THIS, SDL_Window* window) {
+--- a/src/video/orbital/SDL_orbitalevents.c
++++ b/src/video/orbital/SDL_orbitalevents.c
+@@ -54,6 +54,9 @@
+     SDL_Mouse *mouse = SDL_GetMouse();
+     SDL_VideoData* video_data = _this->driverdata;
+     assert(video_data != NULL);
++    if (video_data->orb_window == NULL) {
++        return;
++    }
+ 
+     event_iter = orb_window_events(video_data->orb_window);
+ 

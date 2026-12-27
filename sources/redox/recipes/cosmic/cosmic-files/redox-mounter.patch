@@ -1,0 +1,384 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index f854bc7..e8e06d0 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1455,12 +1455,10 @@ dependencies = [
+ [[package]]
+ name = "cosmic-freedesktop-icons"
+ version = "0.4.0"
+-source = "git+https://github.com/pop-os/freedesktop-icons#ab4c57b8e416c6af9297cb04d101889896fd9a92"
+ dependencies = [
+  "bstr",
+  "btoi",
+  "memchr",
+- "memmap2 0.9.12",
+  "thiserror 2.0.21",
+  "tracing",
+  "xdg",
+diff --git a/Cargo.toml b/Cargo.toml
+index d930fc6..fc4f419 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -181,3 +181,8 @@ members = ["cosmic-files-applet", "cosmic-files-thumbnailer"]
+ [workspace.dependencies]
+ image = "0.25"
+ log = "0.4"
++
++# Redox: icon lookups from cached directory listings (see the recipe's
++# freedesktop-icons directory).
++[patch."https://github.com/pop-os/freedesktop-icons"]
++cosmic-freedesktop-icons = { path = "../freedesktop-icons" }
+diff --git a/src/mounter/mod.rs b/src/mounter/mod.rs
+index 3eaebc4..f75f890 100644
+--- a/src/mounter/mod.rs
++++ b/src/mounter/mod.rs
+@@ -11,6 +11,8 @@ use crate::item::Item;
+ 
+ #[cfg(feature = "gvfs")]
+ mod gvfs;
++#[cfg(target_os = "redox")]
++mod redox;
+ 
+ #[derive(Clone)]
+ pub struct MounterAuth {
+@@ -46,6 +48,8 @@ impl fmt::Debug for MounterAuth {
+ pub enum MounterItem {
+     #[cfg(feature = "gvfs")]
+     Gvfs(gvfs::GvfsItem),
++    #[cfg(target_os = "redox")]
++    Redox(redox::RedoxItem),
+     #[allow(dead_code)]
+     None,
+ }
+@@ -55,6 +59,8 @@ impl MounterItem {
+         match self {
+             #[cfg(feature = "gvfs")]
+             Self::Gvfs(item) => item.name(),
++            #[cfg(target_os = "redox")]
++            Self::Redox(item) => item.name(),
+             Self::None => unreachable!(),
+         }
+     }
+@@ -63,6 +69,8 @@ impl MounterItem {
+         match self {
+             #[cfg(feature = "gvfs")]
+             Self::Gvfs(item) => item.uri(),
++            #[cfg(target_os = "redox")]
++            Self::Redox(item) => item.uri(),
+             Self::None => unreachable!(),
+         }
+     }
+@@ -71,6 +79,8 @@ impl MounterItem {
+         match self {
+             #[cfg(feature = "gvfs")]
+             Self::Gvfs(item) => item.is_mounted(),
++            #[cfg(target_os = "redox")]
++            Self::Redox(item) => item.is_mounted(),
+             Self::None => unreachable!(),
+         }
+     }
+@@ -79,6 +89,8 @@ impl MounterItem {
+         match self {
+             #[cfg(feature = "gvfs")]
+             Self::Gvfs(item) => item.icon(symbolic),
++            #[cfg(target_os = "redox")]
++            Self::Redox(item) => item.icon(symbolic),
+             Self::None => unreachable!(),
+         }
+     }
+@@ -87,6 +99,8 @@ impl MounterItem {
+         match self {
+             #[cfg(feature = "gvfs")]
+             Self::Gvfs(item) => item.path(),
++            #[cfg(target_os = "redox")]
++            Self::Redox(item) => item.path(),
+             Self::None => unreachable!(),
+         }
+     }
+@@ -95,6 +109,8 @@ impl MounterItem {
+         match self {
+             #[cfg(feature = "gvfs")]
+             Self::Gvfs(item) => item.is_remote(),
++            #[cfg(target_os = "redox")]
++            Self::Redox(item) => item.is_remote(),
+             Self::None => unreachable!(),
+         }
+     }
+@@ -136,6 +152,11 @@ pub fn mounters() -> Mounters {
+         mounters.insert(MounterKey("gvfs"), Box::new(gvfs::Gvfs::new()));
+     }
+ 
++    #[cfg(target_os = "redox")]
++    {
++        mounters.insert(MounterKey("redox"), Box::new(redox::Redox::new()));
++    }
++
+     Mounters::new(mounters)
+ }
+ 
+diff --git a/src/mounter/redox.rs b/src/mounter/redox.rs
+new file mode 100644
+index 0000000..37e9700
+--- /dev/null
++++ b/src/mounter/redox.rs
+@@ -0,0 +1,260 @@
++// SPDX-License-Identifier: GPL-3.0-only
++
++//! Removable media on Redox, through mountd (/scheme/mount).
++//!
++//! mountd lists the volumes on SD cards and USB storage but mounts nothing by
++//! itself. Selecting a volume in the sidebar mounts it at /scheme/media.ID
++//! and opens it; the eject button unmounts it.
++
++use cosmic::iced::{Subscription, futures::SinkExt, stream};
++use cosmic::{Task, widget};
++use std::any::TypeId;
++use std::future::pending;
++use std::hash::Hash;
++use std::path::PathBuf;
++use std::sync::Arc;
++use std::time::Duration;
++
++use super::{Mounter, MounterItem, MounterItems, MounterMessage};
++use crate::config::IconSizes;
++use crate::item::Item;
++
++const LIST: &str = "/scheme/mount/list";
++const CTL: &str = "/scheme/mount/ctl";
++
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct RedoxItem {
++    id: String,
++    name: String,
++    fstype: String,
++    mount_point: Option<PathBuf>,
++}
++
++impl RedoxItem {
++    pub fn name(&self) -> String {
++        self.name.clone()
++    }
++
++    pub fn uri(&self) -> String {
++        String::new()
++    }
++
++    pub const fn is_mounted(&self) -> bool {
++        self.mount_point.is_some()
++    }
++
++    pub fn icon(&self, symbolic: bool) -> Option<widget::icon::Handle> {
++        let name = if symbolic {
++            "drive-removable-media-symbolic"
++        } else {
++            "drive-removable-media"
++        };
++        Some(widget::icon::from_name(name).handle())
++    }
++
++    pub fn path(&self) -> Option<PathBuf> {
++        self.mount_point.clone()
++    }
++
++    pub const fn is_remote(&self) -> bool {
++        false
++    }
++}
++
++fn human_size(bytes: u64) -> String {
++    const GB: f64 = 1_000_000_000.0;
++    const MB: f64 = 1_000_000.0;
++    let b = bytes as f64;
++    if b >= GB {
++        format!("{:.1} GB", b / GB)
++    } else {
++        format!("{:.0} MB", b / MB)
++    }
++}
++
++fn read_items() -> Vec<RedoxItem> {
++    let text = match std::fs::read_to_string(LIST) {
++        Ok(text) => text,
++        Err(err) => {
++            log::warn!("redox mounter: cannot read {LIST}: {err}");
++            return Vec::new();
++        }
++    };
++    let mut items = Vec::new();
++    log::debug!("redox mounter: {LIST}: {:?}", text);
++    for line in text.lines() {
++        let f: Vec<&str> = line.split('\t').collect();
++        if f.len() < 6 || f[2] == "unknown" {
++            continue;
++        }
++        let size = f[3].parse::<u64>().unwrap_or(0);
++        let name = if f[4].is_empty() {
++            format!("{} Volume", human_size(size))
++        } else {
++            f[4].to_string()
++        };
++        let mount_point = match f[5] {
++            "-" => None,
++            mp => Some(PathBuf::from(mp.split(' ').next().unwrap_or(mp))),
++        };
++        items.push(RedoxItem {
++            id: f[0].to_string(),
++            name,
++            fstype: f[2].to_string(),
++            mount_point,
++        });
++    }
++    items
++}
++
++fn control(command: &str) -> std::io::Result<()> {
++    use std::io::Write;
++    let mut ctl = std::fs::OpenOptions::new().write(true).open(CTL)?;
++    ctl.write_all(command.as_bytes())
++}
++
++fn mount_error(item: &RedoxItem, err: &std::io::Error) -> String {
++    match err.raw_os_error() {
++        Some(95) => format!(
++            "{} cannot be opened: {} file systems are not supported yet.",
++            item.name,
++            item.fstype.to_uppercase()
++        ),
++        Some(16) => format!("{} is already mounted.", item.name),
++        Some(2) => format!("{} is no longer present.", item.name),
++        _ => format!("{} could not be mounted: {err}", item.name),
++    }
++}
++
++enum Event {
++    Changed,
++    MountResult(MounterItem, Result<bool, String>),
++}
++
++pub struct Redox {
++    event_tx: Arc<crate::channel::Sender<Event>>,
++    event_rx: Arc<crate::channel::Receiver<Event>>,
++}
++
++impl Redox {
++    pub fn new() -> Self {
++        log::info!("redox mounter: watching {LIST}");
++        let (event_tx, event_rx) = crate::channel::channel();
++        let event_tx = Arc::new(event_tx);
++        // mountd has no change notification; poll for media coming and going.
++        let poll_tx = event_tx.clone();
++        std::thread::spawn(move || {
++            let mut last = read_items();
++            loop {
++                std::thread::sleep(Duration::from_secs(1));
++                let items = read_items();
++                if items != last {
++                    last = items;
++                    poll_tx.send(Event::Changed);
++                }
++            }
++        });
++        Self {
++            event_tx,
++            event_rx: Arc::new(event_rx),
++        }
++    }
++}
++
++fn to_items(items: Vec<RedoxItem>) -> MounterItems {
++    items.into_iter().map(MounterItem::Redox).collect()
++}
++
++impl Mounter for Redox {
++    fn items(&self, _sizes: IconSizes) -> Option<MounterItems> {
++        Some(to_items(read_items()))
++    }
++
++    fn mount(&self, item: MounterItem) -> Task<()> {
++        let MounterItem::Redox(item) = item else {
++            return Task::none();
++        };
++        let event_tx = self.event_tx.clone();
++        Task::future(async move {
++            let res = tokio::task::spawn_blocking(move || {
++                let res = control(&format!("mount {}", item.id));
++                // Report the item as it is now, so that a successful mount
++                // opens the new location.
++                let now = read_items()
++                    .into_iter()
++                    .find(|i| i.id == item.id)
++                    .unwrap_or_else(|| item.clone());
++                let res = res.map(|()| true).map_err(|err| mount_error(&item, &err));
++                (MounterItem::Redox(now), res)
++            })
++            .await;
++            if let Ok((item, res)) = res {
++                event_tx.send(Event::MountResult(item, res));
++            }
++            event_tx.send(Event::Changed);
++        })
++    }
++
++    fn network_drive(&self, _uri: String) -> Task<bool> {
++        Task::done(false)
++    }
++
++    fn network_scan(&self, _uri: &str, _sizes: IconSizes) -> Option<Result<Vec<Item>, String>> {
++        None
++    }
++
++    fn dir_info(&self, _uri: &str) -> Option<(String, String, Option<PathBuf>)> {
++        None
++    }
++
++    fn unmount(&self, item: MounterItem) -> Task<()> {
++        let MounterItem::Redox(item) = item else {
++            return Task::none();
++        };
++        let event_tx = self.event_tx.clone();
++        Task::future(async move {
++            let _ = tokio::task::spawn_blocking(move || {
++                if let Err(err) = control(&format!("unmount {}", item.id)) {
++                    log::warn!("failed to unmount {}: {err}", item.name);
++                }
++            })
++            .await;
++            event_tx.send(Event::Changed);
++        })
++    }
++
++    fn subscription(&self) -> Subscription<MounterMessage> {
++        struct Wrapper(Arc<crate::channel::Receiver<Event>>);
++        impl Hash for Wrapper {
++            fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
++                TypeId::of::<Self>().hash(state);
++            }
++        }
++        Subscription::run_with(Wrapper(self.event_rx.clone()), |Wrapper(event_rx)| {
++            let event_rx = event_rx.clone();
++            stream::channel(
++                1,
++                move |mut output: cosmic::iced::futures::channel::mpsc::Sender<
++                    MounterMessage,
++                >| async move {
++                    // The volumes present now: the poller only reports changes.
++                    let items = tokio::task::spawn_blocking(read_items).await.unwrap_or_default();
++                    log::info!("redox mounter: {} volume(s)", items.len());
++                    let _ = output.send(MounterMessage::Items(to_items(items))).await;
++                    while let Some(event) = event_rx.recv().await {
++                        let message = match event {
++                            Event::Changed => MounterMessage::Items(to_items(
++                                tokio::task::spawn_blocking(read_items)
++                                    .await
++                                    .unwrap_or_default(),
++                            )),
++                            Event::MountResult(item, res) => MounterMessage::MountResult(item, res),
++                        };
++                        let _ = output.send(message).await;
++                    }
++                    pending().await
++                },
++            )
++        })
++    }
++}

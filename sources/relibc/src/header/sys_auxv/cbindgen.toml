@@ -1,0 +1,10 @@
+include_guard = "_RELIBC_SYS_AUXV_H"
+language = "C"
+style = "Tag"
+no_includes = true
+# As on Linux: <elf.h> defines the AT_* types.
+sys_includes = ["elf.h"]
+cpp_compat = true
+
+[enum]
+prefix_with_name = true

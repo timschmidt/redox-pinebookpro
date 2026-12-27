@@ -1,0 +1,19 @@
+diff --git a/clang/lib/Driver/ToolChains/Redox.cpp b/clang/lib/Driver/ToolChains/Redox.cpp
+index 7290e768f4..e1234898e0 100644
+--- a/clang/lib/Driver/ToolChains/Redox.cpp
++++ b/clang/lib/Driver/ToolChains/Redox.cpp
+@@ -119,11 +119,12 @@ std::string Redox::computeSysRoot() const {
+ 
+ std::string Redox::getDynamicLinker(const ArgList &Args) const {
+   switch (getTriple().getArch()) {
++  // relibc installs its loader as ld64.so.1 on x86_64 only (config.mk).
+   case llvm::Triple::x86:
+-    return "/lib/ld.so.1";
+-  case llvm::Triple::x86_64:
+   case llvm::Triple::aarch64:
+   case llvm::Triple::riscv64:
++    return "/lib/ld.so.1";
++  case llvm::Triple::x86_64:
+     return "/lib/ld64.so.1";
+   default:
+     llvm_unreachable("unsupported architecture");

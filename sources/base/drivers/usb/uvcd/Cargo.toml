@@ -1,0 +1,19 @@
+[package]
+name = "uvcd"
+description = "USB video class (webcam) driver"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[dependencies]
+libredox.workspace = true
+log.workspace = true
+redox-scheme.workspace = true
+redox_syscall.workspace = true
+
+common = { path = "../../common" }
+scheme-utils = { path = "../../../scheme-utils" }
+xhcid = { path = "../xhcid" }
+
+[lints]
+workspace = true

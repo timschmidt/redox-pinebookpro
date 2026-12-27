@@ -1,0 +1,13 @@
+# Converts a single-system disk into A/B system slots before the root file
+# system is mounted, when asked to with REDOX_AB_MIGRATE=1 (or =dry-run, to
+# only print the plan) in the boot partition's redox/env. Clears the request
+# once done; does nothing without it.
+[unit]
+description = "A/B system slot migration"
+requires_weak = ["40_drivers.target"]
+
+[service]
+cmd = "redox-slot"
+args = ["migrate", "--if-requested"]
+inherit_envs = ["REDOX_AB_MIGRATE", "REDOXFS_UUID"]
+type = "oneshot"

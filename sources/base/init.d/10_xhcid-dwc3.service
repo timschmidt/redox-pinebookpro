@@ -1,0 +1,12 @@
+[unit]
+description = "xHCI USB host controller driver (device tree snps,dwc3)"
+condition_architecture = ["aarch64"]
+requires_weak = ["00_devoverlay.service"]
+
+[service]
+# `--dt` drives every enabled snps,dwc3 node of the device tree that is not
+# peripheral-only (one process per controller) and exits quietly if there is
+# none. Like ohcid it lives in the rootfs next to the USB class drivers.
+cmd = "/usr/lib/drivers/xhcid"
+args = ["--dt"]
+type = "notify"

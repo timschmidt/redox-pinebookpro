@@ -1,0 +1,121 @@
+diff -ru a/src/uu/install/Cargo.toml b/src/uu/install/Cargo.toml
+--- a/src/uu/install/Cargo.toml	2026-12-17 18:02:40.397791142 -0500
++++ b/src/uu/install/Cargo.toml	2026-12-17 18:02:40.399714357 -0500
+@@ -42,3 +42,6 @@
+ [[bin]]
+ name = "install"
+ path = "src/main.rs"
++
++[target.'cfg(target_os = "redox")'.dependencies]
++filetime = { workspace = true }
+diff -ru a/src/uu/install/src/install.rs b/src/uu/install/src/install.rs
+--- a/src/uu/install/src/install.rs	2026-12-17 18:02:40.390791053 -0500
++++ b/src/uu/install/src/install.rs	2026-12-17 18:02:40.393393691 -0500
+@@ -26,7 +26,9 @@
+ use uucore::fs::{are_files_identical, dir_strip_dot_for_creation};
+ use uucore::perms::{Verbosity, VerbosityLevel, wrap_chown};
+ use uucore::process::{getegid, geteuid};
+-#[cfg(unix)]
++// uucore has no safe_traversal on Redox (nix lacks the *at calls
++// there): plain path operations instead.
++#[cfg(all(unix, not(target_os = "redox")))]
+ use uucore::safe_traversal::{DirFd, SymlinkBehavior, create_dir_all_safe};
+ #[cfg(all(feature = "selinux", any(target_os = "linux", target_os = "android")))]
+ use uucore::selinux::{
+@@ -637,9 +639,9 @@
+ 
+     let sources = &paths.iter().map(PathBuf::from).collect::<Vec<_>>();
+ 
+-    #[cfg(unix)]
++    #[cfg(all(unix, not(target_os = "redox")))]
+     let mut target_parent_fd: Option<DirFd> = None;
+-    #[cfg(unix)]
++    #[cfg(all(unix, not(target_os = "redox")))]
+     let mut target_filename: Option<OsString> = None;
+ 
+     if b.create_leading {
+@@ -677,7 +679,7 @@
+             let dir_exists = to_create.exists() && metadata(to_create).is_ok_and(|m| m.is_dir());
+ 
+             if dir_exists {
+-                #[cfg(unix)]
++                #[cfg(all(unix, not(target_os = "redox")))]
+                 if b.target_dir.is_none()
+                     && sources.len() == 1
+                     && !is_potential_directory_path(&target)
+@@ -704,7 +706,7 @@
+                     }
+                 }
+ 
+-                #[cfg(unix)]
++                #[cfg(all(unix, not(target_os = "redox")))]
+                 {
+                     // Use DEFAULT_MODE (0o755) for created directories - this matches GNU install
+                     // behavior. The actual mode will be modified by umask at the kernel level.
+@@ -747,9 +749,10 @@
+                         }
+                     }
+                 }
+-                #[cfg(not(unix))]
+-                fs::create_dir_all(to_create)
+-                    .map_err(|e| InstallError::CreateDirFailed(to_create.to_path_buf(), e))?;
++                #[cfg(any(not(unix), target_os = "redox"))]
++                fs::create_dir_all(to_create).map_err(|e| {
++                    InstallError::CreateDirFailed(to_create_original.to_path_buf(), e)
++                })?;
+             }
+         }
+     }
+@@ -780,7 +783,7 @@
+         }
+ 
+         if is_valid_target(&target) {
+-            #[cfg(unix)]
++            #[cfg(all(unix, not(target_os = "redox")))]
+             if let (Some(ref parent_fd), Some(ref filename)) = (target_parent_fd, target_filename) {
+                 if b.compare && !need_copy(source, &target, b) {
+                     return Ok(());
+@@ -803,7 +806,7 @@
+             } else {
+                 copy(source, &target, b)
+             }
+-            #[cfg(not(unix))]
++            #[cfg(any(not(unix), target_os = "redox"))]
+             {
+                 copy(source, &target, b)
+             }
+@@ -948,7 +951,7 @@
+ /// be consolidated because they use fundamentally different APIs:
+ /// - `copy_file_safe` uses fd-based `DirFd::open_file_at()` (openat syscall)
+ /// - `copy_file` uses path-based `OpenOptions::new().create_new().open()`
+-#[cfg(unix)]
++#[cfg(all(unix, not(target_os = "redox")))]
+ fn copy_file_safe(from: &Path, to_parent_fd: &DirFd, to_filename: &std::ffi::OsStr) -> UResult<()> {
+     let from_meta = metadata(from)?;
+ 
+@@ -1115,11 +1118,21 @@
+     let modified_time = meta.modified()?;
+     let accessed_time = meta.accessed()?;
+ 
+-    let times = fs::FileTimes::new()
+-        .set_accessed(accessed_time)
+-        .set_modified(modified_time);
+     let file = File::options().write(true).open(to)?;
+-    if let Err(e) = file.set_times(times) {
++    // std's File::set_times refuses on Redox; filetime has its own way.
++    #[cfg(target_os = "redox")]
++    let result = filetime::set_file_handle_times(
++        &file,
++        Some(filetime::FileTime::from_system_time(accessed_time)),
++        Some(filetime::FileTime::from_system_time(modified_time)),
++    );
++    #[cfg(not(target_os = "redox"))]
++    let result = file.set_times(
++        fs::FileTimes::new()
++            .set_accessed(accessed_time)
++            .set_modified(modified_time),
++    );
++    if let Err(e) = result {
+         show_error!("{e}");
+         // ignore error
+     }

@@ -1,0 +1,32 @@
+# POSIX header spec: https://pubs.opengroup.org/onlinepubs/9799919799/basedefs/utmpx.h.html
+#
+# Spec quotations relating to includes:
+# - "The <utmpx.h> header shall define the struct timeval structure as described in <sys/time.h>."
+# - "The <utmpx.h> header shall define the pid_t type as described in <sys/types.h>."
+after_includes = """
+#include <bits/pid-t.h>   // for pid_t from sys/types.h
+#include <bits/timeval.h> // for struct timeval from sys/time.h
+
+#define _PATH_UTMPX "/var/run/utmp"
+#define _PATH_WTMPX "/var/log/wtmp"
+#define UTMPX_FILE _PATH_UTMPX
+#define WTMPX_FILE _PATH_WTMPX
+#define ut_name ut_user
+#define ut_xtime ut_tv.tv_sec
+// As glibc: the IPv4 address is the first word of ut_addr_v6.
+#define ut_addr ut_addr_v6[0]
+"""
+include_guard = "_RELIBC_UTMPX_H"
+language = "C"
+style = "Tag"
+no_includes = true
+cpp_compat = true
+
+[enum]
+prefix_with_name = true
+
+[export]
+include = ["utmpx", "exit_status"]
+
+[export.rename]
+"timeval" = "struct timeval"

@@ -1,0 +1,16 @@
+diff --git a/src/uu/tty/src/tty.rs b/src/uu/tty/src/tty.rs
+index f56e9bfec..c0a132197 100644
+--- a/src/uu/tty/src/tty.rs
++++ b/src/uu/tty/src/tty.rs
+@@ -46,7 +46,10 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
+         use std::os::unix::ffi::OsStrExt;
+         use uucore::display::OsWrite;
+         let os_name = std::ffi::OsStr::from_bytes(name.as_bytes());
+-        stdout.write_all_os(os_name)
++        // As GNU tty: the name on a line of its own.
++        stdout
++            .write_all_os(os_name)
++            .and_then(|()| writeln!(stdout))
+     } else {
+         set_exit_code(1);
+         writeln!(stdout, "{}", translate!("tty-not-a-tty"))

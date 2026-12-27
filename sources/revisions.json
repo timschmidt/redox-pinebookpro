@@ -1,0 +1,117 @@
+{
+  "base": {
+    "branch": "pinebookpro",
+    "revision": "2d0356c47d558f1ac3301b6a3ca091cd6ee85170",
+    "tree": "1d582d56a4663143be9034f13d5b80d883cb3dd3"
+  },
+  "bootloader": {
+    "branch": "pinebookpro",
+    "revision": "f139559973ddbc05db11eed653d9f4e269430eed",
+    "tree": "81a36b28e63468b827f05f5245fee4804bf4f6c5"
+  },
+  "extrautils": {
+    "branch": "pinebookpro",
+    "revision": "8952410bb4bc2830d0820df5df5cb87ab313978b",
+    "tree": "dca747e54348c25dd38b3f7ef2be5343a4929c50"
+  },
+  "filetime": {
+    "branch": "pinebookpro-0.2.29",
+    "revision": "9def37cb694a4947e45ebd890333a3bb5f7a96ab",
+    "tree": "ab2c62852197f2c6a554160e32828dfb7e297fc4"
+  },
+  "gdbserver-redox": {
+    "branch": "pinebookpro",
+    "revision": "87f994f184cc9cf958cf049fdfd0c34a83395fb5",
+    "tree": "d5499a3598d7200173bd55711397420cb839fcdd"
+  },
+  "kernel": {
+    "branch": "pinebookpro",
+    "revision": "db9e0ba427f5a31ede5d53e08b287f110962b43e",
+    "tree": "aab4d1cf721e4c77065101309624636d4965672d"
+  },
+  "libc": {
+    "branch": "pinebookpro-0.2.189",
+    "revision": "8b3adfb9b718964364dcd82e496a17b96050d103",
+    "tree": "1a2e4e80fa3460c2a9739955e1cf50bdd5575809"
+  },
+  "netutils": {
+    "branch": "pinebookpro",
+    "revision": "5756c81e76ac5c8156ba13cd89d8973b20b45c56",
+    "tree": "2e53056518a24d6fb95af4f713fd5837aea9c66d"
+  },
+  "redox": {
+    "branch": "pinebookpro",
+    "revision": "d6c0bb877d0b2843624313eb81db26bffa363a3c",
+    "tree": "9e2bf9fd7314de0316b3c829a4a8e69fd92f04f7"
+  },
+  "relibc": {
+    "branch": "pinebookpro",
+    "revision": "49e53b55da4f7430fc9435b9a5e60846f26470de",
+    "tree": "500be5098b26e6dce33d9df42beead91d2162754"
+  },
+  "strace-redox": {
+    "branch": "pinebookpro",
+    "revision": "90cb25c74f6a5f56af7957b42f8f999df880623e",
+    "tree": "b388fdbbd42732644c4d85a9aa5fab6e8f86720b"
+  },
+  "sysinfo": {
+    "branch": "pinebookpro",
+    "revision": "77f87b857ccdbc769c32cb9d14ca2b6dc3b637f0",
+    "tree": "10c9707dfa858982067d576aa0efb53a919e93aa"
+  },
+  "userutils": {
+    "branch": "pinebookpro",
+    "revision": "b9c06ac9eb7e89a4cdaa23868c60c3461dfa3b86",
+    "tree": "d6bcf6cd9e904daa6886883281d88955b59af469"
+  },
+  "uutils-awk": {
+    "branch": "pinebookpro",
+    "revision": "8c83a00335c207ebbf1105f484c8e6fb279b30ff",
+    "tree": "21dc975fda20a8d0159b097e6bbee09a8b4b5acf"
+  },
+  "uutils-diffutils": {
+    "branch": "pinebookpro",
+    "revision": "38ad228f0572ce267e76f3bfd965f627f878c0e9",
+    "tree": "00f337ba3dcf1456ea69bc4d0861c3d9f5c8463e"
+  },
+  "uutils-findutils": {
+    "branch": "pinebookpro",
+    "revision": "703bb74462c9d8d2664e64548bb713496af1730a",
+    "tree": "03b3677eb191211d56ddaa68ff363b019d977a77"
+  },
+  "uutils-hostname": {
+    "branch": "pinebookpro",
+    "revision": "d780668cdf70abed9d9b1d322077ed7f036740c9",
+    "tree": "3acc3bdf9798e393ed406b09bca7732885659b53"
+  },
+  "uutils-procps": {
+    "branch": "pinebookpro",
+    "revision": "8daedafeb76814541d300089aa28ec85fc410216",
+    "tree": "18341716c47e474007f9263e9bd6ee12b07e3977"
+  },
+  "uutils-sed": {
+    "branch": "pinebookpro",
+    "revision": "1cbfb96dfb5302be9ffdf8842063ad1d4d40008c",
+    "tree": "0c38a12f27d3fc91ec77bcc36824e4be8aad9c39"
+  },
+  "uutils-util-linux": {
+    "branch": "pinebookpro",
+    "revision": "29dc43817cb0310e2bb7d3f2ca24d263fb662785",
+    "tree": "c8fcbc67dca90b9a83022ff43f2eb000f6cd9a0b"
+  },
+  "filetime-0.2.24": {
+    "branch": "pinebookpro",
+    "revision": "fe7461cc7af9ee4d268f3154347684d1b3b28588",
+    "tree": "b0828b26eb0d9784ee252ff985846ca34d90514e"
+  },
+  "relibc/openlibm": {
+    "branch": "pinebookpro",
+    "revision": "44eef4d9b0200e906cdcd9b61e10e460b3050983",
+    "tree": "1967fc22d7017a928dee8cc485925629fe6fe3c2"
+  },
+  "relibc/dlmalloc-rs": {
+    "branch": "",
+    "revision": "40c10f6182cb1d2a78b29f85492936dfbeded02e",
+    "tree": "4806591d260765c595138eb0032343c0b5bb5233"
+  }
+}
