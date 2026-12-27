@@ -110,6 +110,8 @@ RAM-backed variant. Either loader toggles live mode with `l` at its prompt.
 
 ## Source layout and updates
 
+See [patch staging](upstream/README.md) for component histories and upstream eligibility.
+
 `sources/` contains the build system and board forks, including both
 filetime versions and relibc's openlibm and dlmalloc-rs sources.
 `sources/revisions.json` records the original commits and trees before

@@ -1,0 +1,178 @@
+{
+  "base": {
+    "snapshot": "base",
+    "base": "9aa20b1a39cdbc55b7db23a798ef16e97ea1a198",
+    "tip": "2d0356c47d558f1ac3301b6a3ca091cd6ee85170",
+    "changes": 264,
+    "claude_trailers": 264,
+    "group": "downstream"
+  },
+  "bootloader": {
+    "snapshot": "bootloader",
+    "base": "f3d9261b5fc81418c259c5059f46ee7087e86ed8",
+    "tip": "f139559973ddbc05db11eed653d9f4e269430eed",
+    "changes": 10,
+    "claude_trailers": 10,
+    "group": "downstream"
+  },
+  "extrautils": {
+    "snapshot": "extrautils",
+    "base": "f5e8626a89484549c8ac38525a534d831e64ff31",
+    "tip": "8952410bb4bc2830d0820df5df5cb87ab313978b",
+    "changes": 17,
+    "claude_trailers": 17,
+    "group": "downstream"
+  },
+  "filetime": {
+    "snapshot": "filetime",
+    "base": "ab5ee65b5e4fe2de19dbe7d4fe08bc31e945949c",
+    "tip": "9def37cb694a4947e45ebd890333a3bb5f7a96ab",
+    "changes": 1,
+    "claude_trailers": 1,
+    "group": "external"
+  },
+  "gdbserver-redox": {
+    "snapshot": "gdbserver-redox",
+    "base": null,
+    "tip": "87f994f184cc9cf958cf049fdfd0c34a83395fb5",
+    "changes": 1,
+    "claude_trailers": 1,
+    "group": "downstream"
+  },
+  "kernel": {
+    "snapshot": "kernel",
+    "base": "8f0e965e99856fc6215294663fa1a9d1018a7eb2",
+    "tip": "db9e0ba427f5a31ede5d53e08b287f110962b43e",
+    "changes": 98,
+    "claude_trailers": 98,
+    "group": "downstream"
+  },
+  "libc": {
+    "snapshot": "libc",
+    "base": "6454e05274588a3f0bb50f106776518525e95458",
+    "tip": "8b3adfb9b718964364dcd82e496a17b96050d103",
+    "changes": 1,
+    "claude_trailers": 1,
+    "group": "excluded"
+  },
+  "netutils": {
+    "snapshot": "netutils",
+    "base": "4900bdc333e291abc61ac8790908a295ec92cd0b",
+    "tip": "5756c81e76ac5c8156ba13cd89d8973b20b45c56",
+    "changes": 2,
+    "claude_trailers": 2,
+    "group": "downstream"
+  },
+  "redox": {
+    "snapshot": "redox",
+    "base": "f71658dfca2b978bee55a4c19d95ab926a948c21",
+    "tip": "d6c0bb877d0b2843624313eb81db26bffa363a3c",
+    "changes": 194,
+    "claude_trailers": 194,
+    "group": "downstream"
+  },
+  "relibc": {
+    "snapshot": "relibc",
+    "base": "ab341ba4b18c0836ae41d56fe4b4697725901b15",
+    "tip": "49e53b55da4f7430fc9435b9a5e60846f26470de",
+    "changes": 278,
+    "claude_trailers": 278,
+    "group": "downstream"
+  },
+  "strace-redox": {
+    "snapshot": "strace-redox",
+    "base": null,
+    "tip": "90cb25c74f6a5f56af7957b42f8f999df880623e",
+    "changes": 4,
+    "claude_trailers": 4,
+    "group": "downstream"
+  },
+  "sysinfo": {
+    "snapshot": "sysinfo",
+    "base": "f9c9267402f026a1c1be2062745cc281cee6e094",
+    "tip": "77f87b857ccdbc769c32cb9d14ca2b6dc3b637f0",
+    "changes": 6,
+    "claude_trailers": 6,
+    "group": "external"
+  },
+  "userutils": {
+    "snapshot": "userutils",
+    "base": "0296a68c2336582ff602ce30f7e09323df94cf0f",
+    "tip": "b9c06ac9eb7e89a4cdaa23868c60c3461dfa3b86",
+    "changes": 3,
+    "claude_trailers": 3,
+    "group": "downstream"
+  },
+  "uutils-awk": {
+    "snapshot": "uutils-awk",
+    "base": "d5274a9fca3f4e98d55d62d9f819efdecfdace01",
+    "tip": "8c83a00335c207ebbf1105f484c8e6fb279b30ff",
+    "changes": 13,
+    "claude_trailers": 1,
+    "group": "excluded"
+  },
+  "uutils-diffutils": {
+    "snapshot": "uutils-diffutils",
+    "base": "bac4bc19149a3edf3c861b9998d708f36952a96a",
+    "tip": "38ad228f0572ce267e76f3bfd965f627f878c0e9",
+    "changes": 9,
+    "claude_trailers": 9,
+    "group": "external"
+  },
+  "uutils-findutils": {
+    "snapshot": "uutils-findutils",
+    "base": "10e77c1201fc9ffff23bdcdafacaa9690fe5c606",
+    "tip": "703bb74462c9d8d2664e64548bb713496af1730a",
+    "changes": 1,
+    "claude_trailers": 1,
+    "group": "external"
+  },
+  "uutils-hostname": {
+    "snapshot": "uutils-hostname",
+    "base": "4521363fed3aefc6133ae6171044a4283b432a42",
+    "tip": "d780668cdf70abed9d9b1d322077ed7f036740c9",
+    "changes": 1,
+    "claude_trailers": 1,
+    "group": "external"
+  },
+  "uutils-procps": {
+    "snapshot": "uutils-procps",
+    "base": "a4a67722ced448d84f27305344a75a2776d86905",
+    "tip": "8daedafeb76814541d300089aa28ec85fc410216",
+    "changes": 8,
+    "claude_trailers": 8,
+    "group": "external"
+  },
+  "uutils-sed": {
+    "snapshot": "uutils-sed",
+    "base": "1fc308304d111edd5b72d492256499e0bc9e7d0d",
+    "tip": "1cbfb96dfb5302be9ffdf8842063ad1d4d40008c",
+    "changes": 2,
+    "claude_trailers": 2,
+    "group": "external"
+  },
+  "uutils-util-linux": {
+    "snapshot": "uutils-util-linux",
+    "base": "b241d34a342aac4d10d9c631828b54a348eef609",
+    "tip": "29dc43817cb0310e2bb7d3f2ca24d263fb662785",
+    "changes": 11,
+    "claude_trailers": 11,
+    "group": "external"
+  },
+  "filetime-0.2.24": {
+    "snapshot": "filetime-0.2.24",
+    "base": "186e19d3190ead16b05329400cb5b2350d8f44cf",
+    "tip": "fe7461cc7af9ee4d268f3154347684d1b3b28588",
+    "changes": 1,
+    "claude_trailers": 1,
+    "group": "external"
+  },
+  "openlibm": {
+    "snapshot": "relibc/openlibm",
+    "base": "f5ed774593458e116e69731a3ffa59e2a6408d4e",
+    "tip": "44eef4d9b0200e906cdcd9b61e10e460b3050983",
+    "changes": 7,
+    "claude_trailers": 7,
+    "group": "downstream"
+  }
+}

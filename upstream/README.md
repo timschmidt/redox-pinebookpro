@@ -1,0 +1,39 @@
+# Pinebook Pro patch staging
+
+**No submission is authorized.** This directory is for review in
+`timschmidt/redox-pinebookpro`. Any upstream push, issue, message, PR or
+MR requires separate explicit approval identifying the destination and
+changes. Publication here grants none. Approval cannot override the
+receiving project's rules. No DCO certification or human review is implied.
+
+[Inventory](inventory.json) records the original Git ranges behind the
+published [snapshots](../sources/revisions.json). Counts exclude merge
+commits. Null bases denote new local projects. The two filetime branches
+serve different API versions. The unchanged dlmalloc-rs gitlink, diagnostic
+branches outside the installed histories and image assembly helpers are
+outside this inventory.
+
+## Eligibility
+
+* **Downstream only.** Every non-merge commit in the Redox component
+  ranges credits Claude. The [Redox contribution rules](https://doc.redox-os.org/book/contributing.html#ai-policy)
+  exclude LLM-generated contributions. Keep these changes here for
+  technical review. Rebasing, rewriting messages or removing attribution
+  cannot establish eligibility. Any future Redox contribution needs
+  independently eligible work, human understanding and DCO certification.
+  Follow the [Redox review process](https://doc.redox-os.org/book/creating-proper-pull-requests.html)
+  and [relibc test requirements](../sources/relibc/CONTRIBUTING.md).
+* **Excluded.** The awk history explicitly marks twelve changes personal
+  use only. Leave the entire fork out of staging under its
+  [project instructions](../sources/uutils-awk/AGENTS.md). The libc ABI
+  change is against a crates.io snapshot. Its [current instructions](https://github.com/rust-lang/libc/blob/main/AGENTS.md)
+  require human submission and apply the [Rust LLM policy](https://forge.rust-lang.org/policies/llm-usage.html).
+  The existing change lacks the required header permalink and established
+  eligibility. Neither project has a submission queue here.
+* **External review.** Check the receiving project's current rules, issue
+  history and prior art before proposing anything. Under the
+  [uutils review guidelines](https://uutils.github.io/reviews/), a human
+  must check provenance, understand each change and write all issue, PR
+  and review discussion. Nontrivial work calls for prior discussion.
+  The existing work predates this staging effort. No such agreement is
+  assumed. Preserve all credit, verify licensing and test each scope.
