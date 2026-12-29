@@ -61,7 +61,7 @@ def status(text, path, default, filesystems, running=None, confirmed=False, rema
 
 
 def interrupt_boot(command, env, log, expect, timeout):
-    """Stop after EFI opened the trial root, before init can confirm it."""
+    """Stop a disposable guest as soon as its serial checkpoint arrives."""
     data = bytearray()
     entered = False
     deadline = time.monotonic() + timeout
@@ -90,7 +90,7 @@ def interrupt_boot(command, env, log, expect, timeout):
                 process.wait(timeout=3)
             except subprocess.TimeoutExpired:
                 process.kill()
-    raise ValueError(f"Trial filesystem not reached, see {log}")
+    raise ValueError(f"Expected boot checkpoint not reached, see {log}")
 
 
 class SlotProbe:

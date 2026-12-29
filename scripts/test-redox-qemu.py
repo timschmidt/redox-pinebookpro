@@ -205,6 +205,10 @@ def main():
                        help="inject high shared SPIs into a copy made with check-image.py --irq-copy")
     probe.add_argument("--slot-test", action="store_true",
                        help="check A/B boot and confirmation against board_image.py's manifest")
+    probe.add_argument("--migration-test", action="store_true",
+                       help="convert a private copy of a single-system board image and boot slot B")
+    parser.add_argument("--interrupt-copy", action="store_true",
+                        help="interrupt --migration-test after the GPT change, then resume")
     scenario = parser.add_mutually_exclusive_group()
     scenario.add_argument("--slot-switch", action="store_true", help="switch slots in the boot menu")
     scenario.add_argument("--slot-rollback", action="store_true",
@@ -225,22 +229,38 @@ def main():
         parser.error("--park-test needs at least two CPUs")
     if (args.peer_image or args.slot_switch or args.slot_rollback or args.slot_readonly) and not args.slot_test:
         parser.error("slot options need --slot-test")
-    if args.slot_rollback and (args.gdb_port or args.gdb_pipe):
-        parser.error("--slot-rollback runs unattended and cannot use a debugger")
-    if args.slot_test and args.disk != "nvme":
-        parser.error("--slot-test requires NVMe")
+    if args.interrupt_copy and not args.migration_test:
+        parser.error("--interrupt-copy needs --migration-test")
+    if (args.slot_rollback or args.migration_test) and (args.gdb_port or args.gdb_pipe):
+        parser.error("Multi-boot checks run unattended and cannot use a debugger")
+    if (args.slot_test or args.migration_test) and args.disk != "nvme":
+        parser.error("Slot checks require NVMe")
     if args.gdb_port is not None and not 1 <= args.gdb_port <= 65535:
         parser.error("GDB port must be in 1..65535")
     if args.gdb_wait and args.gdb_port is None and not args.gdb_pipe:
         parser.error("--gdb-wait requires --gdb-port or --gdb-pipe")
+    try:
+        if args.migration_test:
+            from slot_migration import migrate
+            return migrate(args, boot)
+        return boot(args)
+    except (OSError, KeyError, ValueError, subprocess.CalledProcessError) as exc:
+        parser.error(str(exc))
+
+
+def boot(args, *, migration=None):
     args.output.mkdir(parents=True, exist_ok=True)
+    image = migration.image if migration else args.image
+    drive = f"if=none,id=redox,file={str(image).replace(',', ',,')},format=raw"
+    if not migration:
+        drive += ",snapshot=on"
     disk = "nvme,drive=redox,serial=PBP0001" if args.disk == "nvme" else "virtio-blk-pci,drive=redox"
     disk += f",addr=0x{args.pci_slot:x}"
     if args.peer_image:
         disk += ",bootindex=1"
     command = [args.qemu, "-machine", f"virt,gic-version={args.gic_version},virtualization=on,acpi={args.acpi}",
                "-cpu", "cortex-a72", "-smp", str(args.cpus), "-m", "2048", "-bios", str(args.firmware),
-               "-drive", f"if=none,id=redox,file={args.image},format=raw,snapshot=on",
+               "-drive", drive,
                "-device", disk, "-device", "ramfb", "-display", "none",
                "-serial", "stdio", "-monitor", "none", "-nic", "none", "-no-reboot"]
     slots = {"blk": args.pci_slot} if args.disk == "virtio" else {}
@@ -249,16 +269,14 @@ def main():
     if args.slot_test:
         from slot_probe import SlotProbe, metadata
         peer = peer_slot = None
-        try:
-            if args.peer_image:
-                peer = metadata(args.peer_image)
-                peer_slot = next(free)
-                command += ["-drive", f"if=none,id=peer,file={args.peer_image},format=raw,snapshot=on",
-                            "-device", f"nvme,drive=peer,serial=PBP0002,addr=0x{peer_slot:x},bootindex=2"]
-            slot_probe = SlotProbe(metadata(args.image), args.pci_slot, args.slot_switch,
-                                   peer, peer_slot, args.slot_rollback, args.slot_readonly)
-        except (OSError, KeyError, ValueError) as exc:
-            parser.error(str(exc))
+        if args.peer_image:
+            peer = metadata(args.peer_image)
+            peer_slot = next(free)
+            path = str(args.peer_image).replace(",", ",,")
+            command += ["-drive", f"if=none,id=peer,file={path},format=raw,snapshot=on",
+                        "-device", f"nvme,drive=peer,serial=PBP0002,addr=0x{peer_slot:x},bootindex=2"]
+        slot_probe = SlotProbe(metadata(args.image), args.pci_slot, args.slot_switch,
+                               peer, peer_slot, args.slot_rollback, args.slot_readonly)
     if args.virtio_gpu:
         slots["gpu"] = next(free)
         command += ["-device", f"virtio-gpu-pci,addr=0x{slots['gpu']:x}"]
@@ -275,7 +293,7 @@ def main():
             if not pipe.exists():
                 os.mkfifo(pipe, 0o600)
             elif not stat.S_ISFIFO(pipe.stat().st_mode):
-                parser.error(f"GDB pipe path is not a FIFO: {pipe}")
+                raise ValueError(f"GDB pipe path is not a FIFO: {pipe}")
         command += ["-chardev", f"pipe,id=gdb,path={base}", "-gdb", "chardev:gdb"]
     if args.gdb_wait:
         command += ["-S"]
@@ -298,6 +316,9 @@ def main():
         if args.slot_rollback or args.slot_readonly:
             scratch = channels.enter_context(tempfile.TemporaryDirectory(dir=args.output))
             command = slot_probe.prepare_copy(args, command, environment, Path(scratch))
+            started = time.monotonic()
+        if migration and args.interrupt_copy:
+            migration.interrupt(args, command, environment)
             started = time.monotonic()
         fds = ()
         if args.irq_test:
@@ -338,6 +359,8 @@ def main():
                             prefix = f"port-check-irq --qemu-v{args.gic_version} && ".encode()
                         if slot_probe:
                             prefix = slot_probe.command()
+                        if migration:
+                            prefix = b"redox-slot try b --tries 1 && redox-slot status && "
                         send(early + prefix + b"uname -a && sleep 2 && printf '%s_%s\\n' PBP SHELL_OK\r")
                     command_time = time.monotonic()
                     stage = "shell-command"
@@ -459,6 +482,7 @@ def main():
                  "two CPU park/restart cycles, resume count, uname and timed sleep" if args.park_test else
                  "installed package list, uname and timed sleep" if args.package_test else
                  "A/B disk selection, slot status, uname and timed sleep" if args.slot_test else
+                 "initfs migration and scheduling the B trial" if migration else
                  "static and dynamic headers, unwinding, uname and timed sleep" if args.runtime_probe else
                  "uname and timed sleep"),
         "last_stage": stage,

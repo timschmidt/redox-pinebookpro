@@ -6,6 +6,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from slot_probe import SlotProbe, nvme, roots
+from slot_migration import check_layout
 
 REPORT = dict(slots=dict(default="a", trial_attempts=2, disk_id="1" * 32),
               partitions=[dict(name="EFI", start=65536),
@@ -28,6 +29,22 @@ def serial(action, running, detail, default, extra=""):
 
 
 class SlotProbeTests(unittest.TestCase):
+    def test_migration_preserves_esp_root_and_contiguous_slot_boundaries(self):
+        esp = dict(name="EFI", start=65536, size=262144, type="esp", uuid="1", attrs="boot")
+        root = dict(name="REDOX", start=327680, size=3864576, type="system", uuid="2")
+        origin = dict(id="disk", partitions=[esp, root])
+        migrated = dict(id="disk", lastlba=4194270, partitions=[
+            esp.copy(), dict(root, name="REDOX_A", size=1931264),
+            dict(root, name="REDOX_B", start=2258944, size=1933312, uuid="3")])
+        check_layout(origin, migrated)
+        for i, field, value in [(0, "attrs", ""), (0, "uuid", "5"), (1, "start", 327681),
+                                (1, "uuid", "4"), (2, "uuid", "2"), (2, "size", 1),
+                                (2, "name", "DATA"), (2, "start", 2258943), (2, "type", "ms")]:
+            bad = copy.deepcopy(migrated)
+            bad["partitions"][i][field] = value
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                check_layout(origin, bad)
+
     def test_confirmation_on_the_second_disk_and_refusal_on_the_first(self):
         probe = SlotProbe(REPORT, 2, peer=PEER, peer_slot=1)
         boot = serial("trial boot, 1 more after this", "B", " (trial boot, confirmed)", "B")
