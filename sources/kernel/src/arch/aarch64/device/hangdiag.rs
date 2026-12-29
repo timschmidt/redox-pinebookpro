@@ -28,6 +28,7 @@ fn cntpct() -> u64 {
 static DEBUG_BASES: [AtomicUsize; MAX_CPUS] = [const { AtomicUsize::new(0) }; MAX_CPUS];
 static DEBUG_COUNT: AtomicUsize = AtomicUsize::new(0);
 static UART: AtomicUsize = AtomicUsize::new(0);
+static PL011: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 const EDPCSR_LO: usize = 0x0a0;
 const EDPCSR_HI: usize = 0x0ac;
@@ -91,14 +92,21 @@ pub unsafe fn init(fdt: &Fdt<'_>) {
     if fdt.root().compatible().all().any(|c| c == "rockchip,rk3399") {
         dump_rk3399_clocks();
     }
-    if let Some(node) = crate::dtb::diag_uart_node(fdt)
-        && let Some(phys) = node
-            .reg()
-            .and_then(|iter| iter.iter::<usize, usize>().next())
-            .and_then(|region| region.ok())
-            .and_then(|region| get_mmio_address(fdt, &node, &region))
+    if let Some((phys, size, _, _, compatible)) = crate::dtb::diag_uart_range(fdt)
+        && let Some(node) = crate::dtb::diag_uart_node(fdt)
+        && phys.data().is_multiple_of(4)
     {
-        UART.store(map(phys, 0x100), Ordering::Release);
+        let property = |name| node.raw_property(name).and_then(|p| p.as_value::<u32>().ok());
+        let pl011 = compatible.compatible_with("arm,pl011");
+        let wide_16550 = (compatible.compatible_with("snps,dw-apb-uart")
+            || compatible.compatible_with("ns16550a"))
+            && property("reg-io-width") == Some(4)
+            && property("reg-shift") == Some(2);
+        let span = if pl011 { 0x1c } else { 0x18 };
+        if (pl011 || wide_16550) && size >= span {
+            PL011.store(pl011, Ordering::Relaxed);
+            UART.store(map(phys.data(), span), Ordering::Release);
+        }
     }
     info!("hang diagnostics: {} CoreSight debug interfaces", n);
 }
@@ -148,13 +156,21 @@ fn putc(c: u8) {
         return;
     }
     unsafe {
-        // DesignWare/16550 with 32-bit registers: LSR at 0x14, THRE bit 5.
-        let mut spins = 0u32;
-        while read_volatile((base + 0x14) as *const u32) & 0x20 == 0 && spins < 1_000_000 {
-            spins += 1;
+        // PL011 FR.TXFF is set when full. A 32-bit DesignWare/16550
+        // exposes LSR.THRE at a different offset with opposite polarity.
+        let (offset, ready) = if PL011.load(Ordering::Relaxed) {
+            (0x18, 0)
+        } else {
+            (0x14, 1 << 5)
+        };
+        let status = (base + offset) as *const u32;
+        for _ in 0..1_000_000 {
+            if read_volatile(status) & (1 << 5) == ready {
+                write_volatile(base as *mut u32, c as u32);
+                break;
+            }
             core::hint::spin_loop();
         }
-        write_volatile(base as *mut u32, c as u32);
     }
 }
 

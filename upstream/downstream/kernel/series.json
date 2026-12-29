@@ -1,6 +1,6 @@
 {
   "base": "8f0e965e99856fc6215294663fa1a9d1018a7eb2",
-  "tree": "25b3ece723379a32c1bee0e324b95908c8bd3260",
+  "tree": "60eccaff6f7e6592be416e5539d3ae616c9978fc",
   "patches": [
     {
       "file": "001-cpu-discovery-boot-interrupts-and-time.patch",
@@ -685,6 +685,12 @@
       "file": "114-aarch64-suspend-inhibit.patch",
       "source": [
         "6099888338ba3154b51aee0a2e268241c3a4a6a9"
+      ]
+    },
+    {
+      "file": "115-diagnostic-pl011.patch",
+      "source": [
+        "3ef84ec37e7f62a09b4508dbd7153d6c4b428942"
       ]
     }
   ]

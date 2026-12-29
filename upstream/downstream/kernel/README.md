@@ -119,6 +119,7 @@ Base `8f0e965e99856fc6215294663fa1a9d1018a7eb2`. [Replay manifest](series.json).
 | [112](112-timed-light-sleep.patch) | Wait in WFI with a bounded timer and optional SPI wake (Codex) | a15bd4853 |
 | [113](113-sys-stat.patch) | Support metadata lookups on write-only sys files (Codex) | 40bf6b046 |
 | [114](114-aarch64-suspend-inhibit.patch) | Coordinate CPU parking and driver operations (Codex) | 609988833 |
+| [115](115-diagnostic-pl011.patch) | Select the correct lock-free status register on PL011 and DesignWare UARTs (Codex) | 3ef84ec37 |
 
 ### Review note for 100
 
@@ -316,3 +317,7 @@ with six virtual CPUs.
 ### Review note for 114
 
 Please review the lifetime of the sys/suspend_inhibit hold and the use of EBUSY on both sides of the transition. A six-CPU QEMU test with GICv2/ACPI and GICv3/DT checks two holds, descriptor duplication, last close and two subsequent park cycles. The light sleep regression also passes. No claim of board deep sleep is made.
+
+### Review note for 115
+
+With TF-A v2.16.0 on six QEMU virt CPUs, logging around SYSTEM_SUSPEND used 42,941 ms of counter time in the first cycle. After the change two cycles took 1 ms and less than 1 ms, all five secondary CPUs returned twice and the mounted NVMe tests passed. The virtual platform wakes immediately. Physical deep-sleep wake and the Pinebook UART return path still need independent checks.
