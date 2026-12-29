@@ -150,6 +150,7 @@ Base `f71658dfca2b978bee55a4c19d95ab926a948c21`. [Replay manifest](series.json).
 | [143](143-launcher-battery.patch) | Display power scheme measurements without blocking Orbital (Codex) | b6527f54c |
 | [144](144-openssl-auxv.patch) | Use the AArch64 CPU features already exported by relibc (Codex) | 88a1ec61c |
 | [145](145-git-patch-additions.patch) | Reset Git recipe patch additions on reprepare (Codex) | de64ab960 |
+| [146](146-llvm-once.patch) | Avoid nested pass registration deadlocks on no-TLS libstdc++ (Codex) | 0eb522e2b |
 
 ### Review note for 119
 
@@ -446,3 +447,16 @@ relibc implementation. The minimal upstream delta is auxv.patch.
 ### Review note for 145
 
 When a Git recipe adds a file, changing the patch series left that file in the shared checkout and the next prepare failed. I saw this with the Orbutils Wi-Fi chooser. Please review using git apply --intent-to-add after a successful check and resetting when the last patch is dropped. Archive and legacy patch(1) inputs retain their existing path. All 19 library tests passed. In a second fixture I applied and reset all four Orbutils patches twice with an unrelated untracked file present. Existing untracked files from older builds are deliberately left alone.
+
+### Review note for 146
+
+Please consider this narrow LLVM configuration change for Redox builds
+with libstdc++ lacking _GLIBCXX_HAVE_TLS. A native cargo run could block
+all workers while registering passes. In one trace a worker waited on
+the RABasic initializer while holding the global mutex. The initializer
+itself needed that mutex to register LiveRegMatrix. See also GCC PR 97949.
+
+The port's tests/guest-toolchain.sh reproduces this with an offline
+Cargo project. It also exercises pthreads and C++ exceptions. Four
+six-CPU boots stalled before the change and five have passed since.
+The check is specific to LLVM. A general fix belongs in libstdc++.

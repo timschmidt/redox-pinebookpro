@@ -1,0 +1,33 @@
+diff --git a/recipes/dev/llvm21/recipe.toml b/recipes/dev/llvm21/recipe.toml
+index 743ba2f66edef5e21f57b1e4807fc5671ce64c3a..b8408f7fa0675606bae37e222083d5903ea671b7 100644
+--- a/recipes/dev/llvm21/recipe.toml
++++ b/recipes/dev/llvm21/recipe.toml
+@@ -6,7 +6,7 @@ git = "https://gitlab.redox-os.org/redox-os/llvm-project.git"
+ upstream = "https://github.com/rust-lang/llvm-project.git"
+ branch = "redox-2025-10-03"
+ shallow_clone = true
+-patches = ["redox-ld-so.patch"]
++patches = ["redox-ld-so.patch", "redox-call-once.patch"]
+ 
+ [build]
+ template = "custom"
+diff --git a/recipes/dev/llvm21/redox-call-once.patch b/recipes/dev/llvm21/redox-call-once.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..d4fb831dd3e425bbb3ecb88e24afd083870bd502
+--- /dev/null
++++ b/recipes/dev/llvm21/redox-call-once.patch
+@@ -0,0 +1,14 @@
++--- a/llvm/include/llvm/Support/Threading.h
+++++ b/llvm/include/llvm/Support/Threading.h
++@@ -24,6 +24,11 @@
++ // MSVC's call_once implementation worked since VS 2015, which is the minimum
++ // supported version as of this writing.
++ #define LLVM_THREADING_USE_STD_CALL_ONCE 1
+++#elif defined(__redox__) && defined(__GLIBCXX__) && !defined(_GLIBCXX_HAVE_TLS)
+++// Without TLS libstdc++ serializes unrelated once flags with a global
+++// mutex. A second thread waiting on a pass can hold that mutex while
+++// the initializer needs it to register a prerequisite (GCC PR 97949).
+++#define LLVM_THREADING_USE_STD_CALL_ONCE 0
++ #elif defined(LLVM_ON_UNIX) &&                                                 \
++     (defined(_LIBCPP_VERSION) ||                                               \
++      !(defined(__NetBSD__) || defined(__OpenBSD__) || defined(__powerpc__)))

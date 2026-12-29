@@ -6,7 +6,7 @@ git = "https://gitlab.redox-os.org/redox-os/llvm-project.git"
 upstream = "https://github.com/rust-lang/llvm-project.git"
 branch = "redox-2025-10-03"
 shallow_clone = true
-patches = ["redox-ld-so.patch"]
+patches = ["redox-ld-so.patch", "redox-call-once.patch"]
 
 [build]
 template = "custom"

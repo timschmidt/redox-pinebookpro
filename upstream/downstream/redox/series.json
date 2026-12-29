@@ -1,6 +1,6 @@
 {
   "base": "f71658dfca2b978bee55a4c19d95ab926a948c21",
-  "tree": "b867d45858e31c3267b308fe08eda92bfc927149",
+  "tree": "e15ac7a87935a267bba83299658f2e28447f1db0",
   "patches": [
     {
       "file": "001-src-cook-script-rs.patch",
@@ -1029,6 +1029,12 @@
       "file": "145-git-patch-additions.patch",
       "source": [
         "de64ab960375218a0e0835af9370e37fb0713ae5"
+      ]
+    },
+    {
+      "file": "146-llvm-once.patch",
+      "source": [
+        "0eb522e2bfad91cdf62af9ec2bc95cf988a0a465"
       ]
     }
   ]

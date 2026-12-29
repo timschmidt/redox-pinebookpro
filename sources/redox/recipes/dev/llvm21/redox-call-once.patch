@@ -1,0 +1,14 @@
+--- a/llvm/include/llvm/Support/Threading.h
++++ b/llvm/include/llvm/Support/Threading.h
+@@ -24,6 +24,11 @@
+ // MSVC's call_once implementation worked since VS 2015, which is the minimum
+ // supported version as of this writing.
+ #define LLVM_THREADING_USE_STD_CALL_ONCE 1
++#elif defined(__redox__) && defined(__GLIBCXX__) && !defined(_GLIBCXX_HAVE_TLS)
++// Without TLS libstdc++ serializes unrelated once flags with a global
++// mutex. A second thread waiting on a pass can hold that mutex while
++// the initializer needs it to register a prerequisite (GCC PR 97949).
++#define LLVM_THREADING_USE_STD_CALL_ONCE 0
+ #elif defined(LLVM_ON_UNIX) &&                                                 \
+     (defined(_LIBCPP_VERSION) ||                                               \
+      !(defined(__NetBSD__) || defined(__OpenBSD__) || defined(__powerpc__)))
