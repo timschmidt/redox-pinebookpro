@@ -61,7 +61,8 @@ before installing on hardware.
 ## Collect another report
 
 Start with the [build prerequisites and setup](../../README.md#building-an-image)
-in a fresh checkout. Run these commands in Bash at its root, adjusting
+in a fresh checkout. Install mtools and util-linux (`sfdisk`). Run
+these commands in Bash at its root, adjusting
 the firmware path. Reserve space for all three images. Keep the logs
 local as they can contain user paths and terminal input.
 
@@ -77,6 +78,7 @@ for p in minimal desktop full; do
     scripts/check-initfs.sh
     python3 scripts/test-redox-qemu.py --cpus 6 --firmware "$firmware" \
         --image "redox/$img" --output "$out/$p"
+    python3 scripts/record-images.py "$out" --capture "$p"
 done
 python3 scripts/record-images.py "$out"
 diff -u docs/verification/packages.tsv "$out/packages.tsv"
@@ -86,8 +88,12 @@ A cached Make target that skips the installer produces no package list.
 Use the original complete build log for that image. The recorder checks
 the disk hash against each successful smoke report, the package archive
 sizes against the local metadata and the initfs executable against the
-staged server. It does not independently authenticate downloads or
-extract an installed filesystem.
+staged server. It now also extracts selected files from the EFI and Redox
+partitions and compares them to the staged binaries. Run `--capture`
+before changing profiles so a later package of the same name cannot
+replace the metadata for that build. Distinct variants occupy separate
+rows. If an image or boot test changes, repeat its capture. These checks
+do not independently authenticate downloads.
 
 For the standalone checks after setup, run from the checkout root.
 

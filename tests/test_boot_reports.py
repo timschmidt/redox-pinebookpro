@@ -1,11 +1,14 @@
 """Regression tests for checks that run after an image has been assembled."""
 from pathlib import Path
 import runpy
+import tempfile
 import unittest
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 boot_failures = runpy.run_path(str(SCRIPTS / "test-redox-qemu.py"))["boot_failures"]
-selected_packages = runpy.run_path(str(SCRIPTS / "record-images.py"))["selected_packages"]
+recorder = runpy.run_path(str(SCRIPTS / "record-images.py"))
+image_check = runpy.run_path(str(SCRIPTS / "check-image.py"))
+selected_packages = recorder["selected_packages"]
 
 
 class BootReports(unittest.TestCase):
@@ -23,6 +26,43 @@ class BootReports(unittest.TestCase):
         trap = abort.replace(b"audiod", b"port-yield-probe")
         self.assertTrue(boot_failures(trap))
         self.assertEqual(boot_failures(trap + b"\n" + abort, yield_probe=True), [abort.decode()])
+        self.assertTrue(boot_failures(b"daemon: ihdad exited without notifying readiness"))
+
+    def test_partition_offsets(self):
+        table = dict(label="gpt", unit="sectors", sectorsize=512, partitions=[
+            dict(start=2048, size=2048, name="EFI"),
+            dict(start=4096, size=8192, name="REDOX")])
+        offsets = image_check["partitions"]
+        length = 12288 * 512
+        self.assertEqual(offsets(table, length), {"EFI": 1 << 20, "REDOX": 2 << 20})
+        with self.assertRaises(ValueError):
+            offsets(table, length - 1)
+        table["partitions"][0]["size"] += 1
+        with self.assertRaises(ValueError):
+            offsets(table, length)
+        table["partitions"].pop()
+        with self.assertRaises(ValueError):
+            offsets(table, length)
+
+    def test_image_mismatch_and_existing_probe_path(self):
+        with tempfile.TemporaryDirectory() as d:
+            original = Path(d) / "source"
+            other = Path(d) / "existing"
+            original.write_bytes(b"same length")
+            other.write_bytes(b"wrong bytes")
+            with self.assertRaisesRegex(ValueError, "differs from staged"):
+                image_check["compare"](original, other, "driver")
+            for path in original, other:
+                with self.assertRaisesRegex(ValueError, "unused"):
+                    image_check["prepare_runtime"](Path(d), original, 0, None, path)
+            self.assertEqual(original.read_bytes(), b"same length")
+            self.assertEqual(other.read_bytes(), b"wrong bytes")
+
+    def test_profile_variants_are_not_merged_by_name(self):
+        captures = {p: {"packages": {"tool": ["revision", digest]}} for p, digest in
+                    (("minimal", "a"), ("desktop", "a"), ("full", "b"))}
+        self.assertEqual(recorder["package_table"](captures).splitlines()[1:], [
+            "tool\tminimal,desktop\trevision\ta", "tool\tfull\trevision\tb"])
 
     def test_installer_selection(self):
         log = """redox_installer --config-name=minimal --repo-binary

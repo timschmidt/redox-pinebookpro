@@ -29,40 +29,75 @@ def selected_packages(log, profile):
     return packages
 
 
-def record(redox, evidence):
+def image_info(redox, evidence, profile):
+    image = redox / "build/aarch64" / profile / "harddrive.img"
+    report = json.loads((evidence / profile / "result.json").read_text())
+    if (report["status"] != "passed" or not report["serial_login_and_sleep_verified"]
+            or report["online_cpus"] != 6 or report["disk"] != "nvme"
+            or report["limitations"] or report["image_sha256"] != sha256(image)):
+        raise ValueError(f"{profile}: expected a matching six-CPU NVMe smoke test")
+    log = (evidence / f"{profile}.log").read_text(errors="replace")
+    packages = selected_packages(log, profile)
+    return dict(bytes=image.stat().st_size, sha256=report["image_sha256"],
+                packages=len(packages), boot_utc=report["time_utc"]), packages
+
+
+def capture(redox, profile, image, packages):
+    # Cookbook shares a repository between profiles. A later build can
+    # publish another variant under the same name (e.g. source vs binary).
     repo = redox / "repo" / TARGET
     prefix = redox / "prefix" / TARGET
-    selected = {}
-    images = {}
-    for profile in PROFILES:
-        image = redox / "build/aarch64" / profile / "harddrive.img"
-        report = json.loads((evidence / profile / "result.json").read_text())
-        if (report["status"] != "passed" or not report["serial_login_and_sleep_verified"]
-                or report["online_cpus"] != 6 or report["disk"] != "nvme"
-                or report["limitations"] or report["image_sha256"] != sha256(image)):
-            raise ValueError(f"{profile}: expected a matching six-CPU NVMe smoke test")
-        log = (evidence / f"{profile}.log").read_text(errors="replace")
-        packages = selected_packages(log, profile)
-        for pkg in packages:
-            selected.setdefault(pkg, []).append(profile)
-        images[profile] = dict(bytes=image.stat().st_size, sha256=report["image_sha256"],
-                               packages=len(packages), boot_utc=report["time_utc"])
-
-    rows = ["package\tprofiles\tsource_identifier\tpackage_blake3"]
-    for name, profiles in sorted(selected.items()):
+    variants = {}
+    for name in sorted(packages):
         meta = tomllib.loads((repo / f"{name}.toml").read_text())
         if meta["name"] != name or meta["target"] != TARGET:
             raise ValueError(f"Unexpected package metadata for {name}")
         digest = meta.get("blake3")
         if digest and (repo / f"{name}.pkgar").stat().st_size != meta["storage_size"]:
             raise ValueError(f"Unexpected package size for {name}")
-        rows.append("\t".join([name, ",".join(profiles), meta.get("source_identifier", "-"),
-                               digest or "-"]))
+        variants[name] = [meta.get("source_identifier", "-"), digest or "-"]
 
     tools = {name: sha256(prefix / name) for name in
              ("clang-install.tar.gz", "gcc-install.tar.gz", "rust-install.tar.gz")}
     subprocess.run([ROOT / "scripts/check-initfs.sh"], cwd=redox, check=True)
-    (evidence / "packages.tsv").write_text("\n".join(rows) + "\n")
+    hashes = json.loads(subprocess.check_output(
+        [ROOT / "scripts/check-image.py", "--redox", redox, "--profile", profile]))
+    return dict(image=image, packages=variants, toolchain_sha256=tools, installed_sha256=hashes)
+
+
+def package_table(captures):
+    selected = {}
+    for profile, inputs in captures.items():
+        for name, (source, digest) in inputs["packages"].items():
+            selected.setdefault((name, source, digest), []).append(profile)
+    rows = ["package\tprofiles\tsource_identifier\tpackage_blake3"]
+    for (name, source, digest), profiles in sorted(selected.items()):
+        rows.append("\t".join([name, ",".join(profiles), source, digest]))
+    return "\n".join(rows) + "\n"
+
+
+def record(redox, evidence, only=None):
+    captures = {}
+    for profile in [only] if only else PROFILES:
+        image, packages = image_info(redox, evidence, profile)
+        path = evidence / profile / "inputs.json"
+        if only or not path.exists():
+            inputs = capture(redox, profile, image, packages)
+            path.write_text(json.dumps(inputs, indent=2) + "\n")
+        else:
+            inputs = json.loads(path.read_text())
+            if inputs["image"] != image or set(inputs["packages"]) != packages:
+                raise ValueError(f"{profile}: saved inputs differ from this boot or install log")
+        captures[profile] = inputs
+
+    if only:
+        return
+    tools = captures["minimal"]["toolchain_sha256"]
+    if any(c["toolchain_sha256"] != tools for c in captures.values()):
+        raise ValueError("Toolchain changed between builds")
+    images = {p: dict(c["image"], installed_sha256=c["installed_sha256"])
+              for p, c in captures.items()}
+    (evidence / "packages.tsv").write_text(package_table(captures))
     (evidence / "images.json").write_text(json.dumps(
         dict(images=images, toolchain_sha256=tools), indent=2) + "\n")
 
@@ -71,5 +106,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("evidence", type=Path, help="directory with PROFILE.log and PROFILE/result.json")
     parser.add_argument("--redox", type=Path, default=ROOT / "redox")
+    parser.add_argument("--capture", choices=PROFILES,
+                        help="snapshot one tested profile before building another")
     args = parser.parse_args()
-    record(args.redox.resolve(), args.evidence)
+    record(args.redox.resolve(), args.evidence, args.capture)

@@ -1,0 +1,30 @@
+"""Build the same AArch64 Redox runtime probes for physical and virtual tests."""
+import os
+from pathlib import Path
+import subprocess
+
+ROOT = Path(__file__).resolve().parents[1]
+TARGET = "aarch64-unknown-redox"
+PROBES = ("static", "dynamic", "unwind")
+
+
+def build_probe(redox, kind, directory):
+    if kind not in PROBES:
+        raise ValueError(f"Unknown runtime probe {kind}")
+    env = os.environ.copy()
+    prefix = redox / "prefix" / TARGET / "sysroot/bin"
+    env["PATH"] = str(prefix) + os.pathsep + env["PATH"]
+    cc = prefix / (TARGET + "-gcc")
+    binary = directory / kind
+    if kind == "unwind":
+        command = [prefix / "rustc", "--edition=2024", "--target", TARGET,
+                   "-Ctarget-feature=+crt-static", "-Cpanic=unwind", "-Copt-level=2",
+                   "-Cforce-frame-pointers=yes", f"-Clinker={cc}", "-Clink-arg=-lgcc",
+                   ROOT / "tests/aarch64-unwind-probe.rs"]
+    else:
+        command = [cc, "-Wall", "-Wextra", "-Werror"]
+        if kind == "static":
+            command.append("-static")
+        command.append(ROOT / "sources/relibc/tests/link/dl-iterate-phdr.c")
+    subprocess.run([*command, "-o", binary], env=env, check=True)
+    return binary

@@ -24,7 +24,8 @@ def boot_failures(serial, yield_probe=False):
         if crash and yield_probe and b"(/usr/bin/port-yield-probe)" in line:
             continue  # the probe's deliberate BRK is checked separately
         unit_failed = b"init: " in line and b" failed with exit status:" in line
-        if (crash or unit_failed or b"panicked at " in line or b"KERNEL PANIC" in line
+        if (crash or unit_failed or b"exited without notifying readiness" in line
+                or b"panicked at " in line or b"KERNEL PANIC" in line
                 or b"unexpected irq num " in line):
             errors.append(line.decode("utf-8", errors="replace"))
     return list(dict.fromkeys(errors))
@@ -47,8 +48,11 @@ def main():
     debugger.add_argument("--gdb-port", type=int, help="optional GDB server on 127.0.0.1")
     debugger.add_argument("--gdb-pipe", action="store_true", help="optional GDB named pipes under the output directory")
     parser.add_argument("--gdb-wait", action="store_true", help="halt the CPU until a connected debugger continues it")
-    parser.add_argument("--yield-probe", action="store_true",
-                        help="run the installed static port-yield-probe instead of the default uname/sleep test")
+    probe = parser.add_mutually_exclusive_group()
+    probe.add_argument("--yield-probe", action="store_true",
+                       help="run the installed static port-yield-probe instead of the default uname/sleep test")
+    probe.add_argument("--runtime-probe", action="store_true",
+                       help="also check the C and Rust probes installed by check-image.py --runtime-copy")
     args = parser.parse_args()
     if not args.image.is_file() or not args.firmware.is_file():
         parser.error("image and firmware must exist")
@@ -102,8 +106,12 @@ def main():
         try:
             while process.poll() is None and time.monotonic() - started < args.seconds:
                 if password_time is not None and command_time is None and time.monotonic() - password_time >= 1:
-                    send(b"/usr/bin/port-yield-probe\r" if args.yield_probe else
-                         b"uname -a && sleep 2 && printf '%s_%s\\n' PBP SHELL_OK\r")
+                    if args.yield_probe:
+                        send(b"/usr/bin/port-yield-probe\r")
+                    else:
+                        prefix = (b"port-check-static > /dev/null && port-check-dynamic > /dev/null "
+                                  b"&& port-check-unwind && " if args.runtime_probe else b"")
+                        send(prefix + b"uname -a && sleep 2 && printf '%s_%s\\n' PBP SHELL_OK\r")
                     command_time = time.monotonic()
                     stage = "shell-command"
                 if not selector.select(0.2):
@@ -142,7 +150,8 @@ def main():
                     stage = "yield-probe"
                     break
                 if not args.yield_probe and b"\nPBP_SHELL_OK\n" in clean and command_time is not None:
-                    success = time.monotonic() - command_time >= 2
+                    success = (time.monotonic() - command_time >= 2 and
+                               (not args.runtime_probe or b"\nPBP_UNWIND_OK\n" in clean))
                     break
                 if b"KERNEL PANIC" in clean and b"\nHALT" in clean:
                     break
@@ -183,11 +192,14 @@ def main():
         "online_cpus": online_cpus,
         "ap_sgi_timer_self_tests": ap_self_tests,
         "status": "passed" if success else "failed",
-        "test": "static userspace yield/register probe" if args.yield_probe else "uname and timed sleep",
+        "test": ("static userspace yield/register probe" if args.yield_probe else
+                 "static and dynamic headers, unwinding, uname and timed sleep" if args.runtime_probe else
+                 "uname and timed sleep"),
         "last_stage": stage,
         "elapsed_seconds": round(time.monotonic() - started, 2),
         "serial_login_and_sleep_verified": success and not args.yield_probe,
         "userspace_yield_probe_verified": success and args.yield_probe,
+        "runtime_probe_verified": success and args.runtime_probe,
         "gicv3_initialized": gic_initialized,
         "virtual_timer_initialized": timer_initialized,
         "limitations": limitations,

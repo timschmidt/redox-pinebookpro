@@ -128,9 +128,32 @@ The runner uses a temporary disk overlay, boots through UEFI on QEMU
 `virt` and checks six online CPUs, the secondary CPUs' interrupt and
 timer self-tests, serial login, `uname` and a timed sleep. See
 `result.json`, `serial.log` and `qemu.log` in the output directory.
+The test also rejects crash dumps, failed units, missing daemon readiness
+notifications and unexpected interrupts. Use `--gic-version 2` for the
+older interrupt controller. The Pinebook Pro itself uses GICv3.
 Emulated NVMe uses INTx. The optional `--disk virtio` reproduces an
 AArch64 MSI-X driver abort with persistent images. QEMU does not
 exercise RK3399 peripherals or verify graphical login.
+
+### Check the installed files and runtime
+
+With Cargo, `sfdisk` and mtools installed, compare the image's EFI loader,
+kernel, initfs, libc, filesystem server, slot tool, board drivers and audio
+service with the staged recipe outputs. This reads the original disk
+image without mounting it. Omit `--runtime-copy` for just the comparison.
+The optional copy needs an unused path and enough space for another image.
+
+```sh
+python3 scripts/check-image.py --profile minimal --runtime-copy .build/runtime.img
+python3 scripts/test-redox-qemu.py --cpus 6 --runtime-probe \
+    --firmware /usr/share/edk2/aarch64/QEMU_EFI.silent.fd \
+    --image .build/runtime.img --output .build/qemu-runtime
+```
+
+The added tests locate code in the main executable using
+`dl_iterate_phdr` under both static and dynamic linking. A static Rust
+program captures a backtrace and unwinds through a caught panic on
+two threads. The diagnostic copy is for the emulator only.
 
 ## Source layout and updates
 
