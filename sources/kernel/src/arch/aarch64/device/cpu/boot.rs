@@ -649,6 +649,14 @@ fn resume_args_virt(cpu: LogicalCpuId) -> Option<usize> {
     Some(RmmA::phys_to_virt(PhysicalAddress::new(resume_args_phys(cpu)?)).data())
 }
 
+/// The firmware address used by CPU_ON at boot. A GICv2 target mask
+/// identifies an interrupt interface and need not encode the MPIDR.
+pub(crate) fn secondary_mpidr(cpu: LogicalCpuId) -> Option<u64> {
+    BOOT_RESOURCES.get()?.slots.iter()
+        .find(|slot| slot.logical_id == cpu)
+        .map(|slot| slot.mpidr)
+}
+
 /// Physical entry and context ID that resume `cpu` after a power-down.
 pub(crate) fn resume_target(cpu: LogicalCpuId) -> Option<(usize, usize)> {
     let resources = BOOT_RESOURCES.get()?;

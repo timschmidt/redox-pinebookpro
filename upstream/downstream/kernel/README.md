@@ -106,6 +106,7 @@ Base `8f0e965e99856fc6215294663fa1a9d1018a7eb2`. [Replay manifest](series.json).
 | [99](099-proc-a-context-killed-before-it-started-exits-at-its-first-instruc.patch) | proc: a context killed before it started exits at its first instruction | db9e0ba42 |
 | [100](100-spurious-gic-ids.patch) | Skip special GIC IDs before dispatch (Codex) | 9149f027f |
 | [101](101-gicv2-driver-completion.patch) | Complete GICv2 user interrupts locally (Codex) | 0728882fc |
+| [102](102-psci-boot-mpidr.patch) | Restart suspended CPUs at their firmware MPIDRs (Codex) | 57879d012 |
 
 ### Review note for 100
 
@@ -127,3 +128,16 @@ The GICv3 path is independent and still passed. Compare the
 for the one-bit mask. Please review device ordering at EOI and unmask,
 edge sources and closing a driver handle with an interrupt outstanding.
 Physical GICv2 testing is outstanding. The Pinebook Pro uses GICv3.
+
+### Review note for 102
+
+Please review the source of CPU addresses used for PSCI. On GICv2
+all five secondary CPUs reached stage 2, but AFFINITY_INFO returned
+ON for every target. Only the GICv3 driver publishes gic_affinity.
+Use the immutable PSCI address from CPU_ON at boot, and preflight
+the resume slots before parking so an allocation failure cannot
+strand a core.
+
+With the companion park-test change, a six-CPU QEMU virt guest
+completed two CPU_OFF/CPU_ON rounds and a timed userspace sleep on
+both GICv2 and GICv3. No SYSTEM_SUSPEND was issued.

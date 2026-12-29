@@ -1,0 +1,50 @@
+diff --git a/src/arch/aarch64/device/cpu/boot.rs b/src/arch/aarch64/device/cpu/boot.rs
+index 223c2a328f635bbac3a5fdb36e5bc47bf2f08197..61409a0ac6757fa4ae73e772da127bccebeabfe7 100644
+--- a/src/arch/aarch64/device/cpu/boot.rs
++++ b/src/arch/aarch64/device/cpu/boot.rs
+@@ -649,6 +649,14 @@ fn resume_args_virt(cpu: LogicalCpuId) -> Option<usize> {
+     Some(RmmA::phys_to_virt(PhysicalAddress::new(resume_args_phys(cpu)?)).data())
+ }
+ 
++/// The firmware address used by CPU_ON at boot. A GICv2 target mask
++/// identifies an interrupt interface and need not encode the MPIDR.
++pub(crate) fn secondary_mpidr(cpu: LogicalCpuId) -> Option<u64> {
++    BOOT_RESOURCES.get()?.slots.iter()
++        .find(|slot| slot.logical_id == cpu)
++        .map(|slot| slot.mpidr)
++}
++
+ /// Physical entry and context ID that resume `cpu` after a power-down.
+ pub(crate) fn resume_target(cpu: LogicalCpuId) -> Option<(usize, usize)> {
+     let resources = BOOT_RESOURCES.get()?;
+diff --git a/src/arch/aarch64/suspend.rs b/src/arch/aarch64/suspend.rs
+index a8e26e26c0859e9c39cfa96fa9b55d018a3c351b..09c899eba368da7c2ce83fbd651e7f0a06ebf823 100644
+--- a/src/arch/aarch64/suspend.rs
++++ b/src/arch/aarch64/suspend.rs
+@@ -434,15 +434,18 @@ pub fn system_suspend(arg: &[u8], token: &mut CleanLockToken) -> Result<usize> {
+ fn suspend_on_bsp(park_test: bool, token: &mut CleanLockToken) -> Result<usize> {
+     let me = PercpuBlock::current().cpu_id;
+     // Allocate and log before parking: a parked CPU may hold a lock.
+-    let others: Vec<(LogicalCpuId, u64)> = crate::percpu::all_percpu_blocks()
+-        .filter(|cpu| cpu.cpu_id != me)
+-        .map(|cpu| {
+-            (
+-                cpu.cpu_id,
+-                cpu.misc_arch_info.gic_affinity.load(Ordering::Acquire),
+-            )
++    // CPU IDs are published contiguously. Only include online CPUs and
++    // preflight all resume contexts while allocation can still take locks.
++    // PSCI addresses are the ones used at boot, independent of the GIC.
++    boot::resume_target(me).ok_or(Error::new(EOPNOTSUPP))?;
++    let others: Vec<(LogicalCpuId, u64)> = (1..crate::cpu_count())
++        .map(|id| {
++            let cpu = LogicalCpuId::new(id);
++            let mpidr = boot::secondary_mpidr(cpu).ok_or(Error::new(EOPNOTSUPP))?;
++            boot::resume_target(cpu).ok_or(Error::new(EOPNOTSUPP))?;
++            Ok((cpu, mpidr))
+         })
+-        .collect();
++        .collect::<Result<_>>()?;
+     info!("suspend: on CPU {}, parking {} CPUs", me, others.len());
+ 
+     let daif: u64;

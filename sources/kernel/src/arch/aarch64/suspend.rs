@@ -434,15 +434,18 @@ pub fn system_suspend(arg: &[u8], token: &mut CleanLockToken) -> Result<usize> {
 fn suspend_on_bsp(park_test: bool, token: &mut CleanLockToken) -> Result<usize> {
     let me = PercpuBlock::current().cpu_id;
     // Allocate and log before parking: a parked CPU may hold a lock.
-    let others: Vec<(LogicalCpuId, u64)> = crate::percpu::all_percpu_blocks()
-        .filter(|cpu| cpu.cpu_id != me)
-        .map(|cpu| {
-            (
-                cpu.cpu_id,
-                cpu.misc_arch_info.gic_affinity.load(Ordering::Acquire),
-            )
+    // CPU IDs are published contiguously. Only include online CPUs and
+    // preflight all resume contexts while allocation can still take locks.
+    // PSCI addresses are the ones used at boot, independent of the GIC.
+    boot::resume_target(me).ok_or(Error::new(EOPNOTSUPP))?;
+    let others: Vec<(LogicalCpuId, u64)> = (1..crate::cpu_count())
+        .map(|id| {
+            let cpu = LogicalCpuId::new(id);
+            let mpidr = boot::secondary_mpidr(cpu).ok_or(Error::new(EOPNOTSUPP))?;
+            boot::resume_target(cpu).ok_or(Error::new(EOPNOTSUPP))?;
+            Ok((cpu, mpidr))
         })
-        .collect();
+        .collect::<Result<_>>()?;
     info!("suspend: on CPU {}, parking {} CPUs", me, others.len());
 
     let daif: u64;

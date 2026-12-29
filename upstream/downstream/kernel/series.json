@@ -1,6 +1,6 @@
 {
   "base": "8f0e965e99856fc6215294663fa1a9d1018a7eb2",
-  "tree": "24c7955d1a1f1f1f2af2c34234d673b21704ba5c",
+  "tree": "4704e8101b35b16147e93e2c64e3cf9c926abde3",
   "patches": [
     {
       "file": "001-cpu-discovery-boot-interrupts-and-time.patch",
@@ -607,6 +607,12 @@
       "file": "101-gicv2-driver-completion.patch",
       "source": [
         "0728882fc3b3f28d4f62b8276870806abdcebd2b"
+      ]
+    },
+    {
+      "file": "102-psci-boot-mpidr.patch",
+      "source": [
+        "57879d01234df4dff2b5bd5296ee228cf29a58ff"
       ]
     }
   ]
