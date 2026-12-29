@@ -366,9 +366,15 @@ impl SchemeSync for InputScheme<'_> {
                 log::error!("display tried to read");
                 Err(SysError::new(EINVAL))
             }
+            // A replacement keyboard must inherit the existing lock
+            // state. Expose a snapshot without reading consumer events.
             Handle::Producer => {
-                log::error!("producer tried to read");
-                Err(SysError::new(EINVAL))
+                if let Some(byte) = buf.first_mut() {
+                    *byte = u8::from(self.caps_lock);
+                    Ok(1)
+                } else {
+                    Ok(0)
+                }
             }
             Handle::Control => {
                 log::error!("control tried to read");

@@ -1,5 +1,5 @@
 use std::fs::{File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, RawFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::{mem, slice};
@@ -181,6 +181,18 @@ pub struct ProducerHandle(File);
 impl ProducerHandle {
     pub fn new() -> io::Result<Self> {
         File::open("/scheme/input/producer").map(ProducerHandle)
+    }
+
+    /// Current Caps Lock state, including changes made by other
+    /// keyboards. Each read returns a fresh single-byte snapshot.
+    pub fn caps_lock(&mut self) -> io::Result<bool> {
+        let mut state = [0];
+        self.0.read_exact(&mut state)?;
+        match state[0] {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(io::Error::new(io::ErrorKind::InvalidData, "invalid lock state")),
+        }
     }
 
     pub fn write_event(&mut self, event: orbclient::Event) -> io::Result<()> {

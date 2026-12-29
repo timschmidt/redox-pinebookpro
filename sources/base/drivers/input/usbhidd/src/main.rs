@@ -176,16 +176,18 @@ fn main() -> Result<()> {
     let mut last_buttons = [false, false, false];
     let mut gamepad_state = HashMap::new();
     let leds = leds::Leds::find(&handler);
+    // A newly enumerated keyboard can join an existing input session.
+    // Keep local toggles as the fallback for an older inputd.
+    let snapshot = leds.as_ref().and_then(|_| display.caps_lock().ok());
+    let mut caps_lock = snapshot.unwrap_or(false);
     if let Some(leds) = leds.as_ref() {
-        // Start with the LEDs off, matching inputd's Caps Lock state.
-        let report = leds.report(false);
+        let report = leds.report(caps_lock);
         match device::requests::set_report(&handle, ReportTy::Output, leds.report_id(), u16::from(interface_num), &report) {
             Ok(()) => log::info!("keyboard LEDs: output report {report:02x?} accepted"),
             Err(err) => log::warn!("keyboard LEDs: output report {report:02x?} refused: {err}"),
         }
     }
-    let mut caps_lock = false;
-    let mut led_caps_lock = false;
+    let mut led_caps_lock = caps_lock;
     loop {
         let timer = time::Instant::now();
         report_reader::read(
@@ -210,6 +212,9 @@ fn main() -> Result<()> {
             &mut gamepad_state,
             &mut caps_lock,
         );
+        if snapshot.is_some() {
+            caps_lock = display.caps_lock().unwrap_or(caps_lock);
+        }
         if let Some(leds) = leds.as_ref().filter(|_| caps_lock != led_caps_lock) {
             led_caps_lock = caps_lock;
             let report = leds.report(caps_lock);

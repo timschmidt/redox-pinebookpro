@@ -12,9 +12,23 @@ from qemu_monitor import Monitor
 
 RETURN = b"suspend: back from SYSTEM_SUSPEND: Ok(())"
 INITIAL = b"keyboard LEDs: output report [00] accepted"
+LOCKED = b"keyboard LEDs: output report [02] accepted"
 ON = b"Caps Lock LED on"
 OFF = b"Caps Lock LED off"
 READ = b"\nPBP_USB_READ\n"
+
+
+LED = re.compile(rb"Caps Lock LED (?:on|off)(?=\n)")
+
+
+def caps_plan(index):
+    # Leave Caps Lock enabled through the first reset. Check both
+    # values at every generation and finish with the lock off.
+    if index == 0:
+        return INITIAL, [ON, OFF, ON]
+    if index == 1:
+        return LOCKED, [OFF, ON, OFF]
+    return INITIAL, [ON, OFF]
 
 
 def settings(polling):
@@ -69,6 +83,7 @@ class UsbHosts(Monitor):
         self.cycle = cycle
         self.generation = 0
         self.marker = b"PBP_USB_SECTOR_" + secrets.token_hex(16).encode()
+        self.led_keys = 0
         self.phase = "start"
         self.next_action = 0
 
@@ -110,19 +125,27 @@ class UsbHosts(Monitor):
         log = serial.rsplit(RETURN, 1)[-1]
         if b"controller offline after resume" in log or b"cannot set the keyboard LEDs" in log:
             raise ValueError("USB controller or LED request failed")
+        initial, plan = caps_plan(index)
         if self.phase == "enumeration":
-            if INITIAL not in log or b"SCSI initialized" not in log:
+            if (LOCKED if initial == INITIAL else INITIAL) in log:
+                raise ValueError(f"Caps Lock state lost in generation {index}")
+            if initial not in log or b"SCSI initialized" not in log:
                 return False
             if index and b"\nPBP_AWAKE\n" not in log:
                 return False
-            self.key("caps_lock")
-            self.phase = "LED on"
-            self.next_action = now + 0.2
-        elif self.phase == "LED on" and ON in log:
-            self.key("caps_lock")
-            self.phase = "LED off"
-            self.next_action = now + 0.3
-        elif self.phase == "LED off" and OFF in log:
+            self.phase = "LED"
+            self.led_keys = 0
+        if self.phase == "LED":
+            reports = LED.findall(log)
+            if reports != plan[:len(reports)] or len(reports) > self.led_keys:
+                raise ValueError(f"Unexpected Caps Lock transition in generation {index}")
+            if len(reports) < self.led_keys:
+                return False
+            if self.led_keys < len(plan):
+                self.key("caps_lock")
+                self.led_keys += 1
+                self.next_action = now + 0.25
+                return False
             path = f"/scheme/disk.usb-{self.storage}+{self.disk_port}-scsi/0"
             command = f"dd if={path} bs=512 count=1 && printf '%s_%s\\n' PBP USB_READ".encode()
             send(command + b"\r")
@@ -174,11 +197,16 @@ class UsbHosts(Monitor):
                 restored = f"{host}: host controller restored for resume {generation}\n".encode()
                 if log.count(restored) != 1 or log.index(restored) >= first_event:
                     return False
-        for event in (hid, disk, b"SCSI initialized", INITIAL, ON, OFF, self.marker, READ):
+        initial, plan = caps_plan(generation)
+        for event in (hid, disk, b"SCSI initialized", initial, self.marker, READ):
             if log.count(event) != 1:
                 return False
-        return (log.index(hid) < log.index(INITIAL) < log.index(ON) < log.index(OFF)
-                < log.index(self.marker) < log.index(READ)
+        reports = list(LED.finditer(log))
+        if ([m[0] for m in reports] != plan
+                or (LOCKED if initial == INITIAL else INITIAL) in log):
+            return False
+        return (log.index(hid) < log.index(initial) < reports[0].start()
+                < reports[-1].start() < log.index(self.marker) < log.index(READ)
                 and log.index(disk) < log.index(b"SCSI initialized") < log.index(self.marker))
 
     def shared_irq(self, serial):

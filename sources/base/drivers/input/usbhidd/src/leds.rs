@@ -1,6 +1,6 @@
 //! Keyboard lock LEDs: the Caps Lock LED follows Caps Lock, which inputd
-//! applies to letters. Num Lock and Scroll Lock have no effect in Redox, so
-//! their LEDs stay off.
+//! applies to letters. Synchronize at attachment and on keyboard reports.
+//! Num Lock and Scroll Lock have no effect in Redox, so their LEDs stay off.
 //!
 //! The LED output report comes from the keyboard's report descriptor (LED
 //! page 0x08: Num Lock 1, Caps Lock 2, Scroll Lock 3) and is sent with

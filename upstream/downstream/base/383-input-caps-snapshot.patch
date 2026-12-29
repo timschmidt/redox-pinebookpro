@@ -1,0 +1,102 @@
+diff --git a/drivers/input/usbhidd/src/leds.rs b/drivers/input/usbhidd/src/leds.rs
+index dc0ac5996bb29b3d5975ea754f99d67d2db93dd8..35a9ea35c71efe27549e022770c5bd3455509fe0 100644
+--- a/drivers/input/usbhidd/src/leds.rs
++++ b/drivers/input/usbhidd/src/leds.rs
+@@ -1,6 +1,6 @@
+ //! Keyboard lock LEDs: the Caps Lock LED follows Caps Lock, which inputd
+-//! applies to letters. Num Lock and Scroll Lock have no effect in Redox, so
+-//! their LEDs stay off.
++//! applies to letters. Synchronize at attachment and on keyboard reports.
++//! Num Lock and Scroll Lock have no effect in Redox, so their LEDs stay off.
+ //!
+ //! The LED output report comes from the keyboard's report descriptor (LED
+ //! page 0x08: Num Lock 1, Caps Lock 2, Scroll Lock 3) and is sent with
+diff --git a/drivers/input/usbhidd/src/main.rs b/drivers/input/usbhidd/src/main.rs
+index 23c1a60e609d8c1c6be07f06f3d6447f9e2370b8..0db46d42af75a2374c171c8b596ca5db1d2e2bfe 100644
+--- a/drivers/input/usbhidd/src/main.rs
++++ b/drivers/input/usbhidd/src/main.rs
+@@ -176,16 +176,18 @@ fn main() -> Result<()> {
+     let mut last_buttons = [false, false, false];
+     let mut gamepad_state = HashMap::new();
+     let leds = leds::Leds::find(&handler);
++    // A newly enumerated keyboard can join an existing input session.
++    // Keep local toggles as the fallback for an older inputd.
++    let snapshot = leds.as_ref().and_then(|_| display.caps_lock().ok());
++    let mut caps_lock = snapshot.unwrap_or(false);
+     if let Some(leds) = leds.as_ref() {
+-        // Start with the LEDs off, matching inputd's Caps Lock state.
+-        let report = leds.report(false);
++        let report = leds.report(caps_lock);
+         match device::requests::set_report(&handle, ReportTy::Output, leds.report_id(), u16::from(interface_num), &report) {
+             Ok(()) => log::info!("keyboard LEDs: output report {report:02x?} accepted"),
+             Err(err) => log::warn!("keyboard LEDs: output report {report:02x?} refused: {err}"),
+         }
+     }
+-    let mut caps_lock = false;
+-    let mut led_caps_lock = false;
++    let mut led_caps_lock = caps_lock;
+     loop {
+         let timer = time::Instant::now();
+         report_reader::read(
+@@ -210,6 +212,9 @@ fn main() -> Result<()> {
+             &mut gamepad_state,
+             &mut caps_lock,
+         );
++        if snapshot.is_some() {
++            caps_lock = display.caps_lock().unwrap_or(caps_lock);
++        }
+         if let Some(leds) = leds.as_ref().filter(|_| caps_lock != led_caps_lock) {
+             led_caps_lock = caps_lock;
+             let report = leds.report(caps_lock);
+diff --git a/drivers/inputd/src/lib.rs b/drivers/inputd/src/lib.rs
+index 3cff91366cceb13e8ef516b8f03dcbfcb17e3e71..10612d6813c9eaf30b6817e282d95f71657f22d1 100644
+--- a/drivers/inputd/src/lib.rs
++++ b/drivers/inputd/src/lib.rs
+@@ -1,5 +1,5 @@
+ use std::fs::{File, OpenOptions};
+-use std::io::{self, Write};
++use std::io::{self, Read, Write};
+ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, RawFd};
+ use std::os::unix::fs::OpenOptionsExt;
+ use std::{mem, slice};
+@@ -183,6 +183,18 @@ impl ProducerHandle {
+         File::open("/scheme/input/producer").map(ProducerHandle)
+     }
+ 
++    /// Current Caps Lock state, including changes made by other
++    /// keyboards. Each read returns a fresh single-byte snapshot.
++    pub fn caps_lock(&mut self) -> io::Result<bool> {
++        let mut state = [0];
++        self.0.read_exact(&mut state)?;
++        match state[0] {
++            0 => Ok(false),
++            1 => Ok(true),
++            _ => Err(io::Error::new(io::ErrorKind::InvalidData, "invalid lock state")),
++        }
++    }
++
+     pub fn write_event(&mut self, event: orbclient::Event) -> io::Result<()> {
+         let amount = self.0.write(&event)?;
+         assert!(amount == size_of::<orbclient::Event>());
+diff --git a/drivers/inputd/src/main.rs b/drivers/inputd/src/main.rs
+index d675422ba9055c6cd59fe7bfb4c2805269922d0f..3a8e2ac61aaf93aac4743f0af8cf1c8c7624e800 100644
+--- a/drivers/inputd/src/main.rs
++++ b/drivers/inputd/src/main.rs
+@@ -366,9 +366,15 @@ impl SchemeSync for InputScheme<'_> {
+                 log::error!("display tried to read");
+                 Err(SysError::new(EINVAL))
+             }
++            // A replacement keyboard must inherit the existing lock
++            // state. Expose a snapshot without reading consumer events.
+             Handle::Producer => {
+-                log::error!("producer tried to read");
+-                Err(SysError::new(EINVAL))
++                if let Some(byte) = buf.first_mut() {
++                    *byte = u8::from(self.caps_lock);
++                    Ok(1)
++                } else {
++                    Ok(0)
++                }
+             }
+             Handle::Control => {
+                 log::error!("control tried to read");

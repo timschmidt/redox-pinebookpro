@@ -198,12 +198,25 @@ with the boot menu timeout. Use a fresh build without an existing
 separately and removes both temporary disks on exit.
 
 In each of generations 0, 1 and 2 the runner waits for the keyboard
-and disk class drivers, sends Caps Lock twice
-and checks that the keyboard accepts LED on and off. It reads a sector
+and disk class drivers and checks both LED transitions. It deliberately
+leaves Caps Lock on through the first sleep and off through the second.
+The initial output reports on the QEMU keyboard must be `00`, `02`, then
+`00`, in that order. It reads a sector
 with a new per-run marker from an 8 MiB read-only USB disk. Only then
 does it proceed. Each host must show its own completion status during
 an interrupt in every generation. Both hosts must restart and attach
 fresh class drivers on both wakes.
+
+The `inputd` producer file supplies a one-byte Caps Lock snapshot on
+each read (0 or 1). A new HID keyboard reads it at attachment and after
+processing keyboard reports. Changes on another device reach an idle
+keyboard on its next report. With an older input service the driver
+falls back to local state after one failed read.
+
+The old driver acknowledged `00` at the first wake with the lock still
+on. The updated keyboard driver passed both cycles with shared PCI
+interrupts on USB 2 (88.95 s) and USB 3 (84.58 s). The USB 3 polling
+control also preserved the lock state (96.68 s).
 
 The December 29 trial passed in 24.02 s. The shared interrupt run with
 the EFI environment file passed in 29.77 s. See `usb2_resume_verified`,

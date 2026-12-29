@@ -10,7 +10,10 @@ import unittest
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from usb_host_probe import INITIAL, OFF, ON, READ, RETURN, UsbHosts, settings, usb_image
+from usb_host_probe import INITIAL, LOCKED, OFF, ON, READ, RETURN, UsbHosts, settings, usb_image
+
+
+REPORTS = [(INITIAL, ON, OFF, ON), (LOCKED, OFF, ON, OFF), (INITIAL, ON, OFF)]
 
 
 class UsbCycles(unittest.TestCase):
@@ -29,7 +32,7 @@ class UsbCycles(unittest.TestCase):
             log += f"{name}completion interrupt in generation {generation}\n".encode()
         log += (b"USB HID driver spawned with scheme `usb.pci-0000-00-02.0_ohci`\n"
                 b"USB SCSI driver spawned with scheme `usb.pci-0000-00-03.0_ehci`\n"
-                b"SCSI initialized\n" + INITIAL + b"\n")
+                b"SCSI initialized\n" + REPORTS[generation][0] + b"\n")
         if generation:
             log += b"\nPBP_AWAKE\n"
         return log
@@ -63,14 +66,15 @@ class UsbCycles(unittest.TestCase):
         speed = name + b": port 2 speed ID 4\n"
         attach = (speed + b"USB SCSI driver spawned with scheme `" + name + b"`, port 2, protocol 80\n"
                   b"USB HID driver spawned with scheme `" + name + b"`, port 5, interface 0\n"
-                  b"SCSI initialized\n" + INITIAL + b"\n" + ON + b"\n" + OFF + b"\n" + host.marker + READ)
+                  b"SCSI initialized\n")
+        cycles = [attach + b"\n".join(leds) + b"\n" + host.marker + READ for leds in REPORTS]
         irq = name + b": completion interrupt in generation "
-        log = irq + b"0\n" + attach
-        polled = name + b": polling event ring\n" + attach
+        log = irq + b"0\n" + cycles[0]
+        polled = name + b": polling event ring\n" + cycles[0]
         for n in (b"1", b"2"):
             restored = RETURN + b"\n" + name + b": host controller restored for resume " + n + b"\n"
-            log += restored + irq + n + b"\n" + attach
-            polled += restored + attach
+            log += restored + irq + n + b"\n" + cycles[int(n)]
+            polled += restored + cycles[int(n)]
         self.assertTrue(host.verified(log))
         self.assertFalse(host.verified(polled))
         self.assertFalse(host.verified(log.replace(irq + b"1", irq + b"0")))
@@ -136,11 +140,11 @@ class UsbCycles(unittest.TestCase):
 
     def test_one_missing_irq_or_a_reused_marker_fails_the_whole_boot(self):
         self.usb.phase = "done"
-        cycles = [self.enumeration(i) + ON + b"\n" + OFF + b"\nunique-media" + READ
-                  for i in range(3)]
+        cycles = [self.enumeration(i) + b"\n".join(leds[1:]) + b"\nunique-media" + READ
+                  for i, leds in enumerate(REPORTS)]
         log = RETURN.join(cycles)
         self.assertTrue(self.usb.verified(log))
-        for event in (INITIAL, ON, OFF, b"unique-media", READ, b"SCSI initialized",
+        for event in (INITIAL, LOCKED, ON, OFF, b"unique-media", READ, b"SCSI initialized",
                       b"02.0_ohci: completion", b"03.0_ehci: completion",
                       b"02.0_ohci: host controller", b"03.0_ehci: host controller",
                       b"generation 1", b"resume 2"):
@@ -148,6 +152,7 @@ class UsbCycles(unittest.TestCase):
                 self.assertFalse(self.usb.verified(log.replace(event, b"X", 1)))
         self.assertFalse(self.usb.verified(log + b"unique-media"))
         self.assertFalse(self.usb.verified(log.replace(OFF, ON)))
+        self.assertFalse(self.usb.verified(log.replace(LOCKED, INITIAL)))
         self.assertFalse(self.usb.verified(log + RETURN))
         self.assertFalse(self.usb.verified(log.replace(b"02.0_ohci", b"03.0_ehci")))
         self.assertFalse(self.usb.verified(log.replace(b"resume 2\n", b"resume 20\n")))
@@ -162,13 +167,12 @@ class UsbCycles(unittest.TestCase):
             if generation:
                 log += RETURN + b"\n"
             log += self.enumeration(generation)
-            self.assertFalse(self.usb.service(log, send))
-            self.assertFalse(self.usb.service(log, send))
-            self.assertEqual(self.usb.key.call_count, 2 * generation + 1)
-            log += ON + b"\n"
-            self.assertFalse(self.usb.service(log, send))
-            self.assertEqual(self.usb.key.call_count, 2 * generation + 2)
-            log += OFF + b"\n"
+            base = self.usb.key.call_count
+            for step, transition in enumerate(REPORTS[generation][1:], 1):
+                self.assertFalse(self.usb.service(log, send))
+                self.assertFalse(self.usb.service(log, send))
+                self.assertEqual(self.usb.key.call_count, base + step)
+                log += transition + b"\n"
             self.assertFalse(self.usb.service(log, send))
             self.assertIn(b"dd if=/scheme/disk.usb-usb.pci-0000-00-03.0_ehci+1-scsi/0", commands[-1])
             self.assertNotIn(self.usb.marker, commands[-1])
@@ -178,6 +182,14 @@ class UsbCycles(unittest.TestCase):
         self.assertEqual([c for c in commands if b"suspend" in c],
                          [b"count && suspend\r", b"suspend\r"])
         self.assertTrue(self.usb.verified(log))
+
+    def test_stale_lock_snapshot_stops_before_sending_a_key(self):
+        self.usb.phase = "resume"
+        send = Mock()
+        with self.assertRaisesRegex(ValueError, "Caps Lock state lost"):
+            self.usb.service(RETURN + self.enumeration(1).replace(LOCKED, INITIAL), send)
+        self.usb.key.assert_not_called()
+        send.assert_not_called()
 
     def test_never_send_suspend_on_a_failed_device_or_unverified_read(self):
         send = Mock()

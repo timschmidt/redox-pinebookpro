@@ -212,9 +212,13 @@ Closing only the original must leave uppercase input intact. Last close
 must deliver a Shift release before the next lowercase letter. The old
 driver sent another uppercase A with no release. The probe then overlaps
 two Shift keys and two sets of mouse buttons. It checks the exact events
-on each disconnect. Look for `PBP_INPUT_CLOSE`, `PBP_INPUT_OK` and
+on each disconnect. It also reads Caps Lock from the same producer
+before and after a toggle, then verifies both the state and uppercase
+mapping from a replacement producer. Look for `PBP_INPUT_CLOSE`,
+`PBP_INPUT_OK` and
 `input_verified`. The six-CPU run passed in 37.26 s and the single-CPU
-run in 23.30 s.
+run in 23.30 s. With the Caps Lock check added, the six-CPU test passed
+in 34.84 s.
 
 ## Use a local binary repository
 

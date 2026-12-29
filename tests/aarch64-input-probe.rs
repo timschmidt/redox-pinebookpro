@@ -14,6 +14,7 @@ const KEY: u64 = 1;
 const BUTTON: u64 = 3;
 const DOWN: u64 = 1 << 8;
 const SHIFT: u64 = 0x2a;
+const CAPS: u64 = 0x3a;
 const A: u64 = 0x1e;
 const LEFT: u64 = 1;
 const RIGHT: u64 = 4;
@@ -98,6 +99,35 @@ fn main() -> io::Result<()> {
     expect(
         &mut consumer,
         &[[KEY, 0, SHIFT], [BUTTON, 0, 0], [KEY, 0, A]],
+    )?;
+    let lock = |file: &mut File| -> io::Result<u8> {
+        let mut byte = [0];
+        file.read_exact(&mut byte)?;
+        Ok(byte[0])
+    };
+    let mut first = producer()?;
+    assert_eq!(lock(&mut first)?, 0);
+    send(&mut first, &[KEY, 0, DOWN | CAPS])?;
+    send(&mut first, &[KEY, 0, CAPS])?;
+    assert_eq!(lock(&mut first)?, 1);
+    drop(first);
+    let mut next = producer()?;
+    assert_eq!(lock(&mut next)?, 1);
+    send(&mut next, &a)?;
+    send(&mut next, &[KEY, 0, A])?;
+    send(&mut next, &[KEY, 0, DOWN | CAPS])?;
+    send(&mut next, &[KEY, 0, CAPS])?;
+    assert_eq!(lock(&mut next)?, 0);
+    expect(
+        &mut consumer,
+        &[
+            [KEY, 0, DOWN | CAPS],
+            [KEY, 0, CAPS],
+            [KEY, 65, DOWN | A],
+            [KEY, 65, A],
+            [KEY, 0, DOWN | CAPS],
+            [KEY, 0, CAPS],
+        ],
     )?;
     println!("PBP_INPUT_OK");
     Ok(())
