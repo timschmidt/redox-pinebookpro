@@ -1,5 +1,6 @@
 """Synthetic RK3399 boot inputs. No boot-area backup or downloads are required."""
 import hashlib
+import json
 import lzma
 from pathlib import Path
 import runpy
@@ -30,6 +31,21 @@ def elf(segments=SEGMENTS, machine=183, entry=0x40000):
 
 
 class BoardFirmware(unittest.TestCase):
+    def test_diagnostic_patch_belongs_to_the_pinned_tree(self):
+        path = PUBLIC["TRACE_PATCH"]
+        series = json.loads((path.parent / "series.json").read_text())
+        self.assertEqual(series["base"], PUBLIC["REVISION"])
+        self.assertEqual([item["file"] for item in series["patches"]], [path.name])
+        self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), PUBLIC["TRACE_PATCH_SHA"])
+        size, digest = PUBLIC["FILES"][PUBLIC["TRACE_FIT"]]
+        self.assertEqual(size, FW["FIT_BYTES"])
+        self.assertNotEqual(digest, FW["REFERENCE_SHA256"])
+        compile_bl31 = PUBLIC["compile_bl31"]
+        with patch.dict(compile_bl31.__globals__, TRACE_PATCH_SHA="0" * 64):
+            with patch("subprocess.run") as run, self.assertRaisesRegex(ValueError, "wake trace patch"):
+                compile_bl31(Path("."), Path("out"), {}, trace=True)
+            run.assert_not_called()
+
     def test_public_prefix_checks_input_and_each_extent(self):
         def digest(b):
             return hashlib.sha256(b).hexdigest()

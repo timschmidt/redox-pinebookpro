@@ -1,0 +1,116 @@
+From 18d336d7a34a0cf5fc61a910839d7f53528ebc95 Mon Sep 17 00:00:00 2001
+From: Timothy Schmidt <timschmidt@gmail.com>
+Date: Tue, 29 Dec 2026 05:43:42 -0500
+Subject: [PATCH] feat(rockchip): trace RK3399 wake sources on request
+
+By the time the non-secure caller returns from SYSTEM_SUSPEND the
+PMU wake status and group enables have been cleared. Log the falling
+edges, wake configuration, timeout count and pending status both
+before sleep and just before clearing the status on resume.
+
+Use the registered boot console only during each diagnostic and skip
+the trace if the platform has no UART. Keep this disabled by default.
+The default RK3399 release BL31 binary is unchanged in a comparison
+with the same compiler and timestamp. Cross-built both configurations.
+Hardware verification is pending.
+
+Assisted-by: OpenAI Codex
+---
+ docs/plat/rockchip.rst                 | 13 +++++++++++++
+ plat/rockchip/rk3399/drivers/pmu/pmu.c | 22 ++++++++++++++++++++++
+ plat/rockchip/rk3399/platform.mk       |  4 ++++
+ 3 files changed, 39 insertions(+)
+
+diff --git a/docs/plat/rockchip.rst b/docs/plat/rockchip.rst
+index 2e130a7..20948cb 100644
+--- a/docs/plat/rockchip.rst
++++ b/docs/plat/rockchip.rst
+@@ -49,6 +49,19 @@ Both need replacing the PLAT argument with the platform from above you
+ want to build for and the CROSS_COMPILE argument with you cross-
+ compilation toolchain.
+ 
++RK3399 wake diagnostics
++-----------------------
++
++Set ``RK3399_PM_TRACE=1`` when building BL31 to report the wake masks,
++pending wake sources, timeout count and GPIO0 falling edges during system
++suspend and resume. The first message follows sleep configuration. The
++second precedes the write that clears the wake status on resume. Compare
++both snapshots to identify bits already pending at entry.
++
++This option defaults to zero. It requires a working boot UART and a log
++level that includes NOTICE. Use it only for debugging with that UART
++reserved for the console. Serial output adds latency to both paths.
++
+ 
+ How to deploy
+ -------------
+diff --git a/plat/rockchip/rk3399/drivers/pmu/pmu.c b/plat/rockchip/rk3399/drivers/pmu/pmu.c
+index 7bdefcc..4a34de9 100644
+--- a/plat/rockchip/rk3399/drivers/pmu/pmu.c
++++ b/plat/rockchip/rk3399/drivers/pmu/pmu.c
+@@ -14,6 +14,7 @@
+ #include <bl31/bl31.h>
+ #include <common/debug.h>
+ #include <drivers/arm/gicv3.h>
++#include <drivers/console.h>
+ #include <drivers/delay_timer.h>
+ #include <drivers/gpio.h>
+ #include <lib/bakery_lock.h>
+@@ -1341,6 +1342,25 @@ void wdt_register_restore(void)
+ 	mmio_write_32(WDT1_BASE + 0x0c, 0x76);
+ }
+ 
++/* The last CPU owns the console here. Restore runtime scope before leaving. */
++static void trace_wakeup(const char *phase)
++{
++	if (!RK3399_PM_TRACE || (rockchip_get_uart_base() == 0U)) {
++		return;
++	}
++
++	console_switch_state(CONSOLE_FLAG_BOOT);
++	NOTICE("RK3399 PMU %s cfg1=0x%x cfg4=0x%x status=0x%x ticks=0x%x gpio0_neg=0x%x\n",
++	       phase,
++	       mmio_read_32(PMU_BASE + PMU_WKUP_CFG1),
++	       mmio_read_32(PMU_BASE + PMU_WKUP_CFG4),
++	       mmio_read_32(PMU_BASE + PMU_WAKEUP_STATUS),
++	       mmio_read_32(PMU_BASE + PMU_TIMEOUT_CNT),
++	       mmio_read_32(PMU_BASE + PMU_GPIO0_NEG_INT_ST));
++	console_flush();
++	console_switch_state(CONSOLE_FLAG_RUNTIME);
++}
++
+ int rockchip_soc_sys_pwr_dm_suspend(void)
+ {
+ 	uint32_t wait_cnt = 0;
+@@ -1369,6 +1389,7 @@ int rockchip_soc_sys_pwr_dm_suspend(void)
+ 		    BIT(PMU_CLR_GIC));
+ 	set_pmu_rsthold();
+ 	sys_slp_config();
++	trace_wakeup("suspend");
+ 
+ 	m0_configure_execute_addr(M0PMU_BINCODE_BASE);
+ 	m0_start();
+@@ -1453,6 +1474,7 @@ int rockchip_soc_sys_pwr_dm_resume(void)
+ 	 * NOTE: If the kernel needs to query this, we might want to stash it
+ 	 * somewhere.
+ 	 */
++	trace_wakeup("resume");
+ 	mmio_write_32(PMU_BASE + PMU_WAKEUP_STATUS, 0xffffffff);
+ 	mmio_write_32(PMU_BASE + PMU_WKUP_CFG4, 0x00);
+ 
+diff --git a/plat/rockchip/rk3399/platform.mk b/plat/rockchip/rk3399/platform.mk
+index a9ffdaf..00d0dd1 100644
+--- a/plat/rockchip/rk3399/platform.mk
++++ b/plat/rockchip/rk3399/platform.mk
+@@ -10,6 +10,10 @@ RK_PLAT_COMMON	:=	${RK_PLAT}/common
+ 
+ DISABLE_BIN_GENERATION	:=	1
+ 
++RK3399_PM_TRACE		?=	0
++$(eval $(call assert_boolean,RK3399_PM_TRACE))
++$(eval $(call add_define,RK3399_PM_TRACE))
++
+ PLAT_INCLUDES		:=	-I${RK_PLAT_COMMON}/			\
+ 				-I${RK_PLAT_COMMON}/include/		\
+ 				-I${RK_PLAT_COMMON}/aarch64/		\

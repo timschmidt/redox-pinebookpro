@@ -8,8 +8,9 @@ commit in its manifest. Changes retain the original authors and Claude
 trailers. Codex assisted with splitting, formatting, adapting context,
 dependency resolution and local testing. No issues or requests were filed.
 
-| Series | Scope and dependencies | Local Linux checks |
+| Series | Scope and dependencies | Local checks |
 | --- | --- | --- |
+| [trusted-firmware-a](trusted-firmware-a/) · [base](https://github.com/ARM-software/arm-trusted-firmware/commit/87cc230066271910096e025cf07376dba6c361d8) | Optional RK3399 wake diagnostics for v2.16.0 | [Release and trace builds](../../docs/firmware.md#optional-wake-trace), default BL31 unchanged, invalid flag rejected, checkpatch with sign-off check disabled. Hardware test pending. |
 | [pci_types](pci_types/) · [base](https://github.com/rust-osdev/pci_types/commit/eff856b6bab81adbe1bda0ab750009f3786cb8d3) | Conventional capability traversal, BAR sizes and MSI-X bounds, with regression tests. Codex assistance recorded in each patch. | Six tests, Clippy and rustdoc passed. |
 | [sed](uutils-sed/) · [base](https://github.com/uutils/sed/commit/a38db064da7ae422d35c9256093be898fcfca946) | NUL-delimited records, then case conversion. New cases follow existing upstream tests. | 1,214 passed, 2 ignored |
 | [diffutils](uutils-diffutils/) · [base](https://github.com/uutils/diffutils/commit/19a4449854e7daf49d6a3ce5094f32089b052271) | Compare and merge behavior, cmp limit, output styles. Formatting folded into the originating changes. | 1,158 passed |

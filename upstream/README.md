@@ -17,13 +17,15 @@ outside this inventory.
 
 | Location | Material | Validation |
 | --- | --- | --- |
-| [External](external/README.md) | 47 mail patches in ten series, including one legacy backport | All ten applied with `git am` in clean checkouts and matched their recorded trees. Nine passed AArch64 Redox type checking. |
+| [External](external/README.md) | 48 mail patches in eleven series, including one legacy backport | All eleven applied with `git am` in clean checkouts and matched their recorded trees. Nine passed AArch64 Redox type checking. TF-A cross-built with and without tracing. |
 | [Downstream](downstream/README.md) | 946 technical diffs in 20 series, including the build system | All 20 replayed against the recorded bases or empty trees. Review related diffs together. |
 | [Excluded](inventory.json) | uutils-awk and the Rust libc ABI change | Kept out of both sets. |
 
 These checks cover complete series. They do not certify every intermediate
 revision or boot a new image. The [reproducible port](../README.md) uses
-the original snapshots independently of this staging area.
+the original snapshots independently of this staging area. The optional
+[firmware wake trace](../docs/firmware.md#optional-wake-trace) uses the
+TF-A series directly.
 
 ## Eligibility
 

@@ -175,7 +175,8 @@ describes the individual edges in CFG0–3 and the group enables in CFG4.
 [TF-A v2.16.0](https://github.com/ARM-software/arm-trusted-firmware/blob/v2.16.0/plat/rockchip/rk3399/drivers/pmu/pmu.c#L887)
 sets the GPIO group bit before entering sleep. Its resume path clears
 the status and CFG4, so reading them later cannot tell us what woke
-the machine.
+the machine. The [optional TF-A wake trace](firmware.md#optional-wake-trace)
+captures those registers before the clear on a diagnostic build.
 
 The [foreground check](../README.md#serial-input-with-wi-fi-replies)
 runs `rk3399-powerd --check-wake` only. Keep the key released and avoid

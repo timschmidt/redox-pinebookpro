@@ -10,7 +10,7 @@ import subprocess
 import tempfile
 import uuid
 
-from board_firmware import FIT_START, LOADER_START, read_firmware
+from board_firmware import FIT_START, LOADER_START, TRACE_FIT, read_firmware
 from persistent_image import ROOT, image_tool, partitions, redoxfs, sha256
 
 SECTOR = 512
@@ -185,12 +185,17 @@ def verify_gpt(gpt, disk_id, parts):
             raise ValueError(f"Bad output partition {expected['name']}")
 
 
-def assemble(tmp, images, firmware, default, tries, sectors):
+def boot_regions(firmware, *, trace_wake=False):
+    fit = TRACE_FIT if trace_wake else "u-boot.itb"
+    return [(name, start, read_firmware(firmware, name)) for name, start in
+            [("loader.bin", LOADER_START), (fit, FIT_START)]]
+
+
+def assemble(tmp, images, firmware, default, tries, sectors, trace_wake=False):
     ab = len(images) == 2
     if not ab and (tries or default != "a"):
         raise ValueError("Slot settings require --slot-b")
-    blobs = [(name, start, read_firmware(firmware, name)) for name, start in
-             [("loader.bin", LOADER_START), ("u-boot.itb", FIT_START)]]
+    blobs = boot_regions(firmware, trace_wake=trace_wake)
     tool = image_tool()
     inputs = [inspect(path, tool, tmp / str(i), ab) for i, path in enumerate(images)]
     esp = inputs[0][0]
@@ -264,11 +269,14 @@ def main():
     parser.add_argument("--tries", type=int, default=0, help="trial boots of the other slot")
     parser.add_argument("--sectors", type=int, help="exact target disk size in 512-byte sectors")
     parser.add_argument("--firmware", type=Path, default=ROOT / ".build/board-firmware")
+    parser.add_argument("--trace-wake", action="store_true",
+                        help="select the diagnostic wake-trace FIT instead of the normal FIT")
     parser.add_argument("--output", type=Path, required=True, help="new image path, never a device")
     args = parser.parse_args()
     try:
         report = build(args.output, [args.image] + ([args.slot_b] if args.slot_b else []),
-                       args.firmware, default=args.default, tries=args.tries, sectors=args.sectors)
+                       args.firmware, default=args.default, tries=args.tries, sectors=args.sectors,
+                       trace_wake=args.trace_wake)
     except (OSError, ValueError, subprocess.CalledProcessError) as exc:
         parser.error(str(exc))
     print(f"{report['image_sha256']}  {args.output}")

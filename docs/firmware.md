@@ -56,6 +56,57 @@ Use [the board image builder](recovery.md) to place the verified
 files at the correct offsets in a fresh GPT image alongside the EFI
 and RedoxFS partitions.
 
+## Optional wake trace
+
+The [TF-A patch](../upstream/external/trusted-firmware-a/001-rk3399-wake-trace.patch)
+prints two PMU snapshots on the boot UART. It is a diagnostic for an
+[attended wake test](board-checks.md#one-attended-session). Its effect
+on wake timing and the physical console is untested. A working UART,
+safe external power and recovery media are essential before trying it.
+Use a spare boot device. A firmware change precedes EFI slot selection
+and the system slot watchdog cannot undo it.
+
+These commands only create local files. Both steps require explicit
+selection. The first also builds and verifies the usual `u-boot.itb`.
+Without the second `--trace-wake` the disk uses the usual FIT even if
+the firmware directory contains both.
+
+```sh
+work=.build/reproduction
+scripts/board_firmware.py --redox "$work/redox" --trace-wake \
+    --output "$work/trace-firmware"
+scripts/board_image.py --image "$work/redox/build/aarch64/minimal/harddrive.img" \
+    --firmware "$work/trace-firmware" --trace-wake --output "$work/wake-test.img"
+```
+
+The build applies the checked patch to a private TF-A export after
+building the reference firmware. The diagnostic uses its own build
+directory with `RK3399_PM_TRACE=1`. The disk manifest identifies
+`u-boot-wake-trace.itb` at byte 8,388,608. On December 29 the two
+minimal board images agreed at every byte outside the 952,320-byte FIT.
+
+| File | SHA-256 |
+| --- | --- |
+| bl31-wake-trace.elf | `70579d74de8c2f7c4a122a748965a40c397bbe1ff5253d7d59dbf336845c9dab` |
+| u-boot-wake-trace.itb | `36267138bfc06097e023f164f7524cb7d163d7a528fd3500a43ef43bb3cfe8b9` |
+
+Look for `RK3399 PMU suspend` after sleep setup and `RK3399 PMU resume`
+before TF-A clears the wake status. Compare the hexadecimal values.
+
+* `cfg1` bit 5 enables a falling edge on the Pinebook Pro's GPIO0_A5
+  power key. `gpio0_neg` records the GPIO0 falling-edge interrupt status.
+* `cfg4` bit 2 enables the GPIO wake group. Bit 10 enables timeout
+  wake. For a ten-second test the programmed `ticks` should be `0x50000`.
+* In `status`, look for newly set bits 2 (GPIO) and 10 (timeout).
+  A group indication cannot identify the key on its own. Retain the
+  full values, including any bits already pending before sleep.
+
+See the [RK3399 TRM wake status register](https://opensource.rock-chips.com/images/e/ee/Rockchip_RK3399TRM_V1.4_Part1-20170408.pdf#page=522)
+and the [awake register tests](board-checks.md#power-key-wake).
+Missing resume output alone cannot distinguish a failed UART restore
+from failure to wake. Check the kernel resume counter and the recovery
+paths separately. No deep sleep test runs as part of either build.
+
 ## Reference inputs and manual verification
 
 * Manjaro U-Boot 2021.10-2 for Pinebook Pro, built 2021-12-25 16:31:17

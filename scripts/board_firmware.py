@@ -23,12 +23,16 @@ PREFIX_SHA = "0420264479cd7781fe9e75a43e122fd84fa0c6526764df5acbc5b23745aea882"
 LOADER_START = 64 * 512
 FIT_START = 0x4000 * 512
 FIT_SIZE = 0x744 * 512
+TRACE_FIT = "u-boot-wake-trace.itb"
+TRACE_PATCH = ROOT / "upstream/external/trusted-firmware-a/001-rk3399-wake-trace.patch"
+TRACE_PATCH_SHA = "f437342a378b8bf8ad73a6b1833dfc47b70084366d9020febd10c7c25dd6fe94"
 # The first-stage file includes zero padding up to sector 0x4000.
 FILES = {
     "loader.bin": (FIT_START - LOADER_START,
                    "21591c14219a3f3802ce7c7334c2fbbb9669514f35e9f173c5a06db5ef1a7fd8"),
     "factory.itb": (FIT_SIZE, "f1069aedb30f91907fa4367ed2b4450d31f265177f48c4b8d10bae710e0e2485"),
     "u-boot.itb": (FIT_SIZE, "e58acf553533f5c240a141fbd72ad49477bdb2895765db51a6ad62aea6bd133e"),
+    TRACE_FIT: (FIT_SIZE, "36267138bfc06097e023f164f7524cb7d163d7a528fd3500a43ef43bb3cfe8b9"),
     "rk3399-pinebook-pro.dtb": (0x10fc8, "080e7eb23bea31e862c052748c2b334d81824f45d585223626474f51d48b4e6b"),
 }
 
@@ -109,6 +113,23 @@ def source_inputs(cache, offline):
     return loader, factory, source, dtc
 
 
+def compile_bl31(tree, build_dir, env, *, trace=False):
+    if trace:
+        patch = TRACE_PATCH.read_bytes()
+        if hashlib.sha256(patch).hexdigest() != TRACE_PATCH_SHA:
+            raise ValueError("Unexpected TF-A wake trace patch")
+        # This is an archive inside a possible enclosing Git checkout.
+        # Apply only to the exported TF-A tree.
+        subprocess.run(["git", "apply", "--whitespace=error-all", "-"], cwd=tree,
+                       env=env | {"GIT_CEILING_DIRECTORIES": str(tree.parent)},
+                       input=patch, check=True)
+    subprocess.run(["make", "-C", tree, "-j6", f"BUILD_BASE={build_dir}", "PLAT=rk3399",
+                    "CROSS_COMPILE=aarch64-unknown-redox-", "M0_CROSS_COMPILE=arm-none-eabi-",
+                    "BUILD_STRING=v2.16.0", 'BUILD_MESSAGE_TIMESTAMP="09:22:44, Dec 12 2026"',
+                    *(["RK3399_PM_TRACE=1"] if trace else []), "bl31"], env=env, check=True)
+    return build_dir / "rk3399/release/bl31/bl31.elf"
+
+
 def build(args):
     output = args.output.resolve()
     if output.exists() or args.output.is_symlink():
@@ -128,25 +149,29 @@ def build(args):
         # git archive omits submodule contents. Export both pinned trees.
         export(source, REVISION, tree)
         export(dtc, DTC_REVISION, tree / "contrib/dtc")
-        subprocess.run(["make", "-C", tree, "-j6", f"BUILD_BASE={work}/build", "PLAT=rk3399",
-                        "CROSS_COMPILE=aarch64-unknown-redox-", "M0_CROSS_COMPILE=arm-none-eabi-",
-                        "BUILD_STRING=v2.16.0", 'BUILD_MESSAGE_TIMESTAMP="09:22:44, Dec 12 2026"',
-                        "bl31"], env=env, check=True)
         result = work / "out"
         result.mkdir()
         (result / "loader.bin").write_bytes(loader)
         (result / "factory.itb").write_bytes(factory)
         elf = result / "bl31.elf"
-        shutil.copyfile(work / "build/rk3399/release/bl31/bl31.elf", elf)
+        shutil.copyfile(compile_bl31(tree, work / "build", env), elf)
         subprocess.run([ROOT / "scripts/rebuild-uboot-itb.py", "--require-reference",
                         "--extract-dtb", result / "rk3399-pinebook-pro.dtb",
                         result / "factory.itb", elf, result / "u-boot.itb"], env=env, check=True)
+        if args.trace_wake:
+            trace_elf = result / "bl31-wake-trace.elf"
+            shutil.copyfile(compile_bl31(tree, work / "trace", env, trace=True), trace_elf)
+            subprocess.run([ROOT / "scripts/rebuild-uboot-itb.py", result / "factory.itb",
+                            trace_elf, result / TRACE_FIT], env=env, check=True)
         for name in FILES:
-            read_firmware(result, name)
+            if name != TRACE_FIT or args.trace_wake:
+                read_firmware(result, name)
         manifest = dict(manjaro=MANJARO, prefix_bytes=PREFIX_SIZE, prefix_sha256=PREFIX_SHA,
                         tfa=TFA, revision=REVISION, dtc=DTC, dtc_revision=DTC_REVISION,
                         sha256={p.name: hashlib.sha256(p.read_bytes()).hexdigest()
                                 for p in sorted(result.iterdir())})
+        if args.trace_wake:
+            manifest["wake_trace_patch_sha256"] = TRACE_PATCH_SHA
         (result / "firmware.json").write_text(json.dumps(manifest, indent=2) + "\n")
         output.mkdir(mode=0o700)
         for path in result.iterdir():
@@ -160,6 +185,8 @@ def main():
     parser.add_argument("--redox", type=Path, default=ROOT / "redox", help="Redox build providing cross GCC")
     parser.add_argument("--cache", type=Path, default=ROOT / ".build/firmware-inputs")
     parser.add_argument("--offline", action="store_true", help="require all cached inputs")
+    parser.add_argument("--trace-wake", action="store_true",
+                        help="also build a separate diagnostic FIT with RK3399 PMU UART tracing")
     args = parser.parse_args()
     try:
         build(args)

@@ -6,6 +6,7 @@ import shutil
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
@@ -18,6 +19,17 @@ ESP = 262144
 
 
 class BoardTests(unittest.TestCase):
+    def test_wake_trace_is_selected_only_by_explicit_option(self):
+        def read(_, name):
+            return name.encode()
+
+        with patch.object(board, "read_firmware", side_effect=read):
+            regular = board.boot_regions(Path("."))
+            trace = board.boot_regions(Path("."), trace_wake=True)
+            self.assertEqual(regular[0], trace[0])
+            self.assertEqual(regular[1], ("u-boot.itb", board.FIT_START, b"u-boot.itb"))
+            self.assertEqual(trace[1], (board.TRACE_FIT, board.FIT_START, board.TRACE_FIT.encode()))
+
     def test_compact_and_full_size_layouts(self):
         for roots, sectors in [([A], None), ([A, B], None), ([B, A], 122142720)]:
             disk, size, parts = board.layout(roots, ESP, sectors)

@@ -1,0 +1,12 @@
+{
+  "base": "87cc230066271910096e025cf07376dba6c361d8",
+  "tree": "b9208490c301038b527b42f4301aef81f5f7866d",
+  "patches": [
+    {
+      "file": "001-rk3399-wake-trace.patch",
+      "source": [
+        "18d336d7a34a0cf5fc61a910839d7f53528ebc95"
+      ]
+    }
+  ]
+}

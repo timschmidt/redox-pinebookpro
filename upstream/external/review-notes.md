@@ -5,6 +5,21 @@ Unsent technical notes for the [external queue](README.md). Read the
 The patches carry their own commit messages. A human contributor must
 write any uutils correspondence. No maintainer has agreed to a proposal.
 
+## RK3399 firmware
+
+[**Trusted Firmware-A**](trusted-firmware-a/) · On a Pinebook Pro we
+can inspect the wake enables before SYSTEM_SUSPEND, but the PMU
+status and group masks have been cleared by the time Redox regains
+control. Would the platform maintainers consider an opt-in trace of
+the registers on entry and just before clearing them on resume?
+Please review the UART scope switch and the timing of both reads,
+especially on systems that share the boot UART.
+
+The disabled build matched the original v2.16.0 BL31 byte for byte
+with fixed build metadata. The enabled FIT still fits the original
+boot area. These are cross-build checks. No wake event has been
+captured using this firmware. See the [reproduction procedure](../../docs/firmware.md#optional-wake-trace).
+
 ## PCI devices
 
 [**pci_types**](pci_types/) · We use this crate for PCI enumeration
