@@ -121,6 +121,7 @@ Base `8f0e965e99856fc6215294663fa1a9d1018a7eb2`. [Replay manifest](series.json).
 | [114](114-aarch64-suspend-inhibit.patch) | Coordinate CPU parking and driver operations (Codex) | 609988833 |
 | [115](115-diagnostic-pl011.patch) | Select the correct lock-free status register on PL011 and DesignWare UARTs (Codex) | 3ef84ec37 |
 | [116](116-wait-for-idle.patch) | Let short driver activity settle before AArch64 suspend (Codex) | dbe53b8cd |
+| [117](117-freeze-deadline.patch) | Avoid periodic timer wakes during deadline-only light sleep (Codex) | a3b845fea |
 
 ### Review note for 100
 
@@ -331,3 +332,7 @@ The host tests cover nested holds and cancellation. On QEMU virt,
 held and duplicated descriptors still blocked parking, while two
 firmware sleeps with an active USB keyboard and disk completed.
 Physical deep sleep remains unverified on this revision.
+
+### Review note for 117
+
+With a one-second timeout, QEMU virt used to enter WFI 49 to 50 times. The new timer path did so once before and after a wake-SPI cycle on one and six CPUs with GICv3 and four CPUs with GICv2. The scheduler and ordinary sleeper timer keep their existing bounds. Battery impact is unmeasured.

@@ -194,14 +194,15 @@ class BootReports(unittest.TestCase):
 
     def test_freeze_requires_interrupt_between_two_timer_wakes(self):
         probe = runner["FreezeProbe"](None, "3", 6)
-        timer = b"suspend: freeze ended by timer after 1000 ms, 50 waits, 5 of 5 CPUs restarted\n"
-        spi = timer.replace(b"timer", b"interrupt").replace(b"1000", b"420")
+        timer = b"suspend: freeze ended by timer after 1000 ms, 1 waits, 5 of 5 CPUs restarted\n"
+        spi = timer.replace(b"timer", b"interrupt").replace(b"1000", b"420").replace(b"1 waits", b"21 waits")
         log = timer + spi + timer + b"PBP_RESUMES\n0\n"
         self.assertFalse(probe.verified(log))
         probe.index = 2
         self.assertTrue(probe.verified(log))
         for old, new in [(b"420", b"5000"), (b"1000", b"500"), (b"5 of 5", b"4 of 5"),
-                         (b"50 waits", b"0 waits"), (b"50 waits", b"4000 waits"),
+                         (b"1 waits", b"0 waits"), (b"1 waits", b"50 waits"),
+                         (b"21 waits", b"4000 waits"),
                          (b"interrupt", b"timer"), (b"RESUMES\n0", b"RESUMES\n1")]:
             with self.subTest(old=old):
                 self.assertFalse(probe.verified(log.replace(old, new)))

@@ -62,6 +62,10 @@ fn arm(config: &TimerConfig, cpu: usize, deadline: u64) {
     let delta = deadline
         .saturating_sub(now)
         .clamp(min, 2 * config.reload_count as u64) as u32;
+    program_delta(config, cpu, now, delta);
+}
+
+fn program_delta(config: &TimerConfig, cpu: usize, now: u64, delta: u32) {
     ARMED[cpu].store(now + delta as u64, Ordering::Relaxed);
     if config.use_virtual {
         unsafe { control_regs::vtmr_tval_write(delta) };
@@ -239,7 +243,14 @@ pub(crate) fn freeze(seconds: u8, wake: Option<u32>) -> Result<(u64, bool, u32)>
     let cpu = crate::cpu_id().get() as usize;
     let freq = u64::from(config.clk_freq);
     let span = freq * u64::from(seconds);
-    let step = 2 * u64::from(config.reload_count);
+    // No scheduler tick is due with the other CPUs parked. Without a
+    // wake SPI we can sleep until the deadline. TVAL is signed, so split
+    // long waits on platforms with a high counter frequency.
+    let step = if wake.is_some() {
+        2 * u64::from(config.reload_count)
+    } else {
+        i32::MAX as u64
+    };
     let result = irqchip::idle::with_timer(config.hwirq, wake, |signalled| {
         let start = counter();
         let mut waits = 0;
@@ -255,7 +266,7 @@ pub(crate) fn freeze(seconds: u8, wake: Option<u32>) -> Result<(u64, bool, u32)>
             if waits >= 1000 * u32::from(seconds) {
                 break Err(Error::new(syscall::EBUSY));
             }
-            arm(config, cpu, now.saturating_add(step.min(span - elapsed)));
+            program_delta(config, cpu, now, step.min(span - elapsed) as u32);
             unsafe { core::arch::asm!("dsb sy", "isb", "wfi", options(nostack, preserves_flags)) };
             waits += 1;
         }

@@ -1,6 +1,6 @@
 {
   "base": "8f0e965e99856fc6215294663fa1a9d1018a7eb2",
-  "tree": "64229e484e690156794505957b3b5a497cc5ebcc",
+  "tree": "48d000305889da30613549f3ee8f024dcfb333fa",
   "patches": [
     {
       "file": "001-cpu-discovery-boot-interrupts-and-time.patch",
@@ -697,6 +697,12 @@
       "file": "116-wait-for-idle.patch",
       "source": [
         "dbe53b8cdd432f27b096b2497b7882cb23f9974e"
+      ]
+    },
+    {
+      "file": "117-freeze-deadline.patch",
+      "source": [
+        "a3b845feaa4c1d33368d0c7157ced447f7522950"
       ]
     }
   ]

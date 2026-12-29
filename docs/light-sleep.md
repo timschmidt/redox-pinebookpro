@@ -377,6 +377,13 @@ temporarily prioritizes the timer and sets the local priority mask
 so ordinary pending device interrupts cannot keep WFI returning
 immediately. It disables the timer interrupt while changing its
 priority, following the [Arm GIC specification](https://documentation-service.arm.com/static/67eaa4d098aa3c3b6eea7351#page=73).
+Timer-only waits use the requested deadline, splitting it only if the
+remaining interval exceeds the signed 32-bit timer range. A one-second
+request on six-core QEMU virt took 49–50 waits with the scheduler timer
+limit and one wait with the dedicated deadline. The four-core GICv2
+test also took one wait. See `freeze_waits` in the probe result.
+This counts WFI entries and does not measure battery savings.
+
 The kernel checks the optional `wake-spi=ID` for pending or active
 state at intervals of about 20 ms. Device drivers retain ownership
 of acknowledgement and completion. Normal timer delivery is rearmed

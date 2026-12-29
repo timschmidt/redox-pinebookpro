@@ -130,9 +130,13 @@ class FreezeProbe(IrqProbe):
         self.command(f"set_irq_in {self.gic} unnamed-gpio-in 255 {level}")
         self.index += 1
 
+    @staticmethod
+    def measurements(serial):
+        return re.findall(rb"suspend: freeze ended by (\w+) after (\d+) ms, (\d+) waits, "
+                          rb"(\d+) of (\d+) CPUs restarted", serial)
+
     def verified(self, serial):
-        wakes = re.findall(rb"suspend: freeze ended by (\w+) after (\d+) ms, (\d+) waits, "
-                           rb"(\d+) of (\d+) CPUs restarted", serial)
+        wakes = self.measurements(serial)
         if (self.index != 2 or [w[0] for w in wakes] != [b"timer", b"interrupt", b"timer"]
                 or b"\nPBP_RESUMES\n0\n" not in serial
                 or b"stuck at stage" in serial or b"SYSTEM_SUSPEND entry=" in serial):
@@ -140,7 +144,9 @@ class FreezeProbe(IrqProbe):
         for cause, ms, waits, up, total in wakes:
             if int(up) != self.aps or int(total) != self.aps or not 1 <= int(waits) <= 300:
                 return False
-            if cause == b"timer" and not 1000 <= int(ms) < 2500:
+            # A deadline-only request should enter WFI once on virt.
+            # Allow a few spurious returns, but reject a 20 ms poll loop.
+            if cause == b"timer" and (not 1000 <= int(ms) < 2500 or int(waits) > 4):
                 return False
             if cause == b"interrupt" and not 1 <= int(ms) < 4500:
                 return False
@@ -978,6 +984,8 @@ def boot(args, *, change=None, usb_image=None):
         "compiler_script_sha256": toolchain_sha256,
         "shared_irqs_verified": list(irq.IDS) if success and args.irq_test else [],
         "freeze_wake_verified": ["timer", "SPI 287", "timer"] if success and args.freeze_test else [],
+        "freeze_waits": ([int(row[2]) for row in FreezeProbe.measurements(clean)]
+                         if args.freeze_test else []),
         "nvme_probe_verified": args.nvme_probe if success else None,
         "nvme_access_verified": success and args.nvme_access,
         "nvme_limits_verified": success and args.nvme_limits,
