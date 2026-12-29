@@ -1,6 +1,6 @@
 {
   "base": "ab341ba4b18c0836ae41d56fe4b4697725901b15",
-  "tree": "9545df2253f2f35015159881dac28fa01be6666d",
+  "tree": "1d4db6545dbb85b097d858fa746657c1d7185792",
   "patches": [
     {
       "file": "001-aarch64-fix-sigentry-x1-x2-order-and-static-tlsdesc-offset-reentra.patch",
@@ -1540,6 +1540,12 @@
       "file": "254-fcntl-f-getlk-sends-the-request-range-and-reports-the-lock-s-start.patch",
       "source": [
         "49e53b55da4f7430fc9435b9a5e60846f26470de"
+      ]
+    },
+    {
+      "file": "255-static-phdrs.patch",
+      "source": [
+        "5be7699f090aeb4f776c6dd6e51bd66a9efdd8d8"
       ]
     }
   ]

@@ -266,7 +266,7 @@ pub unsafe extern "C" fn relibc_start_v1(
         #[cfg(target_os = "redox")]
         unsafe {
             let symtab = check_env(envp, b"LD_DEBUG=", b"symbols", b"all");
-            init_static_rdebug(sp, symtab)
+            init_static_rdebug(symtab)
         };
         init_array();
         if unsafe { crate::platform::logger::init().is_err() } {
@@ -320,38 +320,17 @@ fn check_env(
 }
 
 #[cfg(target_os = "redox")]
-unsafe fn init_static_rdebug(sp: &Stack, load_symtab: bool) {
+unsafe fn init_static_rdebug(load_symtab: bool) {
     use crate::ld_so::{
         debug::{_r_debug, read_exe_path},
-        dso::{DSO, ElfFile, ProgramHeader},
+        dso::{DSO, ElfFile},
         file::MmapFile,
     };
-    use object::{NativeEndian, elf, read::elf::ProgramHeader as _};
 
-    let auxv = sp.auxv().cast();
-    let at_phdr = unsafe { crate::platform::get_auxv_raw(auxv, redox_rt::auxv_defs::AT_PHDR) };
-    let at_phent = unsafe { crate::platform::get_auxv_raw(auxv, redox_rt::auxv_defs::AT_PHENT) };
-    let at_phnum = unsafe { crate::platform::get_auxv_raw(auxv, redox_rt::auxv_defs::AT_PHNUM) };
-
-    let (Some(phdr), Some(_), Some(phnum)) = (
-        at_phdr.filter(|&p| p != 0),
-        at_phent.filter(|&phent| phent == size_of::<ProgramHeader>()),
-        at_phnum,
-    ) else {
+    let Some(info) = crate::header::link::static_phdr_info() else {
         return;
     };
-
-    let base = {
-        let phdrs = unsafe { core::slice::from_raw_parts(phdr as *const ProgramHeader, phnum) };
-        phdrs
-            .iter()
-            .find(|ph| ph.p_type(NativeEndian) == elf::PT_PHDR)
-            .map_or(0, |ph| {
-                let p_vaddr = usize::try_from(ph.p_vaddr(NativeEndian)).expect("within bounds");
-                phdr.wrapping_sub(p_vaddr)
-            })
-    };
-
+    let base = info.dlpi_addr;
     let Some(name) = read_exe_path() else {
         return;
     };

@@ -5,6 +5,25 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+// libgcc needs to find the main executable's load range even in a static
+// program, where there is no dynamic linker or shared object list.
+static int
+find_main(struct dl_phdr_info *info, size_t size, void *data)
+{
+    (void)size;
+    if (!info->dlpi_name || !info->dlpi_phdr)
+        return -1;
+
+    uintptr_t pc = *(const uintptr_t *)data;
+    for (size_t i = 0; i < info->dlpi_phnum; ++i) {
+        const ElfW(Phdr) *ph = &info->dlpi_phdr[i];
+        uintptr_t start = info->dlpi_addr + ph->p_vaddr;
+        if (ph->p_type == PT_LOAD && pc >= start && pc - start < ph->p_memsz)
+            return 47;
+    }
+    return 0;
+}
+
 static int
 callback(struct dl_phdr_info *info, size_t size, void *data)
 {
@@ -45,6 +64,9 @@ callback(struct dl_phdr_info *info, size_t size, void *data)
 int
 main(void)
 {
+    uintptr_t pc = (uintptr_t)&find_main;
+    if (dl_iterate_phdr(find_main, &pc) != 47)
+        return EXIT_FAILURE;
     dl_iterate_phdr(callback, NULL);
 
     exit(EXIT_SUCCESS);

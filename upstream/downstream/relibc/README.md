@@ -259,3 +259,16 @@ Base `ab341ba4b18c0836ae41d56fe4b4697725901b15`. [Replay manifest](series.json).
 | [252](252-unistd-getdtablesize-and-sysconf-sc-open-max-follow-rlimit-nofile.patch) | unistd: getdtablesize and sysconf(_SC_OPEN_MAX) follow RLIMIT_NOFILE | d779c0dfc |
 | [253](253-posix-fallocate-no-lock.patch) | posix_fallocate: no lock | ae9781e0a |
 | [254](254-fcntl-f-getlk-sends-the-request-range-and-reports-the-lock-s-start.patch) | fcntl: F_GETLK sends the request range and reports the lock's start | 49e53b55d |
+| [255](255-static-phdrs.patch) | Return program headers for static executables (Codex) | 5be7699f0 |
+
+### Review note for 255
+
+GCC 13's new Redox unwinder looks up PT_GNU_EH_FRAME using
+`dl_iterate_phdr`. The static path returned before calling the callback,
+so `uw_init_context_1` aborted when audiod tried to capture a backtrace
+for an absent device. Please review the main executable's load bias,
+the empty name and the callback return value. TLS fields still use the
+same placeholders as the dynamic loader. The updated C test failed
+statically and passed dynamically before this change. Both passed after
+it in a six-CPU AArch64 guest. Rust backtrace capture and caught panics
+worked on the main thread and a spawned thread with the patched libc.

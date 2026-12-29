@@ -74,8 +74,8 @@
   "relibc": {
     "snapshot": "relibc",
     "base": "ab341ba4b18c0836ae41d56fe4b4697725901b15",
-    "tip": "49e53b55da4f7430fc9435b9a5e60846f26470de",
-    "changes": 278,
+    "tip": "5be7699f090aeb4f776c6dd6e51bd66a9efdd8d8",
+    "changes": 279,
     "claude_trailers": 278,
     "group": "downstream"
   },
