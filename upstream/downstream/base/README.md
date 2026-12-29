@@ -327,6 +327,7 @@ Base `9aa20b1a39cdbc55b7db23a798ef16e97ea1a198`. [Replay manifest](series.json).
 | [320](320-nvme-geometry.patch) | Validate NVMe discovery and transfer sizes (Codex) | fd82acf2d |
 | [321](321-nvme-phase-ordering.patch) | Order NVMe completion loads after the phase tag (Codex) | a909a80da |
 | [322](322-pci-types.patch) | Use the checked pci_types configuration parser (Codex) | 162a47205 |
+| [323](323-pci-enumeration.patch) | Tolerate missing PCI configuration responses (Codex) | 527496ec8 |
 
 ### Review note for 298
 
@@ -661,3 +662,15 @@ override once a released dependency covers these cases.
 Six mocked library tests, Clippy and documentation passed. The base
 workspace built its AArch64 drivers and booted on QEMU with DT GICv2
 virtio devices and an ACPI GICv3 shared NVMe and NIC interrupt.
+
+### Review note for 323
+
+A device can disappear between ID, header type and BAR reads.
+Please review the reserved ID handling, header recheck and ROM mask
+path. Avoiding duplicate bus numbers also bounds a scan through
+bridges that refer to each other.
+
+An AArch64 QEMU boot using ACPI passed with a GPU and virtio disk
+sharing an interrupt. A DT guest booted after a secondary NVMe
+controller returned an I/O error. These runs check ordinary
+enumeration and do not simulate removal during a register read.

@@ -1,6 +1,6 @@
 {
   "base": "9aa20b1a39cdbc55b7db23a798ef16e97ea1a198",
-  "tree": "e18631cbd82fb3a4b1f5f41b9efe1f7f68a1c197",
+  "tree": "c692530fa49a3d36561e019cf1ee00b28e5a7509",
   "patches": [
     {
       "file": "001-hwd-only-start-pcid-when-the-device-tree-has-an-ecam-pci-host.patch",
@@ -1964,6 +1964,12 @@
       "file": "322-pci-types.patch",
       "source": [
         "162a472055a914430d99b1c480cbf6596072de09"
+      ]
+    },
+    {
+      "file": "323-pci-enumeration.patch",
+      "source": [
+        "527496ec82598d441b2b611be8f3f0da7525946e"
       ]
     }
   ]
