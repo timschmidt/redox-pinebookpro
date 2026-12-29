@@ -355,6 +355,7 @@ Base `9aa20b1a39cdbc55b7db23a798ef16e97ea1a198`. [Replay manifest](series.json).
 | [348](348-rk808-ldo-selectors.patch) | RK808 fixed regulator selectors (Codex) | 2c6a68383 |
 | [349](349-rk808-sleep-settings.patch) | RK808 suspend programming and restoration (Codex) | c5acde6c6 |
 | [350](350-sd-read-only-dma-probe.patch) | Make SD insertion a read-only operation (Codex) | 6688fb268 |
+| [351](351-resume-watch-errors.patch) | Expose failed reads of the kernel resume counter (Codex) | c4969e2ea |
 
 ### Review note for 298
 
@@ -919,3 +920,7 @@ Please check the scope of the test-only rails-off group on Pinebook Pro and the 
 ### Review note for 350
 
 Review the reduced IDMAC qualification on card insertion. Writes still use DMA for normal requests. The new standalone driver test rejects write commands during the probe and checks PIO fallback. The driver also cross-builds for AArch64. No media were changed.
+
+### Review note for 351
+
+The existing method still returns zero on failure. The additional operation preserves the error so callers can retry before performing hardware I/O. The host regression covers missing or invalid data, missed increments and wraparound.

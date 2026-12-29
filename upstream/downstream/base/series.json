@@ -1,6 +1,6 @@
 {
   "base": "9aa20b1a39cdbc55b7db23a798ef16e97ea1a198",
-  "tree": "57cef3f900b7503d8a20fce23cecf774077f5118",
+  "tree": "e369cb1d5250eeb1e3e219688a02b26a67d1eacf",
   "patches": [
     {
       "file": "001-hwd-only-start-pcid-when-the-device-tree-has-an-ecam-pci-host.patch",
@@ -2132,6 +2132,12 @@
       "file": "350-sd-read-only-dma-probe.patch",
       "source": [
         "6688fb268a65d8cfbe85168791a5c9aedc1a074a"
+      ]
+    },
+    {
+      "file": "351-resume-watch-errors.patch",
+      "source": [
+        "c4969e2eaa353c4b3d5e557c6bc7526bc300d527"
       ]
     }
   ]
