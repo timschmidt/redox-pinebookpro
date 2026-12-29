@@ -1,0 +1,106 @@
+# Redox binary inputs
+
+The [SHA-256 lock](redox/sha256.json) covers the files used to build on
+x86-64 Linux for AArch64 Redox. The [repository index](redox/repo.toml)
+and [public key](redox/id_ed25519.pub.toml) are the public copies from
+static.redox-os.org for the locked package set. The build never needs a
+copy of someone else's signing key. Each new builder creates its own
+key pair under `redox/build`.
+
+| Profile | Binary packages including split packages |
+| --- | ---: |
+| minimal | 16 |
+| desktop | 29 |
+| full | 74 |
+| Union | 85 |
+
+## Restore
+
+After [setup](../README.md#building-an-image), run these commands from
+the repository root. Default preparation downloads about 734 MiB from
+Redox. It checks every file and copies the pinned compiler archives
+into the new checkout. Cookbook checks signed package headers against
+the repository index when it imports the packages.
+
+```sh
+python3 scripts/image_inputs.py prepare
+python3 scripts/image_inputs.py verify
+export COOKBOOK_BINARY_REPO="$PWD/.build/image-inputs/pkg"
+```
+
+Keep the export in effect for every Make or Cookbook invocation. Without
+it, Cookbook uses its ordinary remote repository. The pinned index matters
+even for source packages. It determines when Cookbook falls back to a
+source build because a binary is unavailable.
+
+To download just one profile, build the host tool first. Additional
+`--profile` options extend the selection. Providing all three also
+checks that there are no unused entries in the lock.
+
+```sh
+(cd redox && make build/fstools.tag CONFIG_NAME=minimal)
+python3 scripts/image_inputs.py prepare --profile minimal
+export COOKBOOK_BINARY_REPO="$PWD/.build/image-inputs/pkg"
+```
+
+Retain a copy of `.build/image-inputs/` with the source revision used
+to create the images. The cache layout mirrors the public server.
+`prepare --offline` restores from a saved cache. Use `--cache PATH`
+to point at another copy and export the absolute path to its `pkg/`
+directory. Use `--redox PATH` for a separate generated build tree.
+`verify` reads the complete cache without modifying it or using the
+network. For a partial cache use `prepare --offline --profile minimal`
+or the corresponding profiles. Existing bytes that disagree with the
+lock stop preparation. Restore the matching cache or use a fresh directory
+if Redox has replaced the objects at their original URLs.
+
+The cache covers Redox binary inputs only. The host Rust toolchain,
+host build dependencies, Cargo crates, Git sources, source archives and
+board firmware have separate fetch steps. A cache restoration does not
+make the entire source build offline. Use a fresh checkout to avoid
+mixing previously compiled outputs or installed compilers into a build.
+
+## Refresh for a new upstream snapshot
+
+Use a separate, freshly generated Redox tree without earlier recipe
+outputs. Run `make prefix CONFIG_NAME=minimal` in it to obtain the
+intended compiler archives and build the host tools. Review their hashes
+against the corresponding toolchain SHA256SUM on static.redox-os.org.
+Use the same checkout throughout. Starting from the repository root,
+prefetch the resolved binary inputs without building source packages.
+
+```sh
+(
+    cd redox
+    unset COOKBOOK_BINARY_REPO
+    export TARGET=aarch64-unknown-redox
+    for profile in minimal desktop full; do
+        target/release/repo fetch --only-binaries --repo-binary \
+            --with-package-deps \
+            --filesystem="config/aarch64/pinebookpro/$profile.toml" || exit 1
+    done
+)
+python3 scripts/image_inputs.py capture --cache .build/next-cache --lock .build/next-lock
+python3 scripts/image_inputs.py prepare --offline --cache .build/next-cache \
+    --lock .build/next-lock --profile minimal --profile desktop --profile full
+```
+
+For a capture from an existing local mirror supply `--binary-repo PATH`
+or keep `COOKBOOK_BINARY_REPO` set. Capture visits only the source
+archives of tracked recipes, excluding locally signed build outputs.
+Check the index, public key, package changes and all three builds before
+replacing the tracked lock. Keep prior caches with their respective
+commits. Never publish a builder's `redox/build/` or a running disk.
+
+## Regression checks
+
+```sh
+python3 tests/test_image_inputs.py
+# After building minimal with the export above
+python3 scripts/test-package-cache.py
+```
+
+The second command runs the real Cookbook in temporary offline trees.
+It checks a source fallback, a valid cached package, missing files,
+a mismatched metadata record, a different signed package and a missing
+index.

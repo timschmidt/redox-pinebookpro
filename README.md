@@ -80,6 +80,8 @@ as your regular user with access to `/dev/fuse`.
 ```sh
 # From the checkout root. Full needs Autoconf 2.69 and X11 macros.
 scripts/build-host-tools.sh
+python3 scripts/image_inputs.py prepare
+export COOKBOOK_BINARY_REPO="$PWD/.build/image-inputs/pkg"
 
 cd redox
 export PATH="$PWD/../.build/bin:$PATH"
@@ -102,11 +104,13 @@ includes the desktop, development tools, applications, games and SD card
 mount. The smaller profiles build the same kernel, bootloader, base,
 relibc, RedoxFS and board firmware recipes but use more upstream binaries.
 
-The build downloads cross-compilers from static.redox-os.org, upstream
-packages, Git and Cargo dependencies, source archives and firmware.
-`redox/cookbook.lock` records Git revisions from the development build.
-Upstream binary packages and compiler downloads can change, so image
-hashes can differ. `harddrive.img` contains the UEFI loader and a persistent
+The [binary input lock](inputs/README.md) pins the three cross-compiler
+archives, the Redox public key, package index, metadata and signed
+packages. Preserve the verified cache in case files at static.redox-os.org
+change. The build also fetches Git and Cargo dependencies, source archives
+and firmware. `redox/cookbook.lock` records recipe Git revisions. Locally
+generated signing keys and filesystem identifiers can change the image
+hash. `harddrive.img` contains the UEFI loader and a persistent
 Redox filesystem. It needs an existing UEFI-capable U-Boot on the board
 (see [Firmware](#firmware)). `make live CONFIG_NAME=minimal` builds a
 RAM-backed variant. Either loader toggles live mode with `l` at its prompt.
@@ -225,8 +229,10 @@ To try another snapshot without disturbing those trees, run
 `python3 scripts/setup-pinebookpro.py /absolute/path/to/new-build` and
 build from that directory's `redox/`. Run
 `scripts/build-host-tools.sh /absolute/path/to/new-build` in the original
-checkout first for the full image. Use the same exports as above from
-the new build's `redox/` directory. The helper checks the download hashes
+checkout first for the full image. From the original checkout, run
+`python3 scripts/image_inputs.py prepare --redox /absolute/path/to/new-build/redox`
+and export `COOKBOOK_BINARY_REPO` as above. Set `PATH` and `ACLOCAL_PATH`
+from the new build's `redox/` directory. The helper checks the download hashes
 and installs only under the destination's `.build`. libX11 and other
 recipes need both xorg-macros.m4 and xtrans.m4 when preparing sources,
 before Cookbook creates their target sysroots.
