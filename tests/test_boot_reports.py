@@ -32,6 +32,17 @@ class BootReports(unittest.TestCase):
         self.assertFalse(verified(log(success + [b"firmware_version=00000301"])))
         self.assertFalse(verified(log(success + [b"UNHANDLED EXCEPTION"])))
 
+    def test_auxiliary_firmware_is_checked_against_the_firmware_recipe(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            files = image_check["RecipeFiles"](root, "target", root / "scratch")
+            for recipe in ("rk3399-dptx-firmware", "brcmfmac43456-firmware"):
+                for name in image_check["FILES"][recipe]:
+                    expected = root / "recipes/firmware" / recipe / "target/target/stage" / name
+                    expected.parent.mkdir(parents=True, exist_ok=True)
+                    expected.write_bytes(b"test")
+                    self.assertEqual(files.file(recipe, name), expected)
+
     def test_split_package_uses_its_own_stage_in_the_parent_recipe(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

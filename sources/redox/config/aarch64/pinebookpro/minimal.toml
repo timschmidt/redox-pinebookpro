@@ -17,3 +17,4 @@ redoxfs = "source"
 pkgutils = "source"
 # Wi-Fi firmware for rk3399-wifid (recipes/firmware).
 brcmfmac43456-firmware = "source"
+rk3399-dptx-firmware = "source"

@@ -154,6 +154,7 @@ Base `f71658dfca2b978bee55a4c19d95ab926a948c21`. [Replay manifest](series.json).
 | [147](147-full-llvm-source.patch) | Select the patched LLVM stack for native builds on Pinebook Pro (Codex) | 139c72429 |
 | [148](148-winit-examples-lock.patch) | Lock the Winit examples before fetching dependencies (Codex) | dcea750ca |
 | [149](149-rk3399-dptx-firmware.patch) | Package the RK3399 DisplayPort transmitter firmware (Codex) | c4fcd3122 |
+| [150](150-pinebook-display-firmware.patch) | Install the display firmware on the three Pinebook Pro images (Codex) | 7796ab3e1 |
 
 ### Review note for 119
 
@@ -484,3 +485,7 @@ The lock targets the Redox Winit tree at 7b64401dd16c.
 ### Review note for 149
 
 Please review the new firmware package for the Cadence transmitter. Both the original firmware and its license are fetched from a pinned linux-firmware release and individually checked. I ran the recipe in a clean staging directory and compared the installed files byte for byte against the release. There is no boot service or automatic firmware loading in this patch.
+
+### Review note for 150
+
+Please review the board-only package selection with rk3399-dptx-firmware. All three profiles contain the same AArch64 driver. The three firmware and notice file checks are also exercised in this port's image tests. No automatic PD negotiation or DP activation is introduced. Hardware verification remains pending.

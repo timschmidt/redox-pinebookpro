@@ -21,9 +21,17 @@ FILES = {
         "usr/lib/drivers/xhcid", "usr/lib/drivers/usbhidd",
         "usr/lib/init.d/20_audiod.service",
         *(f"usr/lib/drivers/rk3399-{driver}" for driver in
-          ("audiod", "btd", "gpud", "mmcd", "powerd", "spinord", "wifid")),
+          ("audiod", "btd", "dpd", "gpud", "mmcd", "powerd", "spinord", "wifid")),
     ],
     "bootloader": ["usr/lib/boot/bootloader.efi"],
+    "brcmfmac43456-firmware": [
+        *(f"usr/lib/firmware/brcm/brcmfmac43456-sdio.{ext}" for ext in ("bin", "clm_blob", "txt")),
+        "usr/lib/firmware/brcm/BCM4345C5.hcd",
+    ],
+    "rk3399-dptx-firmware": [
+        "usr/lib/firmware/rockchip/dptx.bin",
+        "usr/share/licenses/rk3399-dptx-firmware/LICENCE.rockchip",
+    ],
     "kernel": ["usr/lib/boot/kernel"],
     "libgcc": ["usr/lib/libgcc_s.so.1"],
     "pkgutils": ["usr/bin/pkg"],

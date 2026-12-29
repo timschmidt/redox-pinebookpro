@@ -1,0 +1,33 @@
+diff --git a/config/aarch64/pinebookpro/desktop.toml b/config/aarch64/pinebookpro/desktop.toml
+index e020ba54075172233fce862a80a779e9262a50a8..9c9d898d044321d76546759cc622f5709093efcf 100644
+--- a/config/aarch64/pinebookpro/desktop.toml
++++ b/config/aarch64/pinebookpro/desktop.toml
+@@ -17,6 +17,7 @@ redoxfs = "source"
+ pkgutils = "source"
+ # Wi-Fi firmware for rk3399-wifid (recipes/firmware).
+ brcmfmac43456-firmware = "source"
++rk3399-dptx-firmware = "source"
+ # Launcher Wi-Fi picker and power scheme support.
+ orbutils = "source"
+ libxkbcommon = "binary"
+diff --git a/config/aarch64/pinebookpro/full.toml b/config/aarch64/pinebookpro/full.toml
+index 801ab3e962c7ba26308ff746f104314dd05de86e..9338f9187aad8063a80a22bda66265595042d0ab 100644
+--- a/config/aarch64/pinebookpro/full.toml
++++ b/config/aarch64/pinebookpro/full.toml
+@@ -22,6 +22,7 @@ relibc = "source"
+ mesa = "source"
+ sdl2 = "source"
+ brcmfmac43456-firmware = "source"
++rk3399-dptx-firmware = "source"
+ 
+ # Binary repository: tools
+ gawk = "binary"
+diff --git a/config/aarch64/pinebookpro/minimal.toml b/config/aarch64/pinebookpro/minimal.toml
+index bd72cca2192b34269f7e245f38361df826e5fb70..6d0a808b1d0d72c676f5223ba37d450ac45f723c 100644
+--- a/config/aarch64/pinebookpro/minimal.toml
++++ b/config/aarch64/pinebookpro/minimal.toml
+@@ -17,3 +17,4 @@ redoxfs = "source"
+ pkgutils = "source"
+ # Wi-Fi firmware for rk3399-wifid (recipes/firmware).
+ brcmfmac43456-firmware = "source"
++rk3399-dptx-firmware = "source"

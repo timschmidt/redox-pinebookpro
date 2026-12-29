@@ -22,6 +22,7 @@ relibc = "source"
 mesa = "source"
 sdl2 = "source"
 brcmfmac43456-firmware = "source"
+rk3399-dptx-firmware = "source"
 
 # Binary repository: tools
 gawk = "binary"

@@ -8,7 +8,8 @@ assignment D contract, protected test setup and release rules.
 
 ## Transmitter firmware
 
-The Cookbook package `rk3399-dptx-firmware` fetches version 3.1 from
+All three Pinebook Pro profiles select the Cookbook package
+`rk3399-dptx-firmware`, which fetches version 3.1 from
 [linux-firmware 20250410](https://gitlab.com/kernel-firmware/linux-firmware/-/blob/20250410/WHENCE#L5939-5944).
 It installs the unmodified image and the matching
 [Rockchip notice](https://gitlab.com/kernel-firmware/linux-firmware/-/blob/20250410/LICENCE.rockchip).

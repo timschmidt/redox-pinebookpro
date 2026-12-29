@@ -1,6 +1,6 @@
 {
   "base": "f71658dfca2b978bee55a4c19d95ab926a948c21",
-  "tree": "ff63e6039a5a012eeea0f0b95954f3d7a1512de3",
+  "tree": "4b21b4625627c2074c2e0ca6a2a80731d2069320",
   "patches": [
     {
       "file": "001-src-cook-script-rs.patch",
@@ -1053,6 +1053,12 @@
       "file": "149-rk3399-dptx-firmware.patch",
       "source": [
         "c4fcd31222ff90f0346368ab45407b7b14123cef"
+      ]
+    },
+    {
+      "file": "150-pinebook-display-firmware.patch",
+      "source": [
+        "7796ab3e1d7623250e812642a87a87bd39c05f9f"
       ]
     }
   ]

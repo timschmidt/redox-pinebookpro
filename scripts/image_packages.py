@@ -24,7 +24,8 @@ class RecipeFiles:
 
     def directory(self, recipe):
         name = recipe.partition(".")[0]
-        category = {"libgcc": "libs", "openssl3": "libs", "orbutils": "gui",
+        category = {"rk3399-dptx-firmware": "firmware", "brcmfmac43456-firmware": "firmware",
+                    "libgcc": "libs", "openssl3": "libs", "orbutils": "gui",
                     "clang21": "dev", "llvm21": "dev", "lld21": "dev"}.get(name, "core")
         return self.redox / "recipes" / category / name / "target" / self.target
 
