@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Boot the port's live image in QEMU and verify serial login and timer wakeup."""
+"""Boot the port's disk image in QEMU and verify serial login and timer wakeup."""
 import argparse
 from datetime import datetime, timezone
 import hashlib
@@ -18,7 +18,7 @@ ROOT = Path(__file__).resolve().parent.parent
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--image", type=Path, default=ROOT / ".build/full-boot/redox-pinebookpro-live.img")
+    parser.add_argument("--image", type=Path, default=ROOT / "redox/build/aarch64/minimal/harddrive.img")
     parser.add_argument("--firmware", type=Path, default=ROOT / ".build/firmware-local/usr/share/edk2/aarch64/QEMU_EFI.silent.fd")
     parser.add_argument("--qemu", default=os.environ.get("QEMU_AARCH64") or shutil.which("qemu-system-aarch64")
                         or str(ROOT / ".build/qemu-local/usr/bin/qemu-system-aarch64"))
@@ -26,6 +26,8 @@ def main():
     parser.add_argument("--seconds", type=int, default=90)
     parser.add_argument("--gic-version", choices=("2", "3"), default="3")
     parser.add_argument("--acpi", choices=("off", "on"), default="off")
+    parser.add_argument("--disk", choices=("nvme", "virtio"), default="nvme",
+                        help="NVMe supports INTx on AArch64. virtio-blk currently needs MSI-X.")
     parser.add_argument("--cpus", type=int, default=1, help="requested and required online CPU count")
     debugger = parser.add_mutually_exclusive_group()
     debugger.add_argument("--gdb-port", type=int, help="optional GDB server on 127.0.0.1")
@@ -43,10 +45,11 @@ def main():
     if args.gdb_wait and args.gdb_port is None and not args.gdb_pipe:
         parser.error("--gdb-wait requires --gdb-port or --gdb-pipe")
     args.output.mkdir(parents=True, exist_ok=True)
+    disk = "nvme,drive=redox,serial=PBP0001" if args.disk == "nvme" else "virtio-blk-pci,drive=redox"
     command = [args.qemu, "-machine", f"virt,gic-version={args.gic_version},virtualization=on,acpi={args.acpi}",
                "-cpu", "cortex-a72", "-smp", str(args.cpus), "-m", "2048", "-bios", str(args.firmware),
                "-drive", f"if=none,id=redox,file={args.image},format=raw,snapshot=on",
-               "-device", "virtio-blk-pci,drive=redox", "-device", "ramfb", "-display", "none",
+               "-device", disk, "-device", "ramfb", "-display", "none",
                "-serial", "stdio", "-monitor", "none", "-nic", "none", "-no-reboot"]
     if args.gdb_port is not None:
         command += ["-gdb", f"tcp:127.0.0.1:{args.gdb_port}"]
@@ -141,7 +144,7 @@ def main():
             selector.close()
     limitations = []
     if b"MSI-X is not implemented on this architecture" in data:
-        limitations.append("The prebuilt PCI virtio-blk driver aborts on its unsupported AArch64 MSI-X path; root runs from RAM.")
+        limitations.append("PCI virtio-blk aborted on its unsupported AArch64 MSI-X path.")
     if b"NAME /usr/bin/uname" in data:
         limitations.append("uname aborted; the shell/timer test is incomplete.")
         success = False
@@ -159,6 +162,7 @@ def main():
     report = {
         "time_utc": datetime.now(timezone.utc).isoformat(),
         "platform": f"QEMU virt, GICv{args.gic_version}, ACPI {args.acpi}, Cortex-A72, {args.cpus} CPUs, UEFI EL2 to EL1",
+        "disk": args.disk,
         "requested_cpus": args.cpus,
         "online_cpus": online_cpus,
         "ap_sgi_timer_self_tests": ap_self_tests,

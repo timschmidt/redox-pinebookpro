@@ -108,6 +108,28 @@ Redox filesystem. It needs an existing UEFI-capable U-Boot on the board
 (see [Firmware](#firmware)). `make live CONFIG_NAME=minimal` builds a
 RAM-backed variant. Either loader toggles live mode with `l` at its prompt.
 
+### Boot-test an image without the board
+
+Install QEMU's AArch64 system emulator and AArch64 EDK II firmware.
+Run from the checkout root, changing the firmware path for your host.
+Use a fresh, unmodified test image with the build's default login.
+
+```sh
+profile=minimal  # or desktop or full
+python3 scripts/test-redox-qemu.py --cpus 6 \
+    --firmware /usr/share/edk2/aarch64/QEMU_EFI.silent.fd \
+    --image "redox/build/aarch64/$profile/harddrive.img" \
+    --output ".build/qemu-$profile"
+```
+
+The runner uses a temporary disk overlay, boots through UEFI on QEMU
+`virt` and checks six online CPUs, the secondary CPUs' interrupt and
+timer self-tests, serial login, `uname` and a timed sleep. See
+`result.json`, `serial.log` and `qemu.log` in the output directory.
+Emulated NVMe uses INTx. The optional `--disk virtio` reproduces an
+AArch64 MSI-X driver abort with persistent images. QEMU does not
+exercise RK3399 peripherals or verify graphical login.
+
 ## Source layout and updates
 
 See [patch staging](upstream/README.md) for component histories and upstream eligibility.
