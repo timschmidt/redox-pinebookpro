@@ -264,8 +264,9 @@ fn rk3399_setup(phys: usize) -> Result<(), String> {
                 false
             }
         });
-    if superspeed && tcphy == Some(0) {
-        TYPEC_PHY0.store(if flip { PHY0_REVERSE } else { PHY0_NORMAL }, Ordering::Relaxed);
+    if tcphy == Some(0) {
+        let mode = if !superspeed { PHY0_USB2 } else if flip { PHY0_REVERSE } else { PHY0_NORMAL };
+        TYPEC_PHY0.store(mode, Ordering::Relaxed);
     }
     if !superspeed {
         // usb3tousb2_en, usb3_host_disable on; usb3_host_port off.
@@ -319,10 +320,17 @@ fn replug_typec() -> std::io::Result<()> {
     std::fs::write(TYPEC, "replug")
 }
 
-pub fn watch_typec(controller: &Controller) {
-    let current = TYPEC_PHY0.load(Ordering::Relaxed);
-    if controller.rk3399 && controller.phys == 0xfe80_0000 && current != PHY0_USB2 {
-        typec::start(current == PHY0_REVERSE);
+fn configured_orientation() -> Option<bool> {
+    match TYPEC_PHY0.load(Ordering::Relaxed) {
+        PHY0_REVERSE => Some(true),
+        PHY0_NORMAL => Some(false),
+        _ => None,
+    }
+}
+
+pub fn watch_typec(power: std::sync::Arc<crate::xhci::Power>) {
+    if power.controller.as_ref().is_some_and(|c| c.rk3399 && c.phys == 0xfe80_0000) {
+        typec::start(power);
     }
 }
 

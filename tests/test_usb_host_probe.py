@@ -47,6 +47,30 @@ class UsbCycles(unittest.TestCase):
                     self.assertEqual(f.read(512), bytes(512))
             self.assertFalse(disk.exists())
 
+    def test_xhci_requires_superspeed_and_fresh_children_after_each_reset(self):
+        host = UsbHosts(Mock(), (4,), 2, b"count && ", b"suspend && ")
+        host.phase = "done"
+        host.marker = b"unique-media"
+        name = b"usb.pci-0000-00-04.0_xhci"
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as channels:
+            devices = host.devices(channels, tmp)
+            self.assertIn("qemu-xhci,id=xhc,addr=0x4", devices)
+            self.assertIn("usb-kbd,bus=xhc.0,port=1", devices)
+            self.assertIn("usb-storage,bus=xhc.0,port=2,drive=usbtest,removable=off", devices)
+        speed = name + b": port 2 speed ID 4\n"
+        attach = (speed + b"USB SCSI driver spawned with scheme `" + name + b"`, port 2, protocol 80\n"
+                  b"USB HID driver spawned with scheme `" + name + b"`, port 5, interface 0\n"
+                  b"SCSI initialized\n" + INITIAL + b"\n" + ON + b"\n" + OFF + b"\n" + host.marker + READ)
+        log = attach
+        for n in (b"1", b"2"):
+            log += RETURN + b"\n" + name + b": host controller restored for resume " + n + b"\n" + attach
+        self.assertTrue(host.verified(log))
+        for before, after in ((speed, b""), (speed, speed * 2), (b"ID 4", b"ID 3"),
+                              (b"port 5,", b"port 6,"), (b"port 2,", b"port 1,"),
+                              (b"USB HID", b"USB"), (b"USB SCSI", b"USB"), (b"resume 2", b"resume 1")):
+            with self.subTest(event=before):
+                self.assertFalse(host.verified(log.replace(before, after, 1)))
+
     def test_shared_irq_needs_all_owners(self):
         def event(owner):
             return (f"2026-12-29 [@pcid_interface::driver_interface INFO] {owner}: "

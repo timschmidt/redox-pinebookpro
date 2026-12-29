@@ -18,3 +18,5 @@ for test in tests/rk3399_{i2c,wake,battery}.rs \
     rustc --edition=2021 --test "$test" -o "$scratch/check"
     "$scratch/check" "$@"
 done
+rustc --edition=2018 --test sources/base/drivers/usb/xhcid/src/xhci/transfer/guarded.rs -o "$scratch/check"
+"$scratch/check" "$@"

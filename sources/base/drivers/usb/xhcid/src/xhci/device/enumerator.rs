@@ -170,7 +170,14 @@ impl<const N: usize> DeviceEnumerator<N> {
     pub fn run(&mut self) {
         loop {
             debug!("Start Device Enumerator Loop");
-            let request = match self.request_queue.recv_timeout(LINK_CHECK_PERIOD) {
+            let request = self.request_queue.recv_timeout(LINK_CHECK_PERIOD);
+            // No hold while waiting for a device to appear. Once awakened,
+            // keep the port powered through debounce, reset and enumeration.
+            let _access = self.hci.power.wait();
+            if !self.hci.power.is_online(&_access) {
+                return;
+            }
+            let request = match request {
                 Ok(req) => req,
                 Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
                     let ports = self.hci.ports.lock().unwrap().len();

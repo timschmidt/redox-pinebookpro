@@ -22,7 +22,6 @@ use std::sync::atomic;
 use std::{cmp, str};
 
 use common::io::Io;
-use futures::executor::block_on;
 use log::{info, trace};
 use redox_scheme::scheme::SchemeSync;
 use redox_scheme::{CallerCtx, OpenResult};
@@ -225,6 +224,7 @@ impl<const N: usize> Xhci<N> {
     /// - EISDIR           - This is a directory endpoint, but neither O_DIRECTORY nor O_STAT were passed.
     ///
     fn open_handle_top_level(&self, flags: usize) -> Result<Handle> {
+        let _access = self.power.access()?;
         if flags & O_DIRECTORY != 0 || flags & O_STAT != 0 {
             let mut contents = Vec::new();
 
@@ -423,10 +423,11 @@ impl<const N: usize> Xhci<N> {
     }
 }
 
-impl<const N: usize> SchemeSync for &Xhci<N> {
+impl<const N: usize> SchemeSync for &super::Host<N> {
     fn scheme_root(&mut self) -> Result<usize> {
-        let fd = self.next_handle.fetch_add(1, atomic::Ordering::Relaxed);
-        self.handles.insert(fd, Handle::SchemeRoot);
+        let hci = self.0.read().unwrap();
+        let fd = hci.next_handle.fetch_add(1, atomic::Ordering::Relaxed);
+        hci.handles.insert(fd, Handle::SchemeRoot);
         Ok(fd)
     }
     fn openat(
@@ -437,7 +438,11 @@ impl<const N: usize> SchemeSync for &Xhci<N> {
         fcntl_flags: u32,
         ctx: &CallerCtx,
     ) -> Result<OpenResult> {
-        let full_path = match *self.handles.get(&dirfd).ok_or(Error::new(EBADF))? {
+        let hci = self.0.read().unwrap();
+        if hci.halted.load(atomic::Ordering::Acquire) {
+            return Err(Error::new(syscall::ENODEV));
+        }
+        let full_path = match *hci.handles.get(&dirfd).ok_or(Error::new(EBADF))? {
             Handle::SchemeRoot => path_str.trim_start_matches('/').to_string(),
             Handle::Port(port_num, _) => {
                 let clean_path = path_str.trim_start_matches('/');
@@ -463,7 +468,7 @@ impl<const N: usize> SchemeSync for &Xhci<N> {
         //Once we have our scheme parsed into parameters, we can match on those parameters to
         //find the correct routine to open a handle
         let handle = match scheme_parameters {
-            SchemeParameters::TopLevel => self.open_handle_top_level(flags)?,
+            SchemeParameters::TopLevel => hci.open_handle_top_level(flags)?,
             SchemeParameters::DisplayPort => {
                 if flags & O_DIRECTORY != 0 {
                     return Err(Error::new(ENOTDIR));
@@ -473,38 +478,38 @@ impl<const N: usize> SchemeSync for &Xhci<N> {
                 }
                 Handle::DisplayPort(crate::platform::DisplayPort::open()?)
             }
-            SchemeParameters::Port(port_number) => self.open_handle_port(port_number, flags)?,
+            SchemeParameters::Port(port_number) => hci.open_handle_port(port_number, flags)?,
             SchemeParameters::PortDesc(port_number) => {
-                self.open_handle_port_descriptors(port_number, flags)?
+                hci.open_handle_port_descriptors(port_number, flags)?
             }
             SchemeParameters::PortState(port_number) => {
-                self.open_handle_port_state(port_number, flags)?
+                hci.open_handle_port_state(port_number, flags)?
             }
             SchemeParameters::PortReq(port_number) => {
-                self.open_handle_port_request(port_number, flags)?
+                hci.open_handle_port_request(port_number, flags)?
             }
             SchemeParameters::Endpoints(port_number) => {
-                self.open_handle_port_endpoints(port_number, flags)?
+                hci.open_handle_port_endpoints(port_number, flags)?
             }
             SchemeParameters::Endpoint(port_number, endpoint_number, handle_type) => {
-                self.open_handle_single_endpoint(port_number, endpoint_number, handle_type, flags)?
+                hci.open_handle_single_endpoint(port_number, endpoint_number, handle_type, flags)?
             }
             SchemeParameters::ConfigureEndpoints(port_number) => {
-                self.open_handle_configure_endpoints(port_number, flags)?
+                hci.open_handle_configure_endpoints(port_number, flags)?
             }
             SchemeParameters::AttachDevice(port_number) => {
-                self.open_handle_attach_device(port_number, flags)?
+                hci.open_handle_attach_device(port_number, flags)?
             }
             SchemeParameters::DetachDevice(port_number) => {
-                self.open_handle_detach_device(port_number, flags)?
+                hci.open_handle_detach_device(port_number, flags)?
             }
         };
 
-        let fd = self.next_handle.fetch_add(1, atomic::Ordering::Relaxed);
+        let fd = hci.next_handle.fetch_add(1, atomic::Ordering::Relaxed);
 
         trace!("OPENED {} to FD={}, handle: {:?}", full_path, fd, handle);
 
-        self.handles.insert(fd, handle);
+        hci.handles.insert(fd, handle);
 
         Ok(OpenResult::ThisScheme {
             number: fd,
@@ -513,7 +518,8 @@ impl<const N: usize> SchemeSync for &Xhci<N> {
     }
 
     fn fstat(&mut self, id: usize, stat: &mut Stat, _ctx: &CallerCtx) -> Result<()> {
-        let guard = self.handles.get(&id).ok_or(Error::new(EBADF))?;
+        let hci = self.0.read().unwrap();
+        let guard = hci.handles.get(&id).ok_or(Error::new(EBADF))?;
 
         stat.st_mode = match (&*guard).get_handle_type() {
             HandleType::Directory => MODE_DIR,
@@ -544,9 +550,10 @@ impl<const N: usize> SchemeSync for &Xhci<N> {
         mut buf: DirentBuf<&'buf mut [u8]>,
         opaque_offset: u64,
     ) -> Result<DirentBuf<&'buf mut [u8]>> {
+        let hci = self.0.read().unwrap();
         // Directory handles hold their listing as newline-separated names
         // (what read() returns); ls and readdir() need getdents.
-        let guard = self.handles.get(&id).ok_or(Error::new(EBADF))?;
+        let guard = hci.handles.get(&id).ok_or(Error::new(EBADF))?;
         let listing = match &*guard {
             Handle::TopLevel(ref list)
             | Handle::Port(_, ref list)
@@ -572,8 +579,9 @@ impl<const N: usize> SchemeSync for &Xhci<N> {
     }
 
     fn fpath(&mut self, fd: usize, buf: &mut [u8], _ctx: &CallerCtx) -> Result<usize> {
+        let hci = self.0.read().unwrap();
         FpathWriter::with(buf, "xhci", |w| {
-            let handle = self.handles.get(&fd).ok_or(Error::new(EBADF))?;
+            let handle = hci.handles.get(&fd).ok_or(Error::new(EBADF))?;
             write!(w, "{}", handle.to_path()).unwrap();
             Ok(())
         })
@@ -587,8 +595,9 @@ impl<const N: usize> SchemeSync for &Xhci<N> {
         _fcntl_flags: u32,
         _ctx: &CallerCtx,
     ) -> Result<usize> {
+        let hci = self.0.read().unwrap();
         let offset = offset as usize;
-        let mut guard = self.handles.get_mut(&fd).ok_or(Error::new(EBADF))?;
+        let mut guard = hci.handles.get_mut(&fd).ok_or(Error::new(EBADF))?;
         trace!(
             "READ fd={}, handle={:?}, buf=(addr {:p}, length {})",
             fd,
@@ -615,20 +624,20 @@ impl<const N: usize> SchemeSync for &Xhci<N> {
             Handle::SchemeRoot => Err(Error::new(EBADF)),
 
             &mut Handle::Endpoint(port_num, endp_num, ref mut st) => match st {
-                EndpointHandleTy::Ctl => self.on_read_endp_ctl(port_num, endp_num, buf),
+                EndpointHandleTy::Ctl => hci.on_read_endp_ctl(port_num, endp_num, buf),
                 EndpointHandleTy::Data => {
                     // A transfer may wait for the device indefinitely (bulk
                     // and interrupt IN): do not hold the handle table lock
                     // meanwhile, other threads serve the other handles.
                     drop(guard);
-                    block_on(self.on_read_endp_data(port_num, endp_num, buf))
+                    hci.block_on(hci.on_read_endp_data(port_num, endp_num, buf))
                 }
                 EndpointHandleTy::Root(_) => Err(Error::new(EBADF)),
             },
             Handle::DisplayPort(lease) => lease.read(buf, offset),
             &mut Handle::PortState(port_num) => {
-                let ps = self.port_states.get(&port_num).ok_or(Error::new(EBADF))?;
-                let ctx = self
+                let ps = hci.port_states.get(&port_num).ok_or(Error::new(EBADF))?;
+                let ctx = hci
                     .dev_ctx
                     .contexts
                     .get(ps.slot as usize)
@@ -653,7 +662,7 @@ impl<const N: usize> SchemeSync for &Xhci<N> {
             &mut Handle::PortReq(port_num, ref mut st) => {
                 let state = std::mem::replace(st, PortReqState::Tmp);
                 drop(guard); // release the lock
-                block_on(self.handle_port_req_read(fd, port_num, state, buf))
+                hci.block_on(hci.handle_port_req_read(fd, port_num, state, buf))
             }
         }
     }
@@ -665,7 +674,8 @@ impl<const N: usize> SchemeSync for &Xhci<N> {
         _fcntl_flags: u32,
         _ctx: &CallerCtx,
     ) -> Result<usize> {
-        let mut guard = self.handles.get_mut(&fd).ok_or(Error::new(EBADF))?;
+        let hci = self.0.read().unwrap();
+        let mut guard = hci.handles.get_mut(&fd).ok_or(Error::new(EBADF))?;
         trace!(
             "WRITE fd={}, handle={:?}, buf=(addr {:p}, length {})",
             fd,
@@ -676,34 +686,34 @@ impl<const N: usize> SchemeSync for &Xhci<N> {
 
         match &mut *guard {
             &mut Handle::ConfigureEndpoints(port_num) => {
-                block_on(self.configure_endpoints(port_num, buf))?;
+                hci.block_on(hci.configure_endpoints(port_num, buf))?;
                 Ok(buf.len())
             }
             &mut Handle::AttachDevice(port_num) => {
                 //TODO: accept some arguments in buffer?
-                block_on(self.attach_device(port_num))?;
+                hci.block_on(hci.attach_device(port_num))?;
                 Ok(buf.len())
             }
             &mut Handle::DetachDevice(port_num) => {
                 //TODO: accept some arguments in buffer?
-                block_on(self.detach_device(port_num))?;
+                hci.block_on(hci.detach_device(port_num))?;
                 Ok(buf.len())
             }
             &mut Handle::Endpoint(port_num, endp_num, ref ep_file_ty) => match ep_file_ty {
                 EndpointHandleTy::Ctl => {
                     drop(guard);
-                    block_on(self.on_write_endp_ctl(port_num, endp_num, buf))
+                    hci.block_on(hci.on_write_endp_ctl(port_num, endp_num, buf))
                 }
                 EndpointHandleTy::Data => {
                     drop(guard);
-                    block_on(self.on_write_endp_data(port_num, endp_num, buf))
+                    hci.block_on(hci.on_write_endp_data(port_num, endp_num, buf))
                 }
                 EndpointHandleTy::Root(_) => return Err(Error::new(EBADF)),
             },
             &mut Handle::PortReq(port_num, ref mut st) => {
                 let state = std::mem::replace(st, PortReqState::Tmp);
                 drop(guard); // release the lock
-                block_on(self.handle_port_req_write(fd, port_num, state, buf))
+                hci.block_on(hci.handle_port_req_write(fd, port_num, state, buf))
             }
             // TODO: Introduce PortReqState::Waiting, which this write call changes to
             // PortReqState::ReadyToWrite when all bytes are written.
@@ -712,6 +722,7 @@ impl<const N: usize> SchemeSync for &Xhci<N> {
     }
 
     fn on_close(&mut self, fd: usize) {
-        self.handles.remove(&fd);
+        let hci = self.0.read().unwrap();
+        hci.handles.remove(&fd);
     }
 }

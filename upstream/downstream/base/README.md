@@ -384,6 +384,7 @@ Base `9aa20b1a39cdbc55b7db23a798ef16e97ea1a198`. [Replay manifest](series.json).
 | [377](377-pci-irq-open.patch) | Report PCI interrupt routing and allow polling when unavailable (Codex) | 9b01b7096 |
 | [378](378-xhci-reset-ready.patch) | Wait for xHCI readiness before programming queues (Codex) | a2af8d188 |
 | [379](379-xhci-child-errno.patch) | Preserve the class driver launch error in xhcid (Codex) | 044221661 |
+| [380](380-xhci-resume.patch) | Restore the xHCI host after a system suspend (Codex) | 571293278 |
 
 ### Review note for 298
 
@@ -1100,3 +1101,7 @@ Could we share this reset path between initial setup and controller recovery? Th
 ### Review note for 379
 
 Could xhcid preserve spawn errors the way ohcid does? We observed a failed HID launch even though the executable was installed. The old mapping discarded the cause. Cross-built on AArch64 and checked HID and mass storage class launches in QEMU.
+
+### Review note for 380
+
+Could you review cancellation and DMA ownership across a reset? The reactor retains outstanding transfers until it has stopped and reset the controller, then releases the senders so workers can exit. Recovery retains the existing scheme root. Host tests check that pending input releases the suspend inhibitor and stale requests retain DMA until halt. A six-CPU AArch64 QEMU PCI host re-enumerated a keyboard and SuperSpeed disk after two real PSCI calls. The board DWC3 path needs hardware testing.

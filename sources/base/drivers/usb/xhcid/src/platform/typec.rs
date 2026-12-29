@@ -157,23 +157,55 @@ impl Connector {
 
 /// Own the shared PHY in one worker. Poll for detach even if a client
 /// stops reading, and wake immediately for open, status and close.
-pub(super) fn start(reverse: bool) {
+pub(super) fn start(power: std::sync::Arc<crate::xhci::Power>) {
     let (tx, rx) = mpsc::channel();
     let spawned = thread::Builder::new().name("typec".into()).spawn(move || {
-        let mut port = Connector {
-            reverse: Some(reverse),
-            active: None,
-        };
+        let mut port = Connector::default();
+        let mut generation = None;
+        let mut pending_close = None;
         loop {
             let interval = if port.active.is_some() { 50 } else { 500 };
-            match rx.recv_timeout(Duration::from_millis(interval)) {
-                Ok(request) => port.service(Some(request)),
-                Err(mpsc::RecvTimeoutError::Timeout) => port.service(None),
+            let request = match rx.recv_timeout(Duration::from_millis(interval)) {
+                Ok(request) => Some(request),
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    port.release();
+                    if let Ok(guard) = power.access() {
+                        if Some(guard.generation()) == generation {
+                            port.release();
+                        }
+                    }
                     break;
                 }
+            };
+            let access = match power.access() {
+                Ok(access) if super::configured_orientation().is_some() => access,
+                _ => {
+                    // Never stop an old mode on an inaccessible PHY. Retain
+                    // its close request in case only the counter read failed.
+                    match request {
+                        Some(Request::Open(tx)) => {
+                            let _ = tx.send(Err(Error::new(ENODEV)));
+                        }
+                        Some(Request::Status(_, tx)) => {
+                            let _ = tx.send(Err(Error::new(ENODEV)));
+                        }
+                        Some(Request::Close(token)) => pending_close = Some(token),
+                        None => {}
+                    }
+                    continue;
+                }
+            };
+            if generation != Some(access.generation()) {
+                port = Connector {
+                    reverse: super::configured_orientation(),
+                    active: None,
+                };
+                generation = Some(access.generation());
             }
+            if let Some(token) = pending_close.take() {
+                port.service(Some(Request::Close(token)));
+            }
+            port.service(request);
         }
     });
     match spawned {

@@ -4,6 +4,7 @@ use std::os::unix::io::AsRawFd;
 use std::sync::{Arc, Mutex};
 
 use common::io::Io as _;
+use common::resume::DeviceAccess;
 use crossbeam_channel::{Receiver, Sender};
 use event::RawEventQueue;
 use futures::channel::oneshot;
@@ -107,7 +108,7 @@ const SAFETY_NET_MS: usize = 50;
 /// Set while the reactor waits with nothing outstanding, and so without its
 /// safety net: a request registered then must wake it (see `kick_reactor`).
 static REACTOR_IDLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static KICK: std::sync::OnceLock<std::io::PipeWriter> = std::sync::OnceLock::new();
+static KICK: Mutex<Option<std::io::PipeWriter>> = Mutex::new(None);
 
 /// Wakes the reactor if it waits without a timeout. Otherwise a transfer
 /// submitted then would depend on its interrupt alone, and one missed
@@ -115,7 +116,7 @@ static KICK: std::sync::OnceLock<std::io::PipeWriter> = std::sync::OnceLock::new
 /// TCP traffic: every transfer waited, the reactor slept).
 fn kick_reactor() {
     if REACTOR_IDLE.swap(false, std::sync::atomic::Ordering::SeqCst) {
-        if let Some(kick) = KICK.get() {
+        if let Some(kick) = KICK.lock().unwrap().as_ref() {
             let _ = (&*kick).write(&[0]);
         }
     }
@@ -190,7 +191,7 @@ impl<const N: usize> IrqReactor<N> {
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
     }
-    fn run_polling(mut self) -> ! {
+    fn run_polling(&mut self) -> DeviceAccess {
         debug!("Running IRQ reactor in polling mode.");
         let hci_clone = Arc::clone(&self.hci);
 
@@ -207,6 +208,10 @@ impl<const N: usize> IrqReactor<N> {
 
         'trb_loop: loop {
             self.pause(last_activity);
+            let access = self.hci.power.wait();
+            if !self.hci.power.is_online(&access) {
+                return access;
+            }
 
             let mut event_ring = hci_clone.primary_event_ring.lock().unwrap();
 
@@ -247,7 +252,7 @@ impl<const N: usize> IrqReactor<N> {
         self.set_interrupt_enable(true);
     }
 
-    fn run_with_irq_file(mut self) -> ! {
+    fn run_with_irq_file(&mut self) -> DeviceAccess {
         debug!("Running IRQ reactor with IRQ file and event queue");
 
         let hci_clone = Arc::clone(&self.hci);
@@ -265,7 +270,7 @@ impl<const N: usize> IrqReactor<N> {
         let (mut kick_rx, kick_tx) =
             std::io::pipe().expect("xhcid irq_reactor: failed to create a pipe");
         let _ = syscall::fcntl(kick_rx.as_raw_fd() as usize, syscall::F_SETFL, syscall::O_NONBLOCK);
-        let _ = KICK.set(kick_tx);
+        *KICK.lock().unwrap() = Some(kick_tx);
         event_queue
             .subscribe(kick_rx.as_raw_fd() as usize, KICK_EVENT)
             .expect("xhcid irq_reactor: failed to subscribe to the wake pipe");
@@ -293,9 +298,19 @@ impl<const N: usize> IrqReactor<N> {
                 }
             }
             let event = event_queue
-                .next(waiting.then_some(SAFETY_NET_MS))
+                // The controller may wake in reset, with no interrupt
+                // to report a still-connected device. Check even at idle.
+                .next(Some(if waiting { SAFETY_NET_MS } else { 500 }))
                 .expect("xhcid irq_reactor: failed to read the event queue");
             REACTOR_IDLE.store(false, std::sync::atomic::Ordering::SeqCst);
+            let access = self.hci.power.wait();
+            if !self.hci.power.is_online(&access) {
+                *KICK.lock().unwrap() = None;
+                return access;
+            }
+            if !waiting && event.is_none() {
+                continue;
+            }
             if event.as_ref().is_some_and(|event| event.data == KICK_EVENT) {
                 let mut drain = [0u8; 64];
                 let _ = kick_rx.read(&mut drain);
@@ -704,12 +719,18 @@ impl<const N: usize> IrqReactor<N> {
         error!("TODO: grow event ring");
     }
 
-    pub fn run(self) -> ! {
-        if self.irq_file.is_some() {
-            self.run_with_irq_file();
+    pub fn run(mut self) -> (DeviceAccess, Option<InterruptVector>) {
+        let access = if self.irq_file.is_some() {
+            self.run_with_irq_file()
         } else {
-            self.run_polling();
-        }
+            self.run_polling()
+        };
+        // No new request can publish to a stale ring. After reset it
+        // is safe to wake sleeping workers by dropping their senders.
+        let access = self.hci.quiesce(access);
+        self.states.clear();
+        while self.irq_receiver.try_recv().is_ok() {}
+        (access, self.irq_file)
     }
 }
 

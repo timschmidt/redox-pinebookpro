@@ -19,7 +19,6 @@ use common::dma::Dma;
 use common::io::Io;
 use crossbeam_channel::{Receiver, Sender};
 use log::{debug, trace, warn};
-use pcid_interface::irq_helpers::InterruptVector;
 use pcid_interface::PciFunctionHandle;
 use syscall::error::Result;
 
@@ -27,6 +26,8 @@ use crate::usb;
 
 mod controller;
 mod device;
+mod power;
+pub(crate) use power::{Host, Power};
 pub mod scheme;
 mod transfer;
 
@@ -83,6 +84,9 @@ pub enum InterruptMethod {
 
 /// The eXtensible Host Controller Interface (XHCI) data structure
 pub struct Xhci<const N: usize> {
+    power: Arc<Power>,
+    layout: controller::Layout,
+    halted: std::sync::atomic::AtomicBool,
     // immutable
     /// The Host Controller Interface Capability Registers. These read-only registers specify the
     /// limits and capabilities of the host controller implementation (See XHCI section 5.3)
@@ -121,8 +125,6 @@ pub struct Xhci<const N: usize> {
 
     interrupt_method: InterruptMethod,
     pcid_handle: Mutex<Option<PciFunctionHandle>>,
-
-    irq_reactor: Mutex<Option<thread::JoinHandle<()>>>,
 
     irq_reactor_sender: Sender<NewPendingTrb>,
 
@@ -258,14 +260,4 @@ impl<const N: usize> Xhci<N> {
             false
         }
     }
-}
-pub fn start_irq_reactor<const N: usize>(hci: &Arc<Xhci<N>>, irq_file: Option<InterruptVector>) {
-    let hci_clone = Arc::clone(&hci);
-
-    debug!("About to start IRQ reactor");
-
-    *hci.irq_reactor.lock().unwrap() = Some(thread::spawn(move || {
-        debug!("Started IRQ reactor thread");
-        IrqReactor::new(hci_clone, irq_file).run()
-    }));
 }

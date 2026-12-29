@@ -427,7 +427,12 @@ retention and RTC timing still need the checks below.
    A size query alone can use cached metadata.
    After a successful timed wake, repeat with a
    [Mali job prepared before sleep](gpu.md#keeping-the-render-node-open-across-suspend).
-   If resume works, leave the Ethernet adapter attached for a cycle.
+   If resume works, repeat with the USB Ethernet adapter on each
+   [xHCI host](light-sleep.md#usb-3-hosts). Look for
+   `host controller restored for resume` for both `fe800000_xhci`
+   and `fe900000_xhci`, a new port speed report and a new class driver.
+   Compare the speed with the pre-sleep value. Try both plug
+   orientations on USB-C.
    Check that `/scheme/power/typec` reports the correct orientation
    and `vbus_out=1` again, then verify a transfer. In a separate cycle
    replace the adapter with a charger during sleep. Check that the

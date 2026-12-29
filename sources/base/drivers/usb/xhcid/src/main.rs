@@ -29,6 +29,7 @@ extern crate bitflags;
 
 use std::sync::Arc;
 
+use common::resume::DeviceAccess;
 use common::MemoryType;
 use pcid_interface::irq_helpers::{self, pci_try_allocate_interrupt_vector, InterruptVector};
 use pcid_interface::PciFunctionHandle;
@@ -36,7 +37,7 @@ use redox_scheme::scheme::register_sync_scheme;
 use redox_scheme::Socket;
 use scheme_utils::Blocking;
 
-use crate::xhci::{InterruptMethod, Xhci};
+use crate::xhci::{Host, InterruptMethod, Power, Xhci};
 
 // Declare as pub so that no warnings appear due to parts of the interface code not being used by
 // the driver. Since there's also a dedicated crate for the driver interface, those warnings don't
@@ -75,6 +76,7 @@ fn get_int_method(
 fn daemon_with_context_size<const N: usize>(
     daemon: daemon::Daemon,
     mut pcid_handle: PciFunctionHandle,
+    startup: (Arc<Power>, DeviceAccess),
 ) -> ! {
     let pci_config = pcid_handle.config();
 
@@ -100,7 +102,7 @@ fn daemon_with_context_size<const N: usize>(
 
     log::info!("XHCI {}", pci_config.func.display());
 
-    run::<N>(daemon, name, address, interrupt_method, irq_file, Some(pcid_handle))
+    run::<N>(daemon, name, address, interrupt_method, irq_file, Some(pcid_handle), startup)
 }
 
 /// Threads serving the scheme, i.e. transfers that can be pending at once.
@@ -113,6 +115,7 @@ fn run<const N: usize>(
     interrupt_method: InterruptMethod,
     irq_file: Option<InterruptVector>,
     pcid_handle: Option<PciFunctionHandle>,
+    (power, access): (Arc<Power>, DeviceAccess),
 ) -> ! {
     let scheme_name = format!("usb.{}", name);
     let socket = Arc::new(Socket::create().expect("xhcid: failed to create usb scheme"));
@@ -121,19 +124,15 @@ fn run<const N: usize>(
     // link), and the other threads keep serving everything else meanwhile.
     let handler = Blocking::new(socket.clone(), 1);
 
-    let hci = Arc::new(
-        Xhci::<N>::new(scheme_name.clone(), address, interrupt_method, pcid_handle)
-            .expect("xhcid: failed to allocate device"),
-    );
+    let controller = Xhci::<N>::new(scheme_name.clone(), address, interrupt_method, pcid_handle, power)
+        .expect("xhcid: failed to allocate device");
+    let hci = Arc::new(Host::new(controller));
     register_sync_scheme(handler.socket(), &scheme_name, &mut &*hci)
-        .expect("xhcid: failed to regsiter scheme to namespace");
+        .expect("xhcid: failed to register scheme to namespace");
 
     daemon.ready();
 
-    xhci::start_irq_reactor(&hci, irq_file);
-    xhci::start_device_enumerator(&hci);
-
-    hci.poll();
+    hci.start(irq_file, access);
 
     for i in 1..SCHEME_THREADS {
         let socket = socket.clone();
@@ -171,8 +170,10 @@ fn platform_daemon(daemon: daemon::Daemon) -> ! {
     };
     let name = format!("{:x}_xhci", controller.phys);
     common::setup_logging("usb", "host", &name, common::output_level(), common::file_level());
+    let startup = Power::open(Some(controller));
+    let controller = startup.0.controller.as_ref().unwrap();
     // Keep the controller mapped for run() and all its scheme workers.
-    let regs = match platform::dwc3_host_init(&controller) {
+    let regs = match platform::dwc3_host_init(controller) {
         Ok(regs) => regs,
         Err(err) => {
             log::error!("{err}");
@@ -181,7 +182,7 @@ fn platform_daemon(daemon: daemon::Daemon) -> ! {
         }
     };
     let address = regs.as_ptr().expose_provenance();
-    platform::watch_typec(&controller);
+    platform::watch_typec(startup.0.clone());
     // The controller's interrupt line from the device tree, unless disabled
     // (`DRIVER_DISABLE=xhcid-irq` polls the event ring instead).
     let irq = controller
@@ -206,9 +207,9 @@ fn platform_daemon(daemon: daemon::Daemon) -> ! {
     };
     let cap = unsafe { &mut *(address as *mut xhci::CapabilityRegs) };
     if cap.csz() {
-        run::<{ xhci::CONTEXT_64 }>(daemon, name, address, method, irq, None)
+        run::<{ xhci::CONTEXT_64 }>(daemon, name, address, method, irq, None, startup)
     } else {
-        run::<{ xhci::CONTEXT_32 }>(daemon, name, address, method, irq, None)
+        run::<{ xhci::CONTEXT_32 }>(daemon, name, address, method, irq, None, startup)
     }
 }
 
@@ -220,14 +221,15 @@ fn main() {
 }
 
 fn daemon(daemon: daemon::Daemon, mut pcid_handle: PciFunctionHandle) -> ! {
+    let startup = Power::open(None);
     let address = unsafe { pcid_handle.map_bar(0, MemoryType::Uncacheable) }
         .ptr
         .as_ptr()
         .expose_provenance();
     let cap = unsafe { &mut *(address as *mut xhci::CapabilityRegs) };
     if cap.csz() {
-        daemon_with_context_size::<{ xhci::CONTEXT_64 }>(daemon, pcid_handle)
+        daemon_with_context_size::<{ xhci::CONTEXT_64 }>(daemon, pcid_handle, startup)
     } else {
-        daemon_with_context_size::<{ xhci::CONTEXT_32 }>(daemon, pcid_handle)
+        daemon_with_context_size::<{ xhci::CONTEXT_32 }>(daemon, pcid_handle, startup)
     }
 }

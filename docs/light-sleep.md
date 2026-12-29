@@ -93,6 +93,31 @@ are restarted and their open files do not survive. After an attended
 wake, look for `host controller restored for resume` in the host logs,
 try the keyboard and touchpad and open a fresh webcam stream.
 
+## USB 3 hosts
+
+The xHCI scheme stays registered during recovery. Each poll of an
+asynchronous request holds the inhibitor while it can program a
+transfer or examine a completion. Waiting for a key or a network packet
+does not hold it. The event thread checks for wake on each pass, with
+a 500 ms timeout even on an idle interrupt line. Enumeration holds the
+inhibitor through port reset and class driver startup.
+
+After a generation change the event thread verifies the PCI function
+and BAR, or sets up the DWC3 core, PHY and orientation again. It checks
+the capability layout, stops the host and waits for reset before
+cancelling pending transfers. A failed check leaves DMA storage pinned
+for a later retry. Once the workers have returned, the driver keeps the
+scheme root, invalidates other handles and stops the old class drivers.
+It allocates new device contexts, scratchpads and command and event rings
+before announcing recovery and enumerating the ports. An old keyboard
+read can return `ENODEV` during this handoff.
+
+On the Pinebook Pro, the USB-C orientation worker uses the same power
+guard. A DisplayPort lease from the old generation cannot control a
+freshly configured PHY. Reopen clients after wake. Unmount removable
+disks before sleeping and close any external display test first. The
+[board checks](board-checks.md) cover the DWC3 and PHY work.
+
 ## QEMU checks
 
 Start with a newly built [minimal image](../README.md#building-an-image)
@@ -181,6 +206,22 @@ one interrupt](storage.md#a-disk-sharing-its-interrupt) and check
 `shared_usb_nvme_irq` in the report.
 These PCI controllers do not emulate the board's companion-port handoff
 or UTMI clock gates.
+
+### USB 3 keyboard and SuperSpeed disk
+
+Use `--usb3-test` in place of `--usb2-test` with a separate output
+directory. This puts both devices on one `qemu-xhci` controller.
+The keyboard on connector 1 enumerates on companion port 5 and the disk
+on connector 2 must report speed ID 4 on port 2. The same LED and
+read-only sector checks run three times. Look for
+`usb3_resume_verified` and `nvme_resume_verified`.
+
+Before the change the test stopped waiting for enumeration after the
+first return at 65.02 s. With the PCI polling path the test completed
+both cycles in 46.00 s, including the SuperSpeed check and restricted
+NVMe queues. The counter intervals were 6 and 0 ms. QEMU exercises the
+controller reset and queue replacement. The RK3399 clocks, PHY and
+plug orientation still need hardware verification.
 
 ## Checking a trial over Wi-Fi
 

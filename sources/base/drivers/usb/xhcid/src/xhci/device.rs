@@ -234,7 +234,7 @@ impl<const N: usize> Xhci<N> {
             debug!("Got the port states again!");
             self.update_default_control_pipe(port_id, slot).await?;
 
-            debug!("Updated the default control pipe");
+            info!("{}: port {} speed ID {}", self.scheme_name, port_id, speed);
 
             match self.spawn_drivers(port_id) {
                 Ok(()) => (),

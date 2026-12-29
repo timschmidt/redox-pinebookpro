@@ -19,7 +19,15 @@ class UsbHosts(Monitor):
 
     def __init__(self, stream, slots, cycles, count, cycle):
         super().__init__(stream)
-        self.ohci, self.ehci = slots
+        self.slots = slots
+        self.xhci = len(slots) == 1
+        if self.xhci:
+            self.keyboard = self.storage = f"usb.pci-0000-00-{slots[0]:02x}.0_xhci"
+            self.disk_port = 2
+        else:
+            self.keyboard = f"usb.pci-0000-00-{slots[0]:02x}.0_ohci"
+            self.storage = f"usb.pci-0000-00-{slots[1]:02x}.0_ehci"
+            self.disk_port = 1
         self.cycles = cycles
         self.count = count
         self.cycle = cycle
@@ -35,12 +43,20 @@ class UsbHosts(Monitor):
         with disk.open("xb") as f:
             f.write(b"." * (510 - len(self.marker)) + b"\n" + self.marker + b"\n")
             f.truncate(8 << 20)
-        return [
-            "-device", f"pci-ohci,id=oh,addr=0x{self.ohci:x}",
-            "-device", "usb-kbd,bus=oh.0,port=1",
-            "-device", f"usb-ehci,id=eh,addr=0x{self.ehci:x}",
+        if self.xhci:
+            hosts = ["-device", f"qemu-xhci,id=xhc,addr=0x{self.slots[0]:x}",
+                     "-device", "usb-kbd,bus=xhc.0,port=1"]
+            bus = "xhc"
+        else:
+            hosts = [
+                "-device", f"pci-ohci,id=oh,addr=0x{self.slots[0]:x}",
+                "-device", "usb-kbd,bus=oh.0,port=1",
+                "-device", f"usb-ehci,id=eh,addr=0x{self.slots[1]:x}",
+            ]
+            bus = "eh"
+        return hosts + [
             "-drive", "if=none,id=usbtest,format=raw,readonly=on,file=" + str(disk).replace(",", ",,"),
-            "-device", "usb-storage,bus=eh.0,port=1,drive=usbtest,removable=off",
+            "-device", f"usb-storage,bus={bus}.0,port={self.disk_port},drive=usbtest,removable=off",
         ]
 
     def configure(self, log, send):
@@ -78,7 +94,7 @@ class UsbHosts(Monitor):
             self.phase = "LED off"
             self.next_action = now + 0.3
         elif self.phase == "LED off" and OFF in log:
-            path = f"/scheme/disk.usb-usb.pci-0000-00-{self.ehci:02x}.0_ehci+1-scsi/0"
+            path = f"/scheme/disk.usb-{self.storage}+{self.disk_port}-scsi/0"
             command = f"dd if={path} bs=512 count=1 && printf '%s_%s\\n' PBP USB_READ".encode()
             send(command + b"\r")
             self.phase = "sector"
@@ -94,17 +110,29 @@ class UsbHosts(Monitor):
         return False
 
     def check_cycle(self, generation, log):
-        keyboard = f"usb.pci-0000-00-{self.ohci:02x}.0_ohci"
-        storage = f"usb.pci-0000-00-{self.ehci:02x}.0_ehci"
+        keyboard, storage = self.keyboard, self.storage
         hid = f"USB HID driver spawned with scheme `{keyboard}`".encode()
         disk = f"USB SCSI driver spawned with scheme `{storage}`".encode()
-        for host, driver in [(keyboard, hid), (storage, disk)]:
-            irq = f"{host}: completion interrupt in generation {generation}\n".encode()
-            if log.count(irq) != 1:
+        if self.xhci:
+            # On qemu-xhci the four SuperSpeed ports precede the four
+            # companion ports. The keyboard on connector 1 uses port 5.
+            hid += b", port 5,"
+            disk += b", port 2,"
+            superspeed = f"{storage}: port 2 speed ID 4\n".encode()
+            if log.count(superspeed) != 1 or log.index(superspeed) >= log.find(disk):
                 return False
+            hosts = [(storage, min(log.find(hid), log.index(superspeed)))]
+        else:
+            hosts = []
+            for host, driver in ((keyboard, hid), (storage, disk)):
+                irq = f"{host}: completion interrupt in generation {generation}\n".encode()
+                if log.count(irq) != 1:
+                    return False
+                hosts.append((host, min(log.find(driver), log.index(irq))))
+        for host, first_event in hosts:
             if generation:
                 restored = f"{host}: host controller restored for resume {generation}\n".encode()
-                if log.count(restored) != 1 or log.index(restored) >= min(log.find(driver), log.index(irq)):
+                if log.count(restored) != 1 or log.index(restored) >= first_event:
                     return False
         for event in (hid, disk, b"SCSI initialized", INITIAL, ON, OFF, self.marker, READ):
             if log.count(event) != 1:
@@ -116,8 +144,9 @@ class UsbHosts(Monitor):
     def shared_irq(self, serial):
         """Require three successful opens of the same level-high GIC SPI."""
         routes = []
-        for owner in ("nvmed", f"usb.pci-0000-00-{self.ohci:02x}.0_ohci",
-                      f"usb.pci-0000-00-{self.ehci:02x}.0_ehci"):
+        if self.xhci:
+            return None
+        for owner in ("nvmed", self.keyboard, self.storage):
             label = re.escape(owner.encode())
             entries = re.findall(rb"(?:^| )" + label + rb": using PCI interrupt "
                                  rb"\(phandle (\d+), \[0, (\d+), 4\]\)\n", serial, re.M)

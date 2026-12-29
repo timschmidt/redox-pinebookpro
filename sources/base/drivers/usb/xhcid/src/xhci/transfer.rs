@@ -13,6 +13,7 @@ use super::{usb, EndpNum, EndpointState, PortId, Xhci};
 use crate::driver_interface::{EndpDesc, EndpDirection, PortReqDirection};
 
 pub(super) mod event;
+pub(super) mod guarded;
 pub mod irq_reactor;
 pub(super) mod ring;
 pub(super) mod trb;

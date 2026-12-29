@@ -32,6 +32,33 @@ pub(super) mod operational;
 pub(super) mod port;
 pub(super) mod runtime;
 
+/// The mappings and the context type are fixed for the controller's
+/// lifetime. Do not reuse them if the capabilities changed under us.
+#[derive(PartialEq, Eq)]
+pub(super) struct Layout {
+    len: u8,
+    version: u16,
+    hcs1: u32,
+    hcs2: u32,
+    hcc1: u32,
+    doorbells: u32,
+    runtime: u32,
+}
+
+impl Layout {
+    fn read(cap: &CapabilityRegs) -> Self {
+        Self {
+            len: cap.len.read(),
+            version: cap.hci_ver.read(),
+            hcs1: cap.hcs_params1.read(),
+            hcs2: cap.hcs_params2.read(),
+            hcc1: cap.hcc_params1.read(),
+            doorbells: cap.db_offset.read(),
+            runtime: cap.rts_offset.read(),
+        }
+    }
+}
+
 fn wait_ready(op: &OperationalRegs) -> Result<()> {
     let timeout = Timeout::from_secs(1);
     while op.usb_sts.readf(USB_STS_CNR) {
@@ -77,6 +104,7 @@ impl<const N: usize> Xhci<N> {
         address: usize,
         interrupt_method: InterruptMethod,
         pcid_handle: Option<PciFunctionHandle>,
+        power: Arc<super::Power>,
     ) -> Result<Self> {
         //Locate the capability registers from the mapped PCI Bar
         let cap = unsafe { &mut *(address as *mut CapabilityRegs) };
@@ -162,7 +190,9 @@ impl<const N: usize> Xhci<N> {
             interrupt_method,
             pcid_handle: Mutex::new(pcid_handle),
 
-            irq_reactor: Mutex::new(None),
+            power,
+            layout: Layout::read(cap),
+            halted: std::sync::atomic::AtomicBool::new(false),
             irq_reactor_sender,
             irq_reactor_receiver,
             device_enumerator: Mutex::new(None),
@@ -173,6 +203,35 @@ impl<const N: usize> Xhci<N> {
         xhci.init(max_slots)?;
 
         Ok(xhci)
+    }
+
+    pub(super) fn reset_after_wake(&self) -> std::result::Result<(), String> {
+        if let Some(pci) = self.pcid_handle.lock().unwrap().as_mut() {
+            pci.verify_dma_bar(0)
+                .map_err(|err| format!("PCI BAR0: {err}"))?;
+        } else if let Some(controller) = &self.power.controller {
+            // Reapply host mode, PHY setup and orientation through a
+            // temporary mapping. The original mapping remains valid.
+            drop(crate::platform::dwc3_host_init(controller)?);
+        } else {
+            return Err("missing controller description".into());
+        }
+        if self.layout != Layout::read(self.cap) {
+            return Err("capabilities changed".into());
+        }
+        reset(&mut self.op.lock().unwrap()).map_err(|err| format!("controller reset: {err}"))
+    }
+
+    /// Called only on a reset controller after all old users have left.
+    pub(super) fn restart(&mut self) -> Result<()> {
+        let ac64 = self.cap.ac64();
+        let slots = self.cap.max_slots();
+        self.port_states.clear();
+        self.scratchpad_buf_arr = None;
+        self.dev_ctx = DeviceContextList::new(ac64, slots)?;
+        *self.cmd.get_mut().unwrap() = Ring::new::<N>(ac64, PAGE_SIZE / size_of::<Trb>(), true)?;
+        *self.primary_event_ring.get_mut().unwrap() = EventRing::new::<N>(ac64)?;
+        self.init(slots)
     }
 
     fn init(&mut self, max_slots: u8) -> Result<()> {

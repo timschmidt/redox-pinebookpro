@@ -422,7 +422,10 @@ def main():
                        help="log in to the desktop image and exercise USB HID through Orbital Terminal")
     probe.add_argument("--suspend-test", action="store_true",
                        help="run two PSCI SYSTEM_SUSPEND cycles and NVMe checks with the QEMU EL3 ROM")
-    parser.add_argument("--usb2-test", action="store_true",
+    usb_modes = parser.add_mutually_exclusive_group()
+    usb_modes.add_argument("--usb3-test", action="store_true",
+                           help="with --suspend-test, check a keyboard and SuperSpeed disk on xHCI across wake")
+    usb_modes.add_argument("--usb2-test", action="store_true",
                         help="with --suspend-test, check OHCI keyboard LEDs and EHCI reads before and after wake")
     probe.add_argument("--freeze-test", action="store_true",
                        help="exercise timer and SPI wake from bounded light sleep")
@@ -477,8 +480,9 @@ def main():
     if args.require_shared_intx and not args.usb2_test:
         if args.acpi != "on" or not (args.virtio_gpu or args.virtio_net):
             parser.error("--require-shared-intx needs --usb2-test or --acpi on with a virtio GPU or NIC")
-    if args.usb2_test and not args.suspend_test:
-        parser.error("--usb2-test requires --suspend-test")
+    usb_test = args.usb2_test or args.usb3_test
+    if usb_test and not args.suspend_test:
+        parser.error("--usb2-test and --usb3-test require --suspend-test")
     if args.inhibit_test and not args.park_test:
         parser.error("--inhibit-test requires --park-test")
     if args.suspend_test:
@@ -488,7 +492,7 @@ def main():
     if args.park_test and args.cpus < 2:
         parser.error("--park-test needs at least two CPUs")
     if args.seconds is None:
-        args.seconds = 900 if args.compiler_test else 200 if args.desktop_test or args.usb2_test else 90
+        args.seconds = 900 if args.compiler_test else 200 if args.desktop_test or usb_test else 90
     if (args.missed_ipi or args.delayed_off) and not args.park_test:
         parser.error("CPU parking fault checks require --park-test")
     if args.desktop_test and args.virtio_gpu:
@@ -659,7 +663,7 @@ def boot(args, *, change=None):
             change.interrupt(args, command, environment)
             started = time.monotonic()
         fds = ()
-        if args.desktop_test or args.usb2_test:
+        if args.desktop_test or args.usb2_test or args.usb3_test:
             parent, child = (channels.enter_context(s) for s in socket.socketpair())
             parent.settimeout(5)
             stream = channels.enter_context(parent.makefile("rwb"))
@@ -672,7 +676,8 @@ def boot(args, *, change=None):
                             "-device", "usb-kbd,bus=xhc.0", "-device", "usb-mouse,bus=xhc.0"]
             else:
                 from usb_host_probe import UsbHosts
-                usb = UsbHosts(stream, (next(free), next(free)), SUSPEND_CYCLES, *suspend_steps(device))
+                usb_slots = (next(free),) if args.usb3_test else (next(free), next(free))
+                usb = UsbHosts(stream, usb_slots, SUSPEND_CYCLES, *suspend_steps(device))
                 command += usb.devices(channels, args.output)
         if args.irq_test or args.freeze_test:
             parent, child = (channels.enter_context(s) for s in socket.socketpair())
@@ -924,6 +929,7 @@ def boot(args, *, change=None):
                  "shared high interrupt delivery and mask checks" if args.irq_test else
                  "USB keyboard and mouse, graphical login and Orbital Terminal" if desktop else
                  "timer, SPI 287 and repeated timer wake from light sleep" if args.freeze_test else
+                 "TF-A suspend with xHCI keyboard, SuperSpeed disk and mounted NVMe root" if args.usb3_test else
                  "TF-A suspend with OHCI keyboard, EHCI disk and mounted NVMe root" if usb else
                  "TF-A PSCI system suspend, CPU restart and mounted NVMe access" if args.suspend_test else
                  "mounted NVMe disk sizes and exclusive access" if args.nvme_access else
@@ -952,6 +958,7 @@ def boot(args, *, change=None):
         "installed_packages": packages,
         "desktop_verified": success and args.desktop_test,
         "usb2_resume_verified": success and args.usb2_test,
+        "usb3_resume_verified": success and args.usb3_test,
         "verified_slots": slot_result,
         "suspend_inhibition_verified": bool(success and args.inhibit_test),
         "system_suspend_ms": suspended if success else None,
