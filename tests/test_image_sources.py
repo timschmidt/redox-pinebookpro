@@ -55,7 +55,7 @@ class ImageSources(unittest.TestCase):
             self.assertIn("BOARD=pinebookpro", (redox / ".config").read_text())
             self.assertIn("ARCH=aarch64", (redox / ".config").read_text())
             locks = tomllib.loads((redox / "cookbook.lock").read_text())["recipes"]
-            for name in ("installer", "redoxfs"):
+            for name in ("installer", "redoxfs", "profiled"):
                 recipe = redox / "recipes/core" / name / "recipe.toml"
                 self.assertEqual(tomllib.loads(recipe.read_text())["source"]["rev"],
                                  locks[name]["gitrev"])

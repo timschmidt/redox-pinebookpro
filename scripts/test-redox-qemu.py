@@ -16,6 +16,12 @@ import time
 ROOT = Path(__file__).resolve().parent.parent
 
 
+def boot_panics(serial):
+    """A working login shell can coexist with failed init services."""
+    return [line.decode("utf-8", errors="replace") for line in serial.splitlines()
+            if b"panicked at " in line or b"KERNEL PANIC" in line]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--image", type=Path, default=ROOT / "redox/build/aarch64/minimal/harddrive.img")
@@ -142,7 +148,9 @@ def main():
                 process.kill()
                 process.wait()
             selector.close()
-    limitations = []
+    limitations = boot_panics(data)
+    if limitations:
+        success = False
     if b"MSI-X is not implemented on this architecture" in data:
         limitations.append("PCI virtio-blk aborted on its unsupported AArch64 MSI-X path.")
     if b"NAME /usr/bin/uname" in data:

@@ -1,0 +1,27 @@
+diff --git a/src/bin/profiled.rs b/src/bin/profiled.rs
+index d50ad738d640df8cd58151ca13ce69dbe6502813..0d5308d590af60691e2b7775697a26c6b47eddb3 100644
+--- a/src/bin/profiled.rs
++++ b/src/bin/profiled.rs
+@@ -14,8 +14,6 @@ fn daemon(daemon: redox_daemon::Daemon) -> ! {
+     // current maximum number of CPUs supported by kernel
+     const N: usize = 128;
+ 
+-    let mut buf = vec![0_u8; 64 * MIB];
+-
+     let sockets = (0..N)
+         .filter_map(|i| {
+             match Fd::open(
+@@ -32,9 +30,13 @@ fn daemon(daemon: redox_daemon::Daemon) -> ! {
+ 
+     if sockets.is_empty() {
+         eprintln!("Found no CPUs with profiling enabled, exiting");
++        // Successful no-op on a kernel without profiling. The parent treats
++        // EOF before the readiness byte as a failed daemon startup.
++        daemon.ready().expect("profiled: failed to notify parent");
+         std::process::exit(0);
+     }
+ 
++    let mut buf = vec![0_u8; 64 * MIB];
+     let output_file = std::env::args()
+         .nth(1)
+         .expect("expected output file as first arg");
