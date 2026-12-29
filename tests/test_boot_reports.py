@@ -211,24 +211,24 @@ class BootReports(unittest.TestCase):
     def test_system_suspend_requires_complete_ordered_firmware_and_disk_evidence(self):
         times = runner["suspend_times"]
         log = (b"NOTICE:  BL31: v2.16.0\nPSCI 1.1 using smc conduit from device tree\n"
-               b"PBP_GENERATION\n0\n")
+               b"PBP_GENERATION=0\n")
         for n, ms in [(1, 0), (2, 3)]:
             log += (b"suspend: SYSTEM_SUSPEND entry=0x1a0 ctx=0x22\n"
                     b"suspend: resume entry reached (0)\n"
                     b"suspend: back from SYSTEM_SUSPEND: Ok(())\n"
                     b"suspend: resumed after %d ms of counter time; 5 of 5 CPUs restarted\n"
-                    b"PBP_GENERATION\n%d\n512 bytes copied\nPBP_AWAKE\n" % (ms, n))
+                    b"PBP_GENERATION=%d\n512 bytes copied\nPBP_AWAKE\n" % (ms, n))
         log += b"PBP_ACCESS\n"
         self.assertEqual(times(log, 6), [0, 3])
-        marker = b"PBP_GENERATION\n"
+        marker = b"PBP_GENERATION="
         record = b"2026-12-29T15-39-42.847Z [@ohcid:497 INFO] restored\n"
-        self.assertEqual(times(log.replace(marker, marker + record * 3), 6), [0, 3])
+        self.assertEqual(times(log.replace(marker, record * 3 + b"SCSI initialized\n" + marker), 6), [0, 3])
         for noise in (b"10\n", b"1\n", b"error\n", record + b"0\nwrong\n"):
             self.assertIsNone(times(log.replace(marker + b"2", marker + noise + b"2"), 6))
         self.assertIsNone(times(log, 4))
         for before, after in [(b"BL31", b"BL33"), (b"smc", b"hvc"),
                               (b"entry=0x1a0", b"entry=0x0"), (b"Ok(())", b"Err(-1)"),
-                              (b"PBP_GENERATION\n2", b"PBP_GENERATION\n1"),
+                              (b"PBP_GENERATION=2", b"PBP_GENERATION=1"),
                               (b"resume entry reached (0)", b"resume entry reached (-1)"),
                               (b"5 of 5", b"4 of 5"), (b"512 bytes copied", b""),
                               (b"PBP_AWAKE", b"PBP_AWAKE\nPBP_AWAKE"),

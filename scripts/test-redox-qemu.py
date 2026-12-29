@@ -230,7 +230,9 @@ def package_inventory(serial):
 
 def suspend_steps(device):
     """Require firmware entry, a new generation and fresh block I/O twice."""
-    count = b"printf '%s_%s\\n' PBP GENERATION && cat /scheme/sys/resume_count && "
+    # Device drivers can log between any two commands. Keep the value
+    # on the same output line as its label and hide the label from echo.
+    count = b"printf '%s_%s=%s\\n' PBP GENERATION \"$(cat /scheme/sys/resume_count)\" && "
     cycle = (b"printf mem | cat > /scheme/sys/suspend && " + count
              + b"sleep 1 && dd if=" + device + b"p0 bs=512 count=1 of=/dev/null && "
              + b"printf '%s_%s\\n' PBP AWAKE && ")
@@ -270,16 +272,12 @@ def suspend_times(serial, cpus):
                   b"suspend: resumed after "):
         if serial.count(event) != SUSPEND_CYCLES:
             return None
-    parts = serial.split(b"\nPBP_GENERATION\n")
+    parts = serial.split(b"\nPBP_GENERATION=")
     if len(parts) != SUSPEND_CYCLES + 2:
         return None
     elapsed = []
     for index, log in enumerate(parts[1:]):
-        # A controller can log its restart between printf and cat. Skip
-        # only timestamped driver log records before the expected value.
-        count = re.match(rb"(?:\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d\.\d+Z "
-                         rb"\[@[^\]\n]+\] [^\n]*\n)*(\d+)\n", log)
-        if not count or count[1] != str(index).encode():
+        if not log.startswith(str(index).encode() + b"\n"):
             return None
         if index:
             transfer, done, log = log.partition(b"\nPBP_AWAKE\n")
