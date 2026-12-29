@@ -2,8 +2,9 @@
 //! VBUS switch (`vbus_5vout`, GPIO1_A3).
 //!
 //! The FUSB302 toggles between source and sink by itself (DRP). When it
-//! settles as a sink a charger or host is attached and nothing more is done
-//! (the charger hardware takes VBUS as it comes). When it settles as a
+//! settles as a sink a charger or host is attached. The default policy
+//! leaves charging to the board hardware. An optional sink-only mode can
+//! negotiate a fixed 5 V supply with a PD source. When it settles as a
 //! source, VBUS is switched on only if
 //!   - a measurement confirms a sink's Rd on that CC line (above the Ra
 //!     level of a cable or accessory, below the vRd limit), and
@@ -11,9 +12,7 @@
 //! so that 5 V is never pushed into a charger. VBUS goes off again as soon
 //! as the sink's Rd disappears. Polled from the daemon's tick.
 //!
-//! USB data then runs at high speed through the DWC3 at fe800000 (xhcid);
-//! SuperSpeed needs the Type-C PHY set up for the plug orientation, which
-//! is not done here.
+//! xhcid handles the Type-C PHY and the plug orientation for SuperSpeed.
 
 use std::fmt::Write as _;
 use std::thread::sleep;
@@ -26,6 +25,15 @@ use crate::mmio::Mmio;
 
 #[path = "pd.rs"]
 mod pd;
+#[path = "fusb_pd.rs"]
+mod fusb_pd;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ModeError {
+    Busy,
+    NoLimits,
+    Io(String),
+}
 
 pub const FUSB302_ADDR: u8 = 0x22;
 
@@ -88,6 +96,8 @@ pub struct TypeC {
     rejects: u32,
     device_id: u8,
     sink: Option<pd::Sink>,
+    pd_sink: bool,
+    link: Option<fusb_pd::Link>,
 }
 
 impl TypeC {
@@ -100,7 +110,10 @@ impl TypeC {
         }
         let gpio = Mmio::map(GPIO1_BASE, 0x100, true)?;
         let sink = limits.and_then(|(pdo, uw)| pd::Sink::new(pdo, uw));
-        let mut this = Self { i2c, gpio, state: State::Recovering, ticks: 0, rejects: 0, device_id, sink };
+        let mut this = Self {
+            i2c, gpio, state: State::Recovering, ticks: 0, rejects: 0, device_id, sink,
+            pd_sink: false, link: None,
+        };
         this.vbus(false);
         this.configure()?;
         info!("USB-C: FUSB302 (id {device_id:#04x}) toggling between source and sink");
@@ -109,6 +122,7 @@ impl TypeC {
 
     fn configure(&mut self) -> Result<(), String> {
         self.state = State::Recovering;
+        self.link = None;
         self.w(RESET, 0x01)?; // software reset: registers to defaults
         self.w(POWER, 0x07)?; // bandgap, receiver, measure block
         self.w(CONTROL0, 0x24)?; // default USB current, interrupts masked (polled)
@@ -135,6 +149,7 @@ impl TypeC {
     }
 
     fn vbus(&self, on: bool) {
+        let on = on && !self.pd_sink;
         let bit = 1 << VBUS_PIN;
         self.gpio
             .w32(GPIO_DR, if on { self.gpio.r32(GPIO_DR) | bit } else { self.gpio.r32(GPIO_DR) & !bit });
@@ -146,10 +161,11 @@ impl TypeC {
     }
 
     fn start_toggling(&mut self) -> Result<(), String> {
+        self.end_pd()?;
         self.w(CONTROL2, 0x00)?;
         // The toggle state machine drives the pulls itself.
         self.w(SWITCHES0, 0x00)?;
-        self.w(CONTROL2, 0x03)?; // DRP, toggle on
+        self.w(CONTROL2, if self.pd_sink { 0x05 } else { 0x03 })?;
         self.state = State::Toggling;
         Ok(())
     }
@@ -164,16 +180,51 @@ impl TypeC {
 
     pub fn tick(&mut self) {
         self.ticks = self.ticks.wrapping_add(1);
-        if self.ticks % POLL_TICKS != 0 {
+        if !self.fast_poll() && self.ticks % POLL_TICKS != 0 {
             return;
         }
         if let Err(err) = self.poll() {
             warn!("USB-C: {err}; VBUS off, restarting detection");
             self.vbus(false);
+            let _ = self.end_pd();
             // A failed reset or toggle write must not leave us polling
             // a stale attachment, possibly with the controller powered off.
             self.state = State::Recovering;
         }
+    }
+
+    pub fn fast_poll(&self) -> bool {
+        self.pd_sink && self.state != State::Recovering
+            && !self.link.as_ref().is_some_and(|l| l.session.failed())
+    }
+
+    /// A role change must never cut power to a running device or restart
+    /// negotiation with a charger attached. Also check hardware between ticks.
+    pub fn set_pd_sink(&mut self, enable: bool) -> Result<(), ModeError> {
+        if enable && self.sink.is_none() {
+            return Err(ModeError::NoLimits);
+        }
+        if self.pd_sink == enable {
+            return Ok(());
+        }
+        if self.state != State::Toggling || self.vbus_on()
+            || self.r(STATUS0).map_err(ModeError::Io)? & STATUS0_VBUSOK != 0
+            || self.r(STATUS1A).map_err(ModeError::Io)? & 0x38 != 0
+        {
+            return Err(ModeError::Busy);
+        }
+        self.vbus(false);
+        self.pd_sink = enable;
+        self.rejects = 0;
+        if let Err(err) = self.configure() {
+            self.pd_sink = !enable;
+            return Err(ModeError::Io(err));
+        }
+        Ok(())
+    }
+
+    pub fn pd_enabled(&self) -> bool {
+        self.pd_sink
     }
 
     fn poll(&mut self) -> Result<(), String> {
@@ -187,7 +238,7 @@ impl TypeC {
                 }
                 let togss = (self.r(STATUS1A)? >> 3) & 7;
                 match togss {
-                    1 | 2 => self.try_source(togss == 2),
+                    1 | 2 if !self.pd_sink => self.try_source(togss == 2),
                     5 | 6 => {
                         let cc2 = togss == 6;
                         self.w(CONTROL2, 0x00)?;
@@ -195,9 +246,12 @@ impl TypeC {
                         info!("USB-C: power source attached (CC{})", if cc2 { 2 } else { 1 });
                         self.state = State::Sink { cc2, missing: 0 };
                         self.rejects = 0;
+                        if self.pd_sink && self.r(STATUS0)? & STATUS0_VBUSOK != 0 {
+                            self.start_pd(cc2)?;
+                        }
                         Ok(())
                     }
-                    7 => {
+                    1 | 2 | 7 => {
                         self.rejects += 1;
                         self.start_toggling()
                     }
@@ -216,11 +270,19 @@ impl TypeC {
             State::Sink { cc2, missing } => {
                 if self.r(STATUS0)? & STATUS0_VBUSOK != 0 {
                     self.state = State::Sink { cc2, missing: 0 };
-                } else if missing >= 2 {
-                    info!("USB-C: power source removed");
-                    self.start_toggling()?;
+                    if self.pd_sink {
+                        self.poll_pd(cc2)?;
+                    }
                 } else {
-                    self.state = State::Sink { cc2, missing: missing + 1 };
+                    self.end_pd()?;
+                    // Allow up to 300 ms for a source to apply VBUS.
+                    let limit = if self.fast_poll() { 75 } else { 3 };
+                    if missing + 1 >= limit {
+                        info!("USB-C: power source removed");
+                        self.start_toggling()?;
+                    } else {
+                        self.state = State::Sink { cc2, missing: missing + 1 };
+                    }
                 }
                 Ok(())
             }
@@ -274,6 +336,10 @@ impl TypeC {
             info!("USB-C: VBUS off");
         }
         self.vbus(false);
+        if let Err(err) = self.end_pd() {
+            warn!("USB-C stop: {err}");
+            self.state = State::Recovering;
+        }
     }
 
     /// Resume after stop(), including a failed suspend. A charger that
@@ -310,8 +376,17 @@ impl TypeC {
             let _ = writeln!(s, "orientation={}", if cc2 { "reverse" } else { "normal" });
         }
         let _ = writeln!(s, "vbus_out={}", if self.vbus_on() { 1 } else { 0 });
+        let _ = writeln!(s, "pd_mode={}", if self.pd_sink { "sink" } else { "off" });
         if let Ok(st) = self.r(STATUS0) {
             let _ = writeln!(s, "vbus_present={}", if st & STATUS0_VBUSOK != 0 { 1 } else { 0 });
+            if st & STATUS0_VBUSOK != 0 && !self.vbus_on() {
+                if let Some(link) = &self.link {
+                    let _ = writeln!(s, "pd_state={}", link.session.state());
+                    if let Some(ma) = link.session.contract_ma() {
+                        let _ = writeln!(s, "pd_contract_mv=5000\npd_contract_ma={ma}");
+                    }
+                }
+            }
             // BC_LVL is meaningful only while measuring the selected CC
             // pin as a sink and with no signalling on the line.
             if matches!(self.state, State::Sink { .. })

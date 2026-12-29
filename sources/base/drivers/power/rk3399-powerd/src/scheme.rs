@@ -7,6 +7,7 @@
 //!   the system clock (kept when it is already in that second)
 //! - `/scheme/power/thermal`  `cpu_milli_c=N`, `critical_milli_c=N`, `guard_checks=N`
 //! - `/scheme/power/backlight` `brightness=0..100`; root may write a percentage
+//! - `/scheme/power/typec`    root may write `replug`, `pd-sink` or `pd-off`
 //! - `/scheme/power/poweroff` write `1` (root only) to power the board off
 //!
 //! File contents are generated when a handle is opened and regenerated on
@@ -450,6 +451,10 @@ impl PowerScheme {
         }
     }
 
+    pub fn typec_fast_poll(&self) -> bool {
+        self.hw.typec.as_ref().is_some_and(|c| c.fast_poll())
+    }
+
     pub fn typec_stop(&mut self) {
         if let Some(typec) = self.hw.typec.as_mut() {
             typec.stop();
@@ -663,13 +668,21 @@ impl SchemeSync for PowerScheme {
             return Ok(buf.len());
         }
         if h.kind == Kind::Typec {
-            if buf.trim_ascii() != b"replug" {
-                return Err(Error::new(EINVAL));
-            }
+            use crate::typec::ModeError;
             let typec = self.hw.typec.as_mut().ok_or(Error::new(ENODEV))?;
-            typec.replug().map_err(|err| {
-                warn!("USB-C: {err}");
-                Error::new(EIO)
+            match buf.trim_ascii() {
+                b"pd-sink" => typec.set_pd_sink(true),
+                b"pd-off" => typec.set_pd_sink(false),
+                b"replug" if typec.pd_enabled() => Err(ModeError::Busy),
+                b"replug" => typec.replug().map_err(ModeError::Io),
+                _ => return Err(Error::new(EINVAL)),
+            }.map_err(|err| match err {
+                ModeError::Busy => Error::new(EBUSY),
+                ModeError::NoLimits => Error::new(ENODEV),
+                ModeError::Io(err) => {
+                    warn!("USB-C: {err}");
+                    Error::new(EIO)
+                }
             })?;
             return Ok(buf.len());
         }

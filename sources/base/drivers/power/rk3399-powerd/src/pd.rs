@@ -32,9 +32,381 @@ impl Sink {
     }
 }
 
+// USB PD 2.0 standard SOP messages. Only a fixed supply at PDO position 1
+// is eligible. All units in the policy are mA, mV, microwatts and ms.
+const GOOD_CRC: u16 = 1;
+const ACCEPT: u16 = 3;
+const REJECT: u16 = 4;
+const PS_RDY: u16 = 6;
+const GET_SOURCE_CAP: u16 = 7;
+const GET_SINK_CAP: u16 = 8;
+const DR_SWAP: u16 = 9;
+const PR_SWAP: u16 = 10;
+const VCONN_SWAP: u16 = 11;
+const WAIT: u16 = 12;
+const SOFT_RESET: u16 = 13;
+
+const SOURCE_CAP: u16 = 1;
+const REQUEST: u16 = 2;
+const SINK_CAP: u16 = 4;
+const REV20: u16 = 1 << 6;
+const SOURCE_DFP: u16 = (1 << 8) | (1 << 5);
+const ACK_MS: u64 = 30;
+const RESPONSE_MS: u64 = 30;
+const TRANSITION_MS: u64 = 500;
+const WAIT_MS: u64 = 100;
+
+impl Sink {
+    fn request(self, source: u32) -> Option<(u32, u32)> {
+        // A variable supply, battery or APDO can have the same voltage bits.
+        if source >> 30 != 0 || source & (0x3ff << 10) != FIXED_5V {
+            return None;
+        }
+        let units = (source & CURRENT).min(self.pdo & CURRENT);
+        if units == 0 {
+            return None;
+        }
+        let ma = units * 10;
+        let mut rdo = (1 << 28) | (1 << 24) | (units << 10) | units;
+        if self.pdo & USB_COMM != 0 {
+            rdo |= 1 << 25;
+        }
+        if ma * 5000 < self.operating_uw {
+            rdo |= 1 << 26;
+        }
+        Some((rdo, ma))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Tx {
+    pub(super) header: u16,
+    pub(super) object: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    Listening,
+    Request,
+    Transition,
+    Ready,
+    Retry,
+    Rejected,
+    Failed(&'static str),
+}
+
+/// A session belongs to exactly one attachment. The controller handles
+/// GoodCRC and retransmission. Advance the transmit ID only on a matching
+/// acknowledgement and suppress duplicate deliveries of received packets.
+pub(super) struct Session {
+    sink: Sink,
+    phase: Phase,
+    tx_id: u16,
+    ack_deadline: Option<u64>,
+    last_rx: Option<u16>,
+    deadline: u64,
+    retries: u8,
+    rdo: u32,
+    requested_ma: u32,
+}
+
+impl Session {
+    pub(super) fn new(sink: Sink) -> Self {
+        Self {
+            sink,
+            phase: Phase::Listening,
+            tx_id: 0,
+            ack_deadline: None,
+            last_rx: None,
+            deadline: 0,
+            retries: 0,
+            rdo: 0,
+            requested_ma: 0,
+        }
+    }
+
+    pub(super) fn state(&self) -> &'static str {
+        match self.phase {
+            Phase::Listening => "waiting_for_capabilities",
+            Phase::Request => "request",
+            Phase::Transition => "waiting_for_power",
+            Phase::Ready => "contract",
+            Phase::Retry => "retry",
+            Phase::Rejected => "rejected",
+            Phase::Failed(reason) => reason,
+        }
+    }
+
+    pub(super) fn contract_ma(&self) -> Option<u32> {
+        (self.phase == Phase::Ready).then_some(self.requested_ma)
+    }
+
+    pub(super) fn failed(&self) -> bool {
+        matches!(self.phase, Phase::Failed(_))
+    }
+
+    pub(super) fn fail(&mut self, reason: &'static str) {
+        self.phase = Phase::Failed(reason);
+        self.ack_deadline = None;
+    }
+
+    fn send(&mut self, now: u64, kind: u16, object: Option<u32>) -> Option<Tx> {
+        debug_assert!(self.ack_deadline.is_none());
+        self.ack_deadline = Some(now + ACK_MS);
+        let count = u16::from(object.is_some());
+        Some(Tx {
+            header: kind | REV20 | (self.tx_id << 9) | (count << 12),
+            object,
+        })
+    }
+
+    fn request(&mut self, now: u64) -> Option<Tx> {
+        self.phase = Phase::Request;
+        self.send(now, REQUEST, Some(self.rdo))
+    }
+
+    pub(super) fn receive(&mut self, now: u64, header: u16, data: &[u32]) -> Option<Tx> {
+        if self.failed()
+            || header & 0x8000 != 0
+            || (header >> 12) as usize != data.len()
+            || header & SOURCE_DFP != SOURCE_DFP
+            || !matches!((header >> 6) & 3, 1 | 2)
+        {
+            return None;
+        }
+        let id = (header >> 9) & 7;
+        let kind = header & 31;
+        if data.is_empty() && kind == GOOD_CRC {
+            if self.ack_deadline.is_some() && id == self.tx_id {
+                self.tx_id = (self.tx_id + 1) & 7;
+                self.ack_deadline = None;
+                if self.phase == Phase::Request {
+                    self.deadline = now + RESPONSE_MS;
+                }
+            }
+            return None;
+        }
+        if data.is_empty() && kind == SOFT_RESET {
+            *self = Self::new(self.sink);
+            return self.send(now, ACCEPT, None);
+        }
+        if self.last_rx == Some(id) || self.ack_deadline.is_some() {
+            return None;
+        }
+        self.last_rx = Some(id);
+        if !data.is_empty() {
+            if kind != SOURCE_CAP {
+                return None;
+            }
+            let Some((rdo, ma)) = self.sink.request(data[0]) else {
+                self.fail("unsupported_capabilities");
+                return None;
+            };
+            self.rdo = rdo;
+            self.requested_ma = ma;
+            self.retries = 0;
+            return self.request(now);
+        }
+        match kind {
+            ACCEPT if self.phase == Phase::Request => {
+                self.phase = Phase::Transition;
+                self.deadline = now + TRANSITION_MS;
+            }
+            PS_RDY if self.phase == Phase::Transition => self.phase = Phase::Ready,
+            WAIT if self.phase == Phase::Request && self.retries < 2 => {
+                self.phase = Phase::Retry;
+                self.deadline = now + WAIT_MS;
+            }
+            REJECT | WAIT if self.phase == Phase::Request => self.phase = Phase::Rejected,
+            GET_SINK_CAP => return self.send(now, SINK_CAP, Some(self.sink.pdo)),
+            DR_SWAP | PR_SWAP | VCONN_SWAP | GET_SOURCE_CAP => {
+                return self.send(now, REJECT, None);
+            }
+            _ => {}
+        }
+        None
+    }
+
+    /// Service queued packets before checking timeouts, including a
+    /// GoodCRC and Accept already waiting in the same receive FIFO.
+    pub(super) fn poll(&mut self, now: u64) -> Option<Tx> {
+        if let Some(deadline) = self.ack_deadline {
+            if now >= deadline {
+                self.fail("no_goodcrc");
+            }
+        } else if now >= self.deadline {
+            match self.phase {
+                Phase::Retry => {
+                    self.retries += 1;
+                    return self.request(now);
+                }
+                Phase::Request => self.fail("no_response"),
+                Phase::Transition => self.fail("no_ps_rdy"),
+                _ => {}
+            }
+        }
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const BOARD: u32 = FIXED_5V | USB_COMM | 250;
+    fn session() -> Session {
+        Session::new(Sink::new(BOARD, 1_000_000).unwrap())
+    }
+
+    fn control(id: u16, kind: u16) -> u16 {
+        SOURCE_DFP | REV20 | id << 9 | kind
+    }
+
+    fn offer(id: u16) -> u16 {
+        control(id, SOURCE_CAP) | 1 << 12
+    }
+
+    #[test]
+    fn only_the_first_fixed_5v_supply_can_be_requested() {
+        for (units, ma, flags) in [(300, 2500, 0x13), (50, 500, 0x13), (10, 100, 0x17)] {
+            let mut pd = session();
+            let hdr = (offer(0) & !REV20) | (2 << 6) | (3 << 12); // PD 3.0
+            let tx = pd
+                .receive(0, hdr, &[FIXED_5V | units, (180 << 10) | 300, 0xc0000000])
+                .unwrap();
+            assert_eq!(tx.header, 0x1042); // one RDO, PD 2.0, sink, UFP, ID 0
+            assert_eq!(tx.object, Some(flags << 24 | (ma / 10) << 10 | (ma / 10)));
+            assert_eq!(pd.contract_ma(), None);
+            pd.receive(1, control(0, GOOD_CRC), &[]);
+            pd.receive(2, control(1, ACCEPT), &[]);
+            assert_eq!(pd.contract_ma(), None);
+            pd.receive(9, control(2, PS_RDY), &[]);
+            assert_eq!(pd.contract_ma(), Some(ma));
+            pd.fail("detached");
+            assert_eq!(pd.contract_ma(), None);
+        }
+        for bad in [
+            (180 << 10) | 250,
+            FIXED_5V,
+            BOARD | (1 << 30),
+            BOARD | (2 << 30),
+            BOARD | (3 << 30),
+        ] {
+            let mut pd = session();
+            assert_eq!(pd.receive(0, offer(0) + (1 << 12), &[bad, BOARD]), None);
+            assert_eq!(pd.state(), "unsupported_capabilities");
+            assert_eq!(pd.receive(1, offer(1), &[BOARD]), None);
+        }
+    }
+
+    #[test]
+    fn require_source_role_exact_length_and_ordered_replies() {
+        let mut pd = session();
+        for bad in [
+            offer(0) | 0x8000,
+            offer(0) | 0x2000,
+            offer(0) & !SOURCE_DFP,
+            offer(0) & !REV20,
+            offer(0) | (3 << 6),
+        ] {
+            assert_eq!(pd.receive(0, bad, &[BOARD]), None);
+        }
+        assert_eq!(pd.state(), "waiting_for_capabilities");
+        assert!(pd.receive(0, offer(0), &[BOARD]).is_some());
+        pd.receive(1, control(1, GOOD_CRC), &[]); // unrelated acknowledgement
+        pd.receive(1, control(1, ACCEPT), &[]);
+        assert_eq!(pd.state(), "request");
+        pd.receive(2, control(0, GOOD_CRC), &[]);
+        assert_eq!(pd.receive(2, offer(0), &[BOARD]), None);
+        pd.receive(3, control(1, PS_RDY), &[]);
+        assert_eq!(pd.contract_ma(), None);
+        pd.receive(4, control(2, ACCEPT), &[]);
+        pd.receive(5, control(2, PS_RDY), &[]); // duplicate message ID
+        assert_eq!(pd.contract_ma(), None);
+        pd.receive(6, control(3, PS_RDY), &[]);
+        assert_eq!(pd.contract_ma(), Some(2500));
+        pd.receive(7, control(4, SOFT_RESET), &[]);
+        assert_eq!(pd.contract_ma(), None);
+    }
+
+    #[test]
+    fn missing_replies_do_not_create_a_contract() {
+        for (step, reason, deadline) in [
+            (0, "no_goodcrc", ACK_MS),
+            (1, "no_response", 1 + RESPONSE_MS),
+            (2, "no_ps_rdy", 2 + TRANSITION_MS),
+        ] {
+            let mut pd = session();
+            pd.receive(0, offer(0), &[BOARD]);
+            if step > 0 {
+                pd.receive(1, control(0, GOOD_CRC), &[]);
+            }
+            if step > 1 {
+                pd.receive(2, control(1, ACCEPT), &[]);
+            }
+            pd.poll(deadline - 1);
+            assert!(!pd.failed());
+            assert_eq!(pd.poll(deadline), None);
+            assert_eq!(pd.state(), reason);
+            pd.receive(deadline + 1, control(2, PS_RDY), &[]);
+            assert_eq!(pd.contract_ma(), None);
+        }
+    }
+
+    #[test]
+    fn wait_retries_are_delayed_and_bounded() {
+        let mut pd = session();
+        let first = pd.receive(0, offer(0), &[BOARD]).unwrap();
+        let mut now = 0;
+        for id in 0..3 {
+            pd.receive(now, control(id, GOOD_CRC), &[]);
+            pd.receive(now, control(id + 1, WAIT), &[]);
+            now += WAIT_MS;
+            assert_eq!(pd.poll(now - 1), None);
+            if id == 2 {
+                assert_eq!(pd.poll(now), None);
+                assert_eq!(pd.state(), "rejected");
+                break;
+            }
+            let retry = pd.poll(now).unwrap();
+            assert_eq!(retry.header, first.header + ((id + 1) << 9));
+            assert_eq!(retry.object, first.object);
+        }
+        assert_eq!(pd.receive(now, offer(4), &[BOARD]).unwrap().header, 0x1642);
+        pd.receive(now, control(3, GOOD_CRC), &[]);
+        pd.receive(now, control(5, REJECT), &[]);
+        assert_eq!(pd.poll(now + 1000), None);
+        assert_eq!(pd.state(), "rejected");
+    }
+
+    #[test]
+    fn reply_ids_wrap_and_reset_without_ever_offering_source_power() {
+        let mut pd = session();
+        for n in 0..10 {
+            let id = n & 7;
+            let kind = [GET_SINK_CAP, PR_SWAP, DR_SWAP, VCONN_SWAP, GET_SOURCE_CAP][n as usize % 5];
+            let reply = pd.receive(0, control(id, kind), &[]).unwrap();
+            let (hdr, obj) = if kind == GET_SINK_CAP {
+                (0x1044, Some(BOARD))
+            } else {
+                (0x0044, None)
+            };
+            assert_eq!(reply.header, hdr | id << 9);
+            assert_eq!(reply.object, obj);
+            pd.receive(1, control(id, GOOD_CRC), &[]);
+        }
+        let reset = pd.receive(2, control(0, SOFT_RESET), &[]).unwrap();
+        assert_eq!(
+            reset,
+            Tx {
+                header: 0x43,
+                object: None
+            }
+        );
+        pd.receive(3, control(0, GOOD_CRC), &[]);
+        let next = pd.receive(4, offer(0), &[BOARD]).unwrap();
+        assert_eq!(next.header, 0x1242);
+    }
 
     #[test]
     fn pinebook_sink_limits() {

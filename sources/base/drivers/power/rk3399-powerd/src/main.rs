@@ -443,10 +443,10 @@ fn daemon_main(daemon: daemon::Daemon) -> ! {
         warn!("rk3399-powerd: failed to enter null namespace: {err}");
     }
 
-    let arm_timer = |fd: &libredox::Fd| {
+    let arm_timer = |fd: &libredox::Fd, interval_ms: i64| {
         let mut now = syscall::data::TimeSpec::default();
         if fd.read(&mut now).is_ok() {
-            let nsec = i64::from(now.tv_nsec) + TICK_MS * 1_000_000;
+            let nsec = i64::from(now.tv_nsec) + interval_ms * 1_000_000;
             now.tv_sec += nsec / 1_000_000_000;
             now.tv_nsec = (nsec % 1_000_000_000) as i32;
             let _ = fd.write(&now);
@@ -454,8 +454,10 @@ fn daemon_main(daemon: daemon::Daemon) -> ! {
     };
     let thermal_ticks = (THERMAL_POLL_SECS * 1000 / TICK_MS) as u32;
     let mut ticks = 0u32;
+    let mut interval_ms = TICK_MS;
+    let mut elapsed_ms = 0;
     if let Some(fd) = timer.as_ref() {
-        arm_timer(fd);
+        arm_timer(fd, interval_ms);
     }
 
     let mut handler = Blocking::new(&socket, 16);
@@ -469,15 +471,26 @@ fn daemon_main(daemon: daemon::Daemon) -> ! {
             None => process::exit(0),
         };
         if event.user_data == 2 {
+            // PD responses need a shorter service interval. Keep the power
+            // button, lid, thermal and CPU frequency policies on a 20 ms tick.
+            elapsed_ms += interval_ms;
+            let fast = power.typec_fast_poll();
+            interval_ms = if fast { 4 } else { TICK_MS };
             if let Some(fd) = timer.as_ref() {
-                arm_timer(fd);
+                arm_timer(fd, interval_ms);
             }
+            if fast || elapsed_ms >= TICK_MS {
+                power.typec_tick();
+            }
+            if elapsed_ms < TICK_MS {
+                continue;
+            }
+            elapsed_ms -= TICK_MS;
             ticks = ticks.wrapping_add(1);
             if power.has_thermal() && ticks % thermal_ticks == 0 {
                 power.thermal_check();
             }
             power.cpufreq_tick();
-            power.typec_tick();
             for ev in keys.poll() {
                 match ev {
                     keys::Event::LidClosed => power.set_lid(true),

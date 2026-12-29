@@ -315,6 +315,7 @@ Base `9aa20b1a39cdbc55b7db23a798ef16e97ea1a198`. [Replay manifest](series.json).
 | [308](308-pmu-wake-timeout.patch) | Offer an additional timer wake source for RK3399 suspend (Codex) | 2252aa5d3 |
 | [309](309-battery-design-limit.patch) | Qualify charge readings against the monitored battery (Codex) | 8cc10a21e |
 | [310](310-typec-sink-policy.patch) | Validate the connector and report USB-C current limits (Codex) | 86617b425 |
+| [311](311-rk3399-fusb302-pd-sink.patch) | Add an opt-in 5 V USB PD sink with a simulated FUSB302B (Codex) | 7a4b0f982 |
 
 ### Review note for 298
 
@@ -485,3 +486,19 @@ Linux board DTB pass the host checks. Separate malformed DTs cover
 disabled ports, incorrect buses, duplicate connectors and oversized
 properties. This change does not transmit a PD message. Charger
 levels have not yet been sampled on this laptop.
+
+### Review note for 311
+
+This is a sink-only experiment for boards with a single validated 5 V PDO.
+It leaves the default DRP mode alone. The policy lives in pd.rs. The
+FUSB302B transport uses the controller's automatic GoodCRC and retry
+logic, disables role swaps and exits on malformed packets or timeout.
+The reported contract is diagnostic. No battery parameters are changed.
+
+From drivers/power/rk3399-powerd, run `rustc --edition=2021 --test
+tests/typec.rs -o /tmp/pbp-typec && /tmp/pbp-typec`. All 16 tests
+passed, including both CC pins, CRC checks, retry and ID limits, missed
+replies, suspend and controller errors. The AArch64 daemon built in
+release mode. A six-core QEMU boot of the resulting minimal image
+passed. QEMU has no FUSB302. Check bus timing, the analyzer trace and
+VBUS on the board before considering wider use.

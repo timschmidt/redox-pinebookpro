@@ -25,6 +25,58 @@ Read `/scheme/power/typec` to distinguish three different quantities.
 These fields do not measure actual current. A Type-C charger advertising
 3 A does not increase the board's limit.
 
+## Experimental 5 V sink
+
+The default remains `pd_mode=off`. It allows peripherals and supplies
+5 V only after the driver checks the partner and VBUS. The opt-in
+`pd_mode=sink` uses only pull-downs, keeps GPIO1_A3 off, and prevents
+peripheral power and the `replug` operation. This mode has been tested
+in a register simulation. Its timing and electrical behavior on the
+Pinebook Pro still need verification.
+
+For an attended test after the [power and wiring checks](board-checks.md#one-attended-session),
+start with the receptacle empty. As root on the new image, run
+
+```sh
+printf pd-sink > /scheme/power/typec
+cat /scheme/power/typec
+```
+
+Verify `pd_mode=sink` and `vbus_out=0` before attaching the test source.
+Use an inline PD analyzer to check both plug orientations and log
+voltage, messages and the scheme output. The driver's only request is
+for a fixed 5 V supply in position one. Its current is the lower of
+the advertised value and the board limit. A non-PD source can remain
+at `pd_state=waiting_for_capabilities`. The driver publishes
+`pd_contract_mv=5000` and `pd_contract_ma` only after GoodCRC, Accept
+and PS_RDY, while VBUS is present. These are protocol values. The
+daemon never programs a charger current or changes the battery profile.
+
+Unplug, wait for `state=nothing attached`, then run
+
+```sh
+printf pd-off > /scheme/power/typec
+cat /scheme/power/typec
+```
+
+A role change while attached fails with `EBUSY`. Enabling negotiation
+without valid connector limits fails with `ENODEV`. The mode expires
+when the daemon restarts. If a fault stops negotiation, record
+`pd_state` and disconnect. A controller fault, bad packet, hard reset or
+response timeout disables the transmitter until a new attachment or
+VBUS cycle. Losing VBUS or suspending drops the session. Resume keeps
+the pull-downs on a surviving charger and flushes stale replies. A new
+offer is required before the driver can report a contract.
+
+The [policy](../sources/base/drivers/power/rk3399-powerd/src/pd.rs)
+speaks standard SOP messages at PD 2.0, rejects role swaps and bounds
+Wait retries. The [transport](../sources/base/drivers/power/rk3399-powerd/src/fusb_pd.rs)
+uses the FUSB302B's automatic GoodCRC and retransmission logic, a 4 ms
+service interval and an 80-byte receive FIFO. See the
+[controller registers and FIFO tokens](https://www.onsemi.com/download/data-sheet/pdf/fusb302b-d.pdf#page=20).
+PD source mode, alternate modes and programmable supplies remain outside
+this implementation.
+
 ## Tests
 
 Run from the checkout root with dtc, a host Rust toolchain and Cargo.
@@ -36,7 +88,8 @@ scripts/test-powerd.sh
 ```
 
 The simulated controller tests exercise both CC orientations, a charger
-replacing a peripheral, VBUS gating, I²C errors and suspend recovery.
+replacing a peripheral, VBUS gating, I²C errors, suspend recovery,
+coalesced replies, CRCs, message IDs, timeouts and resets.
 The device-tree suite checks the pinned values and rejects an unrelated,
 disabled or malformed connector. See [board checks](board-checks.md)
 for pending physical tests, including the battery and bypass wiring.

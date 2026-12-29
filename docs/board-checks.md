@@ -141,8 +141,12 @@ elapsed time has been established on the board.
    and the backlight. Try a low-speed mouse on the right USB-A hub.
    Unplug and reconnect the USB-C Ethernet adapter in both orientations.
    Verify address renewal and a transfer after each reconnection.
-4. If available, bring a USB-C charger, wired headphones and Bluetooth
-   keyboard, mouse and headset. Check charger detection, headphone
+4. If available, bring a USB-C charger, inline PD analyzer, wired
+   headphones and Bluetooth keyboard, mouse and headset. Check charger
+   detection in the default mode. With the battery reading resolved and
+   an analyzer available, run the [5 V sink test](usb-c.md#experimental-5-v-sink)
+   in both orientations. Confirm zero VBUS output, the current limit,
+   detach and return to dual-role mode. Check headphone
    routing with UART mode disabled, pairing and reconnect, playback,
    media keys and microphone capture. Restore UART mode for debugging.
 5. Leave deep suspend until last, with saved work, a recovery path
@@ -189,9 +193,8 @@ the daemon checks the controller again before it can supply VBUS.
 
 ## Remaining development
 
-Power-key wake from deep suspend remains unresolved. USB Power Delivery
-negotiation and DisplayPort alt mode are unimplemented. The existing
-USB-C driver supports default-current operation. Test those features
+Power-key wake from deep suspend remains unresolved. The 5 V USB PD
+sink is experimental. DisplayPort alt mode is unimplemented. Test USB-C
 separately from the I²C regression. Physical NVMe reliability also needs
 repeat cold boots on a known-good drive. QEMU uses a different controller
 and cannot settle those questions.

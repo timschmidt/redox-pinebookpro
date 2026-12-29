@@ -1,0 +1,1369 @@
+diff --git a/drivers/power/rk3399-powerd/src/fusb_pd.rs b/drivers/power/rk3399-powerd/src/fusb_pd.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..96f90bc856e9c15098985c2f0e6b3bf7e2589570
+--- /dev/null
++++ b/drivers/power/rk3399-powerd/src/fusb_pd.rs
+@@ -0,0 +1,203 @@
++//! Polled USB PD transport for the FUSB302B. The autonomous CRC and retry
++//! logic handles sub-millisecond deadlines. The host only exchanges SOP
++//! packets on the selected CC pin. See onsemi FUSB302B tables 20–42.
++use std::time::Instant;
++
++use super::{
++    pd, TypeC, CONTROL0, FUSB302_ADDR, MASK, MASKA, MASKB, POWER, RESET, STATUS0, STATUS0_VBUSOK,
++};
++
++const SWITCHES1: u8 = 0x03;
++const CONTROL1: u8 = 0x07;
++const CONTROL3: u8 = 0x09;
++const INTA: u8 = 0x3e;
++const INTB: u8 = 0x3f;
++const STATUS1: u8 = 0x41;
++const INTERRUPT: u8 = 0x42;
++const FIFO: u8 = 0x43;
++const RX_EMPTY: u8 = 1 << 5;
++const RX_FULL: u8 = 1 << 4;
++const TX_FULL: u8 = 1 << 2;
++const TX_SENT: u8 = 1 << 2;
++const GOODCRC_SENT: u8 = 1;
++const HARD_RESET: u8 = 1;
++const RETRY_FAILED: u8 = 1 << 4;
++const SOFT_FAILED: u8 = 1 << 5;
++const OCP_TEMP: u8 = 1 << 7;
++const COLLISION: u8 = 1 << 1;
++const VBUS_CHANGED: u8 = 1 << 7;
++const ALERT: u8 = 1 << 3;
++
++pub(super) struct Link {
++    since: Instant,
++    pub(super) session: pd::Session,
++}
++
++// Interrupts may be coalesced or delivered out of order. Check the CRC
++// stored with each FIFO packet instead of using the last packet's CRC_CHK.
++fn valid_crc(header: &[u8], data: &[u8], crc: &[u8]) -> bool {
++    let mut sum = !0_u32;
++    for &b in header.iter().chain(data) {
++        sum ^= u32::from(b);
++        for _ in 0..8 {
++            sum = (sum >> 1) ^ if sum & 1 != 0 { 0xedb88320 } else { 0 };
++        }
++    }
++    (!sum).to_le_bytes() == crc
++}
++
++impl TypeC {
++    fn quiet_pd(&self) -> Result<(), String> {
++        self.w(SWITCHES1, 0)?; // neither transmit driver, no automatic responses
++        self.w(RESET, 0x02)?; // PD logic only, keep Rd
++        self.w(CONTROL1, 0x04)?; // RX_FLUSH
++        self.w(CONTROL0, 0x64)?; // TX_FLUSH, global interrupt mask
++        self.w(MASK, 0xff)?;
++        self.w(MASKA, 0xff)?;
++        self.w(MASKB, 0x01)?;
++        self.w(POWER, 0x07)
++    }
++
++    pub(super) fn end_pd(&mut self) -> Result<(), String> {
++        if self.link.take().is_some() {
++            self.quiet_pd()?;
++        }
++        Ok(())
++    }
++
++    pub(super) fn start_pd(&mut self, cc2: bool) -> Result<(), String> {
++        let Some(sink) = self.sink.filter(|_| self.pd_sink) else {
++            return Ok(());
++        };
++        self.quiet_pd()?;
++        self.w(POWER, 0x0f)?;
++        self.w(CONTROL3, 0x07)?; // automatic retries, no automatic resets
++                                 // Keep INT_N globally masked in CONTROL0. Select the events we
++                                 // consume in the read-to-clear interrupt registers.
++        self.w(MASK, !(VBUS_CHANGED | ALERT | COLLISION))?;
++        self.w(
++            MASKA,
++            !(OCP_TEMP | SOFT_FAILED | RETRY_FAILED | TX_SENT | HARD_RESET),
++        )?;
++        self.w(MASKB, 0)?;
++        self.r(INTA)?;
++        self.r(INTB)?;
++        self.r(INTERRUPT)?;
++        if self.vbus_on() || self.r(STATUS0)? & STATUS0_VBUSOK == 0 {
++            return self.quiet_pd();
++        }
++        self.link = Some(Link {
++            since: Instant::now(),
++            session: pd::Session::new(sink),
++        });
++        // Sink/UFP, revision 2.0, AUTO_CRC, TXCC1 or TXCC2.
++        self.w(SWITCHES1, 0x24 | if cc2 { 2 } else { 1 })
++    }
++
++    fn tx(&self, packet: pd::Tx) -> Result<(), String> {
++        if self.vbus_on() || self.r(STATUS0)? & STATUS0_VBUSOK == 0 {
++            return Err("VBUS lost before PD transmission".into());
++        }
++        // Register, SOP1 x 3, SOP2, PACKSYM, header, optional object,
++        // JAM_CRC, EOP, TXOFF, TXON. Write the complete packet atomically.
++        let mut buf = [0u8; 16];
++        buf[..6].copy_from_slice(&[FIFO, 0x12, 0x12, 0x12, 0x13, 0x82]);
++        buf[6..8].copy_from_slice(&packet.header.to_le_bytes());
++        let end = if let Some(object) = packet.object {
++            buf[5] += 4;
++            buf[8..12].copy_from_slice(&object.to_le_bytes());
++            12
++        } else {
++            8
++        };
++        buf[end..end + 4].copy_from_slice(&[0xff, 0x14, 0xfe, 0xa1]);
++        self.i2c
++            .write(FUSB302_ADDR, &buf[..end + 4])
++            .map_err(|err| format!("FUSB302 transmit: {err}"))
++    }
++
++    fn rx(&self, link: &mut Link, now: u64) -> Result<(), String> {
++        let read = |buf: &mut [u8]| {
++            self.i2c
++                .read_regs(FUSB302_ADDR, FIFO, buf)
++                .map_err(|err| format!("FUSB302 receive: {err}"))
++        };
++        let mut prefix = [0; 3];
++        read(&mut prefix)?;
++        let header = u16::from_le_bytes([prefix[1], prefix[2]]);
++        let count = ((header >> 12) & 7) as usize;
++        let mut payload = [0; 32];
++        let len = count * 4;
++        read(&mut payload[..len + 4])?;
++        if prefix[0] & 0xe0 != 0xe0
++            || !valid_crc(&prefix[1..], &payload[..len], &payload[len..len + 4])
++        {
++            link.session.fail("bad_packet");
++            return Ok(());
++        }
++        let mut data = [0; 7];
++        for (object, chunk) in data.iter_mut().zip(payload[..len].chunks_exact(4)) {
++            *object = u32::from_le_bytes(chunk.try_into().unwrap());
++        }
++        if let Some(reply) = link.session.receive(now, header, &data[..count]) {
++            self.tx(reply)?;
++        }
++        Ok(())
++    }
++
++    fn service_pd(&self, link: &mut Link) -> Result<(), String> {
++        let now = link.since.elapsed().as_millis() as u64;
++        let a = self.r(INTA)?;
++        let b = self.r(INTB)?;
++        let irq = self.r(INTERRUPT)?;
++        if a & HARD_RESET != 0 || irq & VBUS_CHANGED != 0 {
++            link.session.fail("power_reset");
++        } else if a & (RETRY_FAILED | SOFT_FAILED) != 0 || irq & COLLISION != 0 {
++            link.session.fail("tx_failed");
++        } else if a & OCP_TEMP != 0 || irq & ALERT != 0 {
++            link.session.fail("controller_fault");
++        } else if a & TX_SENT != 0 || b & GOODCRC_SENT != 0 {
++            // The receive FIFO holds 80 bytes, a control packet needs 7.
++            // Bound a single service pass even with a continuously busy CC.
++            for n in 0..=11 {
++                let status = self.r(STATUS1)?;
++                if status & (RX_FULL | TX_FULL | 0x03) != 0 {
++                    link.session.fail("controller_fault");
++                    break;
++                }
++                if status & RX_EMPTY != 0 {
++                    break;
++                }
++                if n == 11 {
++                    link.session.fail("fifo_overrun");
++                    break;
++                }
++                self.rx(link, now)?;
++                if link.session.failed() {
++                    break;
++                }
++            }
++        }
++        if let Some(retry) = link.session.poll(now) {
++            self.tx(retry)?;
++        }
++        if link.session.failed() {
++            self.quiet_pd()?;
++        }
++        Ok(())
++    }
++
++    pub(super) fn poll_pd(&mut self, cc2: bool) -> Result<(), String> {
++        if let Some(mut link) = self.link.take() {
++            let result = if link.session.failed() {
++                Ok(())
++            } else {
++                self.service_pd(&mut link)
++            };
++            self.link = Some(link);
++            result
++        } else {
++            self.start_pd(cc2)
++        }
++    }
++}
+diff --git a/drivers/power/rk3399-powerd/src/main.rs b/drivers/power/rk3399-powerd/src/main.rs
+index 0253d1ff13daf207a257c1768065950e8d0ebdf1..f7a4acc49955ac960a713a567fd3a9866a4e51d5 100644
+--- a/drivers/power/rk3399-powerd/src/main.rs
++++ b/drivers/power/rk3399-powerd/src/main.rs
+@@ -443,10 +443,10 @@ fn daemon_main(daemon: daemon::Daemon) -> ! {
+         warn!("rk3399-powerd: failed to enter null namespace: {err}");
+     }
+ 
+-    let arm_timer = |fd: &libredox::Fd| {
++    let arm_timer = |fd: &libredox::Fd, interval_ms: i64| {
+         let mut now = syscall::data::TimeSpec::default();
+         if fd.read(&mut now).is_ok() {
+-            let nsec = i64::from(now.tv_nsec) + TICK_MS * 1_000_000;
++            let nsec = i64::from(now.tv_nsec) + interval_ms * 1_000_000;
+             now.tv_sec += nsec / 1_000_000_000;
+             now.tv_nsec = (nsec % 1_000_000_000) as i32;
+             let _ = fd.write(&now);
+@@ -454,8 +454,10 @@ fn daemon_main(daemon: daemon::Daemon) -> ! {
+     };
+     let thermal_ticks = (THERMAL_POLL_SECS * 1000 / TICK_MS) as u32;
+     let mut ticks = 0u32;
++    let mut interval_ms = TICK_MS;
++    let mut elapsed_ms = 0;
+     if let Some(fd) = timer.as_ref() {
+-        arm_timer(fd);
++        arm_timer(fd, interval_ms);
+     }
+ 
+     let mut handler = Blocking::new(&socket, 16);
+@@ -469,15 +471,26 @@ fn daemon_main(daemon: daemon::Daemon) -> ! {
+             None => process::exit(0),
+         };
+         if event.user_data == 2 {
++            // PD responses need a shorter service interval. Keep the power
++            // button, lid, thermal and CPU frequency policies on a 20 ms tick.
++            elapsed_ms += interval_ms;
++            let fast = power.typec_fast_poll();
++            interval_ms = if fast { 4 } else { TICK_MS };
+             if let Some(fd) = timer.as_ref() {
+-                arm_timer(fd);
++                arm_timer(fd, interval_ms);
+             }
++            if fast || elapsed_ms >= TICK_MS {
++                power.typec_tick();
++            }
++            if elapsed_ms < TICK_MS {
++                continue;
++            }
++            elapsed_ms -= TICK_MS;
+             ticks = ticks.wrapping_add(1);
+             if power.has_thermal() && ticks % thermal_ticks == 0 {
+                 power.thermal_check();
+             }
+             power.cpufreq_tick();
+-            power.typec_tick();
+             for ev in keys.poll() {
+                 match ev {
+                     keys::Event::LidClosed => power.set_lid(true),
+diff --git a/drivers/power/rk3399-powerd/src/pd.rs b/drivers/power/rk3399-powerd/src/pd.rs
+index 9fe8e1704a9ea857034c2c554feff5df5804af6b..efa0176fc223459869d33ceb2b74faee5b1b5e50 100644
+--- a/drivers/power/rk3399-powerd/src/pd.rs
++++ b/drivers/power/rk3399-powerd/src/pd.rs
+@@ -32,10 +32,382 @@ impl Sink {
+     }
+ }
+ 
++// USB PD 2.0 standard SOP messages. Only a fixed supply at PDO position 1
++// is eligible. All units in the policy are mA, mV, microwatts and ms.
++const GOOD_CRC: u16 = 1;
++const ACCEPT: u16 = 3;
++const REJECT: u16 = 4;
++const PS_RDY: u16 = 6;
++const GET_SOURCE_CAP: u16 = 7;
++const GET_SINK_CAP: u16 = 8;
++const DR_SWAP: u16 = 9;
++const PR_SWAP: u16 = 10;
++const VCONN_SWAP: u16 = 11;
++const WAIT: u16 = 12;
++const SOFT_RESET: u16 = 13;
++
++const SOURCE_CAP: u16 = 1;
++const REQUEST: u16 = 2;
++const SINK_CAP: u16 = 4;
++const REV20: u16 = 1 << 6;
++const SOURCE_DFP: u16 = (1 << 8) | (1 << 5);
++const ACK_MS: u64 = 30;
++const RESPONSE_MS: u64 = 30;
++const TRANSITION_MS: u64 = 500;
++const WAIT_MS: u64 = 100;
++
++impl Sink {
++    fn request(self, source: u32) -> Option<(u32, u32)> {
++        // A variable supply, battery or APDO can have the same voltage bits.
++        if source >> 30 != 0 || source & (0x3ff << 10) != FIXED_5V {
++            return None;
++        }
++        let units = (source & CURRENT).min(self.pdo & CURRENT);
++        if units == 0 {
++            return None;
++        }
++        let ma = units * 10;
++        let mut rdo = (1 << 28) | (1 << 24) | (units << 10) | units;
++        if self.pdo & USB_COMM != 0 {
++            rdo |= 1 << 25;
++        }
++        if ma * 5000 < self.operating_uw {
++            rdo |= 1 << 26;
++        }
++        Some((rdo, ma))
++    }
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(super) struct Tx {
++    pub(super) header: u16,
++    pub(super) object: Option<u32>,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum Phase {
++    Listening,
++    Request,
++    Transition,
++    Ready,
++    Retry,
++    Rejected,
++    Failed(&'static str),
++}
++
++/// A session belongs to exactly one attachment. The controller handles
++/// GoodCRC and retransmission. Advance the transmit ID only on a matching
++/// acknowledgement and suppress duplicate deliveries of received packets.
++pub(super) struct Session {
++    sink: Sink,
++    phase: Phase,
++    tx_id: u16,
++    ack_deadline: Option<u64>,
++    last_rx: Option<u16>,
++    deadline: u64,
++    retries: u8,
++    rdo: u32,
++    requested_ma: u32,
++}
++
++impl Session {
++    pub(super) fn new(sink: Sink) -> Self {
++        Self {
++            sink,
++            phase: Phase::Listening,
++            tx_id: 0,
++            ack_deadline: None,
++            last_rx: None,
++            deadline: 0,
++            retries: 0,
++            rdo: 0,
++            requested_ma: 0,
++        }
++    }
++
++    pub(super) fn state(&self) -> &'static str {
++        match self.phase {
++            Phase::Listening => "waiting_for_capabilities",
++            Phase::Request => "request",
++            Phase::Transition => "waiting_for_power",
++            Phase::Ready => "contract",
++            Phase::Retry => "retry",
++            Phase::Rejected => "rejected",
++            Phase::Failed(reason) => reason,
++        }
++    }
++
++    pub(super) fn contract_ma(&self) -> Option<u32> {
++        (self.phase == Phase::Ready).then_some(self.requested_ma)
++    }
++
++    pub(super) fn failed(&self) -> bool {
++        matches!(self.phase, Phase::Failed(_))
++    }
++
++    pub(super) fn fail(&mut self, reason: &'static str) {
++        self.phase = Phase::Failed(reason);
++        self.ack_deadline = None;
++    }
++
++    fn send(&mut self, now: u64, kind: u16, object: Option<u32>) -> Option<Tx> {
++        debug_assert!(self.ack_deadline.is_none());
++        self.ack_deadline = Some(now + ACK_MS);
++        let count = u16::from(object.is_some());
++        Some(Tx {
++            header: kind | REV20 | (self.tx_id << 9) | (count << 12),
++            object,
++        })
++    }
++
++    fn request(&mut self, now: u64) -> Option<Tx> {
++        self.phase = Phase::Request;
++        self.send(now, REQUEST, Some(self.rdo))
++    }
++
++    pub(super) fn receive(&mut self, now: u64, header: u16, data: &[u32]) -> Option<Tx> {
++        if self.failed()
++            || header & 0x8000 != 0
++            || (header >> 12) as usize != data.len()
++            || header & SOURCE_DFP != SOURCE_DFP
++            || !matches!((header >> 6) & 3, 1 | 2)
++        {
++            return None;
++        }
++        let id = (header >> 9) & 7;
++        let kind = header & 31;
++        if data.is_empty() && kind == GOOD_CRC {
++            if self.ack_deadline.is_some() && id == self.tx_id {
++                self.tx_id = (self.tx_id + 1) & 7;
++                self.ack_deadline = None;
++                if self.phase == Phase::Request {
++                    self.deadline = now + RESPONSE_MS;
++                }
++            }
++            return None;
++        }
++        if data.is_empty() && kind == SOFT_RESET {
++            *self = Self::new(self.sink);
++            return self.send(now, ACCEPT, None);
++        }
++        if self.last_rx == Some(id) || self.ack_deadline.is_some() {
++            return None;
++        }
++        self.last_rx = Some(id);
++        if !data.is_empty() {
++            if kind != SOURCE_CAP {
++                return None;
++            }
++            let Some((rdo, ma)) = self.sink.request(data[0]) else {
++                self.fail("unsupported_capabilities");
++                return None;
++            };
++            self.rdo = rdo;
++            self.requested_ma = ma;
++            self.retries = 0;
++            return self.request(now);
++        }
++        match kind {
++            ACCEPT if self.phase == Phase::Request => {
++                self.phase = Phase::Transition;
++                self.deadline = now + TRANSITION_MS;
++            }
++            PS_RDY if self.phase == Phase::Transition => self.phase = Phase::Ready,
++            WAIT if self.phase == Phase::Request && self.retries < 2 => {
++                self.phase = Phase::Retry;
++                self.deadline = now + WAIT_MS;
++            }
++            REJECT | WAIT if self.phase == Phase::Request => self.phase = Phase::Rejected,
++            GET_SINK_CAP => return self.send(now, SINK_CAP, Some(self.sink.pdo)),
++            DR_SWAP | PR_SWAP | VCONN_SWAP | GET_SOURCE_CAP => {
++                return self.send(now, REJECT, None);
++            }
++            _ => {}
++        }
++        None
++    }
++
++    /// Service queued packets before checking timeouts, including a
++    /// GoodCRC and Accept already waiting in the same receive FIFO.
++    pub(super) fn poll(&mut self, now: u64) -> Option<Tx> {
++        if let Some(deadline) = self.ack_deadline {
++            if now >= deadline {
++                self.fail("no_goodcrc");
++            }
++        } else if now >= self.deadline {
++            match self.phase {
++                Phase::Retry => {
++                    self.retries += 1;
++                    return self.request(now);
++                }
++                Phase::Request => self.fail("no_response"),
++                Phase::Transition => self.fail("no_ps_rdy"),
++                _ => {}
++            }
++        }
++        None
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+ 
++    const BOARD: u32 = FIXED_5V | USB_COMM | 250;
++    fn session() -> Session {
++        Session::new(Sink::new(BOARD, 1_000_000).unwrap())
++    }
++
++    fn control(id: u16, kind: u16) -> u16 {
++        SOURCE_DFP | REV20 | id << 9 | kind
++    }
++
++    fn offer(id: u16) -> u16 {
++        control(id, SOURCE_CAP) | 1 << 12
++    }
++
++    #[test]
++    fn only_the_first_fixed_5v_supply_can_be_requested() {
++        for (units, ma, flags) in [(300, 2500, 0x13), (50, 500, 0x13), (10, 100, 0x17)] {
++            let mut pd = session();
++            let hdr = (offer(0) & !REV20) | (2 << 6) | (3 << 12); // PD 3.0
++            let tx = pd
++                .receive(0, hdr, &[FIXED_5V | units, (180 << 10) | 300, 0xc0000000])
++                .unwrap();
++            assert_eq!(tx.header, 0x1042); // one RDO, PD 2.0, sink, UFP, ID 0
++            assert_eq!(tx.object, Some(flags << 24 | (ma / 10) << 10 | (ma / 10)));
++            assert_eq!(pd.contract_ma(), None);
++            pd.receive(1, control(0, GOOD_CRC), &[]);
++            pd.receive(2, control(1, ACCEPT), &[]);
++            assert_eq!(pd.contract_ma(), None);
++            pd.receive(9, control(2, PS_RDY), &[]);
++            assert_eq!(pd.contract_ma(), Some(ma));
++            pd.fail("detached");
++            assert_eq!(pd.contract_ma(), None);
++        }
++        for bad in [
++            (180 << 10) | 250,
++            FIXED_5V,
++            BOARD | (1 << 30),
++            BOARD | (2 << 30),
++            BOARD | (3 << 30),
++        ] {
++            let mut pd = session();
++            assert_eq!(pd.receive(0, offer(0) + (1 << 12), &[bad, BOARD]), None);
++            assert_eq!(pd.state(), "unsupported_capabilities");
++            assert_eq!(pd.receive(1, offer(1), &[BOARD]), None);
++        }
++    }
++
++    #[test]
++    fn require_source_role_exact_length_and_ordered_replies() {
++        let mut pd = session();
++        for bad in [
++            offer(0) | 0x8000,
++            offer(0) | 0x2000,
++            offer(0) & !SOURCE_DFP,
++            offer(0) & !REV20,
++            offer(0) | (3 << 6),
++        ] {
++            assert_eq!(pd.receive(0, bad, &[BOARD]), None);
++        }
++        assert_eq!(pd.state(), "waiting_for_capabilities");
++        assert!(pd.receive(0, offer(0), &[BOARD]).is_some());
++        pd.receive(1, control(1, GOOD_CRC), &[]); // unrelated acknowledgement
++        pd.receive(1, control(1, ACCEPT), &[]);
++        assert_eq!(pd.state(), "request");
++        pd.receive(2, control(0, GOOD_CRC), &[]);
++        assert_eq!(pd.receive(2, offer(0), &[BOARD]), None);
++        pd.receive(3, control(1, PS_RDY), &[]);
++        assert_eq!(pd.contract_ma(), None);
++        pd.receive(4, control(2, ACCEPT), &[]);
++        pd.receive(5, control(2, PS_RDY), &[]); // duplicate message ID
++        assert_eq!(pd.contract_ma(), None);
++        pd.receive(6, control(3, PS_RDY), &[]);
++        assert_eq!(pd.contract_ma(), Some(2500));
++        pd.receive(7, control(4, SOFT_RESET), &[]);
++        assert_eq!(pd.contract_ma(), None);
++    }
++
++    #[test]
++    fn missing_replies_do_not_create_a_contract() {
++        for (step, reason, deadline) in [
++            (0, "no_goodcrc", ACK_MS),
++            (1, "no_response", 1 + RESPONSE_MS),
++            (2, "no_ps_rdy", 2 + TRANSITION_MS),
++        ] {
++            let mut pd = session();
++            pd.receive(0, offer(0), &[BOARD]);
++            if step > 0 {
++                pd.receive(1, control(0, GOOD_CRC), &[]);
++            }
++            if step > 1 {
++                pd.receive(2, control(1, ACCEPT), &[]);
++            }
++            pd.poll(deadline - 1);
++            assert!(!pd.failed());
++            assert_eq!(pd.poll(deadline), None);
++            assert_eq!(pd.state(), reason);
++            pd.receive(deadline + 1, control(2, PS_RDY), &[]);
++            assert_eq!(pd.contract_ma(), None);
++        }
++    }
++
++    #[test]
++    fn wait_retries_are_delayed_and_bounded() {
++        let mut pd = session();
++        let first = pd.receive(0, offer(0), &[BOARD]).unwrap();
++        let mut now = 0;
++        for id in 0..3 {
++            pd.receive(now, control(id, GOOD_CRC), &[]);
++            pd.receive(now, control(id + 1, WAIT), &[]);
++            now += WAIT_MS;
++            assert_eq!(pd.poll(now - 1), None);
++            if id == 2 {
++                assert_eq!(pd.poll(now), None);
++                assert_eq!(pd.state(), "rejected");
++                break;
++            }
++            let retry = pd.poll(now).unwrap();
++            assert_eq!(retry.header, first.header + ((id + 1) << 9));
++            assert_eq!(retry.object, first.object);
++        }
++        assert_eq!(pd.receive(now, offer(4), &[BOARD]).unwrap().header, 0x1642);
++        pd.receive(now, control(3, GOOD_CRC), &[]);
++        pd.receive(now, control(5, REJECT), &[]);
++        assert_eq!(pd.poll(now + 1000), None);
++        assert_eq!(pd.state(), "rejected");
++    }
++
++    #[test]
++    fn reply_ids_wrap_and_reset_without_ever_offering_source_power() {
++        let mut pd = session();
++        for n in 0..10 {
++            let id = n & 7;
++            let kind = [GET_SINK_CAP, PR_SWAP, DR_SWAP, VCONN_SWAP, GET_SOURCE_CAP][n as usize % 5];
++            let reply = pd.receive(0, control(id, kind), &[]).unwrap();
++            let (hdr, obj) = if kind == GET_SINK_CAP {
++                (0x1044, Some(BOARD))
++            } else {
++                (0x0044, None)
++            };
++            assert_eq!(reply.header, hdr | id << 9);
++            assert_eq!(reply.object, obj);
++            pd.receive(1, control(id, GOOD_CRC), &[]);
++        }
++        let reset = pd.receive(2, control(0, SOFT_RESET), &[]).unwrap();
++        assert_eq!(
++            reset,
++            Tx {
++                header: 0x43,
++                object: None
++            }
++        );
++        pd.receive(3, control(0, GOOD_CRC), &[]);
++        let next = pd.receive(4, offer(0), &[BOARD]).unwrap();
++        assert_eq!(next.header, 0x1242);
++    }
++
+     #[test]
+     fn pinebook_sink_limits() {
+         let pdo = FIXED_5V | USB_COMM | 250;
+diff --git a/drivers/power/rk3399-powerd/src/scheme.rs b/drivers/power/rk3399-powerd/src/scheme.rs
+index 55896c5ed467a5045198ff8fd4dcb000e9a63b5c..e4b8fb1f9b0d9dfc4e6776ebd79959bed881a148 100644
+--- a/drivers/power/rk3399-powerd/src/scheme.rs
++++ b/drivers/power/rk3399-powerd/src/scheme.rs
+@@ -7,6 +7,7 @@
+ //!   the system clock (kept when it is already in that second)
+ //! - `/scheme/power/thermal`  `cpu_milli_c=N`, `critical_milli_c=N`, `guard_checks=N`
+ //! - `/scheme/power/backlight` `brightness=0..100`; root may write a percentage
++//! - `/scheme/power/typec`    root may write `replug`, `pd-sink` or `pd-off`
+ //! - `/scheme/power/poweroff` write `1` (root only) to power the board off
+ //!
+ //! File contents are generated when a handle is opened and regenerated on
+@@ -450,6 +451,10 @@ impl PowerScheme {
+         }
+     }
+ 
++    pub fn typec_fast_poll(&self) -> bool {
++        self.hw.typec.as_ref().is_some_and(|c| c.fast_poll())
++    }
++
+     pub fn typec_stop(&mut self) {
+         if let Some(typec) = self.hw.typec.as_mut() {
+             typec.stop();
+@@ -663,13 +668,21 @@ impl SchemeSync for PowerScheme {
+             return Ok(buf.len());
+         }
+         if h.kind == Kind::Typec {
+-            if buf.trim_ascii() != b"replug" {
+-                return Err(Error::new(EINVAL));
+-            }
++            use crate::typec::ModeError;
+             let typec = self.hw.typec.as_mut().ok_or(Error::new(ENODEV))?;
+-            typec.replug().map_err(|err| {
+-                warn!("USB-C: {err}");
+-                Error::new(EIO)
++            match buf.trim_ascii() {
++                b"pd-sink" => typec.set_pd_sink(true),
++                b"pd-off" => typec.set_pd_sink(false),
++                b"replug" if typec.pd_enabled() => Err(ModeError::Busy),
++                b"replug" => typec.replug().map_err(ModeError::Io),
++                _ => return Err(Error::new(EINVAL)),
++            }.map_err(|err| match err {
++                ModeError::Busy => Error::new(EBUSY),
++                ModeError::NoLimits => Error::new(ENODEV),
++                ModeError::Io(err) => {
++                    warn!("USB-C: {err}");
++                    Error::new(EIO)
++                }
+             })?;
+             return Ok(buf.len());
+         }
+diff --git a/drivers/power/rk3399-powerd/src/typec.rs b/drivers/power/rk3399-powerd/src/typec.rs
+index 58da8e99fb320eac4529d6fa56643aed4fc4b253..f4ace0bb7c31c7892aab0d3cdaad6c771c323100 100644
+--- a/drivers/power/rk3399-powerd/src/typec.rs
++++ b/drivers/power/rk3399-powerd/src/typec.rs
+@@ -2,8 +2,9 @@
+ //! VBUS switch (`vbus_5vout`, GPIO1_A3).
+ //!
+ //! The FUSB302 toggles between source and sink by itself (DRP). When it
+-//! settles as a sink a charger or host is attached and nothing more is done
+-//! (the charger hardware takes VBUS as it comes). When it settles as a
++//! settles as a sink a charger or host is attached. The default policy
++//! leaves charging to the board hardware. An optional sink-only mode can
++//! negotiate a fixed 5 V supply with a PD source. When it settles as a
+ //! source, VBUS is switched on only if
+ //!   - a measurement confirms a sink's Rd on that CC line (above the Ra
+ //!     level of a cable or accessory, below the vRd limit), and
+@@ -11,9 +12,7 @@
+ //! so that 5 V is never pushed into a charger. VBUS goes off again as soon
+ //! as the sink's Rd disappears. Polled from the daemon's tick.
+ //!
+-//! USB data then runs at high speed through the DWC3 at fe800000 (xhcid);
+-//! SuperSpeed needs the Type-C PHY set up for the plug orientation, which
+-//! is not done here.
++//! xhcid handles the Type-C PHY and the plug orientation for SuperSpeed.
+ 
+ use std::fmt::Write as _;
+ use std::thread::sleep;
+@@ -26,6 +25,15 @@ use crate::mmio::Mmio;
+ 
+ #[path = "pd.rs"]
+ mod pd;
++#[path = "fusb_pd.rs"]
++mod fusb_pd;
++
++#[derive(Debug, PartialEq, Eq)]
++pub enum ModeError {
++    Busy,
++    NoLimits,
++    Io(String),
++}
+ 
+ pub const FUSB302_ADDR: u8 = 0x22;
+ 
+@@ -88,6 +96,8 @@ pub struct TypeC {
+     rejects: u32,
+     device_id: u8,
+     sink: Option<pd::Sink>,
++    pd_sink: bool,
++    link: Option<fusb_pd::Link>,
+ }
+ 
+ impl TypeC {
+@@ -100,7 +110,10 @@ impl TypeC {
+         }
+         let gpio = Mmio::map(GPIO1_BASE, 0x100, true)?;
+         let sink = limits.and_then(|(pdo, uw)| pd::Sink::new(pdo, uw));
+-        let mut this = Self { i2c, gpio, state: State::Recovering, ticks: 0, rejects: 0, device_id, sink };
++        let mut this = Self {
++            i2c, gpio, state: State::Recovering, ticks: 0, rejects: 0, device_id, sink,
++            pd_sink: false, link: None,
++        };
+         this.vbus(false);
+         this.configure()?;
+         info!("USB-C: FUSB302 (id {device_id:#04x}) toggling between source and sink");
+@@ -109,6 +122,7 @@ impl TypeC {
+ 
+     fn configure(&mut self) -> Result<(), String> {
+         self.state = State::Recovering;
++        self.link = None;
+         self.w(RESET, 0x01)?; // software reset: registers to defaults
+         self.w(POWER, 0x07)?; // bandgap, receiver, measure block
+         self.w(CONTROL0, 0x24)?; // default USB current, interrupts masked (polled)
+@@ -135,6 +149,7 @@ impl TypeC {
+     }
+ 
+     fn vbus(&self, on: bool) {
++        let on = on && !self.pd_sink;
+         let bit = 1 << VBUS_PIN;
+         self.gpio
+             .w32(GPIO_DR, if on { self.gpio.r32(GPIO_DR) | bit } else { self.gpio.r32(GPIO_DR) & !bit });
+@@ -146,10 +161,11 @@ impl TypeC {
+     }
+ 
+     fn start_toggling(&mut self) -> Result<(), String> {
++        self.end_pd()?;
+         self.w(CONTROL2, 0x00)?;
+         // The toggle state machine drives the pulls itself.
+         self.w(SWITCHES0, 0x00)?;
+-        self.w(CONTROL2, 0x03)?; // DRP, toggle on
++        self.w(CONTROL2, if self.pd_sink { 0x05 } else { 0x03 })?;
+         self.state = State::Toggling;
+         Ok(())
+     }
+@@ -164,18 +180,53 @@ impl TypeC {
+ 
+     pub fn tick(&mut self) {
+         self.ticks = self.ticks.wrapping_add(1);
+-        if self.ticks % POLL_TICKS != 0 {
++        if !self.fast_poll() && self.ticks % POLL_TICKS != 0 {
+             return;
+         }
+         if let Err(err) = self.poll() {
+             warn!("USB-C: {err}; VBUS off, restarting detection");
+             self.vbus(false);
++            let _ = self.end_pd();
+             // A failed reset or toggle write must not leave us polling
+             // a stale attachment, possibly with the controller powered off.
+             self.state = State::Recovering;
+         }
+     }
+ 
++    pub fn fast_poll(&self) -> bool {
++        self.pd_sink && self.state != State::Recovering
++            && !self.link.as_ref().is_some_and(|l| l.session.failed())
++    }
++
++    /// A role change must never cut power to a running device or restart
++    /// negotiation with a charger attached. Also check hardware between ticks.
++    pub fn set_pd_sink(&mut self, enable: bool) -> Result<(), ModeError> {
++        if enable && self.sink.is_none() {
++            return Err(ModeError::NoLimits);
++        }
++        if self.pd_sink == enable {
++            return Ok(());
++        }
++        if self.state != State::Toggling || self.vbus_on()
++            || self.r(STATUS0).map_err(ModeError::Io)? & STATUS0_VBUSOK != 0
++            || self.r(STATUS1A).map_err(ModeError::Io)? & 0x38 != 0
++        {
++            return Err(ModeError::Busy);
++        }
++        self.vbus(false);
++        self.pd_sink = enable;
++        self.rejects = 0;
++        if let Err(err) = self.configure() {
++            self.pd_sink = !enable;
++            return Err(ModeError::Io(err));
++        }
++        Ok(())
++    }
++
++    pub fn pd_enabled(&self) -> bool {
++        self.pd_sink
++    }
++
+     fn poll(&mut self) -> Result<(), String> {
+         match self.state {
+             // Keep persistent I²C faults from resetting the chip on every poll.
+@@ -187,7 +238,7 @@ impl TypeC {
+                 }
+                 let togss = (self.r(STATUS1A)? >> 3) & 7;
+                 match togss {
+-                    1 | 2 => self.try_source(togss == 2),
++                    1 | 2 if !self.pd_sink => self.try_source(togss == 2),
+                     5 | 6 => {
+                         let cc2 = togss == 6;
+                         self.w(CONTROL2, 0x00)?;
+@@ -195,9 +246,12 @@ impl TypeC {
+                         info!("USB-C: power source attached (CC{})", if cc2 { 2 } else { 1 });
+                         self.state = State::Sink { cc2, missing: 0 };
+                         self.rejects = 0;
++                        if self.pd_sink && self.r(STATUS0)? & STATUS0_VBUSOK != 0 {
++                            self.start_pd(cc2)?;
++                        }
+                         Ok(())
+                     }
+-                    7 => {
++                    1 | 2 | 7 => {
+                         self.rejects += 1;
+                         self.start_toggling()
+                     }
+@@ -216,11 +270,19 @@ impl TypeC {
+             State::Sink { cc2, missing } => {
+                 if self.r(STATUS0)? & STATUS0_VBUSOK != 0 {
+                     self.state = State::Sink { cc2, missing: 0 };
+-                } else if missing >= 2 {
+-                    info!("USB-C: power source removed");
+-                    self.start_toggling()?;
++                    if self.pd_sink {
++                        self.poll_pd(cc2)?;
++                    }
+                 } else {
+-                    self.state = State::Sink { cc2, missing: missing + 1 };
++                    self.end_pd()?;
++                    // Allow up to 300 ms for a source to apply VBUS.
++                    let limit = if self.fast_poll() { 75 } else { 3 };
++                    if missing + 1 >= limit {
++                        info!("USB-C: power source removed");
++                        self.start_toggling()?;
++                    } else {
++                        self.state = State::Sink { cc2, missing: missing + 1 };
++                    }
+                 }
+                 Ok(())
+             }
+@@ -274,6 +336,10 @@ impl TypeC {
+             info!("USB-C: VBUS off");
+         }
+         self.vbus(false);
++        if let Err(err) = self.end_pd() {
++            warn!("USB-C stop: {err}");
++            self.state = State::Recovering;
++        }
+     }
+ 
+     /// Resume after stop(), including a failed suspend. A charger that
+@@ -310,8 +376,17 @@ impl TypeC {
+             let _ = writeln!(s, "orientation={}", if cc2 { "reverse" } else { "normal" });
+         }
+         let _ = writeln!(s, "vbus_out={}", if self.vbus_on() { 1 } else { 0 });
++        let _ = writeln!(s, "pd_mode={}", if self.pd_sink { "sink" } else { "off" });
+         if let Ok(st) = self.r(STATUS0) {
+             let _ = writeln!(s, "vbus_present={}", if st & STATUS0_VBUSOK != 0 { 1 } else { 0 });
++            if st & STATUS0_VBUSOK != 0 && !self.vbus_on() {
++                if let Some(link) = &self.link {
++                    let _ = writeln!(s, "pd_state={}", link.session.state());
++                    if let Some(ma) = link.session.contract_ma() {
++                        let _ = writeln!(s, "pd_contract_mv=5000\npd_contract_ma={ma}");
++                    }
++                }
++            }
+             // BC_LVL is meaningful only while measuring the selected CC
+             // pin as a sink and with no signalling on the line.
+             if matches!(self.state, State::Sink { .. })
+diff --git a/drivers/power/rk3399-powerd/tests/typec.rs b/drivers/power/rk3399-powerd/tests/typec.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..377fe047b71d757a8609a84954299e2253f2b3a6
+--- /dev/null
++++ b/drivers/power/rk3399-powerd/tests/typec.rs
+@@ -0,0 +1,434 @@
++//! Run with rustc --edition=2021 --test tests/typec.rs -o /tmp/pbp-typec && /tmp/pbp-typec
++//! Simulate a FUSB302 and the Pinebook Pro's VBUS switch through the driver API.
++#![allow(dead_code)]
++extern crate self as log;
++#[macro_export]
++macro_rules! info { ($($arg:tt)*) => { eprintln!($($arg)*) } }
++#[macro_export]
++macro_rules! warn { ($($arg:tt)*) => { eprintln!($($arg)*) } }
++
++#[allow(unused_imports)]
++#[path = "../src/typec.rs"]
++mod typec;
++
++mod mmio {
++    use std::cell::Cell;
++    #[derive(Default)]
++    pub struct Mmio([Cell<u32>; 2]);
++    impl Mmio {
++        pub fn map(phys: usize, _: usize, writable: bool) -> Result<Self, String> {
++            assert_eq!(phys, 0xff73_0000);
++            assert!(writable);
++            Ok(Self::default())
++        }
++        pub fn r32(&self, off: usize) -> u32 {
++            self.0[off / 4].get()
++        }
++        pub fn w32(&self, off: usize, value: u32) {
++            assert_eq!(value & !(1 << 3), 0);
++            self.0[off / 4].set(value);
++        }
++    }
++}
++
++mod i2c {
++    use std::cell::{Cell, RefCell};
++    use std::collections::VecDeque;
++    use std::rc::Rc;
++    #[derive(Default, Clone)]
++    pub struct I2c {
++        pub togss: Rc<Cell<u8>>,
++        pub vbus: Rc<Cell<bool>>,
++        pub status: Rc<Cell<u8>>,
++        pub mdac: Rc<Cell<u8>>,
++        pub cc: Rc<Cell<u8>>,
++        pub power: Rc<Cell<u8>>,
++        pub switches: Rc<Cell<u8>>,
++        pub bmc: Rc<Cell<u8>>,
++        pub toggle: Rc<Cell<u8>>,
++        pub retry: Rc<Cell<u8>>,
++        pub inta: Rc<Cell<u8>>,
++        pub intb: Rc<Cell<u8>>,
++        pub irq: Rc<Cell<u8>>,
++        pub status1: Rc<Cell<u8>>,
++        pub rx: Rc<RefCell<VecDeque<u8>>>,
++        pub tx: Rc<RefCell<Vec<Vec<u8>>>>,
++        pub bad_write: Rc<Cell<Option<u8>>>,
++        pub resets: Rc<Cell<usize>>,
++    }
++    impl I2c {
++        // CRC constants come from zlib.crc32(header_le + objects_le).
++        pub fn packet(&self, header: u16, objects: &[u32], crc: u32) {
++            let mut rx = self.rx.borrow_mut();
++            rx.push_back(0xef);
++            rx.extend(header.to_le_bytes());
++            for obj in objects {
++                rx.extend(obj.to_le_bytes());
++            }
++            rx.extend(crc.to_le_bytes());
++            if header & 0x701f == 1 {
++                self.inta.set(self.inta.get() | 4);
++            } else {
++                self.intb.set(1);
++            }
++        }
++        pub fn read_regs(&self, addr: u8, reg: u8, buf: &mut [u8]) -> Result<(), &'static str> {
++            assert_eq!((addr, reg), (0x22, 0x43));
++            assert!(buf.len() <= 32);
++            let mut rx = self.rx.borrow_mut();
++            for b in buf {
++                *b = rx.pop_front().ok_or("short read")?;
++            }
++            Ok(())
++        }
++        pub fn read_reg(&self, addr: u8, reg: u8) -> Result<u8, &'static str> {
++            assert_eq!(addr, 0x22);
++            Ok(match reg {
++                1 => 0x81,
++                2 => self.switches.get(),
++                0x0b => self.power.get(),
++                0x3d => self.togss.get() << 3,
++                0x3e => self.inta.replace(0),
++                0x3f => self.intb.replace(0),
++                0x40 => {
++                    (u8::from(self.cc.get() > self.mdac.get()) << 5)
++                        | (u8::from(self.vbus.get()) << 7)
++                        | self.status.get()
++                }
++                0x41 => self.status1.get() | if self.rx.borrow().is_empty() { 0x20 } else { 0 },
++                0x42 => self.irq.replace(0),
++                _ => panic!("unexpected read {reg:#04x}"),
++            })
++        }
++        pub fn write(&self, addr: u8, data: &[u8]) -> Result<(), &'static str> {
++            assert_eq!(addr, 0x22);
++            if self.bad_write.get() == data.first().copied() {
++                return Err("timeout");
++            }
++            if data[0] == 0x43 {
++                assert!(self.vbus.get());
++                assert!(matches!(self.bmc.get(), 0x25 | 0x26));
++                self.tx.borrow_mut().push(data.to_vec());
++                return Ok(());
++            }
++            let [reg, val] = *data else {
++                panic!("expected register and value")
++            };
++            match reg {
++                2 => self.switches.set(val),
++                3 => self.bmc.set(val),
++                4 => self.mdac.set(val),
++                7 if val & 4 != 0 => self.rx.borrow_mut().clear(),
++                8 => self.toggle.set(val),
++                9 => self.retry.set(val),
++                0x0b => self.power.set(val),
++                0x0c if val == 1 => {
++                    self.power.set(0);
++                    self.switches.set(0);
++                    self.togss.set(0);
++                    self.bmc.set(0);
++                    self.resets.set(self.resets.get() + 1);
++                }
++                _ => (),
++            }
++            Ok(())
++        }
++    }
++}
++use i2c::I2c;
++use typec::TypeC;
++
++fn tick(p: &mut TypeC, count: u32) {
++    for _ in 0..count {
++        p.tick();
++    }
++}
++fn sourcing() -> (TypeC, I2c) {
++    let bus = I2c::default();
++    let mut p = TypeC::new(bus.clone(), None).unwrap();
++    bus.cc.set(15);
++    bus.togss.set(1);
++    tick(&mut p, 5);
++    assert!(p.text().contains("vbus_out=1"));
++    (p, bus)
++}
++
++#[test]
++fn resume_requires_new_partner_detection_in_either_orientation() {
++    for orientation in [1, 2] {
++        let (mut p, bus) = sourcing();
++        p.stop();
++        bus.power.set(0);
++        p.resume();
++        assert_eq!(bus.power.get(), 7);
++        assert!(p.text().contains("vbus_out=0"));
++        assert!(!p.text().contains("supplying VBUS"));
++        bus.togss.set(orientation);
++        tick(&mut p, 5);
++        assert!(p.text().contains("vbus_out=1"));
++        assert!(p.text().contains(&format!("CC{orientation}")));
++    }
++}
++
++#[test]
++fn replacing_a_device_with_a_charger_or_accessory_keeps_vbus_off() {
++    for (external, cc) in [(true, 15), (false, 1), (false, 60)] {
++        let (mut p, bus) = sourcing();
++        p.stop();
++        bus.vbus.set(external);
++        bus.cc.set(cc);
++        p.resume();
++        bus.togss.set(1);
++        tick(&mut p, 5);
++        assert!(p.text().contains("vbus_out=0"));
++        assert!(!p.text().contains("supplying VBUS"));
++    }
++}
++
++#[test]
++fn charger_keeps_its_pulls_unless_configuration_was_lost() {
++    for toggling in [5, 6] {
++        let bus = I2c::default();
++        let mut p = TypeC::new(bus.clone(), None).unwrap();
++        bus.togss.set(toggling);
++        bus.vbus.set(true);
++        tick(&mut p, 5);
++        let pulls = bus.switches.get();
++        p.stop();
++        p.resume();
++        assert_eq!(bus.resets.get(), 1);
++        assert_eq!(bus.switches.get(), pulls);
++        assert!(p.text().contains("power source attached"));
++        p.stop();
++        bus.switches.set(0);
++        p.resume();
++        assert_eq!(bus.resets.get(), 2);
++        assert!(p.text().contains("vbus_out=0"));
++    }
++}
++
++#[test]
++fn failed_reinitialization_retries_before_claiming_an_attachment() {
++    let (mut p, bus) = sourcing();
++    p.stop();
++    bus.bad_write.set(Some(0x0b));
++    p.resume();
++    assert!(p.text().contains("restarting detection"));
++    tick(&mut p, 50);
++    assert!(p.text().contains("vbus_out=0"));
++    assert_eq!(bus.resets.get(), 3);
++    bus.bad_write.set(None);
++    tick(&mut p, 50);
++    assert_eq!(bus.power.get(), 7);
++    assert!(p.text().contains("nothing attached"));
++    bus.togss.set(2);
++    tick(&mut p, 5);
++    assert!(p.text().contains("vbus_out=1"));
++}
++
++#[test]
++fn cc_level_and_board_limits_are_distinct() {
++    let bus = I2c::default();
++    let mut p = TypeC::new(bus.clone(), Some((0x040190fa, 1_000_000))).unwrap();
++    assert!(p.text().contains("sink_max_ma_at_5v=2500"));
++    assert!(!p.text().contains("cc_advertisement"));
++    bus.togss.set(6);
++    bus.vbus.set(true);
++    tick(&mut p, 5);
++    for (level, text) in [(0, "unknown"), (1, "default"), (2, "1500mA"), (3, "3000mA")] {
++        bus.status.set(level);
++        assert!(p.text().contains(&format!("cc_advertisement={text}")));
++        assert!(p.text().contains("vbus_out=0"));
++    }
++    bus.status.set(0x40 | 3);
++    assert!(!p.text().contains("cc_advertisement"));
++    bus.status.set(3);
++    bus.vbus.set(false);
++    assert!(!p.text().contains("cc_advertisement"));
++}
++
++fn pd_port() -> (TypeC, I2c) {
++    let bus = I2c::default();
++    let mut p = TypeC::new(bus.clone(), Some((0x040190fa, 1_000_000))).unwrap();
++    assert!(!p.pd_enabled());
++    assert_eq!(bus.toggle.get(), 3);
++    p.set_pd_sink(true).unwrap();
++    assert_eq!(bus.toggle.get(), 5);
++    assert!(p.fast_poll());
++    (p, bus)
++}
++
++fn pd_attached(cc: u8) -> (TypeC, I2c) {
++    let (mut p, bus) = pd_port();
++    bus.togss.set(cc + 4);
++    tick(&mut p, 15);
++    assert_eq!(bus.bmc.get(), 0);
++    assert!(p.text().contains("vbus_out=0"));
++    bus.vbus.set(true);
++    p.tick();
++    assert_eq!(bus.toggle.get(), 0);
++    assert_eq!(bus.bmc.get(), 0x24 | cc);
++    assert_eq!(bus.retry.get(), 7);
++    assert_eq!(bus.power.get(), 15);
++    assert!(p.text().contains("pd_state=waiting_for_capabilities"));
++    (p, bus)
++}
++
++#[test]
++fn pd_requires_board_limits_and_a_free_port_before_role_changes() {
++    use typec::ModeError;
++    for limits in [None, Some((0x040190fb, 1_000_000))] {
++        let mut p = TypeC::new(I2c::default(), limits).unwrap();
++        assert_eq!(p.set_pd_sink(true), Err(ModeError::NoLimits));
++        assert!(!p.pd_enabled());
++    }
++    let (mut p, bus) = pd_port();
++    bus.vbus.set(true);
++    assert_eq!(p.set_pd_sink(false), Err(ModeError::Busy));
++    bus.vbus.set(false);
++    bus.togss.set(1);
++    assert_eq!(p.set_pd_sink(false), Err(ModeError::Busy));
++    bus.cc.set(15);
++    p.tick();
++    assert!(p.text().contains("vbus_out=0"));
++    assert_eq!(bus.switches.get(), 0);
++    assert_eq!(bus.toggle.get(), 5);
++    bus.togss.set(0);
++    p.set_pd_sink(false).unwrap();
++    assert!(!p.fast_poll());
++    bus.togss.set(1);
++    tick(&mut p, 5);
++    assert!(p.text().contains("vbus_out=1"));
++    assert_eq!(p.set_pd_sink(true), Err(ModeError::Busy));
++    assert!(p.text().contains("vbus_out=1"));
++}
++
++#[test]
++fn pd_checked_wire_packets_and_lifetime_in_both_orientations() {
++    for cc in [1, 2] {
++        let (mut p, bus) = pd_attached(cc);
++        assert_eq!(p.set_pd_sink(false), Err(typec::ModeError::Busy));
++        let pulls = bus.switches.get();
++        bus.packet(
++            0x7161,
++            &[
++                0x0401912c, 0x99111100, 0x99111100, 0x99111100, 0x99111100, 0x99111100, 0x99111100,
++            ],
++            0x67f4818d,
++        );
++        p.tick();
++        assert_eq!(
++            bus.tx.borrow()[0],
++            [
++                0x43, 0x12, 0x12, 0x12, 0x13, 0x86, 0x42, 0x10, 0xfa, 0xe8, 0x03, 0x13, 0xff, 0x14,
++                0xfe, 0xa1
++            ]
++        );
++        bus.packet(0x0161, &[], 0x4a38788f); // GoodCRC
++        bus.packet(0x0363, &[], 0x96007b21); // Accept in the same FIFO
++        p.tick();
++        assert!(p.text().contains("pd_state=waiting_for_power"));
++        assert!(!p.text().contains("pd_contract"));
++        bus.packet(0x0566, &[], 0x02142a51);
++        p.tick();
++        assert!(p
++            .text()
++            .contains("pd_contract_mv=5000\npd_contract_ma=2500"));
++        assert!(p.text().contains("vbus_out=0"));
++        assert_eq!(bus.tx.borrow().len(), 1);
++        assert!(bus.rx.borrow().is_empty());
++        p.stop();
++        assert_eq!(bus.bmc.get(), 0);
++        assert_eq!(bus.switches.get(), pulls);
++        assert!(!p.text().contains("pd_contract"));
++        bus.packet(0x0566, &[], 0x02142a51); // stale before resume
++        p.resume();
++        p.tick();
++        assert!(bus.rx.borrow().is_empty());
++        assert!(p.text().contains("pd_state=waiting_for_capabilities"));
++        assert_eq!(bus.bmc.get(), 0x24 | cc);
++        bus.vbus.set(false);
++        p.tick();
++        assert_eq!(bus.bmc.get(), 0);
++        assert!(!p.text().contains("pd_state"));
++        tick(&mut p, 74);
++        assert_eq!(bus.toggle.get(), 5);
++    }
++}
++
++#[test]
++fn pd_faults_silence_transmissions_and_invalidate_contracts() {
++    for (inta, irq, status1, reason) in [
++        (0x01, 0, 0, "power_reset"),
++        (0, 0x80, 0, "power_reset"),
++        (0x10, 0, 0, "tx_failed"),
++        (0x20, 0, 0, "tx_failed"),
++        (0, 0x02, 0, "tx_failed"),
++        (0x80, 0, 0, "controller_fault"),
++        (0, 0x08, 0, "controller_fault"),
++        (0, 0, 0x10, "controller_fault"),
++    ] {
++        let (mut p, bus) = pd_attached(1);
++        bus.packet(0x1161, &[0x0401912c], 0x27a9f477);
++        p.tick();
++        bus.packet(0x0161, &[], 0x4a38788f);
++        bus.packet(0x0363, &[], 0x96007b21);
++        bus.packet(0x0566, &[], 0x02142a51);
++        p.tick();
++        assert!(p.text().contains("pd_contract_ma=2500"));
++        bus.packet(0x0768, &[], 0x729966f3); // Get_Sink_Cap pending during fault
++        bus.inta.set(inta);
++        bus.irq.set(irq);
++        bus.status1.set(status1);
++        tick(&mut p, 15);
++        assert_eq!(bus.tx.borrow().len(), 1);
++        assert!(p.text().contains(&format!("pd_state={reason}")));
++        assert!(!p.text().contains("pd_contract"));
++        assert_eq!(bus.bmc.get(), 0);
++        assert_eq!(bus.power.get(), 7);
++        assert!(!p.fast_poll());
++    }
++}
++
++#[test]
++fn pd_checks_framing_limits_and_bus_errors_before_sending() {
++    for fault in ["crc", "sop_prime", "short", "tx", "overrun"] {
++        let (mut p, bus) = pd_attached(2);
++        match fault {
++            "overrun" => {
++                for _ in 0..12 {
++                    bus.packet(0x0161, &[], 0x4a38788f);
++                }
++            }
++            _ => bus.packet(0x1161, &[0x0401912c], 0x27a9f477),
++        }
++        match fault {
++            "crc" => bus.rx.borrow_mut()[3] ^= 1,
++            "sop_prime" => bus.rx.borrow_mut()[0] = 0xc0,
++            "short" => bus.rx.borrow_mut().truncate(4),
++            "tx" => bus.bad_write.set(Some(0x43)),
++            _ => (),
++        }
++        p.tick();
++        assert!(bus.tx.borrow().is_empty());
++        assert_eq!(bus.bmc.get(), 0);
++        assert!(p.text().contains("vbus_out=0"));
++        assert!(p.text().contains(match fault {
++            "short" | "tx" => "restarting detection",
++            "overrun" => "pd_state=fifo_overrun",
++            _ => "pd_state=bad_packet",
++        }));
++    }
++}
++
++#[test]
++fn pd_failed_mode_switch_keeps_previous_role_policy_on_recovery() {
++    let (mut p, bus) = pd_port();
++    bus.bad_write.set(Some(8));
++    assert!(matches!(p.set_pd_sink(false), Err(typec::ModeError::Io(_))));
++    bus.bad_write.set(None);
++    tick(&mut p, 50);
++    assert!(p.pd_enabled());
++    assert_eq!(bus.toggle.get(), 5);
++    assert!(p.text().contains("vbus_out=0"));
++}
