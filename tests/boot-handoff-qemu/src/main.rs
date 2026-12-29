@@ -9,7 +9,7 @@ use core::{
     fmt::{self, Write},
 };
 
-#[path = "../../../bootloader/src/os/uefi/arch/aarch64/handoff_asm.rs"]
+#[path = "../../../sources/bootloader/src/os/uefi/arch/aarch64/handoff_asm.rs"]
 mod handoff_asm;
 
 const HIGH: usize = 0xffff800000000000;

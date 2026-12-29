@@ -22,7 +22,7 @@ for caches in off on; do
     features=()
     if [[ $caches == on ]]; then features=(--features caches-on); fi
     "${cargo_cmd[@]}" rustc --locked --release --bin boot-handoff-qemu "${features[@]}" \
-        --target "$root/kernel/targets/aarch64-unknown-kernel.json" \
+        --target "$root/sources/kernel/targets/aarch64-unknown-kernel.json" \
         -Zjson-target-spec -Zbuild-std=core -Zbuild-std-features=compiler-builtins-mem \
         "${extra_args[@]}" -- -C link-arg=-T -C "link-arg=$PWD/link.ld"
     for cpu in cortex-a53 cortex-a72 max; do

@@ -5,7 +5,7 @@ type Parser<'a> = (
 );
 type Fdt<'a> = fdt::Fdt<'a, Parser<'a>>;
 type FdtNode<'a> = fdt::nodes::Node<'a, Parser<'a>>;
-#[path = "../../../kernel/src/dtb/interrupts.rs"]
+#[path = "../../../sources/kernel/src/dtb/interrupts.rs"]
 mod interrupts;
 
 /// Check the platform contract of the actual DTB supplied to U-Boot/UEFI.
@@ -103,5 +103,5 @@ pub fn check_board(bytes: &[u8]) -> Result<String, String> {
         uart_reg.address, stdout.params, dist.address, redist.address, timer_irq
     ))
 }
-#[path = "../../../kernel/src/dtb/irqcell.rs"]
+#[path = "../../../sources/kernel/src/dtb/irqcell.rs"]
 mod irqcell;

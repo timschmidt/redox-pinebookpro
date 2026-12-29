@@ -1,5 +1,5 @@
 #[allow(dead_code)]
-#[path = "../../../bootloader/src/os/uefi/arch/aarch64/handoff_console.rs"]
+#[path = "../../../sources/bootloader/src/os/uefi/arch/aarch64/handoff_console.rs"]
 mod handoff_console;
 
 #[test]
@@ -7,7 +7,7 @@ fn missing_or_non_board_descriptor_disables_markers() {
     assert!(handoff_console::HandoffConsole::from_dtb(&[]).is_none());
     assert!(
         handoff_console::HandoffConsole::from_dtb(include_bytes!(
-            "../../../kernel/src/dtb/testdata/interrupts.dtb"
+            "../../../sources/kernel/src/dtb/testdata/interrupts.dtb"
         ))
         .is_none()
     );

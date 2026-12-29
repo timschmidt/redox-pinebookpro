@@ -14,7 +14,7 @@ if [[ -f "$root/.build/offline.toml" ]]; then
 fi
 export CARGO_TARGET_DIR="$root/.build/gicv3-qemu-target"
 "${cargo_cmd[@]}" rustc --release --bin gicv3-qemu \
-    --target "$root/kernel/targets/aarch64-unknown-kernel.json" \
+    --target "$root/sources/kernel/targets/aarch64-unknown-kernel.json" \
     -Zjson-target-spec -Zbuild-std=core -Zbuild-std-features=compiler-builtins-mem \
     "${extra_args[@]}" -- -C link-arg=-T -C "link-arg=$PWD/link.ld"
 qemu=${QEMU_AARCH64:-qemu-system-aarch64}

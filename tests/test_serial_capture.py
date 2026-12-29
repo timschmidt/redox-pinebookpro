@@ -21,7 +21,7 @@ class CaptureTests(unittest.TestCase):
         original = termios.tcgetattr(slave)
         os.close(slave)
         os.set_blocking(master, False)
-        with tempfile.TemporaryDirectory(dir=ROOT / ".build") as temporary:
+        with tempfile.TemporaryDirectory() as temporary:
             log = Path(temporary) / "serial.log"
             log.write_bytes(b"prior\n")
             process = subprocess.Popen(
@@ -74,7 +74,7 @@ class CaptureTests(unittest.TestCase):
         original = termios.tcgetattr(slave)
         try:
             fcntl.flock(slave, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            with tempfile.TemporaryDirectory(dir=ROOT / ".build") as temporary:
+            with tempfile.TemporaryDirectory() as temporary:
                 result = subprocess.run(
                     [sys.executable, str(ROOT / "scripts/capture-serial.py"),
                      os.ttyname(slave), "1500000", str(Path(temporary) / "log")],

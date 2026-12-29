@@ -25,7 +25,7 @@ class RunnerTests(unittest.TestCase):
         device = os.ttyname(slave)
         original = termios.tcgetattr(slave)
         os.close(slave)
-        with tempfile.TemporaryDirectory(dir=ROOT / ".build") as temporary:
+        with tempfile.TemporaryDirectory() as temporary:
             temporary = Path(temporary)
             image = temporary / "test.img"
             image.write_bytes(b"test image identity")
@@ -142,7 +142,7 @@ class RunnerTests(unittest.TestCase):
         self.exercise_uart(fail_command=True)
 
     def test_image_write_readback_checks_entire_payload(self):
-        with tempfile.TemporaryDirectory(dir=ROOT / ".build") as temporary:
+        with tempfile.TemporaryDirectory() as temporary:
             image = Path(temporary) / "image"
             image.write_bytes(bytes(range(256)) * 4096)
             target = Path(temporary) / "target"
@@ -151,7 +151,7 @@ class RunnerTests(unittest.TestCase):
             self.assertEqual(target.read_bytes(), image.read_bytes())
 
     def test_flash_refuses_a_regular_file_target_without_modifying_it(self):
-        with tempfile.TemporaryDirectory(dir=ROOT / ".build") as temporary:
+        with tempfile.TemporaryDirectory() as temporary:
             target = Path(temporary) / "target"
             target.write_bytes(b"preserve this")
             with self.assertRaisesRegex(RuntimeError, "confirmed spare"):
@@ -161,7 +161,7 @@ class RunnerTests(unittest.TestCase):
     def test_takeover_stops_only_the_capture_for_this_pty(self):
         master, slave = os.openpty()
         device = os.ttyname(slave)
-        with tempfile.TemporaryDirectory(dir=ROOT / ".build") as temporary:
+        with tempfile.TemporaryDirectory() as temporary:
             process = subprocess.Popen(
                 [sys.executable, str(ROOT / "scripts/capture-serial.py"), device,
                  "1500000", str(Path(temporary) / "serial.log")],
@@ -184,7 +184,7 @@ class RunnerTests(unittest.TestCase):
     def test_watch_rearms_after_timeout_and_handles_adapter_reconnect(self):
         master, slave = os.openpty()
         original = termios.tcgetattr(slave)
-        with tempfile.TemporaryDirectory(dir=ROOT / ".build") as temporary:
+        with tempfile.TemporaryDirectory() as temporary:
             temporary = Path(temporary)
             image = temporary / "image"
             image.write_bytes(b"image identity")
@@ -213,6 +213,7 @@ class RunnerTests(unittest.TestCase):
                 time.sleep(0.7)
                 self.assertEqual(len(list(output.glob("*/result.json"))), previous)
                 device.symlink_to(os.ttyname(slave))
+                deadline = time.monotonic() + 8
                 while len(list(output.glob("*/result.json"))) <= previous:
                     self.assertLess(time.monotonic(), deadline)
                     time.sleep(0.05)

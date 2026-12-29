@@ -9,9 +9,9 @@ use core::{
     ptr::{read_volatile, write_volatile},
 };
 
-#[path = "../../../kernel/src/arch/aarch64/device/irqchip/gicv3_cpu.rs"]
+#[path = "../../../sources/kernel/src/arch/aarch64/device/irqchip/gicv3_cpu.rs"]
 mod gicv3_cpu;
-#[path = "../../../kernel/src/arch/aarch64/device/irqchip/gicv3_regs.rs"]
+#[path = "../../../sources/kernel/src/arch/aarch64/device/irqchip/gicv3_regs.rs"]
 mod gicv3_regs;
 use gicv3_regs::{RegisterIo, Registers};
 
