@@ -268,6 +268,7 @@ impl<const N: usize> Xhci<N> {
             .crcr_high
             .write((crcr as u64 >> 32) as u32);
 
+        let interrupts = !matches!(self.interrupt_method, InterruptMethod::Polling);
         // Set event ring segment table registers
         debug!(
             "Interrupter 0: {:p}",
@@ -293,14 +294,18 @@ impl<const N: usize> Xhci<N> {
             debug!("Writing IMODC and IMODI: {} and {}", 0, 0);
             int.imod.write(0);
 
-            debug!("Enabling Primary Interrupter.");
-            int.iman.writef(1 << 1 | 1, true);
+            // Clear IP (W1C) on setup. A polling controller must not
+            // assert an interrupt that only another device can receive.
+            const IP: u32 = 1;
+            const IE: u32 = 2;
+            let iman = (int.iman.read() & !IE) | IP;
+            int.iman.write(if interrupts { iman | IE } else { iman });
         }
         self.op
             .get_mut()
             .unwrap()
             .usb_cmd
-            .writef(USB_CMD_INTE, true);
+            .writef(USB_CMD_INTE, interrupts);
 
         // Setup the scratchpad buffers that are required for the xHC to function.
         self.setup_scratchpads()?;

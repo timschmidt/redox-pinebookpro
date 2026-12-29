@@ -190,16 +190,23 @@ scripts/test-redox-qemu.py --cpus 6 --suspend-test --usb2-test --nvme-limits \
     --output "$work/evidence/usb-hosts"
 ```
 
-The runner uses a private QMP socket and enables HID debug logging in
-the boot menu for this invocation. In each of generations 0, 1 and 2
-it waits for the keyboard and disk class drivers, sends Caps Lock twice
+Both USB tests use a private QMP socket. The runner makes a temporary
+sparse copy of the boot disk, writes HID logging settings to `redox/env`
+on its EFI partition with mtools and reads them back. This avoids a race
+with the boot menu timeout. Use a fresh build without an existing
+`redox/env`. The runner reports the original and temporary image hashes
+separately and removes both temporary disks on exit.
+
+In each of generations 0, 1 and 2 the runner waits for the keyboard
+and disk class drivers, sends Caps Lock twice
 and checks that the keyboard accepts LED on and off. It reads a sector
 with a new per-run marker from an 8 MiB read-only USB disk. Only then
 does it proceed. Each host must show its own completion status during
 an interrupt in every generation. Both hosts must restart and attach
 fresh class drivers on both wakes.
 
-The December 29 trial passed in 24.02 s. See `usb2_resume_verified`,
+The December 29 trial passed in 24.02 s. The shared interrupt run with
+the EFI environment file passed in 29.77 s. See `usb2_resume_verified`,
 `nvme_resume_verified` and `system_suspend_ms` in `result.json`.
 Add `--pci-slot 5 --require-shared-intx` to exercise [three drivers sharing
 one interrupt](storage.md#a-disk-sharing-its-interrupt) and check
@@ -222,6 +229,19 @@ both cycles in 46.00 s, including the SuperSpeed check and restricted
 NVMe queues. The counter intervals were 6 and 0 ms. QEMU exercises the
 controller reset and queue replacement. The RK3399 clocks, PHY and
 plug orientation still need hardware verification.
+
+AArch64 PCI hosts now use the same interrupt handler as DWC3. With
+`--pci-slot 5 --require-shared-intx`, the test requires a successful
+transfer during an interrupt in each generation and matching routes
+for xHCI and NVMe. That test passed in 33.21 s on interrupt 36. The
+six-CPU desktop test also passed in 68.93 s.
+
+For the polling control use `--pci-slot 5 --nvme-limits --usb3-poll`
+along with `--suspend-test --usb3-test`. The runner adds
+`DRIVER_DISABLE=xhcid-irq` to the test environment. xHCI disables
+both interrupt enable bits so NVMe can still use the shared line.
+This run took 39.98 s. Check `usb3_interrupts_verified` or
+`usb3_polling_verified` for the selected mode.
 
 ## Checking a trial over Wi-Fi
 

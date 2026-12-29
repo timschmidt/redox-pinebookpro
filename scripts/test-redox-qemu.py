@@ -425,6 +425,8 @@ def main():
     usb_modes = parser.add_mutually_exclusive_group()
     usb_modes.add_argument("--usb3-test", action="store_true",
                            help="with --suspend-test, check a keyboard and SuperSpeed disk on xHCI across wake")
+    parser.add_argument("--usb3-poll", action="store_true",
+                        help="with --usb3-test, disable interrupts at boot and require polling")
     usb_modes.add_argument("--usb2-test", action="store_true",
                         help="with --suspend-test, check OHCI keyboard LEDs and EHCI reads before and after wake")
     probe.add_argument("--freeze-test", action="store_true",
@@ -477,9 +479,11 @@ def main():
         parser.error("CPU count must be positive")
     if not 1 <= args.pci_slot <= 31:
         parser.error("--pci-slot must be between 1 and 31")
-    if args.require_shared_intx and not args.usb2_test:
+    if args.usb3_poll and (not args.usb3_test or args.require_shared_intx):
+        parser.error("--usb3-poll requires --usb3-test without --require-shared-intx")
+    if args.require_shared_intx and not (args.usb2_test or args.usb3_test):
         if args.acpi != "on" or not (args.virtio_gpu or args.virtio_net):
-            parser.error("--require-shared-intx needs --usb2-test or --acpi on with a virtio GPU or NIC")
+            parser.error("--require-shared-intx needs --usb2-test, --usb3-test or --acpi on with a virtio GPU or NIC")
     usb_test = args.usb2_test or args.usb3_test
     if usb_test and not args.suspend_test:
         parser.error("--usb2-test and --usb3-test require --suspend-test")
@@ -519,14 +523,18 @@ def main():
         if args.migration_test or args.install_test:
             from slot_migration import change_and_boot
             return change_and_boot(args, boot)
+        if usb_test:
+            from usb_host_probe import usb_image
+            with usb_image(args.image, args.output, args.usb3_poll) as image:
+                return boot(args, usb_image=image)
         return boot(args)
     except (OSError, KeyError, ValueError, subprocess.CalledProcessError) as exc:
         parser.error(str(exc))
 
 
-def boot(args, *, change=None):
+def boot(args, *, change=None, usb_image=None):
     args.output.mkdir(parents=True, exist_ok=True)
-    image = change.image if change else args.image
+    image = change.image if change else (usb_image or args.image)
     if args.nvme_access:
         from persistent_image import partitions
         table = json.loads(subprocess.check_output(["sfdisk", "--json", image]))["partitiontable"]
@@ -677,7 +685,8 @@ def boot(args, *, change=None):
             else:
                 from usb_host_probe import UsbHosts
                 usb_slots = (next(free),) if args.usb3_test else (next(free), next(free))
-                usb = UsbHosts(stream, usb_slots, SUSPEND_CYCLES, *suspend_steps(device))
+                usb = UsbHosts(stream, usb_slots, SUSPEND_CYCLES, *suspend_steps(device),
+                               polling=args.usb3_poll)
                 command += usb.devices(channels, args.output)
         if args.irq_test or args.freeze_test:
             parent, child = (channels.enter_context(s) for s in socket.socketpair())
@@ -803,11 +812,9 @@ def boot(args, *, change=None):
                     if b"panicked at " in clean or b"NAME /usr/bin/port-check-irq" in clean:
                         break
                 if not entered and b"Press e to edit boot environment" in clean:
-                    send(b"e" if usb else b"s\r" if args.slot_switch else b"\r")
+                    send(b"s\r" if args.slot_switch else b"\r")
                     entered = True
                     stage = "kernel-boot"
-                if usb and stage == "kernel-boot":
-                    usb.configure(clean, send)
                 if stage == "kernel-boot" and b"redox login:" in clean:
                     send(b"root\r")
                     stage = "login"
@@ -854,7 +861,7 @@ def boot(args, *, change=None):
     usb_irq = usb.shared_irq(clean) if usb else None
     if args.require_shared_intx:
         if usb and usb_irq is None:
-            limitations.append("NVMe, OHCI and EHCI did not open the same GIC interrupt.")
+            limitations.append("NVMe and the USB hosts did not open the same GIC interrupt.")
         elif not usb and not peers:
             limitations.append("No other active PCI device shares the disk's ACPI interrupt.")
     if args.acpi == "on":
@@ -959,6 +966,8 @@ def boot(args, *, change=None):
         "desktop_verified": success and args.desktop_test,
         "usb2_resume_verified": success and args.usb2_test,
         "usb3_resume_verified": success and args.usb3_test,
+        "usb3_interrupts_verified": success and args.usb3_test and not args.usb3_poll,
+        "usb3_polling_verified": success and args.usb3_poll,
         "verified_slots": slot_result,
         "suspend_inhibition_verified": bool(success and args.inhibit_test),
         "system_suspend_ms": suspended if success else None,
@@ -971,6 +980,8 @@ def boot(args, *, change=None):
         "virtual_timer_initialized": timer_initialized,
         "limitations": limitations,
         "image_sha256": hashlib.file_digest(args.image.open("rb"), "sha256").hexdigest(),
+        "usb_boot_image_sha256": hashlib.file_digest(usb_image.open("rb"), "sha256").hexdigest()
+                                  if usb_image else None,
         "command": command,
     }
     (args.output / "result.json").write_text(json.dumps(report, indent=2) + "\n")

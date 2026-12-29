@@ -1,7 +1,10 @@
 """Use fresh keyboard and disk traffic to check USB hosts across PSCI wake."""
+from contextlib import contextmanager
+import json
 from pathlib import Path
 import re
 import secrets
+import subprocess
 import tempfile
 import time
 
@@ -14,13 +17,46 @@ OFF = b"Caps Lock LED off"
 READ = b"\nPBP_USB_READ\n"
 
 
+def settings(polling):
+    return b"DRIVER_USBHID_LOG_LEVEL=debug\n" + (b"DRIVER_DISABLE=xhcid-irq\n" if polling else b"")
+
+
+@contextmanager
+def usb_image(source, output, polling=False):
+    """Install test settings in a private copy of the boot partition."""
+    from board_image import fat
+    from persistent_image import partitions
+
+    output.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=output) as tmp:
+        image = Path(tmp).resolve() / "usb-boot.img"
+        subprocess.run(["cp", "--reflink=auto", "--sparse=always", "--", source, image], check=True)
+        image.chmod(0o600)
+        table = json.loads(subprocess.check_output(["sfdisk", "--json", image]))["partitiontable"]
+        offsets = partitions(table, image.stat().st_size)
+        esp = f"{image}@@{offsets['EFI']}"
+        env = image.with_name("env")
+        data = settings(polling)
+        env.write_bytes(data)
+        root = fat(esp, "mdir", "-b", "::/").lower().splitlines()
+        if b"::/redox/" not in root:
+            fat(esp, "mmd", "::/redox")
+        elif b"::/redox/env" in fat(esp, "mdir", "-b", "::/redox/").lower().splitlines():
+            raise ValueError("USB tests require an image without an existing EFI redox/env")
+        fat(esp, "mcopy", env, "::/redox/env")
+        if fat(esp, "mcopy", "::/redox/env", "-") != data:
+            raise ValueError("USB boot settings did not read back")
+        yield image
+
+
 class UsbHosts(Monitor):
     """Drive the guest one suspend at a time. Never retry a suspend write."""
 
-    def __init__(self, stream, slots, cycles, count, cycle):
+    def __init__(self, stream, slots, cycles, count, cycle, *, polling=False):
         super().__init__(stream)
         self.slots = slots
         self.xhci = len(slots) == 1
+        self.polling = polling
         if self.xhci:
             self.keyboard = self.storage = f"usb.pci-0000-00-{slots[0]:02x}.0_xhci"
             self.disk_port = 2
@@ -32,7 +68,6 @@ class UsbHosts(Monitor):
         self.count = count
         self.cycle = cycle
         self.generation = 0
-        self.edited = False
         self.marker = b"PBP_USB_SECTOR_" + secrets.token_hex(16).encode()
         self.phase = "start"
         self.next_action = 0
@@ -58,12 +93,6 @@ class UsbHosts(Monitor):
             "-drive", "if=none,id=usbtest,format=raw,readonly=on,file=" + str(disk).replace(",", ",,"),
             "-device", f"usb-storage,bus={bus}.0,port={self.disk_port},drive=usbtest,removable=off",
         ]
-
-    def configure(self, log, send):
-        # Log successful HID output reports for this VM boot only.
-        if not self.edited and b"ENTER twice to boot" in log:
-            send(b"DRIVER_USBHID_LOG_LEVEL=debug\r\r")
-            self.edited = True
 
     def service(self, serial, send):
         now = time.monotonic()
@@ -121,7 +150,18 @@ class UsbHosts(Monitor):
             superspeed = f"{storage}: port 2 speed ID 4\n".encode()
             if log.count(superspeed) != 1 or log.index(superspeed) >= log.find(disk):
                 return False
-            hosts = [(storage, min(log.find(hid), log.index(superspeed)))]
+            irq = f"{storage}: completion interrupt in generation {generation}\n".encode()
+            first = min(log.find(hid), log.index(superspeed))
+            if self.polling:
+                if irq in log or f"{storage}: using PCI interrupt ".encode() in log:
+                    return False
+                if not generation and f"{storage}: polling event ring\n".encode() not in log:
+                    return False
+            elif log.count(irq) != 1:
+                return False
+            else:
+                first = min(first, log.index(irq))
+            hosts = [(storage, first)]
         else:
             hosts = []
             for host, driver in ((keyboard, hid), (storage, disk)):
@@ -142,11 +182,9 @@ class UsbHosts(Monitor):
                 and log.index(disk) < log.index(b"SCSI initialized") < log.index(self.marker))
 
     def shared_irq(self, serial):
-        """Require three successful opens of the same level-high GIC SPI."""
+        """Require each controller to open the same level-high GIC SPI."""
         routes = []
-        if self.xhci:
-            return None
-        for owner in ("nvmed", self.keyboard, self.storage):
+        for owner in dict.fromkeys(("nvmed", self.keyboard, self.storage)):
             label = re.escape(owner.encode())
             entries = re.findall(rb"(?:^| )" + label + rb": using PCI interrupt "
                                  rb"\(phandle (\d+), \[0, (\d+), 4\]\)\n", serial, re.M)

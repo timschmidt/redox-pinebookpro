@@ -93,6 +93,7 @@ pub struct IrqReactor<const N: usize> {
     irq_receiver: Receiver<NewPendingTrb>,
     device_enumerator_sender: Sender<DeviceEnumerationRequest>,
     states: Vec<State>,
+    reported_transfer_irq: bool,
     // TODO: Since the IRQ reactor is the only part of this driver that gets event TRBs, perhaps
     // the event ring should be owned here?
 }
@@ -105,15 +106,13 @@ const KICK_EVENT: usize = 1;
 /// transfers are outstanding.
 const SAFETY_NET_MS: usize = 50;
 
-/// Set while the reactor waits with nothing outstanding, and so without its
-/// safety net: a request registered then must wake it (see `kick_reactor`).
+/// Set while the reactor waits with nothing outstanding. A request
+/// registered then must wake it before the slower idle check.
 static REACTOR_IDLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static KICK: Mutex<Option<std::io::PipeWriter>> = Mutex::new(None);
 
-/// Wakes the reactor if it waits without a timeout. Otherwise a transfer
-/// submitted then would depend on its interrupt alone, and one missed
-/// interrupt stalled the controller for good (a USB Ethernet adapter under
-/// TCP traffic: every transfer waited, the reactor slept).
+/// Allow a new transfer to switch an idle reactor to the shorter
+/// timeout used to recover from missed completion interrupts.
 fn kick_reactor() {
     if REACTOR_IDLE.swap(false, std::sync::atomic::Ordering::SeqCst) {
         if let Some(kick) = KICK.lock().unwrap().as_ref() {
@@ -173,6 +172,7 @@ impl<const N: usize> IrqReactor<N> {
             irq_receiver,
             device_enumerator_sender,
             states: Vec::new(),
+            reported_transfer_irq: false,
         }
     }
     /// Wait before polling the event ring again (IRQ-less polling).
@@ -216,7 +216,7 @@ impl<const N: usize> IrqReactor<N> {
             let mut event_ring = hci_clone.primary_event_ring.lock().unwrap();
 
             loop {
-                match self.process_one_event(&mut event_ring, &mut event_trb_index) {
+                match self.process_one_event(&mut event_ring, &mut event_trb_index, None) {
                     EventProcessResult::NoEvent | EventProcessResult::EventRingFull => {
                         continue 'trb_loop
                     }
@@ -265,8 +265,8 @@ impl<const N: usize> IrqReactor<N> {
 
         // A missed interrupt would stall every transfer, so while transfers
         // are outstanding the wait for one times out and the event ring is
-        // checked anyway. Requests registered while the reactor waits without
-        // a timeout wake it through this pipe.
+        // checked anyway. Requests registered while the reactor is idle
+        // wake it through this pipe.
         let (mut kick_rx, kick_tx) =
             std::io::pipe().expect("xhcid irq_reactor: failed to create a pipe");
         let _ = syscall::fcntl(kick_rx.as_raw_fd() as usize, syscall::F_SETFL, syscall::O_NONBLOCK);
@@ -339,7 +339,7 @@ impl<const N: usize> IrqReactor<N> {
                 let mut event_ring = hci_clone.primary_event_ring.lock().unwrap();
                 let mut found = 0;
                 loop {
-                    match self.process_one_event(&mut event_ring, &mut event_trb_index) {
+                    match self.process_one_event(&mut event_ring, &mut event_trb_index, None) {
                         EventProcessResult::NoEvent => break,
                         EventProcessResult::EventRingFull => {}
                         EventProcessResult::RegularEvent => found += 1,
@@ -384,6 +384,7 @@ impl<const N: usize> IrqReactor<N> {
             self.mask_interrupts();
 
             trace!("IRQ reactor received an IRQ");
+            let irq_generation = (n == buffer.len()).then_some(access.generation());
 
             let _ = self.irq_file.as_mut().unwrap().irq_handle().write(&buffer);
 
@@ -396,7 +397,7 @@ impl<const N: usize> IrqReactor<N> {
             loop {
                 trace!("count: {}", count);
 
-                match self.process_one_event(&mut event_ring, &mut event_trb_index) {
+                match self.process_one_event(&mut event_ring, &mut event_trb_index, irq_generation) {
                     EventProcessResult::NoEvent => {
                         if count == 0 {
                             // Events that arrive while interrupts are masked
@@ -408,7 +409,7 @@ impl<const N: usize> IrqReactor<N> {
 
                         // Process any events received between the NoEvent and unmasking interrupts
                         loop {
-                            match self.process_one_event(&mut event_ring, &mut event_trb_index) {
+                            match self.process_one_event(&mut event_ring, &mut event_trb_index, irq_generation) {
                                 EventProcessResult::NoEvent => break,
                                 EventProcessResult::EventRingFull
                                 | EventProcessResult::RegularEvent => {}
@@ -440,6 +441,7 @@ impl<const N: usize> IrqReactor<N> {
         &mut self,
         event_ring: &mut EventRing,
         event_trb_index: &mut usize,
+        irq_generation: Option<u64>,
     ) -> EventProcessResult {
         let event_trb = &mut event_ring.ring.trbs[*event_trb_index];
 
@@ -460,6 +462,16 @@ impl<const N: usize> IrqReactor<N> {
             info!("Had to resize event TRB, retrying...");
             //hci_clone.event_handler_finished();
             return EventProcessResult::EventRingFull;
+        }
+
+        if let Some(generation) = irq_generation {
+            if !self.reported_transfer_irq
+                && event_trb.trb_type() == TrbType::Transfer as u8
+                && event_trb.completion_code() == TrbCompletionCode::Success as u8
+            {
+                self.reported_transfer_irq = true;
+                info!("{}: completion interrupt in generation {generation}", self.hci.scheme_name);
+            }
         }
 
         trace!("Handling requests");

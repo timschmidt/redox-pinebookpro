@@ -31,7 +31,7 @@ use std::sync::Arc;
 
 use common::resume::DeviceAccess;
 use common::MemoryType;
-use pcid_interface::irq_helpers::{self, pci_try_allocate_interrupt_vector, InterruptVector};
+use pcid_interface::irq_helpers::InterruptVector;
 use pcid_interface::PciFunctionHandle;
 use redox_scheme::scheme::register_sync_scheme;
 use redox_scheme::Socket;
@@ -50,26 +50,22 @@ mod usb;
 mod xhci;
 
 fn get_int_method(
-    pcid_handle: &mut PciFunctionHandle,
+    pcid_handle: &PciFunctionHandle,
+    name: &str,
 ) -> (Option<InterruptVector>, InterruptMethod) {
-    if true {
-        //TODO: Fix interrupts.
-        return (None, InterruptMethod::Polling);
-    }
-
-    match pci_try_allocate_interrupt_vector(pcid_handle, "xhcid") {
-        Some((interrupt_vector, interrupt_method)) => (
-            Some(interrupt_vector),
-            match interrupt_method {
-                irq_helpers::InterruptMethod::Intx => InterruptMethod::Intx,
-                irq_helpers::InterruptMethod::Msi => InterruptMethod::Msi,
-            },
-        ),
-        None => {
-            // no interrupts at all
-            (None, InterruptMethod::Polling)
+    // Use the same level-triggered event path as a platform controller.
+    // Other architectures keep polling until their MSI path is ready.
+    #[cfg(target_arch = "aarch64")]
+    if !common::driver_disabled("xhcid-irq") {
+        if let Some(line) = pcid_handle.config().func.legacy_interrupt_line {
+            match line.try_irq_handle(&format!("usb.{name}")) {
+                Ok(file) => return (Some(InterruptVector::from_line(file)), InterruptMethod::Intx),
+                Err(err) => log::warn!("cannot open interrupt {line}: {err}; polling"),
+            }
         }
     }
+    log::info!("usb.{name}: polling event ring");
+    (None, InterruptMethod::Polling)
 }
 
 //TODO: cleanup CSZ support
@@ -98,7 +94,7 @@ fn daemon_with_context_size<const N: usize>(
         .as_ptr()
         .expose_provenance();
 
-    let (irq_file, interrupt_method) = get_int_method(&mut pcid_handle);
+    let (irq_file, interrupt_method) = get_int_method(&pcid_handle, &name);
 
     log::info!("XHCI {}", pci_config.func.display());
 

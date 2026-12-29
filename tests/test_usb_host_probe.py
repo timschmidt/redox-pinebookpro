@@ -1,13 +1,16 @@
 """Require independent evidence for every active USB host across wake."""
 from contextlib import ExitStack
 from pathlib import Path
+import hashlib
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from usb_host_probe import INITIAL, OFF, ON, READ, RETURN, UsbHosts
+from usb_host_probe import INITIAL, OFF, ON, READ, RETURN, UsbHosts, settings, usb_image
 
 
 class UsbCycles(unittest.TestCase):
@@ -61,15 +64,56 @@ class UsbCycles(unittest.TestCase):
         attach = (speed + b"USB SCSI driver spawned with scheme `" + name + b"`, port 2, protocol 80\n"
                   b"USB HID driver spawned with scheme `" + name + b"`, port 5, interface 0\n"
                   b"SCSI initialized\n" + INITIAL + b"\n" + ON + b"\n" + OFF + b"\n" + host.marker + READ)
-        log = attach
+        irq = name + b": completion interrupt in generation "
+        log = irq + b"0\n" + attach
+        polled = name + b": polling event ring\n" + attach
         for n in (b"1", b"2"):
-            log += RETURN + b"\n" + name + b": host controller restored for resume " + n + b"\n" + attach
+            restored = RETURN + b"\n" + name + b": host controller restored for resume " + n + b"\n"
+            log += restored + irq + n + b"\n" + attach
+            polled += restored + attach
         self.assertTrue(host.verified(log))
+        self.assertFalse(host.verified(polled))
+        self.assertFalse(host.verified(log.replace(irq + b"1", irq + b"0")))
         for before, after in ((speed, b""), (speed, speed * 2), (b"ID 4", b"ID 3"),
                               (b"port 5,", b"port 6,"), (b"port 2,", b"port 1,"),
                               (b"USB HID", b"USB"), (b"USB SCSI", b"USB"), (b"resume 2", b"resume 1")):
             with self.subTest(event=before):
                 self.assertFalse(host.verified(log.replace(before, after, 1)))
+
+        host.polling = True
+        self.assertTrue(host.verified(polled))
+        self.assertFalse(host.verified(log))
+        self.assertFalse(host.verified(polled.replace(b"polling event ring", b"")))
+        self.assertFalse(host.verified(polled + name + b": using PCI interrupt (phandle 3, [0, 4, 4])\n"))
+        self.assertEqual(settings(False), b"DRIVER_USBHID_LOG_LEVEL=debug\n")
+        self.assertEqual(settings(True), settings(False) + b"DRIVER_DISABLE=xhcid-irq\n")
+
+    @unittest.skipUnless(all(shutil.which(p) for p in ("sfdisk", "mdir", "mmd", "mcopy", "mformat")),
+                         "requires sfdisk and mtools")
+    def test_usb_settings_live_only_in_the_temporary_copy(self):
+        from board_image import fat
+        with tempfile.TemporaryDirectory(prefix="test,usb") as tmp:
+            source = Path(tmp) / "source.img"
+            with source.open("xb") as image:
+                image.truncate(16 << 20)
+            subprocess.run(["sfdisk", "--quiet", "--no-reread", "--no-tell-kernel", source],
+                           input=b"label: gpt\nstart=2048, size=8192, name=EFI\n"
+                                 b"start=10240, size=16384, name=REDOX\n", check=True)
+            esp = f"{source}@@1048576"
+            fat(esp, "mformat", "-T", "8192", "::")
+            fat(esp, "mmd", "::/EFI")
+            source.chmod(0o444)
+            original = hashlib.sha256(source.read_bytes()).digest()
+            for polling in (True, False):
+                with usb_image(source, Path(tmp), polling) as copy:
+                    self.assertNotEqual(source.stat().st_ino, copy.stat().st_ino)
+                    self.assertEqual(fat(f"{copy}@@1048576", "mcopy", "::/redox/env", "-"), settings(polling))
+                    with self.assertRaisesRegex(ValueError, "existing"):
+                        with usb_image(copy, Path(tmp)) as second:
+                            self.fail(str(second))
+                self.assertFalse(copy.exists())
+            self.assertEqual(hashlib.sha256(source.read_bytes()).digest(), original)
+            self.assertEqual(list(Path(tmp).iterdir()), [source])
 
     def test_shared_irq_needs_all_owners(self):
         def event(owner):
@@ -79,6 +123,9 @@ class UsbCycles(unittest.TestCase):
         owners = ("nvmed", "usb.pci-0000-00-02.0_ohci", "usb.pci-0000-00-03.0_ehci")
         log = b"".join(map(event, owners))
         self.assertEqual(self.usb.shared_irq(log), 36)
+        xhci = UsbHosts(Mock(), (1,), 2, b"", b"")
+        self.assertEqual(xhci.shared_irq(event("nvmed") + event(xhci.storage)), 36)
+        self.assertIsNone(xhci.shared_irq(log))
         for name in owners:
             line = event(name)
             for replacement in (b"", line * 2, line.replace(b"32775", b"32776"),

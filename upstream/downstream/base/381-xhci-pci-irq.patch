@@ -1,0 +1,216 @@
+diff --git a/drivers/usb/xhcid/src/main.rs b/drivers/usb/xhcid/src/main.rs
+index 64bd80689b84a82ffe87dfb4dc2c490e69e9e237..7256b4d22ca4c493ad553909382cd30ddc17a297 100644
+--- a/drivers/usb/xhcid/src/main.rs
++++ b/drivers/usb/xhcid/src/main.rs
+@@ -31,7 +31,7 @@ use std::sync::Arc;
+ 
+ use common::resume::DeviceAccess;
+ use common::MemoryType;
+-use pcid_interface::irq_helpers::{self, pci_try_allocate_interrupt_vector, InterruptVector};
++use pcid_interface::irq_helpers::InterruptVector;
+ use pcid_interface::PciFunctionHandle;
+ use redox_scheme::scheme::register_sync_scheme;
+ use redox_scheme::Socket;
+@@ -50,26 +50,22 @@ mod usb;
+ mod xhci;
+ 
+ fn get_int_method(
+-    pcid_handle: &mut PciFunctionHandle,
++    pcid_handle: &PciFunctionHandle,
++    name: &str,
+ ) -> (Option<InterruptVector>, InterruptMethod) {
+-    if true {
+-        //TODO: Fix interrupts.
+-        return (None, InterruptMethod::Polling);
+-    }
+-
+-    match pci_try_allocate_interrupt_vector(pcid_handle, "xhcid") {
+-        Some((interrupt_vector, interrupt_method)) => (
+-            Some(interrupt_vector),
+-            match interrupt_method {
+-                irq_helpers::InterruptMethod::Intx => InterruptMethod::Intx,
+-                irq_helpers::InterruptMethod::Msi => InterruptMethod::Msi,
+-            },
+-        ),
+-        None => {
+-            // no interrupts at all
+-            (None, InterruptMethod::Polling)
++    // Use the same level-triggered event path as a platform controller.
++    // Other architectures keep polling until their MSI path is ready.
++    #[cfg(target_arch = "aarch64")]
++    if !common::driver_disabled("xhcid-irq") {
++        if let Some(line) = pcid_handle.config().func.legacy_interrupt_line {
++            match line.try_irq_handle(&format!("usb.{name}")) {
++                Ok(file) => return (Some(InterruptVector::from_line(file)), InterruptMethod::Intx),
++                Err(err) => log::warn!("cannot open interrupt {line}: {err}; polling"),
++            }
+         }
+     }
++    log::info!("usb.{name}: polling event ring");
++    (None, InterruptMethod::Polling)
+ }
+ 
+ //TODO: cleanup CSZ support
+@@ -98,7 +94,7 @@ fn daemon_with_context_size<const N: usize>(
+         .as_ptr()
+         .expose_provenance();
+ 
+-    let (irq_file, interrupt_method) = get_int_method(&mut pcid_handle);
++    let (irq_file, interrupt_method) = get_int_method(&pcid_handle, &name);
+ 
+     log::info!("XHCI {}", pci_config.func.display());
+ 
+diff --git a/drivers/usb/xhcid/src/xhci/controller.rs b/drivers/usb/xhcid/src/xhci/controller.rs
+index d3ca37c4fa3bac9cbbf332cf29929fd3072b11a7..4f86c7d40004a39136d368b5117d4c8ffede4470 100644
+--- a/drivers/usb/xhcid/src/xhci/controller.rs
++++ b/drivers/usb/xhcid/src/xhci/controller.rs
+@@ -268,6 +268,7 @@ impl<const N: usize> Xhci<N> {
+             .crcr_high
+             .write((crcr as u64 >> 32) as u32);
+ 
++        let interrupts = !matches!(self.interrupt_method, InterruptMethod::Polling);
+         // Set event ring segment table registers
+         debug!(
+             "Interrupter 0: {:p}",
+@@ -293,14 +294,18 @@ impl<const N: usize> Xhci<N> {
+             debug!("Writing IMODC and IMODI: {} and {}", 0, 0);
+             int.imod.write(0);
+ 
+-            debug!("Enabling Primary Interrupter.");
+-            int.iman.writef(1 << 1 | 1, true);
++            // Clear IP (W1C) on setup. A polling controller must not
++            // assert an interrupt that only another device can receive.
++            const IP: u32 = 1;
++            const IE: u32 = 2;
++            let iman = (int.iman.read() & !IE) | IP;
++            int.iman.write(if interrupts { iman | IE } else { iman });
+         }
+         self.op
+             .get_mut()
+             .unwrap()
+             .usb_cmd
+-            .writef(USB_CMD_INTE, true);
++            .writef(USB_CMD_INTE, interrupts);
+ 
+         // Setup the scratchpad buffers that are required for the xHC to function.
+         self.setup_scratchpads()?;
+diff --git a/drivers/usb/xhcid/src/xhci/transfer/irq_reactor.rs b/drivers/usb/xhcid/src/xhci/transfer/irq_reactor.rs
+index 43aac5ccc05026939d114c912d8d6e1dd90f0263..7c1036071e2cc0161a7c3cc98c832a83213b46a1 100644
+--- a/drivers/usb/xhcid/src/xhci/transfer/irq_reactor.rs
++++ b/drivers/usb/xhcid/src/xhci/transfer/irq_reactor.rs
+@@ -93,6 +93,7 @@ pub struct IrqReactor<const N: usize> {
+     irq_receiver: Receiver<NewPendingTrb>,
+     device_enumerator_sender: Sender<DeviceEnumerationRequest>,
+     states: Vec<State>,
++    reported_transfer_irq: bool,
+     // TODO: Since the IRQ reactor is the only part of this driver that gets event TRBs, perhaps
+     // the event ring should be owned here?
+ }
+@@ -105,15 +106,13 @@ const KICK_EVENT: usize = 1;
+ /// transfers are outstanding.
+ const SAFETY_NET_MS: usize = 50;
+ 
+-/// Set while the reactor waits with nothing outstanding, and so without its
+-/// safety net: a request registered then must wake it (see `kick_reactor`).
++/// Set while the reactor waits with nothing outstanding. A request
++/// registered then must wake it before the slower idle check.
+ static REACTOR_IDLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+ static KICK: Mutex<Option<std::io::PipeWriter>> = Mutex::new(None);
+ 
+-/// Wakes the reactor if it waits without a timeout. Otherwise a transfer
+-/// submitted then would depend on its interrupt alone, and one missed
+-/// interrupt stalled the controller for good (a USB Ethernet adapter under
+-/// TCP traffic: every transfer waited, the reactor slept).
++/// Allow a new transfer to switch an idle reactor to the shorter
++/// timeout used to recover from missed completion interrupts.
+ fn kick_reactor() {
+     if REACTOR_IDLE.swap(false, std::sync::atomic::Ordering::SeqCst) {
+         if let Some(kick) = KICK.lock().unwrap().as_ref() {
+@@ -173,6 +172,7 @@ impl<const N: usize> IrqReactor<N> {
+             irq_receiver,
+             device_enumerator_sender,
+             states: Vec::new(),
++            reported_transfer_irq: false,
+         }
+     }
+     /// Wait before polling the event ring again (IRQ-less polling).
+@@ -216,7 +216,7 @@ impl<const N: usize> IrqReactor<N> {
+             let mut event_ring = hci_clone.primary_event_ring.lock().unwrap();
+ 
+             loop {
+-                match self.process_one_event(&mut event_ring, &mut event_trb_index) {
++                match self.process_one_event(&mut event_ring, &mut event_trb_index, None) {
+                     EventProcessResult::NoEvent | EventProcessResult::EventRingFull => {
+                         continue 'trb_loop
+                     }
+@@ -265,8 +265,8 @@ impl<const N: usize> IrqReactor<N> {
+ 
+         // A missed interrupt would stall every transfer, so while transfers
+         // are outstanding the wait for one times out and the event ring is
+-        // checked anyway. Requests registered while the reactor waits without
+-        // a timeout wake it through this pipe.
++        // checked anyway. Requests registered while the reactor is idle
++        // wake it through this pipe.
+         let (mut kick_rx, kick_tx) =
+             std::io::pipe().expect("xhcid irq_reactor: failed to create a pipe");
+         let _ = syscall::fcntl(kick_rx.as_raw_fd() as usize, syscall::F_SETFL, syscall::O_NONBLOCK);
+@@ -339,7 +339,7 @@ impl<const N: usize> IrqReactor<N> {
+                 let mut event_ring = hci_clone.primary_event_ring.lock().unwrap();
+                 let mut found = 0;
+                 loop {
+-                    match self.process_one_event(&mut event_ring, &mut event_trb_index) {
++                    match self.process_one_event(&mut event_ring, &mut event_trb_index, None) {
+                         EventProcessResult::NoEvent => break,
+                         EventProcessResult::EventRingFull => {}
+                         EventProcessResult::RegularEvent => found += 1,
+@@ -384,6 +384,7 @@ impl<const N: usize> IrqReactor<N> {
+             self.mask_interrupts();
+ 
+             trace!("IRQ reactor received an IRQ");
++            let irq_generation = (n == buffer.len()).then_some(access.generation());
+ 
+             let _ = self.irq_file.as_mut().unwrap().irq_handle().write(&buffer);
+ 
+@@ -396,7 +397,7 @@ impl<const N: usize> IrqReactor<N> {
+             loop {
+                 trace!("count: {}", count);
+ 
+-                match self.process_one_event(&mut event_ring, &mut event_trb_index) {
++                match self.process_one_event(&mut event_ring, &mut event_trb_index, irq_generation) {
+                     EventProcessResult::NoEvent => {
+                         if count == 0 {
+                             // Events that arrive while interrupts are masked
+@@ -408,7 +409,7 @@ impl<const N: usize> IrqReactor<N> {
+ 
+                         // Process any events received between the NoEvent and unmasking interrupts
+                         loop {
+-                            match self.process_one_event(&mut event_ring, &mut event_trb_index) {
++                            match self.process_one_event(&mut event_ring, &mut event_trb_index, irq_generation) {
+                                 EventProcessResult::NoEvent => break,
+                                 EventProcessResult::EventRingFull
+                                 | EventProcessResult::RegularEvent => {}
+@@ -440,6 +441,7 @@ impl<const N: usize> IrqReactor<N> {
+         &mut self,
+         event_ring: &mut EventRing,
+         event_trb_index: &mut usize,
++        irq_generation: Option<u64>,
+     ) -> EventProcessResult {
+         let event_trb = &mut event_ring.ring.trbs[*event_trb_index];
+ 
+@@ -462,6 +464,16 @@ impl<const N: usize> IrqReactor<N> {
+             return EventProcessResult::EventRingFull;
+         }
+ 
++        if let Some(generation) = irq_generation {
++            if !self.reported_transfer_irq
++                && event_trb.trb_type() == TrbType::Transfer as u8
++                && event_trb.completion_code() == TrbCompletionCode::Success as u8
++            {
++                self.reported_transfer_irq = true;
++                info!("{}: completion interrupt in generation {generation}", self.hci.scheme_name);
++            }
++        }
++
+         trace!("Handling requests");
+         self.handle_requests();
+         trace!("Requests handled");
