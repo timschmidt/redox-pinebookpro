@@ -1,6 +1,6 @@
 {
   "base": "f71658dfca2b978bee55a4c19d95ab926a948c21",
-  "tree": "db20d0e6ad2357c2e0da28d33995e5794db1e162",
+  "tree": "f0ec0d298d667df7504cf3f3cd990a152f87cac4",
   "patches": [
     {
       "file": "001-src-cook-script-rs.patch",
@@ -963,6 +963,12 @@
       "file": "134-additional-checksums.patch",
       "source": [
         "d18997d07af02741a160f4dfba9086ea8a1f0b6e"
+      ]
+    },
+    {
+      "file": "135-go-bootstrap.patch",
+      "source": [
+        "4447989de3cb73ea61096e7e372629c75eebbd16"
       ]
     }
   ]

@@ -10,6 +10,18 @@ It recognizes `aarch64-redox` as `aarch64-unknown-redox`. See the
 Cookbook checks the same SHA-256 for a local copy and a direct download.
 Run `python3 tests/test_recipe_inputs.py` to exercise the local path.
 
+## Go bootstrap
+
+The full image builds a host compiler for lazygit and an AArch64 Redox
+compiler for the laptop. The [recipe](../sources/redox/recipes/wip/dev/lang/go/recipe.toml)
+checks the Linux bootstrap archive against the
+[Go 1.27.3 release hashes](https://go.dev/dl/#go1.27.3).
+Both builds use one archive in the recipe's `target/` directory and
+unpack separate copies inside their build directories. If a download
+is interrupted or corrupted, check the file reported by `sha256sum`.
+A development build can set `GOROOT_BOOTSTRAP` to an existing host
+Go tree. The isolated builder clears this override.
+
 ## Binary lock
 
 The [SHA-256 lock](redox/sha256.json) covers the files used to build on

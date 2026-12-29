@@ -92,6 +92,7 @@ def environment(work, cache):
         if key.startswith(("COOKBOOK_", "REDOXER_", "CARGO_PROFILE_")) or key in (
             "TARGET", "ARCH", "BOARD", "CONFIG_NAME", "RUSTUP_TOOLCHAIN", "RUSTFLAGS",
             "CARGO_ENCODED_RUSTFLAGS", "CARGO_TARGET_DIR", "CARGO_BUILD_TARGET", "MAKEFLAGS",
+            "GOROOT_BOOTSTRAP", "GOROOT", "GOFLAGS", "GOEXPERIMENT",
         ):
             del env[key]
     tools = work / ".build"

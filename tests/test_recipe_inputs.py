@@ -33,6 +33,32 @@ class ExtraDownloads(unittest.TestCase):
                 self.assertIn(f"{filename}: FAILED", result.stdout)
                 self.assertFalse((Path(tmp) / "used").exists())
 
+    def test_go_rechecks_cached_bootstrap_before_extracting(self):
+        recipe = REDOX / "recipes/wip/dev/lang/go/recipe.toml"
+        script = tomllib.loads(recipe.read_text())["build"]["script"]
+        for host, arch in (("x86_64", "amd64"), ("aarch64", "arm64")):
+            with self.subTest(host=host), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                for name in ("home", "target", "build"):
+                    (root / name).mkdir()
+                archive = root / "target" / f"go1.27.3.linux-{arch}.tar.gz"
+                archive.write_text("incomplete")
+                fake = """
+                    rsync() { :; }
+                    curl() { exit 88; }
+                    tar() { touch used; exit 89; }
+                """
+                result = subprocess.run(
+                    ["bash", "-e"], input=fake + script, cwd=root / "build", text=True,
+                    env=dict(os.environ, HOME=str(root / "home"), GOROOT_BOOTSTRAP="",
+                             COOKBOOK_BUILD=str(root / "build"), COOKBOOK_RECIPE=tmp,
+                             COOKBOOK_HOST_TARGET=f"{host}-unknown-linux-gnu", LC_ALL="C"),
+                    capture_output=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f"{archive.name}: FAILED", result.stdout)
+                self.assertFalse(list((root / "home").iterdir()))
+                self.assertFalse(list((root / "build").iterdir()))
+
 
 class ConfigSub(unittest.TestCase):
     def setUp(self):

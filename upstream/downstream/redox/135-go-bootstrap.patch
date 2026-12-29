@@ -1,0 +1,57 @@
+diff --git a/recipes/wip/dev/lang/go/recipe.toml b/recipes/wip/dev/lang/go/recipe.toml
+index b6ac05b87abc8fb77f37b97dc4db99f06b10bb3d..928c112ffd131a6897fae341227690521e6eac22 100644
+--- a/recipes/wip/dev/lang/go/recipe.toml
++++ b/recipes/wip/dev/lang/go/recipe.toml
+@@ -9,24 +9,43 @@ shallow_clone = true
+ template = "custom"
+ script = """
+ COOKBOOK_NOSTRIP=1
+-export PATH=$HOME/.local/go/bin:$PATH
++export GOTOOLCHAIN=local GOENV=off
+ 
+ export GOPATH=${COOKBOOK_BUILD}/gopath
+ # This fork calls itself go1.27.3, as the bootstrap Go does: a shared
+ # build cache mixes up their objects.
+ export GOCACHE=${COOKBOOK_BUILD}/gocache
+-if ! command -v go &> /dev/null; then
+-   mkdir -p "$HOME/.local"
+-   GO_TARBALL=go1.27.3.linux-$( [ "$(uname -m)" = "aarch64" ] && echo "arm64" || echo "amd64" ).tar.gz
+-   GO_DOWNLOAD_URL="https://dl.google.com/go/${GO_TARBALL}"
+-   echo "Installing Go..."
+-   wget -q --show-progress "${GO_DOWNLOAD_URL}"
+-   tar -C "$HOME/.local" -xzf "${GO_TARBALL}"
+-fi
+ 
+ # Go does not support out-of-tree builds :(
+ rsync -a --delete "${COOKBOOK_SOURCE}/" ./
+ 
++# Share the checked archive between host:go and go. Keep the extracted
++# bootstrap compiler private to each build, outside the staged paths.
++if [[ -z ${GOROOT_BOOTSTRAP:-} ]]; then
++    case "$COOKBOOK_HOST_TARGET" in
++        x86_64-*-linux-*)
++            arch=amd64
++            sha=65efbc80fdc1fa2cd2631cad5b481777a68e8725f34e89f50fc6ac714e379b40 ;;
++        aarch64-*-linux-*)
++            arch=arm64
++            sha=a06e99309dbcbdca1a8ccd2282c3ee146e55930886e26b4f1193269587165f49 ;;
++        *) echo "Set GOROOT_BOOTSTRAP to a host Go tree" >&2; exit 1 ;;
++    esac
++    archive="go1.27.3.linux-$arch.tar.gz"
++    cached="$COOKBOOK_RECIPE/target/$archive"
++    if [[ ! -f $cached ]]; then
++        curl -fsSL --retry 3 -o "$archive" "https://dl.google.com/go/$archive"
++        echo "$sha  $archive" | sha256sum -c -
++        mv "$archive" "$cached"
++    fi
++    echo "$sha  $cached" | sha256sum -c -
++    mkdir .bootstrap
++    tar -C .bootstrap -xzf "$cached"
++    export GOROOT_BOOTSTRAP="$COOKBOOK_BUILD/.bootstrap/go"
++fi
++test -x "$GOROOT_BOOTSTRAP/bin/go"
++export PATH="$GOROOT_BOOTSTRAP/bin:$PATH"
++
+ case "${TARGET}" in
+     x86_64-unknown-linux-gnu)  export GOARCH=amd64 GOOS=linux;;
+     aarch64-unknown-linux-gnu) export GOARCH=arm64 GOOS=linux;;

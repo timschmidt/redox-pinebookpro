@@ -139,6 +139,7 @@ Base `f71658dfca2b978bee55a4c19d95ab926a948c21`. [Replay manifest](series.json).
 | [132](132-prboom-sdl.patch) | Use the target SDL paths when configuring PrBoom (Codex) | b1f241db7 |
 | [133](133-config-sub.patch) | Pin config.sub and accept a verified local copy (Codex) | cb1b081a2 |
 | [134](134-additional-checksums.patch) | Check Composer and perl-cross downloads (Codex) | d18997d07 |
+| [135](135-go-bootstrap.patch) | Isolate and check the Go bootstrap compiler (Codex) | 4447989de |
 
 ### Review note for 119
 
@@ -325,3 +326,14 @@ fetch path.
 Fresh downloads matched the clean build. Deliberately short downloads
 stopped before installation and extraction. Neither change affects the
 version or the selected target files.
+
+### Review note for 135
+
+Please try a build on a host without Go and a build with an explicit
+GOROOT_BOOTSTRAP. The default now verifies the official Linux archive
+and extracts it privately after the source sync. This diff applies
+after 68. The [Go target patches](../go/) remain in their own queue.
+
+Built both Linux amd64 and Redox arm64 with the amd64 archive. The
+staged host compiler cross-built a Redox program. The corrupt-cache
+checks cover both hosts. A native arm64 Linux host was not tested.
