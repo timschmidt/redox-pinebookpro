@@ -1,0 +1,63 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 7dec815749e808066cfe1901c671ad0e600522af..c19299795943ae2c9eb489777abba5fe0acbff54 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -772,8 +772,7 @@ checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
+ 
+ [[package]]
+ name = "pkgar"
+-version = "0.2.4"
+-source = "git+https://gitlab.redox-os.org/redox-os/pkgar.git#d10d42b143b03b141f9792a48cfd3ef059867051"
++version = "0.3.3"
+ dependencies = [
+  "blake3",
+  "bytemuck",
+@@ -785,8 +784,7 @@ dependencies = [
+ 
+ [[package]]
+ name = "pkgar-core"
+-version = "0.2.4"
+-source = "git+https://gitlab.redox-os.org/redox-os/pkgar.git#d10d42b143b03b141f9792a48cfd3ef059867051"
++version = "0.3.3"
+ dependencies = [
+  "bitflags",
+  "blake3",
+@@ -796,8 +794,7 @@ dependencies = [
+ 
+ [[package]]
+ name = "pkgar-keys"
+-version = "0.2.4"
+-source = "git+https://gitlab.redox-os.org/redox-os/pkgar.git#d10d42b143b03b141f9792a48cfd3ef059867051"
++version = "0.3.3"
+ dependencies = [
+  "hex",
+  "memsafe",
+diff --git a/Cargo.toml b/Cargo.toml
+index de664d4d88d29a5ef3285712774145e9a4b6dd24..9c7f35848833c6225738669684fdd12e72a2cba7 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -39,9 +39,9 @@ globset = "0.4"
+ libc = "0.2"
+ ignore = "0.4"
+ object = { version = "0.38", features = ["build_core"] }
+-pkgar = { git = "https://gitlab.redox-os.org/redox-os/pkgar.git" }
+-pkgar-core = { git = "https://gitlab.redox-os.org/redox-os/pkgar.git" }
+-pkgar-keys = { git = "https://gitlab.redox-os.org/redox-os/pkgar.git" }
++pkgar = { path = "../pkgutils/pkgar" }
++pkgar-core = { path = "../pkgutils/pkgar-core" }
++pkgar-keys = { path = "../pkgutils/pkgar-keys" }
+ redox-pkg = { git = "https://gitlab.redox-os.org/redox-os/pkgutils.git", default-features = false }
+ redox_installer = { git = "https://gitlab.redox-os.org/redox-os/installer.git", default-features = false }
+ redoxer = { git = "https://gitlab.redox-os.org/redox-os/redoxer.git", default-features = false }
+diff --git a/src/cook/package.rs b/src/cook/package.rs
+index ff8dc8eaea679ae3431c1fd0a40f312f3eaca09f..dc78a75a86342e5f5e200556324e053caec563da 100644
+--- a/src/cook/package.rs
++++ b/src/cook/package.rs
+@@ -78,6 +78,7 @@ pub fn package(
+                         false => pkgar_core::Packaging::Uncompressed,
+                     },
+                 ),
++                Some(1),
+             )?;
+         }
+ 

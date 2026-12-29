@@ -772,8 +772,7 @@ checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
 
 [[package]]
 name = "pkgar"
-version = "0.2.4"
-source = "git+https://gitlab.redox-os.org/redox-os/pkgar.git#d10d42b143b03b141f9792a48cfd3ef059867051"
+version = "0.3.3"
 dependencies = [
  "blake3",
  "bytemuck",
@@ -785,8 +784,7 @@ dependencies = [
 
 [[package]]
 name = "pkgar-core"
-version = "0.2.4"
-source = "git+https://gitlab.redox-os.org/redox-os/pkgar.git#d10d42b143b03b141f9792a48cfd3ef059867051"
+version = "0.3.3"
 dependencies = [
  "bitflags",
  "blake3",
@@ -796,8 +794,7 @@ dependencies = [
 
 [[package]]
 name = "pkgar-keys"
-version = "0.2.4"
-source = "git+https://gitlab.redox-os.org/redox-os/pkgar.git#d10d42b143b03b141f9792a48cfd3ef059867051"
+version = "0.3.3"
 dependencies = [
  "hex",
  "memsafe",

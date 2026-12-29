@@ -78,6 +78,7 @@ pub fn package(
                         false => pkgar_core::Packaging::Uncompressed,
                     },
                 ),
+                Some(1),
             )?;
         }
 

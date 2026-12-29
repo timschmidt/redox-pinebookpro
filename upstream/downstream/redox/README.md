@@ -133,6 +133,7 @@ Base `f71658dfca2b978bee55a4c19d95ab926a948c21`. [Replay manifest](series.json).
 | [126](126-local-binary-repository.patch) | Build from a saved repository of signed binary packages (Codex) | a655f04d2 |
 | [127](127-plan-binary-inputs.patch) | List and prefetch the binary inputs of a filesystem build (Codex) | e579be357 |
 | [128](128-pkgutils-source.patch) | Use the source-built package manager in each Pinebook profile (Codex) | 31289b2ba |
+| [129](129-use-board-pkgar.patch) | Use the board package reader in the host build (Codex) | 9c26debd1 |
 
 ### Review note for 119
 
@@ -254,3 +255,16 @@ snapshot selections of RedoxFS and desktop libxkbcommon.
 A persistent minimal image booted with six CPUs in QEMU. The pkg
 executable matched its recipe stage and listed every installer
 selection, including itself, with networking disabled.
+
+### Review note for 129
+
+Use the sibling pkgutils checkout from setup-pinebookpro.py
+when testing this port. All three pkgar crates need the same source.
+A single archive writer preserves the previous creation behavior.
+
+Cookbook built with --locked and all 17 library tests passed.
+A local mirror served a signed archive and rejected mismatched
+metadata, another signed archive, a missing file and a missing
+repository index. See the pkgutils series for the memory comparison.
+These relative paths are for the port. A future upstream integration
+would use a suitable release of the pkgutils libraries.

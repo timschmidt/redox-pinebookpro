@@ -1,6 +1,6 @@
 {
   "base": "f71658dfca2b978bee55a4c19d95ab926a948c21",
-  "tree": "9fc82878db3ac57a72acbcb6223ed6423e4d26a4",
+  "tree": "695bde6d37df2f4b95cef68a006bf7fe708826f9",
   "patches": [
     {
       "file": "001-src-cook-script-rs.patch",
@@ -927,6 +927,12 @@
       "file": "128-pkgutils-source.patch",
       "source": [
         "31289b2bae91022c721fbadc1cf32a169e545de9"
+      ]
+    },
+    {
+      "file": "129-use-board-pkgar.patch",
+      "source": [
+        "9c26debd160b9b3b07ca91af06b1f77781d9d441"
       ]
     }
   ]
