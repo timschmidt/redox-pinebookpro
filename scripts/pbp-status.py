@@ -1,0 +1,130 @@
+#!/usr/bin/env python3
+"""Get Pinebook Pro diagnostics over Wi-Fi when only UART input works.
+
+Requires an idle, logged-in Ion console on the full image. No login, reset,
+or service changes. The serial daemon must already own the board UART.
+"""
+import argparse
+import hashlib
+import ipaddress
+import os
+from pathlib import Path
+import secrets
+import socket
+import stat
+import time
+
+PROFILED = (Path(__file__).resolve().parents[1] /
+            "redox/recipes/core/profiled/target/aarch64-unknown-redox/stage/usr/bin/profiled")
+
+CHECKS = """uname -a; uptime; lscpu | head -12; lsusb; redox-slot status; redox-slot boot-ls redox; lsblk;
+echo resume_count; cat /scheme/sys/resume_count /scheme/power/{ac,battery,thermal,typec};
+cat /scheme/camera/info /scheme/spinor/info; ls /scheme | grep -E "^(mali|spinor|wifi|network.wifi|audio|audiohw|bluetooth)$";
+sha256sum /usr/lib/boot/{kernel,initfs} /usr/lib/drivers/rk3399-{powerd,audiod,mmcd,wifid} /usr/bin/{profiled,redoxfs,redox-slot};
+dmesg | grep -Ei "panicked at|FUSB302 .*timeout|profiling enabled" | tail -12"""
+
+
+def command(board, host, port, marker):
+    # Keep the command a single Ion line. Only the diagnostic output
+    # travels over TCP. The board does not accept commands over Wi-Fi.
+    checks = CHECKS.replace("\n", " ")
+    sender = (
+        "import socket,sys;"
+        "s=socket.socket();"
+        f"s.bind(('{board}',{port}));s.listen(1);s.settimeout(20);"
+        "c,a=s.accept();c.settimeout(15);"
+        f"a[0]=='{host}' or sys.exit(1);"
+        "b=sys.stdin.buffer.read(65536);"
+        f"c.sendall(b'{marker}'+len(b).to_bytes(4,'big')+b);c.close()"
+    )
+    return f"""bash -c '{checks}' | python3 -c "{sender}"\r""".encode()
+
+
+def profile_command(board, host, port, marker, data):
+    # The expected digest goes over the physical console. The network
+    # peer cannot select which program runs or supply command arguments.
+    digest = hashlib.sha256(data).hexdigest()
+    test = (
+        "import socket,sys,os,hashlib,tempfile,subprocess;"
+        "s=socket.socket();"
+        f"s.bind(('{board}',{port}));s.listen(1);s.settimeout(20);"
+        "c,a=s.accept();c.settimeout(15);"
+        f"a[0]=='{host}' or sys.exit(1);"
+        f"b=c.makefile('rb').read({len(data)});"
+        f"hashlib.sha256(b).hexdigest()=='{digest}' or sys.exit(1);"
+        "d=tempfile.TemporaryDirectory();p=d.name+'/profiled';"
+        "open(p,'xb').write(b);os.chmod(p,448);"
+        "r=subprocess.run([p,p+'.data'],capture_output=True);d.cleanup();"
+        "out=str(r.returncode).encode()+b':'+r.stdout+r.stderr;"
+        f"c.sendall(b'{marker}'+len(out).to_bytes(4,'big')+out);c.close()"
+    )
+    return f'python3 -c "{test}"\r'.encode()
+
+
+def receive(stream, marker, profile=False):
+    token = marker.encode()
+    if stream.read(len(token)) != token:
+        raise ValueError("Unexpected reply marker")
+    header = stream.read(4)
+    if len(header) != 4:
+        raise ValueError("Missing response length")
+    size = int.from_bytes(header, "big")
+    if not 0 < size < 65536:
+        raise ValueError("Empty or oversized status report")
+    data = stream.read(size)
+    if profile:
+        expected = b"0:Found no CPUs with profiling enabled, exiting"
+    else:
+        expected = b"Redox "
+    if len(data) != size or not data.startswith(expected):
+        raise ValueError("Unexpected or incomplete board response")
+    return data.decode(errors="replace")
+
+
+def query(board, host, fifo, profile=False):
+    port = 20000 + secrets.randbelow(30000)
+    marker = secrets.token_hex(12)
+    if profile:
+        data = PROFILED.read_bytes()
+        line = profile_command(board, host, port, marker, data)
+    else:
+        line = command(board, host, port, marker)
+    fd = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+    try:
+        if not stat.S_ISFIFO(os.fstat(fd).st_mode):
+            raise ValueError("Expected serial daemon FIFO")
+        if len(line) > os.fpathconf(fd, "PC_PIPE_BUF") or os.write(fd, line) != len(line):
+            raise OSError("Unable to send entire status request")
+    finally:
+        os.close(fd)
+
+    deadline = time.monotonic() + 20
+    while True:
+        time.sleep(1)
+        try:
+            conn = socket.create_connection((str(board), port), timeout=3,
+                                            source_address=(str(host), 0))
+        except (ConnectionRefusedError, TimeoutError):
+            if time.monotonic() >= deadline:
+                raise TimeoutError("No reply. Check the UART login and hotspot addresses.")
+            continue
+        with conn:
+            conn.settimeout(25)
+            if profile:
+                conn.sendall(data)
+            with conn.makefile("rb") as stream:
+                return receive(stream, marker, profile)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--board", type=ipaddress.IPv4Address, default="10.42.0.139")
+    parser.add_argument("--host", type=ipaddress.IPv4Address, default="10.42.0.1")
+    parser.add_argument("--fifo", type=Path, default=Path.home() / ".cache/pbp-serial/in.fifo")
+    parser.add_argument("--test-profiled", action="store_true",
+                        help="test staged profiled in a temporary directory on a non-profiling kernel")
+    args = parser.parse_args()
+    try:
+        print(query(args.board, args.host, args.fifo, args.test_profiled), end="")
+    except (OSError, ValueError) as error:
+        parser.exit(1, f"pbp-status: {error}\n")

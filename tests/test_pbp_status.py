@@ -1,0 +1,41 @@
+import hashlib
+import io
+from pathlib import Path
+import runpy
+import unittest
+
+STATUS = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/pbp-status.py"))
+
+
+def report(data):
+    return b"tag" + len(data).to_bytes(4, "big") + data
+
+
+class BoardStatus(unittest.TestCase):
+    def test_status_and_short_reads(self):
+        frame = report(b"Redox redox 0.5.12\n")
+        receive = STATUS["receive"]
+        self.assertEqual(receive(io.BytesIO(frame), "tag"), "Redox redox 0.5.12\n")
+        for partial in (frame[:2], frame[:6], frame[:-1], report(b""), report(b"other")):
+            with self.assertRaises(ValueError):
+                receive(io.BytesIO(partial), "tag")
+        with self.assertRaises(ValueError):
+            receive(io.BytesIO(frame), "old")
+
+    def test_profile_requires_clean_exit(self):
+        log = b"Found no CPUs with profiling enabled, exiting\n"
+        receive = STATUS["receive"]
+        self.assertTrue(receive(io.BytesIO(report(b"0:" + log)), "tag", True))
+        with self.assertRaises(ValueError):
+            receive(io.BytesIO(report(b"101:" + log)), "tag", True)
+
+    def test_board_commands_are_single_lines(self):
+        args = ("10.42.0.139", "10.42.0.1", 24000, "tag")
+        test = STATUS["profile_command"](*args, b"staged")
+        self.assertIn(hashlib.sha256(b"staged").hexdigest().encode(), test)
+        for cmd in (test, STATUS["command"](*args)):
+            self.assertLess(len(cmd), 4096)
+            self.assertTrue(cmd.endswith(b"\r"))
+            self.assertEqual(len(cmd.splitlines()), 1)
+            program = cmd.split(b'python3 -c "', 1)[1].removesuffix(b'"\r')
+            compile(program, "<board>", "exec")

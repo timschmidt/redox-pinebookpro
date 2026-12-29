@@ -1,17 +1,36 @@
 # Pinebook Pro hardware checks
 
-The December 28 host session reached the CH340 serial daemon at 1.5 Mbaud.
-The daemon acknowledged a baud request. Neither a carriage return nor the
-kernel's three Ctrl-] liveness request elicited board output. This does
-not distinguish a disconnected cable, power loss or a wedged system.
-The session did not reset the board or write its storage.
+## Physical checks, December 29, 2026 UTC
+
+The laptop responded through the USB Wi-Fi hotspot and input-only CH340
+console. The UART still accepted shell commands even though no prompt
+or terminal output reached the serial log. SSH was off. See the
+[reproduction procedure](../README.md#serial-input-with-wi-fi-replies).
+
+* Redox 0.5.12 AArch64, kernel
+  `db9e0ba427f5a31ede5d53e08b287f110962b43e`, all four A53 and both
+  A72 cores online. The temperature was about 48 °C on AC power.
+* eMMC slot B was running and default. Both slots were 29 GiB. The
+  shared EFI redox directory contained an empty env and the slot record.
+  The SD card contained a 953.6 GiB FAT32 filesystem. Preserve it.
+  An NVMe namespace with a 13.4 GiB RedoxFS partition was listed.
+* The HAILUCK keyboard, USB hub and Sonix camera enumerated. Camera
+  metadata reported 640×480 YUYV at 20 fps. The Wi-Fi, audio, Bluetooth,
+  Mali and SPI schemes were present. The FUSB302 reported ID 0x81 with
+  nothing attached. These checks did not exercise every peripheral.
+* The installed kernel, initfs, RedoxFS, redox-slot, Wi-Fi and MMC
+  executables matched the staged builds by SHA-256. The installed power
+  and audio drivers and profiled differed. The boot log contained
+  profiled's readiness panic. A temporary run of the rebuilt profiled
+  (SHA-256 `98e9aa70697a3a27ad57c7a10529985769155fbb1c92ccd57433477abace86e9`)
+  returned status zero after reporting no CPUs with profiling enabled.
+  Neither slot was replaced. The new I²C code still needs a test boot.
 
 ## One attended session
 
-1. Save any open work. Confirm the laptop has power and the headphone
-   jack is in UART mode. Reseat the serial cable and check for a prompt
-   with `timeout 6 scripts/sercmd.py -t 3 ''`. If the board is off,
-   power it on with the logger running. Leave the machine connected.
+1. Save any open work. Check the UART return path with a known-good
+   debug cable. Keep the USB Wi-Fi hotspot active. A working return
+   path is particularly useful for early boot and suspend diagnostics.
 2. Have a spare bootable test SD card and a separate recovery card
    available. Identify which card may be overwritten. Start with the
    [SD boot procedure](../README.md#booting-from-sd) and the **full**
@@ -33,10 +52,10 @@ The session did not reset the board or write its storage.
    Even `mem edge` can leave the board asleep. Record the power key
    response and `/scheme/sys/resume_count` before and after any cycle.
 
-## Checks after serial access returns
+## Checks on the updated image
 
-Capture the boot with `scripts/lastboot.sh` and keep the raw output
-private. Check the kernel revision, all six CPUs, root device, thermal
+Use `scripts/pbp-status.py` over Wi-Fi or capture the boot with
+`scripts/lastboot.sh` if UART output works. Keep raw output private. Check the kernel revision, all six CPUs, root device, thermal
 readings and `/scheme/power/typec`. Confirm that the full image prints
 `Found no CPUs with profiling enabled, exiting` without a profiled panic.
 Check the log for USB-C errors during CPU and disk activity, idle time

@@ -279,6 +279,37 @@ owns the port and logs to `~/.cache/pbp-serial/serial.log`.
 - `devmem ADDR [COUNT] | devmem -w ADDR VALUE` (root) reads and writes
   physical MMIO on the board.
 
+### Serial input with Wi-Fi replies
+
+On the development host, NetworkManager's `pbp-test` hotspot runs on
+the USB Wi-Fi adapter (`wlan0`, host `10.42.0.1`). The laptop joins as
+`10.42.0.139`. Check the current addresses before use. The daemon above
+must be running with an idle, logged-in Ion shell on the full image.
+The helper never sends login credentials, interrupts a job or resets
+the machine. If the UART receive wire fails, the shell can still take
+commands and send its output over Wi-Fi.
+
+```sh
+nmcli device status
+iw dev wlan0 station dump
+ip neigh show dev wlan0
+ping -I wlan0 -c 3 10.42.0.139
+scripts/pbp-status.py --host 10.42.0.1 --board 10.42.0.139
+```
+
+Use an isolated test network. Each call starts a short-lived Python
+listener bound to the board's Wi-Fi address and accepts the specified
+host. The protocol is plaintext. The host requests a fixed set of
+diagnostics and checks a per-run marker and length. Output can contain
+device names and filesystem IDs. Keep it local.
+
+With the full image's normal non-profiling kernel and the rebuilt
+`profiled` staged locally, run `scripts/pbp-status.py --test-profiled`.
+The board checks the received binary against its SHA-256 sent over
+UART, runs it in a temporary directory and reports its exit status.
+Expect `0:Found no CPUs with profiling enabled, exiting`. This leaves
+the installed daemon unchanged.
+
 ## Firmware
 
 The eMMC's `u-boot.itb` (sector 0x4000, 0x744 blocks) is Manjaro's U-Boot
