@@ -52,7 +52,7 @@ fn voice() -> std::sync::MutexGuard<'static, Voice> {
     VOICE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn set_active(active: bool) {
+pub(crate) fn set_active(active: bool) {
     let mut v = voice();
     v.active = active;
     v.rx.clear();

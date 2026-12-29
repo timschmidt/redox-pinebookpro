@@ -1,6 +1,6 @@
 {
   "base": "9aa20b1a39cdbc55b7db23a798ef16e97ea1a198",
-  "tree": "27a816a1ced95c42bf39f0eff950e7155b3bf0aa",
+  "tree": "41e2f9ee6ec8a5d08bd4151b9db1807ef9affda6",
   "patches": [
     {
       "file": "001-hwd-only-start-pcid-when-the-device-tree-has-an-ecam-pci-host.patch",
@@ -2354,6 +2354,12 @@
       "file": "387-audio-resume.patch",
       "source": [
         "a58dc4369398a75b177490a554e65d3171e8dad6"
+      ]
+    },
+    {
+      "file": "388-bluetooth-resume.patch",
+      "source": [
+        "ee8f9a77a838c469ea2e38deeac77639801bebe9"
       ]
     }
   ]

@@ -1,0 +1,767 @@
+diff --git a/drivers/bluetooth/rk3399-btd/src/a2dp.rs b/drivers/bluetooth/rk3399-btd/src/a2dp.rs
+index 1a3da74dcf6d17eb1ed9eeb8343236e5f07dd88c..256a04e6df492e57c5fec1ddf4462c58172102b9 100644
+--- a/drivers/bluetooth/rk3399-btd/src/a2dp.rs
++++ b/drivers/bluetooth/rk3399-btd/src/a2dp.rs
+@@ -94,7 +94,7 @@ pub fn push_pcm(bytes: &[u8]) -> bool {
+     true
+ }
+ 
+-fn set_active(active: bool) {
++pub(crate) fn set_active(active: bool) {
+     let mut a = AUDIO_IN.lock().unwrap_or_else(|e| e.into_inner());
+     a.active = active;
+     a.samples.clear();
+diff --git a/drivers/bluetooth/rk3399-btd/src/hfp.rs b/drivers/bluetooth/rk3399-btd/src/hfp.rs
+index cdec397da9cd775fcd512a93a30cd722368fafe9..b2a8227f5622149cf7bf2c1dfb6a56d8d25e3f2a 100644
+--- a/drivers/bluetooth/rk3399-btd/src/hfp.rs
++++ b/drivers/bluetooth/rk3399-btd/src/hfp.rs
+@@ -52,7 +52,7 @@ fn voice() -> std::sync::MutexGuard<'static, Voice> {
+     VOICE.lock().unwrap_or_else(|e| e.into_inner())
+ }
+ 
+-fn set_active(active: bool) {
++pub(crate) fn set_active(active: bool) {
+     let mut v = voice();
+     v.active = active;
+     v.rx.clear();
+diff --git a/drivers/bluetooth/rk3399-btd/src/main.rs b/drivers/bluetooth/rk3399-btd/src/main.rs
+index e8c5702b46386639e42e01de359400911875fc92..6194ce5723710196efca94cd275ef8441fe83d79 100644
+--- a/drivers/bluetooth/rk3399-btd/src/main.rs
++++ b/drivers/bluetooth/rk3399-btd/src/main.rs
+@@ -26,6 +26,7 @@ mod hfp_at;
+ mod hw;
+ mod irq;
+ mod le;
++mod radio;
+ mod rfcomm;
+ mod scheme;
+ mod sdpd;
+@@ -33,7 +34,7 @@ mod smp;
+ mod uart;
+ 
+ use std::process;
+-use std::sync::{Arc, Mutex};
++use std::sync::Arc;
+ use std::time::Duration;
+ 
+ use log::{error, info, warn};
+@@ -61,7 +62,7 @@ pub struct Controller {
+     pub hfp: Option<hfp::Hfp>,
+ }
+ 
+-pub type Shared = Arc<Mutex<Option<Controller>>>;
++pub type Shared = Arc<radio::Radio>;
+ 
+ /// Handles controller traffic (HID reports, disconnections) between
+ /// scheme requests.
+@@ -69,19 +70,19 @@ fn pump_thread(ctl: Shared) {
+     let mut bonds = Vec::new();
+     let mut last_tick = std::time::Instant::now() - Duration::from_secs(10);
+     let mut ticks = 0u32;
+-    let mut resume = common::resume::ResumeWatch::open()
+-        .inspect_err(|err| info!("no resume notification: {err}"))
+-        .ok();
+-    let mut last_resume_check = std::time::Instant::now();
+     loop {
+-        if last_resume_check.elapsed() >= Duration::from_secs(1) {
+-            last_resume_check = std::time::Instant::now();
+-            if resume.as_mut().is_some_and(|r| r.resumed() > 0) {
+-                restart_after_resume(&ctl);
+-            }
+-        }
+         let busy = {
+-            let mut guard = ctl.lock().unwrap_or_else(|e| e.into_inner());
++            let _access = match ctl.access() {
++                Ok(access) => access,
++                Err(err) => {
++                    if err.kind() != std::io::ErrorKind::WouldBlock {
++                        error!("Bluetooth unavailable: {err}");
++                    }
++                    std::thread::sleep(Duration::from_millis(200));
++                    continue;
++                }
++            };
++            let mut guard = ctl.controller.lock().unwrap_or_else(|e| e.into_inner());
+             match guard.as_mut() {
+                 Some(c) => {
+                     if last_tick.elapsed() >= Duration::from_secs(1) {
+@@ -119,29 +120,6 @@ fn pump_thread(ctl: Shared) {
+     }
+ }
+ 
+-/// UART0 is in the PERILP power domain, which TF-A powers down while the
+-/// system is suspended: the host UART loses its baud rate and FIFO setup
+-/// while the controller keeps running at the firmware's speed. Power-cycle
+-/// the controller and bring it up again (links drop; bonded devices
+-/// reconnect by themselves). Nothing happens if it was powered off.
+-fn restart_after_resume(ctl: &Shared) {
+-    let mut guard = ctl.lock().unwrap_or_else(|e| e.into_inner());
+-    if guard.is_none() {
+-        return;
+-    }
+-    info!("system resumed: restarting the controller");
+-    *guard = None;
+-    let result = find().and_then(|node| {
+-        board::power_off(&node)?;
+-        std::thread::sleep(Duration::from_millis(50));
+-        bring_up(&node, true)
+-    });
+-    match result {
+-        Ok(c) => *guard = Some(c),
+-        Err(err) => error!("restart after resume failed: {err}"),
+-    }
+-}
+-
+ fn find() -> Result<BtNode, String> {
+     let dtb = board::read_dtb().ok_or("no device tree")?;
+     let fdt = Fdt::new_unaligned(&dtb).map_err(|err| format!("bad device tree: {err:?}"))?;
+@@ -268,6 +246,7 @@ pub fn bring_up(bt: &BtNode, use_irq: bool) -> Result<Controller, String> {
+ }
+ 
+ fn probe() -> Result<(), String> {
++    let (_gate, _access) = common::resume::ResumeGate::open().map_err(|e| e.to_string())?;
+     let bt = find()?;
+     let use_irq = !std::env::args().any(|a| a == "--poll");
+     let mut ctl = bring_up(&bt, use_irq)?;
+@@ -327,6 +306,10 @@ fn daemon_main(daemon: daemon::Daemon) -> ! {
+     };
+     // Bringing the controller up takes a while; don't hold up the boot.
+     daemon.ready();
++    let (gate, initial) = common::resume::ResumeGate::open().unwrap_or_else(|err| {
++        error!("rk3399-btd: cannot monitor device power: {err}");
++        process::exit(1);
++    });
+     let ctl = bring_up(&bt, true);
+     if let Err(err) = ctl.as_ref() {
+         error!("rk3399-btd: bring-up failed: {err}");
+@@ -335,12 +318,13 @@ fn daemon_main(daemon: daemon::Daemon) -> ! {
+         Ok(c) => (Some(c), None),
+         Err(e) => (None, Some(e)),
+     };
+-    let shared: Shared = Arc::new(Mutex::new(ctl));
++    let shared: Shared = Arc::new(radio::Radio::new(bt, ctl, gate));
++    drop(initial);
+     {
+         let shared = shared.clone();
+         std::thread::spawn(move || pump_thread(shared));
+     }
+-    let mut bluetooth = scheme::BtScheme::new(bt, true, shared, last_error);
++    let mut bluetooth = scheme::BtScheme::new(shared, last_error);
+ 
+     let socket = match Socket::create() {
+         Ok(s) => s,
+diff --git a/drivers/bluetooth/rk3399-btd/src/radio.rs b/drivers/bluetooth/rk3399-btd/src/radio.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..19dafb6f40c808cd5865b3dee0f13db7e9d0c033
+--- /dev/null
++++ b/drivers/bluetooth/rk3399-btd/src/radio.rs
+@@ -0,0 +1,82 @@
++//! Serialize controller restoration with the first operation after wake.
++//! The pump and scheme may both acquire access. Neither may hold the
++//! controller lock while acquiring it.
++
++use std::io;
++use std::sync::Mutex;
++
++use common::resume::{DeviceAccess, ResumeGate, SuspendLock};
++use log::info;
++
++use crate::{a2dp, board, bring_up, hfp, BtNode, Controller};
++
++pub struct Radio {
++    pub node: BtNode,
++    pub controller: Mutex<Option<Controller>>,
++    power: Mutex<Power>,
++}
++
++struct Power {
++    gate: ResumeGate,
++    retry: bool,
++}
++
++// Disconnect shared PCM queues too. Otherwise the audio driver keeps
++// writing successfully to a connection that no longer exists.
++fn disconnect(controller: &mut Option<Controller>) {
++    *controller = None;
++    a2dp::set_active(false);
++    hfp::set_active(false);
++}
++
++impl Radio {
++    pub fn new(node: BtNode, controller: Option<Controller>, gate: ResumeGate) -> Self {
++        Self {
++            node,
++            controller: Mutex::new(controller),
++            power: Mutex::new(Power { gate, retry: false }),
++        }
++    }
++
++    pub fn access(&self) -> io::Result<DeviceAccess> {
++        let mut power = self.power.lock().unwrap_or_else(|e| e.into_inner());
++        let Power { gate, retry } = &mut *power;
++        gate.acquire(|generation| {
++            let mut ctl = self.controller.lock().unwrap_or_else(|e| e.into_inner());
++            if ctl.is_some() {
++                disconnect(&mut ctl);
++                *retry = true;
++            }
++            if *retry {
++                // bring_up cycles BT_REG_ON and restores the host UART
++                // before talking to the controller at its ROM speed.
++                info!("restarting Bluetooth for resume {generation}");
++                *ctl = Some(bring_up(&self.node, true).map_err(io::Error::other)?);
++                *retry = false;
++            }
++            Ok(())
++        })
++    }
++
++    pub fn set_power(&self, on: bool) -> io::Result<()> {
++        if on {
++            let _access = self.access()?;
++            let mut ctl = self.controller.lock().unwrap_or_else(|e| e.into_inner());
++            if ctl.is_none() {
++                *ctl = Some(bring_up(&self.node, true).map_err(io::Error::other)?);
++            }
++        } else {
++            // A power-off request must work even if firmware loading
++            // failed. Inhibit suspend for the GPIO operation alone,
++            // without requiring a successful UART restart first.
++            let _access = SuspendLock::open()?.hold()?;
++            let mut power = self.power.lock().unwrap_or_else(|e| e.into_inner());
++            let mut ctl = self.controller.lock().unwrap_or_else(|e| e.into_inner());
++            power.retry = false;
++            disconnect(&mut ctl);
++            board::power_off(&self.node).map_err(io::Error::other)?;
++            info!("controller powered off");
++        }
++        Ok(())
++    }
++}
+diff --git a/drivers/bluetooth/rk3399-btd/src/scheme.rs b/drivers/bluetooth/rk3399-btd/src/scheme.rs
+index 045a0bcac1d453ca5302733789e0aeba124b7f8f..1c5348b5a7b278a73309dba0c3b7f60157a7e5ea 100644
+--- a/drivers/bluetooth/rk3399-btd/src/scheme.rs
++++ b/drivers/bluetooth/rk3399-btd/src/scheme.rs
+@@ -39,7 +39,6 @@ use syscall::schemev2::NewFdFlags;
+ 
+ use std::sync::MutexGuard;
+ 
+-use crate::board::BtNode;
+ use crate::hci::{describe_version, fmt_addr, Found};
+ use crate::smp::{self, parse_addr};
+ use crate::{Controller, Shared};
+@@ -91,8 +90,6 @@ struct Handle {
+ }
+ 
+ pub struct BtScheme {
+-    node: BtNode,
+-    use_irq: bool,
+     ctl: Shared,
+     last_error: Option<String>,
+     devices: String,
+@@ -104,10 +101,8 @@ pub struct BtScheme {
+ }
+ 
+ impl BtScheme {
+-    pub fn new(node: BtNode, use_irq: bool, ctl: Shared, last_error: Option<String>) -> Self {
++    pub fn new(ctl: Shared, last_error: Option<String>) -> Self {
+         Self {
+-            node,
+-            use_irq,
+             ctl,
+             last_error,
+             devices: String::new(),
+@@ -119,13 +114,13 @@ impl BtScheme {
+     }
+ 
+     fn lock(&self) -> MutexGuard<'_, Option<Controller>> {
+-        self.ctl.lock().unwrap_or_else(|e| e.into_inner())
++        self.ctl.controller.lock().unwrap_or_else(|e| e.into_inner())
+     }
+ 
+     fn info_text(&self) -> String {
+         let mut s = format!(
+             "chip={}\nuart={}\n",
+-            self.node.compatible, self.node.uart_index
++            self.ctl.node.compatible, self.ctl.node.uart_index
+         );
+         match self.lock().as_ref() {
+             Some(c) => {
+@@ -156,7 +151,7 @@ impl BtScheme {
+     }
+ 
+     fn scan(&mut self) -> Result<String> {
+-        let mut guard = self.ctl.lock().unwrap_or_else(|e| e.into_inner());
++        let mut guard = self.ctl.controller.lock().unwrap_or_else(|e| e.into_inner());
+         let Some(ctl) = guard.as_mut() else {
+             return Err(Error::new(EIO));
+         };
+@@ -193,32 +188,23 @@ impl BtScheme {
+         }
+     }
+ 
+-    fn set_power(&mut self, on: bool) -> Result<()> {
+-        if on == self.lock().is_some() {
+-            return Ok(());
+-        }
+-        if on {
+-            match crate::bring_up(&self.node, self.use_irq) {
+-                Ok(c) => {
+-                    *self.lock() = Some(c);
+-                    self.last_error = None;
+-                    Ok(())
+-                }
+-                Err(err) => {
+-                    error!("power on failed: {err}");
+-                    self.last_error = Some(err);
+-                    Err(Error::new(EIO))
+-                }
++    fn access(&self) -> Result<common::resume::DeviceAccess> {
++        self.ctl.access().map_err(|err| {
++            if err.kind() != std::io::ErrorKind::WouldBlock {
++                warn!("Bluetooth unavailable: {err}");
+             }
+-        } else {
+-            *self.lock() = None;
+-            crate::board::power_off(&self.node).map_err(|err| {
+-                error!("power off failed: {err}");
+-                Error::new(EIO)
+-            })?;
+-            info!("controller powered off");
+-            Ok(())
+-        }
++            Error::new(EIO)
++        })
++    }
++
++    fn set_power(&mut self, on: bool) -> Result<()> {
++        self.ctl.set_power(on).map_err(|err| {
++            error!("power change failed: {err}");
++            self.last_error = Some(err.to_string());
++            Error::new(EIO)
++        })?;
++        self.last_error = None;
++        Ok(())
+     }
+ 
+     fn connections_text(&self) -> String {
+@@ -282,7 +268,7 @@ impl BtScheme {
+         f: impl FnOnce(&mut Controller) -> std::result::Result<String, String>,
+     ) -> Result<()> {
+         let result = {
+-            let mut guard = self.ctl.lock().unwrap_or_else(|e| e.into_inner());
++            let mut guard = self.ctl.controller.lock().unwrap_or_else(|e| e.into_inner());
+             match guard.as_mut() {
+                 Some(ctl) => f(ctl),
+                 None => Err("controller is off".to_string()),
+@@ -443,6 +429,11 @@ impl SchemeSync for BtScheme {
+             if flags & O_ACCMODE != O_RDONLY && (!kind.writable() || (ctx.uid != 0 && kind != Kind::Voice)) {
+                 return Err(Error::new(EACCES));
+             }
++            let _access = if matches!(kind, Kind::Voice | Kind::Audio) {
++                Some(self.access()?)
++            } else {
++                None
++            };
+             if kind == Kind::Voice {
+                 let mut guard = self.lock();
+                 let ctl = guard.as_mut().ok_or(Error::new(ENODEV))?;
+@@ -490,10 +481,13 @@ impl SchemeSync for BtScheme {
+             return Err(Error::new(EISDIR));
+         }
+         if kind == Kind::Voice {
+-            // The headset's microphone; end of file once the link is down.
++            // The microphone queue is memory-only. Check for wake, but
++            // let the system suspend while waiting for more PCM.
++            drop(self.access()?);
+             return Ok(crate::hfp::pull_voice(buf, std::time::Duration::from_millis(200)).unwrap_or(0));
+         }
+         if offset == 0 {
++            let _access = self.access()?;
+             let data = self.generate(kind)?;
+             self.handles.get_mut(id)?.data = data;
+         }
+@@ -517,6 +511,11 @@ impl SchemeSync for BtScheme {
+         if h.stat || !kind.writable() {
+             return Err(Error::new(EBADF));
+         }
++        let _access = if kind == Kind::Power {
++            None // set_power handles off even when the controller cannot boot
++        } else {
++            Some(self.access()?)
++        };
+         if kind == Kind::Voice {
+             return if crate::hfp::push_voice(buf) { Ok(buf.len()) } else { Err(Error::new(ENODEV)) };
+         }
+@@ -615,6 +614,7 @@ impl SchemeSync for BtScheme {
+                 self.voice_handles = self.voice_handles.saturating_sub(1);
+                 crate::hfp::VOICE_USERS.store(self.voice_handles, std::sync::atomic::Ordering::Relaxed);
+                 if self.voice_handles == 0 {
++                    let Ok(_access) = self.access() else { return };
+                     if let Some(ctl) = self.lock().as_mut() {
+                         ctl.hfp_close_audio();
+                     }
+diff --git a/drivers/bluetooth/rk3399-btd/src/uart.rs b/drivers/bluetooth/rk3399-btd/src/uart.rs
+index b7c7396ee51efedbcb6e430197d0951304eb2557..311b955fbc84f5656e7f89e43c83b7b3fe17315d 100644
+--- a/drivers/bluetooth/rk3399-btd/src/uart.rs
++++ b/drivers/bluetooth/rk3399-btd/src/uart.rs
+@@ -12,6 +12,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
+ use std::sync::{Arc, Mutex, MutexGuard, Weak};
+ use std::time::{Duration, Instant};
+ 
++use common::resume::DevicePower;
++
+ use crate::hw::Mmio;
+ 
+ const RBR: usize = 0x00; // receive buffer (DLAB = 0, read)
+@@ -82,6 +84,7 @@ struct Rx {
+     regs: Mmio,
+     /// Received bytes not yet handed out.
+     buf: Vec<u8>,
++    retired: bool,
+     errors: LineErrors,
+ }
+ 
+@@ -126,7 +129,7 @@ impl Rx {
+ /// cannot send while RTS is off, and the pump thread can be away from the
+ /// UART for milliseconds. While voice runs this thread empties the FIFO
+ /// every millisecond. It ends when the UART is dropped.
+-fn reader(rx: Weak<Mutex<Rx>>, fast: Arc<AtomicBool>) {
++fn reader(rx: Weak<Mutex<Rx>>, fast: Arc<AtomicBool>, power: DevicePower, generation: u64) {
+     loop {
+         if !fast.load(Ordering::Relaxed) {
+             std::thread::sleep(Duration::from_millis(20));
+@@ -135,25 +138,49 @@ fn reader(rx: Weak<Mutex<Rx>>, fast: Arc<AtomicBool>) {
+             }
+             continue;
+         }
+-        let Some(rx) = rx.upgrade() else { return };
+-        rx.lock().unwrap_or_else(|e| e.into_inner()).drain();
+-        drop(rx);
++        {
++            let Some(rx) = rx.upgrade() else { return };
++            // This thread cannot take the controller lock. It may touch
++            // the FIFO only in the generation that created this UART.
++            if let Ok(access) = power.acquire() {
++                if access.generation() != generation {
++                    return;
++                }
++                let mut rx = rx.lock().unwrap_or_else(|e| e.into_inner());
++                if rx.retired {
++                    return;
++                }
++                rx.drain();
++            }
++        }
+         std::thread::sleep(Duration::from_millis(1));
+     }
+ }
+ 
++impl Drop for Uart {
++    fn drop(&mut self) {
++        // A Weak upgrade can race the last owner on explicit power-off
++        // (no generation change). Synchronize with any drain in progress.
++        self.rx().retired = true;
++    }
++}
++
+ impl Uart {
+     pub fn new(base: usize, size: usize, clock: u32) -> Result<Self, String> {
++        let power = DevicePower::open().map_err(|e| e.to_string())?;
++        let initial = power.acquire().map_err(|e| e.to_string())?;
++        let generation = initial.generation();
+         let rx = Arc::new(Mutex::new(Rx {
+             regs: Mmio::map(base, size.max(0x100), true)?,
+             buf: Vec::new(),
++            retired: false,
+             errors: LineErrors::default(),
+         }));
+         let fast = Arc::new(AtomicBool::new(false));
+         let (weak, flag) = (Arc::downgrade(&rx), fast.clone());
+         std::thread::Builder::new()
+             .name("uart-rx".into())
+-            .spawn(move || reader(weak, flag))
++            .spawn(move || reader(weak, flag, power, generation))
+             .map_err(|e| format!("UART reader thread: {e}"))?;
+         Ok(Self {
+             regs: Mmio::map(base, size.max(0x100), true)?,
+diff --git a/drivers/bluetooth/rk3399-btd/tests/host/resume.rs b/drivers/bluetooth/rk3399-btd/tests/host/resume.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..64d7bbc77c209945a275b897cc8e0b1ccf2e410d
+--- /dev/null
++++ b/drivers/bluetooth/rk3399-btd/tests/host/resume.rs
+@@ -0,0 +1,274 @@
++//! Exercise the actual radio reset and UART reader with a simulated
++//! generation change and a FIFO that records every register access.
++#![allow(dead_code, unused_imports)]
++
++extern crate self as common;
++extern crate self as log;
++
++#[macro_export]
++macro_rules! info { ($($arg:tt)*) => { eprintln!($($arg)*) } }
++
++use std::io;
++use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
++use std::sync::{Arc, Condvar, Mutex};
++use std::time::Duration;
++
++#[path = "../../src/radio.rs"]
++mod radio;
++#[path = "../../src/uart.rs"]
++mod uart;
++
++#[derive(Default)]
++struct Board {
++    generation: AtomicUsize,
++    holds: AtomicUsize,
++    events: Mutex<Vec<&'static str>>,
++    reads: AtomicUsize,
++    reader: Mutex<Reader>,
++    wake: Condvar,
++}
++#[derive(Default)]
++struct Reader {
++    block: bool,
++    entered: bool,
++    done: bool,
++}
++
++thread_local! {
++    static BOARD: Arc<Board> = Arc::default();
++}
++
++fn wait_for(f: impl Fn(&Reader) -> bool) {
++    BOARD.with(|b| {
++        let state = b.reader.lock().unwrap();
++        let (state, _) = b
++            .wake
++            .wait_timeout_while(state, Duration::from_secs(3), |s| !f(s))
++            .unwrap();
++        assert!(f(&state));
++    })
++}
++
++fn record(event: &'static str) {
++    BOARD.with(|b| {
++        assert_eq!(b.holds.load(SeqCst), 1, "unprotected {event}");
++        b.events.lock().unwrap().push(event);
++    })
++}
++
++pub mod resume {
++    use super::*;
++    pub struct DeviceAccess(Arc<Board>, u64);
++    impl DeviceAccess {
++        fn new(board: Arc<Board>) -> Self {
++            board.holds.fetch_add(1, SeqCst);
++            let generation = board.generation.load(SeqCst) as u64;
++            Self(board, generation)
++        }
++        pub fn generation(&self) -> u64 {
++            self.1
++        }
++    }
++    impl Drop for DeviceAccess {
++        fn drop(&mut self) {
++            self.0.holds.fetch_sub(1, SeqCst);
++        }
++    }
++    pub struct SuspendLock;
++    impl SuspendLock {
++        pub fn open() -> io::Result<Self> {
++            Ok(Self)
++        }
++        pub fn hold(&self) -> io::Result<DeviceAccess> {
++            Ok(DeviceAccess::new(BOARD.with(Arc::clone)))
++        }
++    }
++    pub struct ResumeGate(pub u64);
++    impl ResumeGate {
++        pub fn acquire(
++            &mut self,
++            restore: impl FnOnce(u64) -> io::Result<()>,
++        ) -> io::Result<DeviceAccess> {
++            let access = SuspendLock.hold()?;
++            if access.1 != self.0 {
++                restore(access.1)?;
++                self.0 = access.1;
++            }
++            Ok(access)
++        }
++    }
++
++    pub struct DevicePower(Arc<Board>);
++    impl DevicePower {
++        pub fn open() -> io::Result<Self> {
++            Ok(Self(BOARD.with(Arc::clone)))
++        }
++        pub fn acquire(&self) -> io::Result<DeviceAccess> {
++            let mut state = self.0.reader.lock().unwrap();
++            if state.block {
++                state.entered = true;
++                self.0.wake.notify_all();
++                drop(self.0.wake.wait_while(state, |s| s.block).unwrap());
++            }
++            Ok(DeviceAccess::new(self.0.clone()))
++        }
++    }
++    impl Drop for DevicePower {
++        fn drop(&mut self) {
++            self.0.reader.lock().unwrap().done = true;
++            self.0.wake.notify_all();
++        }
++    }
++}
++
++struct Controller;
++impl Drop for Controller {
++    fn drop(&mut self) {
++        record("disconnect");
++    }
++}
++
++struct BtNode {
++    failures: AtomicUsize,
++}
++fn bring_up(node: &BtNode, irq: bool) -> Result<Controller, String> {
++    assert!(irq);
++    record("start");
++    if node
++        .failures
++        .fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1))
++        .is_ok()
++    {
++        return Err("failed to start".into());
++    }
++    Ok(Controller)
++}
++mod board {
++    pub fn power_off(_: &super::BtNode) -> Result<(), String> {
++        super::record("off");
++        Ok(())
++    }
++}
++mod a2dp {
++    pub fn set_active(active: bool) {
++        assert!(!active);
++        super::record("pcm");
++    }
++}
++mod hfp {
++    pub fn set_active(active: bool) {
++        assert!(!active);
++        super::record("voice");
++    }
++}
++
++mod hw {
++    use super::*;
++    pub struct Mmio(Arc<Board>);
++    impl Mmio {
++        pub fn map(_: usize, _: usize, _: bool) -> Result<Self, String> {
++            Ok(Self(BOARD.with(Arc::clone)))
++        }
++        pub fn r32(&self, _: usize) -> u32 {
++            self.0.reads.fetch_add(1, SeqCst);
++            0
++        }
++        pub fn w32(&self, _: usize, _: u32) {
++            unreachable!()
++        }
++    }
++}
++
++fn wake() {
++    BOARD.with(|b| {
++        assert_eq!(b.holds.load(SeqCst), 0);
++        b.generation.fetch_add(1, SeqCst);
++    });
++}
++fn radio(active: bool) -> radio::Radio {
++    let node = BtNode {
++        failures: AtomicUsize::new(1),
++    };
++    radio::Radio::new(node, active.then(|| Controller), resume::ResumeGate(0))
++}
++
++#[test]
++fn first_caller_retires_old_controller_and_the_next_retries() {
++    let r = radio(true);
++    wake();
++    assert!(r.access().is_err());
++    assert!(r.controller.lock().unwrap().is_none());
++    drop(r.access().unwrap());
++    assert!(r.controller.lock().unwrap().is_some());
++    drop(r.access().unwrap());
++    BOARD.with(|b| {
++        assert_eq!(
++            *b.events.lock().unwrap(),
++            ["disconnect", "pcm", "voice", "start", "start"]
++        )
++    });
++    r.set_power(false).unwrap();
++}
++
++#[test]
++fn explicit_power_off_cancels_pending_recovery() {
++    let r = radio(true);
++    wake();
++    assert!(r.access().is_err());
++    r.set_power(false).unwrap();
++    drop(r.access().unwrap());
++    wake();
++    drop(r.access().unwrap());
++    assert!(r.controller.lock().unwrap().is_none());
++    BOARD.with(|b| {
++        assert_eq!(
++            *b.events.lock().unwrap(),
++            ["disconnect", "pcm", "voice", "start", "pcm", "voice", "off"]
++        )
++    });
++    r.set_power(true).unwrap();
++    assert!(r.controller.lock().unwrap().is_some());
++    r.set_power(false).unwrap();
++}
++
++#[test]
++fn sleeping_with_controller_off_never_starts_it() {
++    let r = radio(false);
++    wake();
++    drop(r.access().unwrap());
++    BOARD.with(|b| assert!(b.events.lock().unwrap().is_empty()));
++}
++
++fn block_reader() -> uart::Uart {
++    let uart = uart::Uart::new(0, 256, 24_000_000).unwrap();
++    BOARD.with(|b| b.reader.lock().unwrap().block = true);
++    uart.set_fast(true);
++    wait_for(|s| s.entered);
++    uart
++}
++
++fn release_and_check_fifo() {
++    BOARD.with(|b| {
++        b.reader.lock().unwrap().block = false;
++        b.wake.notify_all();
++    });
++    wait_for(|s| s.done);
++    BOARD.with(|b| {
++        assert_eq!(b.reads.load(SeqCst), 0);
++        assert_eq!(b.holds.load(SeqCst), 0);
++    })
++}
++
++#[test]
++fn reader_never_drains_another_generation() {
++    let _uart = block_reader();
++    wake();
++    release_and_check_fifo();
++}
++
++#[test]
++fn reader_already_holding_a_reference_exits_on_power_off() {
++    let uart = block_reader();
++    drop(uart);
++    release_and_check_fifo();
++}

@@ -94,7 +94,7 @@ pub fn push_pcm(bytes: &[u8]) -> bool {
     true
 }
 
-fn set_active(active: bool) {
+pub(crate) fn set_active(active: bool) {
     let mut a = AUDIO_IN.lock().unwrap_or_else(|e| e.into_inner());
     a.active = active;
     a.samples.clear();

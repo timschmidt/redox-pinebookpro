@@ -39,7 +39,6 @@ use syscall::schemev2::NewFdFlags;
 
 use std::sync::MutexGuard;
 
-use crate::board::BtNode;
 use crate::hci::{describe_version, fmt_addr, Found};
 use crate::smp::{self, parse_addr};
 use crate::{Controller, Shared};
@@ -91,8 +90,6 @@ struct Handle {
 }
 
 pub struct BtScheme {
-    node: BtNode,
-    use_irq: bool,
     ctl: Shared,
     last_error: Option<String>,
     devices: String,
@@ -104,10 +101,8 @@ pub struct BtScheme {
 }
 
 impl BtScheme {
-    pub fn new(node: BtNode, use_irq: bool, ctl: Shared, last_error: Option<String>) -> Self {
+    pub fn new(ctl: Shared, last_error: Option<String>) -> Self {
         Self {
-            node,
-            use_irq,
             ctl,
             last_error,
             devices: String::new(),
@@ -119,13 +114,13 @@ impl BtScheme {
     }
 
     fn lock(&self) -> MutexGuard<'_, Option<Controller>> {
-        self.ctl.lock().unwrap_or_else(|e| e.into_inner())
+        self.ctl.controller.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn info_text(&self) -> String {
         let mut s = format!(
             "chip={}\nuart={}\n",
-            self.node.compatible, self.node.uart_index
+            self.ctl.node.compatible, self.ctl.node.uart_index
         );
         match self.lock().as_ref() {
             Some(c) => {
@@ -156,7 +151,7 @@ impl BtScheme {
     }
 
     fn scan(&mut self) -> Result<String> {
-        let mut guard = self.ctl.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.ctl.controller.lock().unwrap_or_else(|e| e.into_inner());
         let Some(ctl) = guard.as_mut() else {
             return Err(Error::new(EIO));
         };
@@ -193,32 +188,23 @@ impl BtScheme {
         }
     }
 
-    fn set_power(&mut self, on: bool) -> Result<()> {
-        if on == self.lock().is_some() {
-            return Ok(());
-        }
-        if on {
-            match crate::bring_up(&self.node, self.use_irq) {
-                Ok(c) => {
-                    *self.lock() = Some(c);
-                    self.last_error = None;
-                    Ok(())
-                }
-                Err(err) => {
-                    error!("power on failed: {err}");
-                    self.last_error = Some(err);
-                    Err(Error::new(EIO))
-                }
+    fn access(&self) -> Result<common::resume::DeviceAccess> {
+        self.ctl.access().map_err(|err| {
+            if err.kind() != std::io::ErrorKind::WouldBlock {
+                warn!("Bluetooth unavailable: {err}");
             }
-        } else {
-            *self.lock() = None;
-            crate::board::power_off(&self.node).map_err(|err| {
-                error!("power off failed: {err}");
-                Error::new(EIO)
-            })?;
-            info!("controller powered off");
-            Ok(())
-        }
+            Error::new(EIO)
+        })
+    }
+
+    fn set_power(&mut self, on: bool) -> Result<()> {
+        self.ctl.set_power(on).map_err(|err| {
+            error!("power change failed: {err}");
+            self.last_error = Some(err.to_string());
+            Error::new(EIO)
+        })?;
+        self.last_error = None;
+        Ok(())
     }
 
     fn connections_text(&self) -> String {
@@ -282,7 +268,7 @@ impl BtScheme {
         f: impl FnOnce(&mut Controller) -> std::result::Result<String, String>,
     ) -> Result<()> {
         let result = {
-            let mut guard = self.ctl.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self.ctl.controller.lock().unwrap_or_else(|e| e.into_inner());
             match guard.as_mut() {
                 Some(ctl) => f(ctl),
                 None => Err("controller is off".to_string()),
@@ -443,6 +429,11 @@ impl SchemeSync for BtScheme {
             if flags & O_ACCMODE != O_RDONLY && (!kind.writable() || (ctx.uid != 0 && kind != Kind::Voice)) {
                 return Err(Error::new(EACCES));
             }
+            let _access = if matches!(kind, Kind::Voice | Kind::Audio) {
+                Some(self.access()?)
+            } else {
+                None
+            };
             if kind == Kind::Voice {
                 let mut guard = self.lock();
                 let ctl = guard.as_mut().ok_or(Error::new(ENODEV))?;
@@ -490,10 +481,13 @@ impl SchemeSync for BtScheme {
             return Err(Error::new(EISDIR));
         }
         if kind == Kind::Voice {
-            // The headset's microphone; end of file once the link is down.
+            // The microphone queue is memory-only. Check for wake, but
+            // let the system suspend while waiting for more PCM.
+            drop(self.access()?);
             return Ok(crate::hfp::pull_voice(buf, std::time::Duration::from_millis(200)).unwrap_or(0));
         }
         if offset == 0 {
+            let _access = self.access()?;
             let data = self.generate(kind)?;
             self.handles.get_mut(id)?.data = data;
         }
@@ -517,6 +511,11 @@ impl SchemeSync for BtScheme {
         if h.stat || !kind.writable() {
             return Err(Error::new(EBADF));
         }
+        let _access = if kind == Kind::Power {
+            None // set_power handles off even when the controller cannot boot
+        } else {
+            Some(self.access()?)
+        };
         if kind == Kind::Voice {
             return if crate::hfp::push_voice(buf) { Ok(buf.len()) } else { Err(Error::new(ENODEV)) };
         }
@@ -615,6 +614,7 @@ impl SchemeSync for BtScheme {
                 self.voice_handles = self.voice_handles.saturating_sub(1);
                 crate::hfp::VOICE_USERS.store(self.voice_handles, std::sync::atomic::Ordering::Relaxed);
                 if self.voice_handles == 0 {
+                    let Ok(_access) = self.access() else { return };
                     if let Some(ctl) = self.lock().as_mut() {
                         ctl.hfp_close_audio();
                     }

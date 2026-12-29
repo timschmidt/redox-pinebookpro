@@ -13,6 +13,7 @@ for test in tests/rk3399_{i2c,wake,battery}.rs \
     sources/base/drivers/common/tests/mmio_region.rs \
     sources/base/drivers/common/src/resume.rs \
     sources/base/drivers/audio/rk3399-audiod/tests/host/restart.rs \
+    sources/base/drivers/bluetooth/rk3399-btd/tests/host/resume.rs \
     sources/base/drivers/inputd/src/pressed.rs \
     sources/base/drivers/graphics/rk3399-gpud/tests/host/render.rs \
     sources/base/drivers/usb/ohcid/tests/host/phy.rs \

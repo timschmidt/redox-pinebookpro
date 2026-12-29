@@ -12,6 +12,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
+use common::resume::DevicePower;
+
 use crate::hw::Mmio;
 
 const RBR: usize = 0x00; // receive buffer (DLAB = 0, read)
@@ -82,6 +84,7 @@ struct Rx {
     regs: Mmio,
     /// Received bytes not yet handed out.
     buf: Vec<u8>,
+    retired: bool,
     errors: LineErrors,
 }
 
@@ -126,7 +129,7 @@ impl Rx {
 /// cannot send while RTS is off, and the pump thread can be away from the
 /// UART for milliseconds. While voice runs this thread empties the FIFO
 /// every millisecond. It ends when the UART is dropped.
-fn reader(rx: Weak<Mutex<Rx>>, fast: Arc<AtomicBool>) {
+fn reader(rx: Weak<Mutex<Rx>>, fast: Arc<AtomicBool>, power: DevicePower, generation: u64) {
     loop {
         if !fast.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_millis(20));
@@ -135,25 +138,49 @@ fn reader(rx: Weak<Mutex<Rx>>, fast: Arc<AtomicBool>) {
             }
             continue;
         }
-        let Some(rx) = rx.upgrade() else { return };
-        rx.lock().unwrap_or_else(|e| e.into_inner()).drain();
-        drop(rx);
+        {
+            let Some(rx) = rx.upgrade() else { return };
+            // This thread cannot take the controller lock. It may touch
+            // the FIFO only in the generation that created this UART.
+            if let Ok(access) = power.acquire() {
+                if access.generation() != generation {
+                    return;
+                }
+                let mut rx = rx.lock().unwrap_or_else(|e| e.into_inner());
+                if rx.retired {
+                    return;
+                }
+                rx.drain();
+            }
+        }
         std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+impl Drop for Uart {
+    fn drop(&mut self) {
+        // A Weak upgrade can race the last owner on explicit power-off
+        // (no generation change). Synchronize with any drain in progress.
+        self.rx().retired = true;
     }
 }
 
 impl Uart {
     pub fn new(base: usize, size: usize, clock: u32) -> Result<Self, String> {
+        let power = DevicePower::open().map_err(|e| e.to_string())?;
+        let initial = power.acquire().map_err(|e| e.to_string())?;
+        let generation = initial.generation();
         let rx = Arc::new(Mutex::new(Rx {
             regs: Mmio::map(base, size.max(0x100), true)?,
             buf: Vec::new(),
+            retired: false,
             errors: LineErrors::default(),
         }));
         let fast = Arc::new(AtomicBool::new(false));
         let (weak, flag) = (Arc::downgrade(&rx), fast.clone());
         std::thread::Builder::new()
             .name("uart-rx".into())
-            .spawn(move || reader(weak, flag))
+            .spawn(move || reader(weak, flag, power, generation))
             .map_err(|e| format!("UART reader thread: {e}"))?;
         Ok(Self {
             regs: Mmio::map(base, size.max(0x100), true)?,

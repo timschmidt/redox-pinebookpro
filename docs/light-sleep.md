@@ -72,6 +72,21 @@ scripts/test-redox-qemu.py --image "$work/inhibit.img" --cpus 6 \
     --park-test --inhibit-test --output "$work/inhibit-test"
 ```
 
+## Bluetooth
+
+The controller pump and scheme requests in `rk3399-btd` share the same
+recovery gate. On a new generation, the first caller drops the old UART,
+clears queued headset samples and reloads the controller. Failed starts
+are retried. Powering Bluetooth off cancels a pending retry and the next
+wake leaves the controller off. The separate voice reader checks its
+own UART generation and retires on power-off, including when it already
+holds a reference to the FIFO.
+
+The host tests pause that reader between taking the reference and
+acquiring hardware access. They check that neither power-off nor
+suspend lets it read the replacement device. Hardware checks still
+need a live headset and an input device reconnect.
+
 ## Audio
 
 `rk3399-audiod` checks the generation on scheme requests and timer

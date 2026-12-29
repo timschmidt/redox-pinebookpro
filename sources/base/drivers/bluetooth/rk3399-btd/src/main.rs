@@ -26,6 +26,7 @@ mod hfp_at;
 mod hw;
 mod irq;
 mod le;
+mod radio;
 mod rfcomm;
 mod scheme;
 mod sdpd;
@@ -33,7 +34,7 @@ mod smp;
 mod uart;
 
 use std::process;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use log::{error, info, warn};
@@ -61,7 +62,7 @@ pub struct Controller {
     pub hfp: Option<hfp::Hfp>,
 }
 
-pub type Shared = Arc<Mutex<Option<Controller>>>;
+pub type Shared = Arc<radio::Radio>;
 
 /// Handles controller traffic (HID reports, disconnections) between
 /// scheme requests.
@@ -69,19 +70,19 @@ fn pump_thread(ctl: Shared) {
     let mut bonds = Vec::new();
     let mut last_tick = std::time::Instant::now() - Duration::from_secs(10);
     let mut ticks = 0u32;
-    let mut resume = common::resume::ResumeWatch::open()
-        .inspect_err(|err| info!("no resume notification: {err}"))
-        .ok();
-    let mut last_resume_check = std::time::Instant::now();
     loop {
-        if last_resume_check.elapsed() >= Duration::from_secs(1) {
-            last_resume_check = std::time::Instant::now();
-            if resume.as_mut().is_some_and(|r| r.resumed() > 0) {
-                restart_after_resume(&ctl);
-            }
-        }
         let busy = {
-            let mut guard = ctl.lock().unwrap_or_else(|e| e.into_inner());
+            let _access = match ctl.access() {
+                Ok(access) => access,
+                Err(err) => {
+                    if err.kind() != std::io::ErrorKind::WouldBlock {
+                        error!("Bluetooth unavailable: {err}");
+                    }
+                    std::thread::sleep(Duration::from_millis(200));
+                    continue;
+                }
+            };
+            let mut guard = ctl.controller.lock().unwrap_or_else(|e| e.into_inner());
             match guard.as_mut() {
                 Some(c) => {
                     if last_tick.elapsed() >= Duration::from_secs(1) {
@@ -116,29 +117,6 @@ fn pump_thread(ctl: Shared) {
         };
         // Let scheme requests take the lock.
         std::thread::sleep(Duration::from_millis(if busy { 1 } else { 200 }));
-    }
-}
-
-/// UART0 is in the PERILP power domain, which TF-A powers down while the
-/// system is suspended: the host UART loses its baud rate and FIFO setup
-/// while the controller keeps running at the firmware's speed. Power-cycle
-/// the controller and bring it up again (links drop; bonded devices
-/// reconnect by themselves). Nothing happens if it was powered off.
-fn restart_after_resume(ctl: &Shared) {
-    let mut guard = ctl.lock().unwrap_or_else(|e| e.into_inner());
-    if guard.is_none() {
-        return;
-    }
-    info!("system resumed: restarting the controller");
-    *guard = None;
-    let result = find().and_then(|node| {
-        board::power_off(&node)?;
-        std::thread::sleep(Duration::from_millis(50));
-        bring_up(&node, true)
-    });
-    match result {
-        Ok(c) => *guard = Some(c),
-        Err(err) => error!("restart after resume failed: {err}"),
     }
 }
 
@@ -268,6 +246,7 @@ pub fn bring_up(bt: &BtNode, use_irq: bool) -> Result<Controller, String> {
 }
 
 fn probe() -> Result<(), String> {
+    let (_gate, _access) = common::resume::ResumeGate::open().map_err(|e| e.to_string())?;
     let bt = find()?;
     let use_irq = !std::env::args().any(|a| a == "--poll");
     let mut ctl = bring_up(&bt, use_irq)?;
@@ -327,6 +306,10 @@ fn daemon_main(daemon: daemon::Daemon) -> ! {
     };
     // Bringing the controller up takes a while; don't hold up the boot.
     daemon.ready();
+    let (gate, initial) = common::resume::ResumeGate::open().unwrap_or_else(|err| {
+        error!("rk3399-btd: cannot monitor device power: {err}");
+        process::exit(1);
+    });
     let ctl = bring_up(&bt, true);
     if let Err(err) = ctl.as_ref() {
         error!("rk3399-btd: bring-up failed: {err}");
@@ -335,12 +318,13 @@ fn daemon_main(daemon: daemon::Daemon) -> ! {
         Ok(c) => (Some(c), None),
         Err(e) => (None, Some(e)),
     };
-    let shared: Shared = Arc::new(Mutex::new(ctl));
+    let shared: Shared = Arc::new(radio::Radio::new(bt, ctl, gate));
+    drop(initial);
     {
         let shared = shared.clone();
         std::thread::spawn(move || pump_thread(shared));
     }
-    let mut bluetooth = scheme::BtScheme::new(bt, true, shared, last_error);
+    let mut bluetooth = scheme::BtScheme::new(shared, last_error);
 
     let socket = match Socket::create() {
         Ok(s) => s,

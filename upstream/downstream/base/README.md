@@ -392,6 +392,7 @@ Base `9aa20b1a39cdbc55b7db23a798ef16e97ea1a198`. [Replay manifest](series.json).
 | [385](385-resume-gate.patch) | Protect a serialized driver event loop across suspend (Codex) | 28c6ea64d |
 | [386](386-wifi-resume.patch) | Recover the Wi-Fi card before requests, interrupts and polls (Codex) | e4d6a2afe |
 | [387](387-audio-resume.patch) | Restart audio without dropping a live DMA buffer (Codex) | a58dc4369 |
+| [388](388-bluetooth-resume.patch) | Serialize Bluetooth restore and retire the voice UART reader (Codex) | ee8f9a77a |
 
 ### Review note for 298
 
@@ -1140,3 +1141,7 @@ The timer can lose the race with an IRQ or a scheme request. Check ResumeGate on
 ### Review note for 387
 
 Ignoring a PL330 stop failure could release the capture ring while it was still a DMA destination. Keep both buffers, reject channel faults and test the restart against simulated registers. Six tests cover ordering, stop and clear timeouts, capture faults, microphone and codec failures, and a successful retry. The AArch64 driver builds. Physical recording over suspend is still outstanding.
+
+### Review note for 388
+
+The background voice thread can outlive the controller while it owns an RX reference. Stop stale FIFO reads on both power-off and resume. Exercise both races with a paused reader and verify that a failed firmware restart can retry or be cancelled by an explicit power-off. All five host simulations and 15 driver tests pass. Headset and HID reconnection after actual suspend need hardware verification.
