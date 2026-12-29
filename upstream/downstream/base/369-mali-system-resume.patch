@@ -1,0 +1,593 @@
+diff --git a/drivers/graphics/rk3399-gpud/src/client.rs b/drivers/graphics/rk3399-gpud/src/client.rs
+index ae48e64966f523b0b5ee1a7e2aa063967a36b51a..3fe47c54c76a4121790c47eac9a79b8af0da6aa5 100644
+--- a/drivers/graphics/rk3399-gpud/src/client.rs
++++ b/drivers/graphics/rk3399-gpud/src/client.rs
+@@ -146,7 +146,26 @@ fn fence() {
+     std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+ }
+ 
+-pub fn client_test() -> Result<(), String> {
++/// Let an operator test the ordinary power scheme while the same render
++/// file, mappings and completed sync object stay open. Never request sleep.
++fn wait_resume() -> Result<(), String> {
++    use std::time::{Duration, Instant};
++
++    let mut watch = common::resume::ResumeWatch::open().map_err(|err| err.to_string())?;
++    let start = Instant::now();
++    println!("READY: waiting for a system resume (120 seconds of awake time)");
++    loop {
++        if watch.try_resumed().map_err(|err| err.to_string())? != 0 {
++            return Ok(());
++        }
++        if start.elapsed() >= Duration::from_secs(120) {
++            return Err("no system resume observed".into());
++        }
++        std::thread::sleep(Duration::from_millis(100));
++    }
++}
++
++pub fn client_test(across_resume: bool) -> Result<(), String> {
+     crate::step("client: open");
+     let r = Render::open()?;
+     crate::step("client: version");
+@@ -199,6 +218,13 @@ pub fn client_test() -> Result<(), String> {
+     mali::clear_framebuffer(&mut d[64..], W, H, desc.gpu(1024), fb.va, 4 * W, color);
+     mali::fragment_job(&mut jobs.words()[32..48], 1, 0, desc.gpu(64), W, H);
+     fence();
++    if across_resume {
++        wait_resume()?;
++        r.syncobj_wait(sync)?;
++        if fb.read(0) != 0x1111_1111 || jobs.read(0) != mali::EXCEPTION_DONE {
++            return Err("lost render buffer contents after resume".into());
++        }
++    }
+     crate::step("client: submit fragment");
+     r.submit(jobs.gpu(32), true, 0)?;
+     crate::step("client: submitted");
+@@ -210,6 +236,12 @@ pub fn client_test() -> Result<(), String> {
+         return Err(format!("clear: {wrong} of {} pixels wrong (first {:#010x})", W * H, fb.read(0)));
+     }
+     println!("PASS: fragment job cleared {W}x{H} pixels in a client BO");
++    if across_resume {
++        if r.param(0)? != id {
++            return Err("product id changed after resume".into());
++        }
++        println!("PASS: render file and mappings survived system suspend");
++    }
+     r.close_bo(fb)?;
+     r.close_bo(desc)?;
+     r.close_bo(jobs)?;
+diff --git a/drivers/graphics/rk3399-gpud/src/drm.rs b/drivers/graphics/rk3399-gpud/src/drm.rs
+index d3afc7283e790a6c28b1646a04eeab3cf64615d5..58283c76a68c609237377b05459871e0c87f15a3 100644
+--- a/drivers/graphics/rk3399-gpud/src/drm.rs
++++ b/drivers/graphics/rk3399-gpud/src/drm.rs
+@@ -17,6 +17,7 @@
+ use std::collections::BTreeMap;
+ use std::time::Duration;
+ 
++use common::resume::{DeviceAccess, DevicePower};
+ use log::{info, warn};
+ use redox_scheme::scheme::SchemeSync;
+ use redox_scheme::{CallerCtx, OpenResult};
+@@ -26,7 +27,8 @@ use syscall::error::{Error, Result, EACCES, EBADF, EINVAL, EIO, ENOENT, ENOMEM};
+ use syscall::flag::{MapFlags, MODE_CHR, MODE_DIR};
+ use syscall::schemev2::NewFdFlags;
+ 
+-use crate::mali::{self, Mali};
++use crate::mali;
++use crate::render::RenderGpu;
+ use crate::mem::{PageMem, PageTable};
+ 
+ // Generic DRM ioctl function numbers (drm.h).
+@@ -117,21 +119,16 @@ enum Handle {
+ pub struct RenderScheme {
+     /// Print every request with a timestamp (`--serve-fg`).
+     pub trace: bool,
+-    gpu: Option<Mali>,
++    power: DevicePower,
++    render: Option<RenderGpu>,
+     open_clients: usize,
+     handles: HandleMap<Handle>,
+     root_id: Option<usize>,
+-    /// The client whose page table is in address space 0.
+-    current_vm: Option<usize>,
+ }
+ 
+ impl RenderScheme {
+-    pub fn new() -> Self {
+-        Self { trace: false, gpu: None, open_clients: 0, handles: HandleMap::new(), root_id: None, current_vm: None }
+-    }
+-
+-    fn gpu(&self) -> Result<&Mali> {
+-        self.gpu.as_ref().ok_or(Error::new(EIO))
++    pub fn new(power: DevicePower) -> Self {
++        Self { trace: false, power, render: None, open_clients: 0, handles: HandleMap::new(), root_id: None }
+     }
+ 
+     fn client(&mut self, id: usize) -> Result<&mut Client> {
+@@ -141,8 +138,9 @@ impl RenderScheme {
+         }
+     }
+ 
+-    fn get_param(&self, param: u32) -> Result<u64> {
+-        let gpu = self.gpu()?;
++    fn get_param(&mut self, param: u32) -> Result<u64> {
++        let _access = self.begin()?;
++        let gpu = &self.render.as_ref().ok_or(Error::new(EIO))?.gpu;
+         let f = &gpu.features;
+         let reg = |off: usize| u64::from(gpu.r32(off));
+         Ok(match param {
+@@ -204,6 +202,7 @@ impl RenderScheme {
+     }
+ 
+     fn close_bo(&mut self, id: usize, handle: u32) -> Result<()> {
++        let _access = self.begin()?;
+         let c = self.client(id)?;
+         let bo = c.bos.remove(&handle).ok_or(Error::new(ENOENT))?;
+         for i in 0..bo.mem.phys.len() {
+@@ -211,22 +210,25 @@ impl RenderScheme {
+         }
+         let _ = bo.size;
+         // The GPU may cache the old translations.
+-        if self.current_vm == Some(id) {
+-            self.gpu()?.flush_address_space(0);
++        let render = self.render.as_ref().ok_or(Error::new(EIO))?;
++        if render.current_vm == Some(id) {
++            render.gpu.flush_address_space(0);
+         }
+         Ok(())
+     }
+ 
+     fn submit(&mut self, id: usize, jc: u64, requirements: u32, out_sync: u32) -> Result<()> {
+         let transtab = self.client(id)?.vm.transtab();
+-        let gpu = self.gpu.as_mut().ok_or(Error::new(EIO))?;
++        let _access = self.begin()?;
++        let render = self.render.as_mut().ok_or(Error::new(EIO))?;
++        let gpu = &mut render.gpu;
+         // Always reload: the page table may have changed since the last job.
+         gpu.set_address_space(0, transtab, mali::MALI_LPAE_MEMATTR).map_err(|err| {
+             warn!("address space: {err}");
+             Error::new(EIO)
+         })?;
+         gpu.flush_address_space(0);
+-        self.current_vm = Some(id);
++        render.current_vm = Some(id);
+         let js = if requirements & PANFROST_JD_REQ_FS != 0 { 0 } else { 1 };
+         if let Err(err) = gpu.run_chain(js, 0, jc, Duration::from_secs(5)) {
+             // Like Linux, the submission itself succeeds; the work is lost.
+@@ -234,7 +236,7 @@ impl RenderScheme {
+             if let Err(err) = gpu.reset().and_then(|()| gpu.power_on()) {
+                 warn!("GPU reset after a fault: {err}");
+             }
+-            self.current_vm = None;
++            render.current_vm = None;
+         }
+         if out_sync != 0 {
+             self.client(id)?.syncobjs.insert(out_sync, ());
+@@ -342,19 +344,42 @@ impl RenderScheme {
+         }
+     }
+ 
+-    fn power_up(&mut self) -> Result<()> {
+-        let gpu = crate::open_gpu().map_err(|err| {
+-            warn!("GPU power-up: {err}");
++    fn begin(&mut self) -> Result<DeviceAccess> {
++        let access = self.power.acquire().map_err(|err| {
++            warn!("cannot acquire GPU: {err}");
+             Error::new(EIO)
+         })?;
+-        gpu.power_on().map_err(|err| {
++        self.power_up(access.generation()).map_err(|err| {
+             warn!("GPU power-up: {err}");
+             Error::new(EIO)
+         })?;
+-        gpu.start_cycle_counter();
+-        self.gpu = Some(gpu);
++        Ok(access)
++    }
++
++    fn power_up(&mut self, generation: u64) -> std::result::Result<(), String> {
++        if let Some(render) = &mut self.render {
++            if render.restore(generation, crate::open_gpu)? {
++                info!("GPU restored for resume {generation}");
++            }
++        } else {
++            self.render = Some(RenderGpu::start(crate::open_gpu()?, generation)?);
++            info!("GPU powered up for the first client");
++        }
+         Ok(())
+     }
++
++    fn park(&mut self) -> std::result::Result<(), String> {
++        let Some(render) = self.render.take() else { return Ok(()) };
++        let access = self.power.acquire().map_err(|err| err.to_string())?;
++        if access.generation() != render.generation {
++            // The last client exited without using the GPU after wake.
++            // The old mapping is unusable until the domain comes back.
++            return crate::park();
++        }
++        render.gpu.power_off();
++        drop(render);
++        crate::set_gpu_domain(false)
++    }
+ }
+ 
+ impl SchemeSync for RenderScheme {
+@@ -376,11 +401,8 @@ impl SchemeSync for RenderScheme {
+                 if self.trace {
+                     crate::step("open render");
+                 }
+-                if self.gpu.is_none() {
+-                    self.power_up()?;
+-                    info!("GPU powered up for the first client");
+-                }
+                 let client = Client::new()?;
++                let _access = self.begin()?;
+                 self.open_clients += 1;
+                 let id = self.handles.insert(Handle::Render(Box::new(client)));
+                 Ok(OpenResult::ThisScheme { number: id, flags: NewFdFlags::empty() })
+@@ -410,6 +432,7 @@ impl SchemeSync for RenderScheme {
+         if self.trace {
+             crate::step(&format!("ioctl {func:#x} ({} bytes) from fd {id}", payload.len()));
+         }
++        self.client(id)?;
+         let res = self.ioctl(id, func, payload);
+         if self.trace {
+             crate::step(&format!("ioctl {func:#x} -> {res:?}"));
+@@ -433,18 +456,16 @@ impl SchemeSync for RenderScheme {
+ 
+     fn on_close(&mut self, id: usize) {
+         if let Some(Handle::Render(_)) = self.handles.remove(id) {
+-            if self.current_vm == Some(id) {
+-                self.current_vm = None;
++            if let Some(render) = &mut self.render {
++                if render.current_vm == Some(id) {
++                    render.current_vm = None;
++                }
+             }
+             self.open_clients -= 1;
+             if self.open_clients == 0 {
+-                if let Some(gpu) = self.gpu.take() {
+-                    gpu.power_off();
+-                    drop(gpu);
+-                    match crate::set_gpu_domain(false) {
+-                        Ok(()) => info!("last client gone, GPU powered down"),
+-                        Err(err) => warn!("GPU power-down: {err}"),
+-                    }
++                match self.park() {
++                    Ok(()) => info!("last client gone, GPU powered down"),
++                    Err(err) => warn!("GPU power-down: {err}"),
+                 }
+             }
+         }
+diff --git a/drivers/graphics/rk3399-gpud/src/main.rs b/drivers/graphics/rk3399-gpud/src/main.rs
+index 617a0c8905ac4f5e5e6da6d53a2fdab54508aec5..329d33616ffec1a9843016a7de0c616030984580 100644
+--- a/drivers/graphics/rk3399-gpud/src/main.rs
++++ b/drivers/graphics/rk3399-gpud/src/main.rs
+@@ -29,6 +29,9 @@ mod drm;
+ mod hw;
+ mod mali;
+ mod mem;
++mod render;
++
++use common::resume::{DeviceAccess, DevicePower};
+ 
+ use std::process;
+ use std::sync::{Mutex, OnceLock};
+@@ -246,13 +249,22 @@ fn serve(ready: impl FnOnce(), trace: bool) -> ! {
+         ready();
+         process::exit(0);
+     }
++    let power = DevicePower::open().unwrap_or_else(|err| {
++        log::error!("rk3399-gpud: cannot monitor suspend: {err}");
++        process::exit(1)
++    });
++    let access = power.acquire().unwrap_or_else(|err| {
++        log::error!("rk3399-gpud: cannot acquire GPU: {err}");
++        process::exit(1)
++    });
+     if trace {
+         step("parking");
+     }
+     if let Err(err) = park() {
+         log::error!("rk3399-gpud: cannot power the GPU down: {err}");
+     }
+-    let mut scheme = drm::RenderScheme::new();
++    drop(access);
++    let mut scheme = drm::RenderScheme::new(power);
+     scheme.trace = trace;
+     let socket = Socket::create().unwrap_or_else(|err| {
+         log::error!("rk3399-gpud: failed to create scheme socket: {err}");
+@@ -406,13 +418,29 @@ fn clear_test(gpu: &Mali) -> Result<(), String> {
+     Ok(())
+ }
+ 
++/// Diagnostic commands access registers directly, outside the daemon.
++fn diagnostic_access() -> DeviceAccess {
++    DevicePower::open().and_then(|power| power.acquire()).unwrap_or_else(|err| {
++        eprintln!("cannot acquire GPU: {err}");
++        process::exit(1)
++    })
++}
++
+ fn main() {
+     common::init();
+     match std::env::args().nth(1).as_deref() {
+         Some("--serve") => daemon::Daemon::new(|daemon| serve(|| daemon.ready(), false)),
+         Some("--serve-fg") => serve(|| (), std::env::args().nth(2).as_deref() == Some("trace")),
+         Some("--client-test") => {
+-            if let Err(err) = client::client_test() {
++            let across_resume = match std::env::args().nth(2).as_deref() {
++                None => false,
++                Some("--wait-resume") => true,
++                Some(_) => {
++                    eprintln!("usage: rk3399-gpud --client-test [--wait-resume]");
++                    process::exit(2);
++                }
++            };
++            if let Err(err) = client::client_test(across_resume) {
+                 println!("FAIL: {err}");
+                 process::exit(1);
+             }
+@@ -425,6 +453,7 @@ fn main() {
+                 return;
+             }
+             // Clock to the bring-up rate, cores off, then the whole domain.
++            let _access = diagnostic_access();
+             match park() {
+                 Ok(()) => println!("GPU powered down"),
+                 Err(err) => {
+@@ -434,6 +463,11 @@ fn main() {
+             }
+         }
+         Some("--status") => {
++            if let Err(err) = find_gpu() {
++                println!("FAIL: {err}");
++                process::exit(1);
++            }
++            let _access = diagnostic_access();
+             let pmu = Mmio::map(PMU_BASE, 0x100, false).unwrap_or_else(|e| {
+                 println!("FAIL: {e}");
+                 process::exit(1)
+@@ -447,13 +481,14 @@ fn main() {
+         }
+         Some("--selftest") => {
+             let which = std::env::args().nth(2).unwrap_or_default();
++            let _access = diagnostic_access();
+             if let Err(err) = selftest(&which) {
+                 println!("FAIL: {err}");
+                 process::exit(1);
+             }
+         }
+         _ => {
+-            eprintln!("usage: rk3399-gpud --serve | --client-test | --selftest [info|write|clear] | --park | --status");
++            eprintln!("usage: rk3399-gpud --serve | --client-test [--wait-resume] | --selftest [info|write|clear] | --park | --status");
+             process::exit(2);
+         }
+     }
+diff --git a/drivers/graphics/rk3399-gpud/src/mali.rs b/drivers/graphics/rk3399-gpud/src/mali.rs
+index 2586ec67fce55237ead7e4531bda26aae3644447..9cbca871df1d83dc8068f5eda489570c6ec5ae3a 100644
+--- a/drivers/graphics/rk3399-gpud/src/mali.rs
++++ b/drivers/graphics/rk3399-gpud/src/mali.rs
+@@ -117,7 +117,7 @@ pub const WRITE_VALUE_ZERO: u32 = 3;
+ pub const EXCEPTION_DONE: u32 = 0x01;
+ 
+ /// Fixed identification read once after reset.
+-#[derive(Clone, Debug, Default)]
++#[derive(Clone, Debug, Default, Eq, PartialEq)]
+ pub struct Features {
+     pub id: u32,
+     pub l2: u32,
+diff --git a/drivers/graphics/rk3399-gpud/src/render.rs b/drivers/graphics/rk3399-gpud/src/render.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..ce3cec63058bc9a6e5fd86e4236526f1d74c0235
+--- /dev/null
++++ b/drivers/graphics/rk3399-gpud/src/render.rs
+@@ -0,0 +1,54 @@
++//! State which can be lost while Mesa still has a render node open.
++//! Client page tables, buffers and fences live outside this structure.
++
++use crate::mali::Mali;
++
++pub struct RenderGpu {
++    pub gpu: Mali,
++    pub generation: u64,
++    /// Client whose page table is in address space 0, if any.
++    pub current_vm: Option<usize>,
++}
++
++impl RenderGpu {
++    /// The caller holds the device awake from before opening until the
++    /// end of the hardware request. The opener restores the domain and
++    /// clock before the first register access and resets the GPU.
++    pub fn start(gpu: Mali, generation: u64) -> Result<Self, String> {
++        let f = &gpu.features;
++        if f.id >> 16 != 0x0860
++            || f.as_present & 1 == 0
++            || f.js_present & 3 != 3
++            || f.shader_present == 0
++            || f.tiler_present == 0
++            || f.l2_present == 0
++        {
++            return Err(format!("unexpected Mali-T860 configuration: {}", f.name()));
++        }
++        gpu.power_on()?;
++        gpu.start_cycle_counter();
++        Ok(Self {
++            gpu,
++            generation,
++            current_vm: None,
++        })
++    }
++
++    /// Publish the new generation only after a full restore. Never read
++    /// stale MMIO, even if a previous attempt to restart the GPU failed.
++    pub fn restore(
++        &mut self,
++        generation: u64,
++        open: impl FnOnce() -> Result<Mali, String>,
++    ) -> Result<bool, String> {
++        if self.generation == generation {
++            return Ok(false);
++        }
++        let gpu = open()?;
++        if self.gpu.features != gpu.features {
++            return Err("Mali feature registers changed during suspend".into());
++        }
++        *self = Self::start(gpu, generation)?;
++        Ok(true)
++    }
++}
+diff --git a/drivers/graphics/rk3399-gpud/tests/host/render.rs b/drivers/graphics/rk3399-gpud/tests/host/render.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..d4fed337dd1aaf167093024d1e2a12ae62323d92
+--- /dev/null
++++ b/drivers/graphics/rk3399-gpud/tests/host/render.rs
+@@ -0,0 +1,147 @@
++//! Register model for the render node. No Redox services or GPU required.
++#![allow(dead_code)]
++
++#[path = "../../src/mali.rs"]
++mod mali;
++#[path = "../../src/render.rs"]
++mod render;
++
++mod hw {
++    use std::cell::{Cell, RefCell};
++    use std::rc::Rc;
++
++    #[derive(Clone)]
++    pub struct Mmio {
++        words: Rc<RefCell<Vec<u32>>>,
++        stale: Rc<Cell<bool>>,
++        pub stuck_shader: bool,
++        pub writes: Rc<RefCell<Vec<(usize, u32)>>>,
++    }
++
++    impl Mmio {
++        pub fn t860() -> Self {
++            let mut words = vec![0; 0x4000 / 4];
++            for (off, word) in [
++                (0x000, 0x08602000),
++                (0x014, 0x2830),
++                (0x018, 0xff),
++                (0x01c, 7),
++                (0x100, 15),
++                (0x110, 1),
++                (0x120, 1),
++            ] {
++                words[off / 4] = word;
++            }
++            Self {
++                words: Rc::new(RefCell::new(words)),
++                stale: Rc::default(),
++                stuck_shader: false,
++                writes: Rc::default(),
++            }
++        }
++
++        pub fn invalidate(&self) {
++            self.stale.set(true);
++        }
++
++        pub fn r32(&self, off: usize) -> u32 {
++            assert!(!self.stale.get(), "read before wake");
++            self.words.borrow()[off / 4]
++        }
++
++        pub fn w32(&self, off: usize, value: u32) {
++            assert!(!self.stale.get(), "write before wake");
++            self.writes.borrow_mut().push((off, value));
++            let mut words = self.words.borrow_mut();
++            words[off / 4] = value;
++            match (off, value) {
++                (0x024, _) => words[0x020 / 4] &= !value,
++                (0x030, 1 | 2) => words[0x020 / 4] |= 1 << 8,
++                (0x180, _) if self.stuck_shader => (),
++                (0x180 | 0x190 | 0x1a0, _) => words[(off - 0x40) / 4] = value,
++                _ => (),
++            }
++        }
++    }
++}
++
++use hw::Mmio;
++use mali::Mali;
++use render::RenderGpu;
++
++fn open(regs: Mmio) -> Result<Mali, String> {
++    let mut gpu = Mali::new(regs);
++    gpu.reset()?;
++    Ok(gpu)
++}
++
++#[test]
++fn same_generation_preserves_the_active_page_table() {
++    let regs = Mmio::t860();
++    let mut render = RenderGpu::start(open(regs.clone()).unwrap(), 17).unwrap();
++    render.current_vm = Some(8);
++    regs.writes.borrow_mut().clear();
++    assert!(!render.restore(17, || panic!("unexpected reset")).unwrap());
++    assert_eq!(render.current_vm, Some(8));
++    assert!(regs.writes.borrow().is_empty());
++}
++
++#[test]
++fn restore_replaces_the_mapping_and_restarts_the_counter_once() {
++    let mut regs = Mmio::t860();
++    let mut render = RenderGpu::start(open(regs.clone()).unwrap(), 0).unwrap();
++    for generation in [1, 3, 4] {
++        render.current_vm = Some(12);
++        regs.invalidate();
++        regs = Mmio::t860();
++        assert!(render.restore(generation, || open(regs.clone())).unwrap());
++        assert_eq!(render.generation, generation);
++        assert_eq!(render.current_vm, None);
++        let writes: Vec<_> = regs
++            .writes
++            .borrow()
++            .iter()
++            .copied()
++            .filter(|&(off, _)| matches!(off, 0x030 | 0x180 | 0x190 | 0x1a0))
++            .collect();
++        assert_eq!(
++            writes,
++            [(0x030, 1), (0x1a0, 1), (0x180, 15), (0x190, 1), (0x030, 5)]
++        );
++        assert!(!render
++            .restore(generation, || panic!("duplicate reset"))
++            .unwrap());
++    }
++}
++
++#[test]
++fn failed_restore_does_not_acknowledge_the_generation() {
++    let regs = Mmio::t860();
++    let mut render = RenderGpu::start(open(regs.clone()).unwrap(), 1).unwrap();
++    regs.invalidate();
++    assert!(render.restore(2, || Err("domain timeout".into())).is_err());
++    for field in [0, 0x14, 0x18, 0x1c, 0x100, 0x110, 0x120] {
++        let other = Mmio::t860();
++        other.w32(field, other.r32(field) ^ 1);
++        assert!(render.restore(2, || open(other.clone())).is_err());
++        assert_eq!(other.r32(0x1a0), 0);
++        assert_eq!(render.generation, 1);
++    }
++    let mut stuck = Mmio::t860();
++    stuck.stuck_shader = true;
++    let result = render.restore(2, || open(stuck.clone())).unwrap_err();
++    assert!(result.contains("shader cores"), "{result}");
++    assert_eq!(render.generation, 1);
++    assert_ne!(stuck.r32(0x030), 5);
++    assert!(render.restore(2, || open(Mmio::t860())).unwrap());
++}
++
++#[test]
++fn reject_a_missing_job_slot_or_core_before_exposing_the_device() {
++    for field in [0, 0x18, 0x1c, 0x100, 0x110, 0x120] {
++        let regs = Mmio::t860();
++        regs.w32(field, 0);
++        assert!(RenderGpu::start(open(regs.clone()).unwrap(), 0).is_err());
++        assert_eq!(regs.r32(0x1a0), 0);
++    }
++}

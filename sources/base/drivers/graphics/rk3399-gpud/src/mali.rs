@@ -117,7 +117,7 @@ pub const WRITE_VALUE_ZERO: u32 = 3;
 pub const EXCEPTION_DONE: u32 = 0x01;
 
 /// Fixed identification read once after reset.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Features {
     pub id: u32,
     pub l2: u32,

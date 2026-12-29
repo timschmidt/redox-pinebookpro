@@ -425,6 +425,8 @@ retention and RTC timing still need the checks below.
    restored endpoint` followed by `nvmed: restored controller and
    namespaces` with the current resume count in `/scheme/sys/log`.
    A size query alone can use cached metadata.
+   After a successful timed wake, repeat with a
+   [Mali job prepared before sleep](gpu.md#keeping-the-render-node-open-across-suspend).
    If resume works, leave the Ethernet adapter attached for a cycle.
    Check that `/scheme/power/typec` reports the correct orientation
    and `vbus_out=1` again, then verify a transfer. In a separate cycle

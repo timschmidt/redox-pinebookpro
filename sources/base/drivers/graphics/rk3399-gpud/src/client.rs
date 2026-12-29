@@ -146,7 +146,26 @@ fn fence() {
     std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
 }
 
-pub fn client_test() -> Result<(), String> {
+/// Let an operator test the ordinary power scheme while the same render
+/// file, mappings and completed sync object stay open. Never request sleep.
+fn wait_resume() -> Result<(), String> {
+    use std::time::{Duration, Instant};
+
+    let mut watch = common::resume::ResumeWatch::open().map_err(|err| err.to_string())?;
+    let start = Instant::now();
+    println!("READY: waiting for a system resume (120 seconds of awake time)");
+    loop {
+        if watch.try_resumed().map_err(|err| err.to_string())? != 0 {
+            return Ok(());
+        }
+        if start.elapsed() >= Duration::from_secs(120) {
+            return Err("no system resume observed".into());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+pub fn client_test(across_resume: bool) -> Result<(), String> {
     crate::step("client: open");
     let r = Render::open()?;
     crate::step("client: version");
@@ -199,6 +218,13 @@ pub fn client_test() -> Result<(), String> {
     mali::clear_framebuffer(&mut d[64..], W, H, desc.gpu(1024), fb.va, 4 * W, color);
     mali::fragment_job(&mut jobs.words()[32..48], 1, 0, desc.gpu(64), W, H);
     fence();
+    if across_resume {
+        wait_resume()?;
+        r.syncobj_wait(sync)?;
+        if fb.read(0) != 0x1111_1111 || jobs.read(0) != mali::EXCEPTION_DONE {
+            return Err("lost render buffer contents after resume".into());
+        }
+    }
     crate::step("client: submit fragment");
     r.submit(jobs.gpu(32), true, 0)?;
     crate::step("client: submitted");
@@ -210,6 +236,12 @@ pub fn client_test() -> Result<(), String> {
         return Err(format!("clear: {wrong} of {} pixels wrong (first {:#010x})", W * H, fb.read(0)));
     }
     println!("PASS: fragment job cleared {W}x{H} pixels in a client BO");
+    if across_resume {
+        if r.param(0)? != id {
+            return Err("product id changed after resume".into());
+        }
+        println!("PASS: render file and mappings survived system suspend");
+    }
     r.close_bo(fb)?;
     r.close_bo(desc)?;
     r.close_bo(jobs)?;

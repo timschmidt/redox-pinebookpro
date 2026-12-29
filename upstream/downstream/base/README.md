@@ -373,6 +373,7 @@ Base `9aa20b1a39cdbc55b7db23a798ef16e97ea1a198`. [Replay manifest](series.json).
 | [366](366-nvme-write-fua.patch) | Request persistent completion of NVMe writes without a flush API (Codex) | 1261945c2 |
 | [367](367-nvme-buffered-io.patch) | Keep one buffered NVMe transfer in flight per staging buffer (Codex) | f6cbe6e33 |
 | [368](368-nvme-system-resume.patch) | Restore legacy INTx NVMe controllers after system suspend (Codex) | 377d36871 |
+| [369](369-mali-system-resume.patch) | Keep Mali render files usable across a system suspend (Codex) | 9f16f74fc |
 
 ### Review note for 298
 
@@ -1014,3 +1015,11 @@ config read patches. QEMU virt with a mounted root passed two successive
 TF-A SYSTEM_SUSPEND calls, new queue setup and sector reads, plus the
 five probe fault cases. A physical link reset remains to be tested.
 A timeout during recovery deliberately retains the DMA buffers.
+
+### Review note for 369
+
+Please check that the GPU domain powers up before register access on
+the first ioctl and on a last close with no intervening job. Depends on
+common::resume::DevicePower. Six host checks and the AArch64 Redox
+build passed. The optional --client-test --wait-resume procedure still
+needs an attended RK3399 wake.

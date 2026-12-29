@@ -17,6 +17,7 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+use common::resume::{DeviceAccess, DevicePower};
 use log::{info, warn};
 use redox_scheme::scheme::SchemeSync;
 use redox_scheme::{CallerCtx, OpenResult};
@@ -26,7 +27,8 @@ use syscall::error::{Error, Result, EACCES, EBADF, EINVAL, EIO, ENOENT, ENOMEM};
 use syscall::flag::{MapFlags, MODE_CHR, MODE_DIR};
 use syscall::schemev2::NewFdFlags;
 
-use crate::mali::{self, Mali};
+use crate::mali;
+use crate::render::RenderGpu;
 use crate::mem::{PageMem, PageTable};
 
 // Generic DRM ioctl function numbers (drm.h).
@@ -117,21 +119,16 @@ enum Handle {
 pub struct RenderScheme {
     /// Print every request with a timestamp (`--serve-fg`).
     pub trace: bool,
-    gpu: Option<Mali>,
+    power: DevicePower,
+    render: Option<RenderGpu>,
     open_clients: usize,
     handles: HandleMap<Handle>,
     root_id: Option<usize>,
-    /// The client whose page table is in address space 0.
-    current_vm: Option<usize>,
 }
 
 impl RenderScheme {
-    pub fn new() -> Self {
-        Self { trace: false, gpu: None, open_clients: 0, handles: HandleMap::new(), root_id: None, current_vm: None }
-    }
-
-    fn gpu(&self) -> Result<&Mali> {
-        self.gpu.as_ref().ok_or(Error::new(EIO))
+    pub fn new(power: DevicePower) -> Self {
+        Self { trace: false, power, render: None, open_clients: 0, handles: HandleMap::new(), root_id: None }
     }
 
     fn client(&mut self, id: usize) -> Result<&mut Client> {
@@ -141,8 +138,9 @@ impl RenderScheme {
         }
     }
 
-    fn get_param(&self, param: u32) -> Result<u64> {
-        let gpu = self.gpu()?;
+    fn get_param(&mut self, param: u32) -> Result<u64> {
+        let _access = self.begin()?;
+        let gpu = &self.render.as_ref().ok_or(Error::new(EIO))?.gpu;
         let f = &gpu.features;
         let reg = |off: usize| u64::from(gpu.r32(off));
         Ok(match param {
@@ -204,6 +202,7 @@ impl RenderScheme {
     }
 
     fn close_bo(&mut self, id: usize, handle: u32) -> Result<()> {
+        let _access = self.begin()?;
         let c = self.client(id)?;
         let bo = c.bos.remove(&handle).ok_or(Error::new(ENOENT))?;
         for i in 0..bo.mem.phys.len() {
@@ -211,22 +210,25 @@ impl RenderScheme {
         }
         let _ = bo.size;
         // The GPU may cache the old translations.
-        if self.current_vm == Some(id) {
-            self.gpu()?.flush_address_space(0);
+        let render = self.render.as_ref().ok_or(Error::new(EIO))?;
+        if render.current_vm == Some(id) {
+            render.gpu.flush_address_space(0);
         }
         Ok(())
     }
 
     fn submit(&mut self, id: usize, jc: u64, requirements: u32, out_sync: u32) -> Result<()> {
         let transtab = self.client(id)?.vm.transtab();
-        let gpu = self.gpu.as_mut().ok_or(Error::new(EIO))?;
+        let _access = self.begin()?;
+        let render = self.render.as_mut().ok_or(Error::new(EIO))?;
+        let gpu = &mut render.gpu;
         // Always reload: the page table may have changed since the last job.
         gpu.set_address_space(0, transtab, mali::MALI_LPAE_MEMATTR).map_err(|err| {
             warn!("address space: {err}");
             Error::new(EIO)
         })?;
         gpu.flush_address_space(0);
-        self.current_vm = Some(id);
+        render.current_vm = Some(id);
         let js = if requirements & PANFROST_JD_REQ_FS != 0 { 0 } else { 1 };
         if let Err(err) = gpu.run_chain(js, 0, jc, Duration::from_secs(5)) {
             // Like Linux, the submission itself succeeds; the work is lost.
@@ -234,7 +236,7 @@ impl RenderScheme {
             if let Err(err) = gpu.reset().and_then(|()| gpu.power_on()) {
                 warn!("GPU reset after a fault: {err}");
             }
-            self.current_vm = None;
+            render.current_vm = None;
         }
         if out_sync != 0 {
             self.client(id)?.syncobjs.insert(out_sync, ());
@@ -342,18 +344,41 @@ impl RenderScheme {
         }
     }
 
-    fn power_up(&mut self) -> Result<()> {
-        let gpu = crate::open_gpu().map_err(|err| {
+    fn begin(&mut self) -> Result<DeviceAccess> {
+        let access = self.power.acquire().map_err(|err| {
+            warn!("cannot acquire GPU: {err}");
+            Error::new(EIO)
+        })?;
+        self.power_up(access.generation()).map_err(|err| {
             warn!("GPU power-up: {err}");
             Error::new(EIO)
         })?;
-        gpu.power_on().map_err(|err| {
-            warn!("GPU power-up: {err}");
-            Error::new(EIO)
-        })?;
-        gpu.start_cycle_counter();
-        self.gpu = Some(gpu);
+        Ok(access)
+    }
+
+    fn power_up(&mut self, generation: u64) -> std::result::Result<(), String> {
+        if let Some(render) = &mut self.render {
+            if render.restore(generation, crate::open_gpu)? {
+                info!("GPU restored for resume {generation}");
+            }
+        } else {
+            self.render = Some(RenderGpu::start(crate::open_gpu()?, generation)?);
+            info!("GPU powered up for the first client");
+        }
         Ok(())
+    }
+
+    fn park(&mut self) -> std::result::Result<(), String> {
+        let Some(render) = self.render.take() else { return Ok(()) };
+        let access = self.power.acquire().map_err(|err| err.to_string())?;
+        if access.generation() != render.generation {
+            // The last client exited without using the GPU after wake.
+            // The old mapping is unusable until the domain comes back.
+            return crate::park();
+        }
+        render.gpu.power_off();
+        drop(render);
+        crate::set_gpu_domain(false)
     }
 }
 
@@ -376,11 +401,8 @@ impl SchemeSync for RenderScheme {
                 if self.trace {
                     crate::step("open render");
                 }
-                if self.gpu.is_none() {
-                    self.power_up()?;
-                    info!("GPU powered up for the first client");
-                }
                 let client = Client::new()?;
+                let _access = self.begin()?;
                 self.open_clients += 1;
                 let id = self.handles.insert(Handle::Render(Box::new(client)));
                 Ok(OpenResult::ThisScheme { number: id, flags: NewFdFlags::empty() })
@@ -410,6 +432,7 @@ impl SchemeSync for RenderScheme {
         if self.trace {
             crate::step(&format!("ioctl {func:#x} ({} bytes) from fd {id}", payload.len()));
         }
+        self.client(id)?;
         let res = self.ioctl(id, func, payload);
         if self.trace {
             crate::step(&format!("ioctl {func:#x} -> {res:?}"));
@@ -433,18 +456,16 @@ impl SchemeSync for RenderScheme {
 
     fn on_close(&mut self, id: usize) {
         if let Some(Handle::Render(_)) = self.handles.remove(id) {
-            if self.current_vm == Some(id) {
-                self.current_vm = None;
+            if let Some(render) = &mut self.render {
+                if render.current_vm == Some(id) {
+                    render.current_vm = None;
+                }
             }
             self.open_clients -= 1;
             if self.open_clients == 0 {
-                if let Some(gpu) = self.gpu.take() {
-                    gpu.power_off();
-                    drop(gpu);
-                    match crate::set_gpu_domain(false) {
-                        Ok(()) => info!("last client gone, GPU powered down"),
-                        Err(err) => warn!("GPU power-down: {err}"),
-                    }
+                match self.park() {
+                    Ok(()) => info!("last client gone, GPU powered down"),
+                    Err(err) => warn!("GPU power-down: {err}"),
                 }
             }
         }

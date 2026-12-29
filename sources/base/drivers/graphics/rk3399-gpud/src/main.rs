@@ -29,6 +29,9 @@ mod drm;
 mod hw;
 mod mali;
 mod mem;
+mod render;
+
+use common::resume::{DeviceAccess, DevicePower};
 
 use std::process;
 use std::sync::{Mutex, OnceLock};
@@ -246,13 +249,22 @@ fn serve(ready: impl FnOnce(), trace: bool) -> ! {
         ready();
         process::exit(0);
     }
+    let power = DevicePower::open().unwrap_or_else(|err| {
+        log::error!("rk3399-gpud: cannot monitor suspend: {err}");
+        process::exit(1)
+    });
+    let access = power.acquire().unwrap_or_else(|err| {
+        log::error!("rk3399-gpud: cannot acquire GPU: {err}");
+        process::exit(1)
+    });
     if trace {
         step("parking");
     }
     if let Err(err) = park() {
         log::error!("rk3399-gpud: cannot power the GPU down: {err}");
     }
-    let mut scheme = drm::RenderScheme::new();
+    drop(access);
+    let mut scheme = drm::RenderScheme::new(power);
     scheme.trace = trace;
     let socket = Socket::create().unwrap_or_else(|err| {
         log::error!("rk3399-gpud: failed to create scheme socket: {err}");
@@ -406,13 +418,29 @@ fn clear_test(gpu: &Mali) -> Result<(), String> {
     Ok(())
 }
 
+/// Diagnostic commands access registers directly, outside the daemon.
+fn diagnostic_access() -> DeviceAccess {
+    DevicePower::open().and_then(|power| power.acquire()).unwrap_or_else(|err| {
+        eprintln!("cannot acquire GPU: {err}");
+        process::exit(1)
+    })
+}
+
 fn main() {
     common::init();
     match std::env::args().nth(1).as_deref() {
         Some("--serve") => daemon::Daemon::new(|daemon| serve(|| daemon.ready(), false)),
         Some("--serve-fg") => serve(|| (), std::env::args().nth(2).as_deref() == Some("trace")),
         Some("--client-test") => {
-            if let Err(err) = client::client_test() {
+            let across_resume = match std::env::args().nth(2).as_deref() {
+                None => false,
+                Some("--wait-resume") => true,
+                Some(_) => {
+                    eprintln!("usage: rk3399-gpud --client-test [--wait-resume]");
+                    process::exit(2);
+                }
+            };
+            if let Err(err) = client::client_test(across_resume) {
                 println!("FAIL: {err}");
                 process::exit(1);
             }
@@ -425,6 +453,7 @@ fn main() {
                 return;
             }
             // Clock to the bring-up rate, cores off, then the whole domain.
+            let _access = diagnostic_access();
             match park() {
                 Ok(()) => println!("GPU powered down"),
                 Err(err) => {
@@ -434,6 +463,11 @@ fn main() {
             }
         }
         Some("--status") => {
+            if let Err(err) = find_gpu() {
+                println!("FAIL: {err}");
+                process::exit(1);
+            }
+            let _access = diagnostic_access();
             let pmu = Mmio::map(PMU_BASE, 0x100, false).unwrap_or_else(|e| {
                 println!("FAIL: {e}");
                 process::exit(1)
@@ -447,13 +481,14 @@ fn main() {
         }
         Some("--selftest") => {
             let which = std::env::args().nth(2).unwrap_or_default();
+            let _access = diagnostic_access();
             if let Err(err) = selftest(&which) {
                 println!("FAIL: {err}");
                 process::exit(1);
             }
         }
         _ => {
-            eprintln!("usage: rk3399-gpud --serve | --client-test | --selftest [info|write|clear] | --park | --status");
+            eprintln!("usage: rk3399-gpud --serve | --client-test [--wait-resume] | --selftest [info|write|clear] | --park | --status");
             process::exit(2);
         }
     }

@@ -86,6 +86,38 @@ Limits and next steps:
   82-second 40 000-frame glwin run and dozens of power cycles of the GPU
   domain went through without trouble. Cause unknown.
 
+## Keeping the render node open across suspend
+
+`rk3399-gpud` holds a [suspend inhibitor](light-sleep.md#driver-suspend-inhibitors)
+through each synchronous hardware operation. A client can keep the
+render file open while idle. After a change in `resume_count`, the
+first register access restores the power domain and clock, resets the
+GPU and compares its feature registers. The driver starts the cores
+and cycle counter and forgets which client owned address space zero.
+The next submission installs that client's existing page table again.
+A failed restore returns an I/O error and leaves recovery pending.
+
+The host register model in `scripts/test-bringup.sh` rejects access
+through a stale mapping. It covers consecutive wakes, a failed domain
+transition, changed features, a missing core, a shader power timeout
+and a successful retry. It cannot exercise the physical bus.
+
+On a trial that has already passed [timed wake](board-checks.md#one-attended-session),
+run the following in one terminal with the normal render daemon active.
+
+```sh
+rk3399-gpud --client-test --wait-resume
+```
+
+Wait for `READY` after the Write Value check. From a second terminal
+request the same timed sleep through the power scheme. The test waits
+up to 120 seconds of awake time for the counter to change. Check the
+log for `GPU restored for resume` with the new count. The process
+must submit its prebuilt fragment job on the same render file and
+verify all 4096 pixels. A freeze leaves the counter unchanged. Neither
+the command nor the host test initiates suspend. This board test is
+pending.
+
 ## Original plan for OpenGL ES through Mesa Panfrost
 
 Mesa 24.0 (Redox fork, `recipes/libs/mesa`) contains Panfrost, including the
