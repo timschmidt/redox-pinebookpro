@@ -1,5 +1,7 @@
 # Redox on Pinebook Pro
 
+[Image verification and build inputs](docs/verification/README.md) · [Hardware checks still needed](docs/board-checks.md) · [Patch queue](upstream/README.md)
+
 A Redox OS port to the PINE64 Pinebook Pro (Rockchip RK3399). On the physical
 laptop it is installed on the eMMC and boots to the Orbital desktop with the
 full set of Redox applications; the SD card slot is user storage. All six

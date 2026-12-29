@@ -1,0 +1,27 @@
+{
+  "images": {
+    "minimal": {
+      "bytes": 536870912,
+      "sha256": "8cdd5a7e895fc779e76d2b1c5b03e33d591f865cd5d5dfec831b74a5f7aeca69",
+      "packages": 21,
+      "boot_utc": "2026-12-29T03:36:41.033170+00:00"
+    },
+    "desktop": {
+      "bytes": 1073741824,
+      "sha256": "f7a7547ca61f592f5ae97b1ce4096684136d75d87c92f9a8b9641266c261ed5d",
+      "packages": 30,
+      "boot_utc": "2026-12-29T03:37:05.271735+00:00"
+    },
+    "full": {
+      "bytes": 8589934592,
+      "sha256": "3f342cb916ad83b56be46bb724dd3843be22f49598787096a22635d35ec51d4d",
+      "packages": 404,
+      "boot_utc": "2026-12-29T03:40:07.826418+00:00"
+    }
+  },
+  "toolchain_sha256": {
+    "clang-install.tar.gz": "53c371ed39044fefd17a296e741cc35f7a0f0a80c22e466d03b24233273acf97",
+    "gcc-install.tar.gz": "c6fdbc3c72e065acd6d5b9ae45228d236b8e2bfe7c7c866919e40bba7a11a1e7",
+    "rust-install.tar.gz": "d4c708980e49ebe55bf0549d7982eb4cda67d17d4bf4e5cacd6bbcb6b7d86085"
+  }
+}

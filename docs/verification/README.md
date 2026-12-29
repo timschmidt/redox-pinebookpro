@@ -1,0 +1,103 @@
+# Image verification, December 28–29, 2026
+
+The [image fingerprints](images.json) identify the disk images booted
+in QEMU. The [package inventory](packages.tsv) gives the installer
+selection for each profile and the local repository's source identifiers
+and pkgar header digests. A dash denotes missing metadata, including
+dependency-only packages. The inventory records the package cache used
+during assembly. Keep that cache unchanged while collecting a report.
+
+These are builds of the port at `7f290e2` using the development
+checkouts. Minimal and desktop used the updated base package. Full also
+includes the corrected profiled daemon. The archive checksum changes
+affect future downloads. Older cached packages still say
+`no_tar_blake3_hash_info` in their metadata. The source snapshot and
+recipe are authoritative for rebuilding local changes.
+
+## Boot results
+
+All three persistent images reached the serial shell and completed
+`uname -a` and a two-second sleep without a startup panic. Each EFI
+partition carried the expected staged BOOTAA64.EFI. The full image
+logged a clean profiled exit with profiling disabled.
+
+| Profile | Disk size | Selected packages | CPUs online |
+| --- | ---: | ---: | ---: |
+| minimal | 512 MiB | 21 | 6 |
+| desktop | 1 GiB | 30 | 6 |
+| full | 8 GiB | 404 | 6 |
+
+## What was tested
+
+* Rebuilt base, cross-built rk3399-powerd and rk3399-audiod, and compared
+  the initfs RedoxFS executable against its staged recipe. The polled
+  I²C regression failed before the fix and passed after it. The stalled
+  controller still timed out.
+* Used the local AArch64 package cache with Redox Installer and FUSE.
+  Rebuilt profiled after its parent panicked on the first full boot.
+  The emulator used QEMU 10.1.5, GICv3, six Cortex-A72 CPUs, ACPI off,
+  EDK II `edk2-20260812-6.fc43` and snapshot-mode NVMe. The firmware
+  file's SHA-256 was
+  `570d81fe13f08cf184890afcba054781c48e7f8601b8630a5dffc503726d389a`.
+* The GICv3 probe passed at EL1 and EL2. All 12 boot handoff variants
+  passed across Cortex-A53, Cortex-A72 and QEMU max, with caches on and
+  off, at both exception levels. The host suites passed 17 bring-up,
+  six device-tree, four handoff and three I²C tests. Setup and the Python
+  suite also passed from a fresh Git export.
+* The earlier virtio-blk test reached userspace but failed to mount
+  persistent root because of MSI-X. The NVMe test exercises the
+  persistent filesystem through INTx. Spurious GIC ID 1023 messages,
+  absent board peripherals and a skipped developer overlay can still
+  appear in the log. The test checks the serial shell and startup panics.
+  It does not qualify graphics, radio, sleep or physical storage.
+
+This run did not rebuild every third-party package from scratch. A fresh
+build can fetch different upstream binary packages and toolchains.
+Synthetic Git IDs also differ from the development history. Image UUIDs
+and timestamps vary. Use the reports to investigate changes, not as a
+requirement for byte-identical output. See the [attended board checks](../board-checks.md)
+before installing on hardware.
+
+## Collect another report
+
+Start with the [build prerequisites and setup](../../README.md#building-an-image)
+in a fresh checkout. Run these commands in Bash at its root, adjusting
+the firmware path. Reserve space for all three images. Keep the logs
+local as they can contain user paths and terminal input.
+
+```bash
+set -euo pipefail
+export PATH="$PWD/.build/bin:$PATH"
+firmware=/usr/share/edk2/aarch64/QEMU_EFI.silent.fd
+out="$PWD/.build/evidence"
+mkdir -p "$out"
+for p in minimal desktop full; do
+    img="build/aarch64/$p/harddrive.img"
+    (cd redox && make "$img" CONFIG_NAME="$p") >"$out/$p.log" 2>&1
+    scripts/check-initfs.sh
+    python3 scripts/test-redox-qemu.py --cpus 6 --firmware "$firmware" \
+        --image "redox/$img" --output "$out/$p"
+done
+python3 scripts/record-images.py "$out"
+diff -u docs/verification/packages.tsv "$out/packages.tsv"
+```
+
+A cached Make target that skips the installer produces no package list.
+Use the original complete build log for that image. The recorder checks
+the disk hash against each successful smoke report, the package archive
+sizes against the local metadata and the initfs executable against the
+staged server. It does not independently authenticate downloads or
+extract an installed filesystem.
+
+For the standalone checks after setup, run from the checkout root.
+
+```bash
+python3 -m unittest discover -s tests
+rustc --edition=2021 --test tests/rk3399_i2c.rs -o .build/test-i2c
+.build/test-i2c
+scripts/test-bringup.sh
+scripts/test-dtb.sh
+scripts/test-boot-handoff.sh
+scripts/test-gicv3-qemu.sh
+scripts/test-boot-handoff-qemu.sh
+```
