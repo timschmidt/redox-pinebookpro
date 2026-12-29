@@ -56,6 +56,7 @@ mod port_request;
 /// Contains some information about the data requested via the handle.
 #[derive(Debug)]
 pub enum Handle {
+    DisplayPort(crate::platform::DisplayPort),
     TopLevel(Vec<u8>),                           // contents (ports)
     Port(PortId, Vec<u8>),                       // port, contents
     PortDesc(PortId, Vec<u8>),                   // port, contents
@@ -92,6 +93,7 @@ impl Handle {
     pub(crate) fn to_path(&self) -> String {
         match self {
             Handle::TopLevel(_) => String::from(""),
+            Handle::DisplayPort(_) => String::from("dp"),
             Handle::Port(port_num, _) => {
                 format!("port{}", port_num)
             }
@@ -149,7 +151,7 @@ impl Handle {
             &Handle::PortReq(_, PortReqState::WaitingForHostBytes(_, _)) => HandleType::Character,
             &Handle::PortReq(_, PortReqState::Tmp) => unreachable!(),
             &Handle::PortReq(_, PortReqState::TmpSetup(_)) => unreachable!(),
-            &Handle::PortState(_) => HandleType::Character,
+            &Handle::DisplayPort(_) | &Handle::PortState(_) => HandleType::Character,
             &Handle::PortReq(_, _) => HandleType::Character,
             &Handle::ConfigureEndpoints(_) => HandleType::Character,
             &Handle::AttachDevice(_) => HandleType::Character,
@@ -180,7 +182,7 @@ impl Handle {
             &Handle::PortReq(_, PortReqState::WaitingForHostBytes(ref buf, _)) => Some(buf.len()),
             &Handle::PortReq(_, PortReqState::Tmp) => None,
             &Handle::PortReq(_, PortReqState::TmpSetup(_)) => None,
-            &Handle::PortState(_) => None,
+            &Handle::DisplayPort(_) | &Handle::PortState(_) => None,
             &Handle::PortReq(_, _) => None,
             &Handle::ConfigureEndpoints(_) => None,
             &Handle::AttachDevice(_) => None,
@@ -462,6 +464,15 @@ impl<const N: usize> SchemeSync for &Xhci<N> {
         //find the correct routine to open a handle
         let handle = match scheme_parameters {
             SchemeParameters::TopLevel => self.open_handle_top_level(flags)?,
+            SchemeParameters::DisplayPort => {
+                if flags & O_DIRECTORY != 0 {
+                    return Err(Error::new(ENOTDIR));
+                }
+                if flags & (O_STAT | O_RDWR) != O_RDWR {
+                    return Err(Error::new(EACCES));
+                }
+                Handle::DisplayPort(crate::platform::DisplayPort::open()?)
+            }
             SchemeParameters::Port(port_number) => self.open_handle_port(port_number, flags)?,
             SchemeParameters::PortDesc(port_number) => {
                 self.open_handle_port_descriptors(port_number, flags)?
@@ -517,6 +528,7 @@ impl<const N: usize> SchemeSync for &Xhci<N> {
 
         //If we have a handle to the configure scheme, we need to mark it as write only.
         match &*guard {
+            Handle::DisplayPort(_) => stat.st_mode |= 0o600,
             Handle::ConfigureEndpoints(_) | Handle::AttachDevice(_) | Handle::DetachDevice(_) => {
                 stat.st_mode = stat.st_mode | 0o200;
             }
@@ -613,6 +625,7 @@ impl<const N: usize> SchemeSync for &Xhci<N> {
                 }
                 EndpointHandleTy::Root(_) => Err(Error::new(EBADF)),
             },
+            Handle::DisplayPort(lease) => lease.read(buf, offset),
             &mut Handle::PortState(port_num) => {
                 let ps = self.port_states.get(&port_num).ok_or(Error::new(EBADF))?;
                 let ctx = self

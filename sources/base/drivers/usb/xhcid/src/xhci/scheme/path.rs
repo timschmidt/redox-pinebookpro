@@ -56,6 +56,8 @@ static REGEX_TOP_LEVEL: LazyLock<Regex> = LazyLock::new(|| {
 pub(super) enum SchemeParameters {
     /// The scheme references the top-level XHCI driver endpoint
     TopLevel,
+    /// Exclusive use of the display pair on a shared Type-C PHY.
+    DisplayPort,
     /// /port<n>
     Port(PortId), // port number
     /// /port<n>/descriptors
@@ -147,7 +149,9 @@ impl SchemeParameters {
         //Generate the regular expressions for all of our valid schemes.
 
         //Check if we have a match and either return a partially initialized scheme, OR ENOENT
-        if REGEX_PORT_CONFIGURE.is_match(scheme) {
+        if scheme == "dp" {
+            Ok(Self::DisplayPort)
+        } else if REGEX_PORT_CONFIGURE.is_match(scheme) {
             let port_num = get_port_id_from_regex(&REGEX_PORT_CONFIGURE, scheme, 0)?;
 
             Ok(Self::ConfigureEndpoints(port_num))

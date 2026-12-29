@@ -23,6 +23,9 @@ use std::time::Duration;
 use fdt::Fdt;
 use log::{info, warn};
 
+mod typec;
+pub use typec::DisplayPort;
+
 #[derive(Clone, Debug)]
 pub struct Controller {
     pub phys: usize,
@@ -289,9 +292,7 @@ const PHY0_REVERSE: u8 = 2;
 /// The plug orientation rk3399-powerd reports for the USB-C port (`true`:
 /// reversed), or `None` when nothing is attached or powerd is not running.
 fn read_typec_orientation() -> Option<bool> {
-    let text = std::fs::read_to_string("/scheme/power/typec").ok()?;
-    let o = text.lines().find_map(|l| l.strip_prefix("orientation="))?;
-    Some(o.trim() == "reverse")
+    crate::tcphy::dp::orientation(&read_typec_status())
 }
 
 /// Like `read_typec_orientation`, giving the FUSB302 a moment to settle
@@ -308,43 +309,20 @@ fn typec_orientation() -> Option<bool> {
     None
 }
 
-/// Keep Type-C PHY 0 matched to the plug: when a device turns up in the
-/// other orientation, set the PHY up again and have rk3399-powerd replug
-/// the port, so the device trains its SuperSpeed link on the right lanes
-/// (some, like the RTL8156, never fall back to USB 2.0).
+const TYPEC: &str = "/scheme/power/typec";
+
+fn read_typec_status() -> String {
+    std::fs::read_to_string(TYPEC).unwrap_or_default()
+}
+
+fn replug_typec() -> std::io::Result<()> {
+    std::fs::write(TYPEC, "replug")
+}
+
 pub fn watch_typec(controller: &Controller) {
-    if !controller.rk3399 || controller.phys != 0xfe80_0000 {
-        return;
-    }
-    let spawned = thread::Builder::new().name("typec".into()).spawn(|| loop {
-        thread::sleep(Duration::from_millis(500));
-        let current = TYPEC_PHY0.load(Ordering::Relaxed);
-        if current == PHY0_USB2 {
-            continue;
-        }
-        let Some(reverse) = read_typec_orientation() else { continue };
-        if (current == PHY0_REVERSE) == reverse {
-            continue;
-        }
-        info!(
-            "USB-C: device attached in the {} orientation, setting up Type-C PHY0 again",
-            if reverse { "reverse" } else { "normal" }
-        );
-        match crate::tcphy::usb3_power_on(0, reverse) {
-            Ok(()) => {
-                TYPEC_PHY0.store(if reverse { PHY0_REVERSE } else { PHY0_NORMAL }, Ordering::Relaxed);
-            }
-            Err(err) => {
-                warn!("Type-C PHY0: {err}");
-                continue;
-            }
-        }
-        if let Err(err) = std::fs::write("/scheme/power/typec", "replug") {
-            warn!("USB-C: cannot replug the port: {err}");
-        }
-    });
-    if let Err(err) = spawned {
-        warn!("USB-C: cannot start the orientation watcher: {err}");
+    let current = TYPEC_PHY0.load(Ordering::Relaxed);
+    if controller.rk3399 && controller.phys == 0xfe80_0000 && current != PHY0_USB2 {
+        typec::start(current == PHY0_REVERSE);
     }
 }
 

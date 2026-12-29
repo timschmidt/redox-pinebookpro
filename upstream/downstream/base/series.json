@@ -1,6 +1,6 @@
 {
   "base": "9aa20b1a39cdbc55b7db23a798ef16e97ea1a198",
-  "tree": "6dab13c2ce51e33a361378578d41f26e6715a887",
+  "tree": "9f905383d755d41e4dd8b48144369da7d3faa594",
   "patches": [
     {
       "file": "001-hwd-only-start-pcid-when-the-device-tree-has-an-ecam-pci-host.patch",
@@ -2072,6 +2072,12 @@
       "file": "340-xhcid-phy-mappings.patch",
       "source": [
         "45abcf905b2e3c9564872164b78ba4f6f6e47866"
+      ]
+    },
+    {
+      "file": "341-xhcid-display-lease.patch",
+      "source": [
+        "018b75e8af233550ac5de305224e92fb764afcef"
       ]
     }
   ]

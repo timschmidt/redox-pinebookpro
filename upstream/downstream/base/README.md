@@ -345,6 +345,7 @@ Base `9aa20b1a39cdbc55b7db23a798ef16e97ea1a198`. [Replay manifest](series.json).
 | [338](338-dp-mode.patch) | Negotiate DP assignment D and track Attention (Codex) | d773594a8 |
 | [339](339-typec-display-session.patch) | Identify DisplayPort sessions and guard power transitions (Codex) | cb06799e8 |
 | [340](340-xhcid-phy-mappings.patch) | Release temporary platform mappings in xhcid (Codex) | 45abcf905 |
+| [341](341-xhcid-display-lease.patch) | Share Type-C PHY 0 with one display client (Codex) | 018b75e8a |
 
 ### Review note for 298
 
@@ -869,3 +870,7 @@ Please review the power scheme ABI and sleep interlocks. A client observing the 
 ### Review note for 340
 
 Please review the lifetime of the DWC3 window in platform_daemon. The controller remains mapped while run serves the scheme. Failed probes and repeated orientation changes now drop their temporary windows. Built for aarch64-unknown-redox, cable churn on RK3399 still needs a board test.
+
+### Review note for 341
+
+Please review the new dp endpoint and register sequence. The controller remains the only owner of orientation and PHY resets. A root client can borrow the display lanes after powerd reports a configured two-lane mode. No display client runs at boot. Verified the AArch64 build and tests/tcphy.rs on the host, including timeouts, signed trims, both polarities, split reads, stale closes and unattended detach. AUX signalling and SuperSpeed coexistence still need hardware verification.

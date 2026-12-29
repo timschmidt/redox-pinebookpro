@@ -298,3 +298,37 @@ pub fn usb3_power_on(phy: u8, flip: bool) -> Result<(), String> {
     );
     Ok(())
 }
+
+pub(crate) mod dp;
+
+/// The orientation worker owns both USB setup and the DP subset of
+/// PHY0. Keep these views local to that worker for the duration of use.
+pub(crate) struct DisplayPhy {
+    pma: Mmio,
+    grf: Mmio,
+}
+
+impl DisplayPhy {
+    pub(crate) fn map() -> Result<Self, String> {
+        Ok(Self {
+            pma: Mmio::map(cfg_for(0).base, 0x40000)?,
+            grf: Mmio::map(GRF, 0x10000)?,
+        })
+    }
+}
+
+impl dp::Registers for DisplayPhy {
+    fn read(&self, index: usize) -> u32 {
+        self.pma.r32(index << 2)
+    }
+    fn write(&self, index: usize, value: u32) {
+        self.pma.w32(index << 2, value);
+    }
+    fn route_to_phy0(&self) {
+        // GRF_SOC_CON26[3] UPHY_DP_SEL. Leave the USB route alone.
+        self.grf.w32(0x6268, hiword(0, 1, 3));
+    }
+    fn delay(&self, delay: Duration) {
+        thread::sleep(delay);
+    }
+}

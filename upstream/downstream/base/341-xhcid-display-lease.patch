@@ -1,0 +1,958 @@
+diff --git a/drivers/usb/xhcid/src/platform.rs b/drivers/usb/xhcid/src/platform.rs
+index 4ad331cc880b1ab66a3eb26e77cafd0101c23692..d2f0b7eddf2a4955060ccf9b6c8ceb37bc322d7d 100644
+--- a/drivers/usb/xhcid/src/platform.rs
++++ b/drivers/usb/xhcid/src/platform.rs
+@@ -23,6 +23,9 @@ use std::time::Duration;
+ use fdt::Fdt;
+ use log::{info, warn};
+ 
++mod typec;
++pub use typec::DisplayPort;
++
+ #[derive(Clone, Debug)]
+ pub struct Controller {
+     pub phys: usize,
+@@ -289,9 +292,7 @@ const PHY0_REVERSE: u8 = 2;
+ /// The plug orientation rk3399-powerd reports for the USB-C port (`true`:
+ /// reversed), or `None` when nothing is attached or powerd is not running.
+ fn read_typec_orientation() -> Option<bool> {
+-    let text = std::fs::read_to_string("/scheme/power/typec").ok()?;
+-    let o = text.lines().find_map(|l| l.strip_prefix("orientation="))?;
+-    Some(o.trim() == "reverse")
++    crate::tcphy::dp::orientation(&read_typec_status())
+ }
+ 
+ /// Like `read_typec_orientation`, giving the FUSB302 a moment to settle
+@@ -308,43 +309,20 @@ fn typec_orientation() -> Option<bool> {
+     None
+ }
+ 
+-/// Keep Type-C PHY 0 matched to the plug: when a device turns up in the
+-/// other orientation, set the PHY up again and have rk3399-powerd replug
+-/// the port, so the device trains its SuperSpeed link on the right lanes
+-/// (some, like the RTL8156, never fall back to USB 2.0).
++const TYPEC: &str = "/scheme/power/typec";
++
++fn read_typec_status() -> String {
++    std::fs::read_to_string(TYPEC).unwrap_or_default()
++}
++
++fn replug_typec() -> std::io::Result<()> {
++    std::fs::write(TYPEC, "replug")
++}
++
+ pub fn watch_typec(controller: &Controller) {
+-    if !controller.rk3399 || controller.phys != 0xfe80_0000 {
+-        return;
+-    }
+-    let spawned = thread::Builder::new().name("typec".into()).spawn(|| loop {
+-        thread::sleep(Duration::from_millis(500));
+-        let current = TYPEC_PHY0.load(Ordering::Relaxed);
+-        if current == PHY0_USB2 {
+-            continue;
+-        }
+-        let Some(reverse) = read_typec_orientation() else { continue };
+-        if (current == PHY0_REVERSE) == reverse {
+-            continue;
+-        }
+-        info!(
+-            "USB-C: device attached in the {} orientation, setting up Type-C PHY0 again",
+-            if reverse { "reverse" } else { "normal" }
+-        );
+-        match crate::tcphy::usb3_power_on(0, reverse) {
+-            Ok(()) => {
+-                TYPEC_PHY0.store(if reverse { PHY0_REVERSE } else { PHY0_NORMAL }, Ordering::Relaxed);
+-            }
+-            Err(err) => {
+-                warn!("Type-C PHY0: {err}");
+-                continue;
+-            }
+-        }
+-        if let Err(err) = std::fs::write("/scheme/power/typec", "replug") {
+-            warn!("USB-C: cannot replug the port: {err}");
+-        }
+-    });
+-    if let Err(err) = spawned {
+-        warn!("USB-C: cannot start the orientation watcher: {err}");
++    let current = TYPEC_PHY0.load(Ordering::Relaxed);
++    if controller.rk3399 && controller.phys == 0xfe80_0000 && current != PHY0_USB2 {
++        typec::start(current == PHY0_REVERSE);
+     }
+ }
+ 
+diff --git a/drivers/usb/xhcid/src/platform/typec.rs b/drivers/usb/xhcid/src/platform/typec.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..92c6095b4d53eeb9e73ff80b6d17debdaadc5c84
+--- /dev/null
++++ b/drivers/usb/xhcid/src/platform/typec.rs
+@@ -0,0 +1,185 @@
++//! Serialize display requests and USB orientation changes in the same
++//! worker. Other xHCI threads never access the PHY or the FUSB302.
++
++use std::sync::{mpsc, OnceLock};
++use std::thread;
++use std::time::Duration;
++
++use syscall::{Error, EBUSY, EIO, ENODEV, ENOENT};
++
++use crate::tcphy::{dp, DisplayPhy};
++
++enum Request {
++    Open(mpsc::Sender<syscall::Result<DisplayPort>>),
++    Status(dp::Token, mpsc::Sender<syscall::Result<dp::Link>>),
++    Close(dp::Token),
++}
++
++static WATCHER: OnceLock<mpsc::Sender<Request>> = OnceLock::new();
++
++fn query<T>(
++    request: impl FnOnce(mpsc::Sender<syscall::Result<T>>) -> Request,
++) -> syscall::Result<T> {
++    let watcher = WATCHER.get().ok_or(Error::new(ENOENT))?;
++    let (tx, rx) = mpsc::channel();
++    watcher.send(request(tx)).map_err(|_| Error::new(EIO))?;
++    rx.recv_timeout(Duration::from_secs(2))
++        .map_err(|_| Error::new(EIO))?
++}
++
++/// One open file description on the USB-C controller. The orientation
++/// worker serializes all transitions, including close after client exit.
++#[derive(Debug)]
++pub struct DisplayPort {
++    token: dp::Token,
++    snapshot: String,
++}
++
++impl DisplayPort {
++    pub fn open() -> syscall::Result<Self> {
++        query(Request::Open)
++    }
++
++    pub fn read(&mut self, buf: &mut [u8], offset: usize) -> syscall::Result<usize> {
++        if offset == 0 {
++            let link = query(|reply| Request::Status(self.token.clone(), reply))?;
++            self.snapshot = format!(
++                "orientation={}\ndp_pin=D\ndp_session={}\ndp_hpd={}\ndp_irq_count={}\n",
++                if link.reverse { "reverse" } else { "normal" },
++                link.session,
++                u8::from(link.hpd),
++                link.irqs,
++            );
++        }
++        let rest = self.snapshot.as_bytes().get(offset..).unwrap_or_default();
++        let n = buf.len().min(rest.len());
++        buf[..n].copy_from_slice(&rest[..n]);
++        Ok(n)
++    }
++}
++
++impl Drop for DisplayPort {
++    fn drop(&mut self) {
++        if let Some(tx) = WATCHER.get() {
++            let _ = tx.send(Request::Close(self.token.clone()));
++        }
++    }
++}
++
++#[derive(Default)]
++struct Connector {
++    reverse: Option<bool>,
++    active: Option<dp::Active<DisplayPhy>>,
++}
++
++impl Connector {
++    fn release(&mut self) {
++        if let Some(active) = self.active.take() {
++            if let Err(err) = active.stop() {
++                log::warn!("USB-C: {err}");
++            }
++        }
++    }
++
++    fn claim(&mut self, link: Option<dp::Link>) -> syscall::Result<DisplayPort> {
++        if self.active.is_some() {
++            return Err(Error::new(EBUSY));
++        }
++        let link = link
++            .filter(|l| Some(l.reverse) == self.reverse)
++            .ok_or(Error::new(ENODEV))?;
++        let phy = DisplayPhy::map().map_err(|err| {
++            log::warn!("USB-C: {err}");
++            Error::new(EIO)
++        })?;
++        let (active, token) =
++            dp::Active::start(phy, link, || dp::Link::parse(&super::read_typec_status())).map_err(
++                |err| {
++                    log::warn!("USB-C: {err}");
++                    Error::new(EIO)
++                },
++            )?;
++        self.active = Some(active);
++        Ok(DisplayPort {
++            token,
++            snapshot: String::new(),
++        })
++    }
++
++    fn service(&mut self, request: Option<Request>) {
++        if let Some(Request::Close(token)) = request {
++            if self
++                .active
++                .as_ref()
++                .and_then(|a| a.status(&token))
++                .is_some()
++            {
++                self.release();
++            }
++            return;
++        }
++
++        let text = super::read_typec_status();
++        let link = dp::Link::parse(&text);
++        if self.active.as_mut().is_some_and(|a| !a.refresh(link)) {
++            self.release();
++        }
++        if let Some(reverse) = dp::orientation(&text) {
++            if self.reverse != Some(reverse) {
++                // A failed reset invalidates even the previous direction.
++                self.reverse = None;
++                match crate::tcphy::usb3_power_on(0, reverse) {
++                    Ok(()) => {
++                        self.reverse = Some(reverse);
++                        // A VBUS cycle would tear down the PD contract.
++                        if text.lines().any(|line| line == "pd_mode=off") {
++                            if let Err(err) = super::replug_typec() {
++                                log::warn!("USB-C: cannot replug the port: {err}");
++                            }
++                        }
++                    }
++                    Err(err) => log::warn!("Type-C PHY0: {err}"),
++                }
++            }
++        }
++        match request {
++            Some(Request::Open(tx)) => {
++                let _ = tx.send(self.claim(link));
++            }
++            Some(Request::Status(token, tx)) => {
++                let status = self.active.as_ref().and_then(|a| a.status(&token));
++                let _ = tx.send(status.ok_or(Error::new(ENODEV)));
++            }
++            _ => {}
++        }
++    }
++}
++
++/// Own the shared PHY in one worker. Poll for detach even if a client
++/// stops reading, and wake immediately for open, status and close.
++pub(super) fn start(reverse: bool) {
++    let (tx, rx) = mpsc::channel();
++    let spawned = thread::Builder::new().name("typec".into()).spawn(move || {
++        let mut port = Connector {
++            reverse: Some(reverse),
++            active: None,
++        };
++        loop {
++            let interval = if port.active.is_some() { 50 } else { 500 };
++            match rx.recv_timeout(Duration::from_millis(interval)) {
++                Ok(request) => port.service(Some(request)),
++                Err(mpsc::RecvTimeoutError::Timeout) => port.service(None),
++                Err(mpsc::RecvTimeoutError::Disconnected) => {
++                    port.release();
++                    break;
++                }
++            }
++        }
++    });
++    match spawned {
++        Ok(_) => {
++            let _ = WATCHER.set(tx);
++        }
++        Err(err) => log::warn!("USB-C: cannot start the orientation watcher: {err}"),
++    }
++}
+diff --git a/drivers/usb/xhcid/src/tcphy.rs b/drivers/usb/xhcid/src/tcphy.rs
+index 7a2e1de79678b89387834258ec0053bb7e0a3351..8ef04bc4c702bbf280d78f784535205eb63982e1 100644
+--- a/drivers/usb/xhcid/src/tcphy.rs
++++ b/drivers/usb/xhcid/src/tcphy.rs
+@@ -298,3 +298,37 @@ pub fn usb3_power_on(phy: u8, flip: bool) -> Result<(), String> {
+     );
+     Ok(())
+ }
++
++pub(crate) mod dp;
++
++/// The orientation worker owns both USB setup and the DP subset of
++/// PHY0. Keep these views local to that worker for the duration of use.
++pub(crate) struct DisplayPhy {
++    pma: Mmio,
++    grf: Mmio,
++}
++
++impl DisplayPhy {
++    pub(crate) fn map() -> Result<Self, String> {
++        Ok(Self {
++            pma: Mmio::map(cfg_for(0).base, 0x40000)?,
++            grf: Mmio::map(GRF, 0x10000)?,
++        })
++    }
++}
++
++impl dp::Registers for DisplayPhy {
++    fn read(&self, index: usize) -> u32 {
++        self.pma.r32(index << 2)
++    }
++    fn write(&self, index: usize, value: u32) {
++        self.pma.w32(index << 2, value);
++    }
++    fn route_to_phy0(&self) {
++        // GRF_SOC_CON26[3] UPHY_DP_SEL. Leave the USB route alone.
++        self.grf.w32(0x6268, hiword(0, 1, 3));
++    }
++    fn delay(&self, delay: Duration) {
++        thread::sleep(delay);
++    }
++}
+diff --git a/drivers/usb/xhcid/src/tcphy/dp.rs b/drivers/usb/xhcid/src/tcphy/dp.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..1f4d06b7b62f029801cd0bc6d09007e00c4ca603
+--- /dev/null
++++ b/drivers/usb/xhcid/src/tcphy/dp.rs
+@@ -0,0 +1,229 @@
++//! Two-lane DisplayPort on the shared RK3399 Type-C PHY. Only the
++//! orientation worker touches the PHY once USB has initialized it.
++//!
++//! The register numbers below are PMA word indices. See the RK3399 TRM
++//! Type-C PHY and the Cadence AUX bring-up in phy-rockchip-typec.c.
++
++use std::time::Duration;
++
++fn field<'a>(text: &'a str, name: &str) -> Option<&'a str> {
++    let mut values = text.lines().filter_map(|line| line.strip_prefix(name));
++    let first = values.next()?;
++    values.next().is_none().then_some(first)
++}
++
++pub(crate) fn orientation(text: &str) -> Option<bool> {
++    match field(text, "orientation=")? {
++        "normal" => Some(false),
++        "reverse" => Some(true),
++        _ => None,
++    }
++}
++
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub(crate) struct Link {
++    pub reverse: bool,
++    pub session: u64,
++    pub hpd: bool,
++    pub irqs: u32,
++}
++
++impl Link {
++    pub fn parse(text: &str) -> Option<Self> {
++        for (key, value) in [
++            ("pd_mode=", "source"),
++            ("pd_state=", "contract"),
++            ("pd_contract_mv=", "5000"),
++            ("vbus_out=", "1"),
++            ("vbus_present=", "1"),
++            ("dp_state=", "configured"),
++            ("dp_pin=", "D"),
++        ] {
++            if field(text, key)? != value {
++                return None;
++            }
++        }
++        let session: u64 = field(text, "dp_session=")?.parse().ok()?;
++        if session == 0 {
++            return None;
++        }
++        Some(Self {
++            reverse: orientation(text)?,
++            session,
++            hpd: match field(text, "dp_hpd=")? {
++                "0" => false,
++                "1" => true,
++                _ => return None,
++            },
++            irqs: field(text, "dp_irq_count=")?.parse().ok()?,
++        })
++    }
++}
++
++pub(crate) trait Registers {
++    fn read(&self, index: usize) -> u32;
++    fn write(&self, index: usize, value: u32);
++    fn route_to_phy0(&self);
++    fn delay(&self, delay: Duration);
++}
++
++const MODE: usize = 0xc008;
++const A0: u32 = 0xc101;
++const A2: u32 = 0xc104;
++const ANA1: usize = 0x5020;
++const ANA2: usize = 0x5021;
++const ANA3: usize = 0x5026;
++const ANA4: usize = 0x5027;
++const ANA5: usize = 0x5029;
++const DIG2: usize = 0x5024;
++const LATCH: u32 = 1 << 13;
++const AUX: u32 = 1 << 15;
++const POLARITY: u32 = 1 << 12;
++const HIGH_Z: u32 = 1 << 15;
++const REFCODE: u32 = 0x3f;
++
++fn wait_ack(phy: &impl Registers, request: u32) -> bool {
++    let ack = (request & 0xf) << 4;
++    for _ in 0..100 {
++        if phy.read(MODE) & 0xf0 == ack {
++            return true;
++        }
++        phy.delay(Duration::from_millis(1));
++    }
++    false
++}
++
++/// PMA calibration values are unsigned 7-bit codes. The two adjustments
++/// are signed bytes. Never let a bad trim overwrite the adjacent fields.
++fn trim(phy: &impl Registers) -> Option<u32> {
++    let mean = ((phy.read(0xe0) & 127) + (phy.read(0xf0) & 127)) / 2;
++    let adjusted = mean as i32 + phy.read(0x108) as i8 as i32 + phy.read(0x10c) as i8 as i32;
++    (0..=REFCODE as i32)
++        .contains(&adjusted)
++        .then_some(adjusted as u32)
++}
++
++fn calibrate(phy: &impl Registers, code: u32) {
++    // Reinitialize only the AUX controls, retaining polarity and isolation
++    // settings from USB setup. A reconnect can leave the latch asserted.
++    let mut bias = phy.read(ANA1) & !(AUX | LATCH | 0x1f8);
++    phy.write(ANA1, bias);
++    let digital = (phy.read(DIG2) & !(REFCODE | HIGH_Z)) | code;
++    phy.write(DIG2, digital);
++    phy.delay(Duration::from_millis(10));
++    bias |= LATCH;
++    phy.write(ANA1, bias);
++    phy.delay(Duration::from_micros(150));
++
++    // Enable the transceiver decoupling and supply, one stage at a time.
++    phy.write(0xc408, 0); // PHY_DP_TX_CTL
++    phy.write(ANA2, 0x100);
++    phy.delay(Duration::from_micros(1));
++    phy.write(ANA2, 0x300);
++    phy.write(ANA3, 0);
++    bias |= 1 << 3;
++    phy.write(ANA1, bias);
++    phy.delay(Duration::from_micros(1));
++    bias |= 1 << 4;
++    phy.write(ANA1, bias);
++    phy.write(ANA5, 0);
++    phy.write(ANA4, 0x1001);
++
++    // Hold the LDO for at least 5 us before enabling the bandgap.
++    phy.write(ANA1, bias | 0x80);
++    phy.delay(Duration::from_micros(5));
++    phy.write(ANA1, bias | 0x180);
++    phy.write(ANA2, 0x301);
++    phy.delay(Duration::from_micros(1));
++    phy.write(ANA2, 0x303);
++    phy.write(ANA1, bias | AUX | 0x20);
++    phy.delay(Duration::from_micros(1));
++    phy.write(ANA1, bias | AUX | 0x60);
++
++    phy.write(ANA4, 0);
++    phy.write(0x5022, 0); // TXDA_COEFF_CALC_CTRL
++    phy.write(0x5025, 0); // TXDA_CYA_AUXDA_CYA
++    phy.write(DIG2, digital | HIGH_Z);
++}
++
++pub(crate) fn enable(phy: &impl Registers, reverse: bool) -> Result<(), &'static str> {
++    // USB owns the common reset and the lane direction. Never reset a
++    // SuperSpeed device here or take the other two lanes away from it.
++    if phy.read(0xc800) & 1 == 0
++        || phy.read(0xc000) & 0xffff != 0x5100
++        || (phy.read(ANA1) & POLARITY == 0) != reverse
++    {
++        return Err("PHY is not ready in the requested two-lane configuration");
++    }
++    if !wait_ack(phy, A2) {
++        return Err("no initial A2 acknowledgement");
++    }
++    let code = trim(phy).ok_or("invalid AUX calibration code")?;
++    phy.route_to_phy0();
++    calibrate(phy, code);
++    phy.write(MODE, A0);
++    if !wait_ack(phy, A0) {
++        disable(phy)?;
++        return Err("no A0 acknowledgement");
++    }
++    Ok(())
++}
++
++pub(crate) fn disable(phy: &impl Registers) -> Result<(), &'static str> {
++    phy.write(MODE, A2);
++    if wait_ack(phy, A2) {
++        Ok(())
++    } else {
++        Err("no A2 acknowledgement on release")
++    }
++}
++
++/// The token identifies one open file description. A late close from
++/// a revoked descriptor must leave a new owner's link alone.
++#[derive(Clone, Debug)]
++pub(crate) struct Token(std::sync::Arc<()>);
++
++pub(crate) struct Active<P: Registers> {
++    token: Token,
++    link: Link,
++    phy: P,
++}
++
++impl<P: Registers> Active<P> {
++    pub fn start(
++        phy: P,
++        link: Link,
++        sample: impl FnOnce() -> Option<Link>,
++    ) -> Result<(Self, Token), &'static str> {
++        enable(&phy, link.reverse)?;
++        let token = Token(std::sync::Arc::new(()));
++        let mut active = Self {
++            token: token.clone(),
++            link,
++            phy,
++        };
++        if !active.refresh(sample()) {
++            disable(&active.phy)?;
++            return Err("connection changed during AUX setup");
++        }
++        Ok((active, token))
++    }
++
++    pub fn refresh(&mut self, sample: Option<Link>) -> bool {
++        if let Some(link) =
++            sample.filter(|l| l.reverse == self.link.reverse && l.session == self.link.session)
++        {
++            self.link = link;
++            return true;
++        }
++        false
++    }
++
++    pub fn status(&self, token: &Token) -> Option<Link> {
++        std::sync::Arc::ptr_eq(&self.token.0, &token.0).then_some(self.link)
++    }
++
++    pub fn stop(self) -> Result<(), &'static str> {
++        disable(&self.phy)
++    }
++}
+diff --git a/drivers/usb/xhcid/src/xhci/scheme.rs b/drivers/usb/xhcid/src/xhci/scheme.rs
+index e1f436f15d34d3a081fd7d76624f5441d9c45ed7..8c3783b17dacb9e3d08c1041778ab64062eedea1 100644
+--- a/drivers/usb/xhcid/src/xhci/scheme.rs
++++ b/drivers/usb/xhcid/src/xhci/scheme.rs
+@@ -56,6 +56,7 @@ mod port_request;
+ /// Contains some information about the data requested via the handle.
+ #[derive(Debug)]
+ pub enum Handle {
++    DisplayPort(crate::platform::DisplayPort),
+     TopLevel(Vec<u8>),                           // contents (ports)
+     Port(PortId, Vec<u8>),                       // port, contents
+     PortDesc(PortId, Vec<u8>),                   // port, contents
+@@ -92,6 +93,7 @@ impl Handle {
+     pub(crate) fn to_path(&self) -> String {
+         match self {
+             Handle::TopLevel(_) => String::from(""),
++            Handle::DisplayPort(_) => String::from("dp"),
+             Handle::Port(port_num, _) => {
+                 format!("port{}", port_num)
+             }
+@@ -149,7 +151,7 @@ impl Handle {
+             &Handle::PortReq(_, PortReqState::WaitingForHostBytes(_, _)) => HandleType::Character,
+             &Handle::PortReq(_, PortReqState::Tmp) => unreachable!(),
+             &Handle::PortReq(_, PortReqState::TmpSetup(_)) => unreachable!(),
+-            &Handle::PortState(_) => HandleType::Character,
++            &Handle::DisplayPort(_) | &Handle::PortState(_) => HandleType::Character,
+             &Handle::PortReq(_, _) => HandleType::Character,
+             &Handle::ConfigureEndpoints(_) => HandleType::Character,
+             &Handle::AttachDevice(_) => HandleType::Character,
+@@ -180,7 +182,7 @@ impl Handle {
+             &Handle::PortReq(_, PortReqState::WaitingForHostBytes(ref buf, _)) => Some(buf.len()),
+             &Handle::PortReq(_, PortReqState::Tmp) => None,
+             &Handle::PortReq(_, PortReqState::TmpSetup(_)) => None,
+-            &Handle::PortState(_) => None,
++            &Handle::DisplayPort(_) | &Handle::PortState(_) => None,
+             &Handle::PortReq(_, _) => None,
+             &Handle::ConfigureEndpoints(_) => None,
+             &Handle::AttachDevice(_) => None,
+@@ -462,6 +464,15 @@ impl<const N: usize> SchemeSync for &Xhci<N> {
+         //find the correct routine to open a handle
+         let handle = match scheme_parameters {
+             SchemeParameters::TopLevel => self.open_handle_top_level(flags)?,
++            SchemeParameters::DisplayPort => {
++                if flags & O_DIRECTORY != 0 {
++                    return Err(Error::new(ENOTDIR));
++                }
++                if flags & (O_STAT | O_RDWR) != O_RDWR {
++                    return Err(Error::new(EACCES));
++                }
++                Handle::DisplayPort(crate::platform::DisplayPort::open()?)
++            }
+             SchemeParameters::Port(port_number) => self.open_handle_port(port_number, flags)?,
+             SchemeParameters::PortDesc(port_number) => {
+                 self.open_handle_port_descriptors(port_number, flags)?
+@@ -517,6 +528,7 @@ impl<const N: usize> SchemeSync for &Xhci<N> {
+ 
+         //If we have a handle to the configure scheme, we need to mark it as write only.
+         match &*guard {
++            Handle::DisplayPort(_) => stat.st_mode |= 0o600,
+             Handle::ConfigureEndpoints(_) | Handle::AttachDevice(_) | Handle::DetachDevice(_) => {
+                 stat.st_mode = stat.st_mode | 0o200;
+             }
+@@ -613,6 +625,7 @@ impl<const N: usize> SchemeSync for &Xhci<N> {
+                 }
+                 EndpointHandleTy::Root(_) => Err(Error::new(EBADF)),
+             },
++            Handle::DisplayPort(lease) => lease.read(buf, offset),
+             &mut Handle::PortState(port_num) => {
+                 let ps = self.port_states.get(&port_num).ok_or(Error::new(EBADF))?;
+                 let ctx = self
+diff --git a/drivers/usb/xhcid/src/xhci/scheme/path.rs b/drivers/usb/xhcid/src/xhci/scheme/path.rs
+index a88b7391b54705663cc9e52c716a0fe7f6176454..406ae60c9b6c73e84f4ceb1f9c53a96e95ae76c7 100644
+--- a/drivers/usb/xhcid/src/xhci/scheme/path.rs
++++ b/drivers/usb/xhcid/src/xhci/scheme/path.rs
+@@ -56,6 +56,8 @@ static REGEX_TOP_LEVEL: LazyLock<Regex> = LazyLock::new(|| {
+ pub(super) enum SchemeParameters {
+     /// The scheme references the top-level XHCI driver endpoint
+     TopLevel,
++    /// Exclusive use of the display pair on a shared Type-C PHY.
++    DisplayPort,
+     /// /port<n>
+     Port(PortId), // port number
+     /// /port<n>/descriptors
+@@ -147,7 +149,9 @@ impl SchemeParameters {
+         //Generate the regular expressions for all of our valid schemes.
+ 
+         //Check if we have a match and either return a partially initialized scheme, OR ENOENT
+-        if REGEX_PORT_CONFIGURE.is_match(scheme) {
++        if scheme == "dp" {
++            Ok(Self::DisplayPort)
++        } else if REGEX_PORT_CONFIGURE.is_match(scheme) {
+             let port_num = get_port_id_from_regex(&REGEX_PORT_CONFIGURE, scheme, 0)?;
+ 
+             Ok(Self::ConfigureEndpoints(port_num))
+diff --git a/drivers/usb/xhcid/tests/tcphy.rs b/drivers/usb/xhcid/tests/tcphy.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..9c67dd772dec53ccbea8dacc6842b68aec2da1b7
+--- /dev/null
++++ b/drivers/usb/xhcid/tests/tcphy.rs
+@@ -0,0 +1,308 @@
++//! rustc --edition=2018 --test tests/tcphy.rs -o /tmp/xhcid-tcphy && /tmp/xhcid-tcphy
++#[path = "../src/tcphy/dp.rs"]
++mod dp;
++
++use dp::{Active, Link, Registers};
++use std::cell::{Cell, RefCell};
++use std::collections::HashMap;
++use std::time::Duration;
++
++const STATUS: &str = "orientation=normal
++vbus_out=1
++pd_mode=source
++vbus_present=1
++pd_state=contract
++pd_contract_mv=5000
++pd_contract_ma=1000
++dp_state=configured
++dp_pin=D
++dp_hpd=1
++dp_irq_count=32
++dp_session=51
++";
++
++#[derive(Default)]
++struct Phy {
++    routed: Cell<bool>,
++    timeout: Cell<u32>,
++    regs: RefCell<HashMap<usize, u32>>,
++    writes: RefCell<Vec<(usize, u32)>>,
++    elapsed: Cell<Duration>,
++}
++
++impl Phy {
++    fn ready(reverse: bool) -> Self {
++        let phy = Self::default();
++        phy.regs.borrow_mut().extend([
++            (0xc800, 1),
++            (0xc000, 0x5100),
++            (0xc008, 0xc144),
++            (0x5020, if reverse { 0x200 } else { 0x1200 }),
++            (0x5024, 0x480),
++            (0xe0, 0x4020),
++            (0xf0, 0x4029),
++            (0x108, 0x1fd),
++            (0x10c, 1),
++        ]);
++        phy
++    }
++}
++
++impl Registers for &Phy {
++    fn read(&self, index: usize) -> u32 {
++        self.regs.borrow().get(&index).copied().unwrap_or(0)
++    }
++
++    fn write(&self, index: usize, value: u32) {
++        assert!(self.routed.get());
++        self.writes.borrow_mut().push((index, value));
++        let ack = if index == 0xc008 && value != self.timeout.get() {
++            (value & 15) << 4
++        } else {
++            0
++        };
++        self.regs.borrow_mut().insert(index, value | ack);
++    }
++
++    fn route_to_phy0(&self) {
++        self.routed.set(true);
++    }
++
++    fn delay(&self, delay: Duration) {
++        self.elapsed.set(self.elapsed.get() + delay);
++    }
++}
++
++#[test]
++fn require_an_unambiguous_source_contract_and_configured_assignment_d() {
++    for field in STATUS.lines().filter(|l| !l.starts_with("pd_contract_ma=")) {
++        let missing = STATUS.replace(field, "");
++        let duplicate = format!("{}{}\n", STATUS, field);
++        assert_eq!(Link::parse(&missing), None, "missing {}", field);
++        assert_eq!(Link::parse(&duplicate), None, "duplicate {}", field);
++    }
++    for (from, to) in [
++        ("normal", "flipped"),
++        ("source", "sink"),
++        ("contract\n", "request\n"),
++        ("5000", "9000"),
++        ("vbus_out=1", "vbus_out=0"),
++        ("vbus_present=1", "vbus_present=0"),
++        ("configured", "available"),
++        ("pin=D", "pin=C"),
++        ("hpd=1", "hpd=2"),
++        ("count=32", "count=-1"),
++        ("session=51", "session=0"),
++    ] {
++        assert_eq!(Link::parse(&STATUS.replace(from, to)), None, "{}", from);
++    }
++}
++
++#[test]
++fn both_polarities_preserve_usb_and_latch_signed_trim_before_driving_aux() {
++    for reverse in [false, true] {
++        let phy = Phy::ready(reverse);
++        dp::enable(&&phy, reverse).unwrap();
++        assert!(phy.routed.get());
++        assert_eq!((&phy).read(0x5024), 0x8480 | 34);
++        assert_eq!((&phy).read(0x5020), if reverse { 0xa278 } else { 0xb278 });
++        assert_eq!((&phy).read(0x5021), 0x303);
++        assert_eq!(phy.elapsed.get(), Duration::from_micros(10159));
++        let writes = phy.writes.borrow();
++        assert_eq!(writes[0].1 & 0x2000, 0);
++        assert_eq!(writes[1], (0x5024, 0x480 | 34));
++        assert_eq!(writes[2].1 & 0x2000, 0x2000);
++        assert_eq!(writes.last(), Some(&(0xc008, 0xc101)));
++        assert!(writes.iter().all(
++            |&(reg, _)| matches!(reg, 0xc008 | 0xc408 | 0x5020..=0x5022 | 0x5024..=0x5027 | 0x5029)
++        ));
++        drop(writes);
++        dp::disable(&&phy).unwrap();
++        dp::enable(&&phy, reverse).unwrap();
++        assert_eq!((&phy).read(0x5024), 0x8480 | 34);
++    }
++}
++
++#[test]
++fn wrong_lane_configuration_unready_and_out_of_range_trims_leave_phy_alone() {
++    for (reg, value) in [
++        (0xc800, 0),
++        (0xc000, 0),
++        (0xc008, 0),
++        (0x5020, 0),
++        (0x108, 0x80),
++        (0x10c, 0x7f),
++    ] {
++        let phy = Phy::ready(false);
++        phy.regs.borrow_mut().insert(reg, value);
++        assert!(dp::enable(&&phy, false).is_err());
++        assert!(phy.writes.borrow().is_empty());
++        assert!(!phy.routed.get());
++    }
++}
++
++#[test]
++fn timeouts_are_bounded_and_a_failed_start_requests_a2() {
++    let phy = Phy::ready(false);
++    phy.timeout.set(0xc101);
++    assert!(dp::enable(&&phy, false).is_err());
++    assert_eq!(phy.writes.borrow().last(), Some(&(0xc008, 0xc104)));
++    assert!(phy.elapsed.get() < Duration::from_millis(111));
++    phy.timeout.set(0xc104);
++    assert!(dp::disable(&&phy).is_err());
++    assert!(phy.elapsed.get() < Duration::from_millis(211));
++}
++
++#[test]
++fn remove_during_setup_and_reconnect_in_the_same_orientation() {
++    let phy = Phy::ready(false);
++    let link = Link::parse(STATUS).unwrap();
++    let next = Link {
++        session: 52,
++        ..link
++    };
++    for sample in [
++        None,
++        Some(next),
++        Some(Link {
++            reverse: true,
++            ..link
++        }),
++    ] {
++        assert!(Active::start(&phy, link, || sample).is_err());
++        assert_eq!(phy.writes.borrow().last(), Some(&(0xc008, 0xc104)));
++    }
++    let (mut active, stale) = Active::start(&phy, link, || Some(link)).unwrap();
++    let attention = Link {
++        hpd: false,
++        irqs: 33,
++        ..link
++    };
++    assert!(active.refresh(Some(attention)));
++    assert_eq!(active.status(&stale), Some(attention));
++    assert!(!active.refresh(Some(next)));
++    active.stop().unwrap();
++    let (active, token) = Active::start(&phy, next, || Some(next)).unwrap();
++    assert_eq!(active.status(&stale), None);
++    assert_eq!(active.status(&token), Some(next));
++    active.stop().unwrap();
++}
++
++// Run the actual worker protocol, including reads split across multiple
++// syscalls, without mapping any hardware or depending on a Redox sysroot.
++extern crate self as log;
++extern crate self as syscall;
++#[macro_export]
++macro_rules! warn { ($($arg:tt)*) => { eprintln!($($arg)*) } }
++pub const EIO: usize = 5;
++pub const ENODEV: usize = 19;
++pub const ENOENT: usize = 2;
++pub const EBUSY: usize = 16;
++#[derive(Debug, PartialEq)]
++pub struct Error(usize);
++impl Error {
++    pub fn new(number: usize) -> Self {
++        Self(number)
++    }
++}
++pub type Result<T> = std::result::Result<T, Error>;
++
++use std::sync::Mutex;
++static TEXT: Mutex<String> = Mutex::new(String::new());
++static EVENTS: Mutex<Vec<&str>> = Mutex::new(Vec::new());
++fn read_typec_status() -> String {
++    TEXT.lock().unwrap().clone()
++}
++fn replug_typec() -> std::io::Result<()> {
++    EVENTS.lock().unwrap().push("replug");
++    Ok(())
++}
++
++mod tcphy {
++    pub(crate) use super::dp;
++    use super::{read_typec_status, Duration, Phy, Registers, EVENTS};
++
++    pub(crate) struct DisplayPhy(Phy);
++    impl DisplayPhy {
++        pub fn map() -> Result<Self, String> {
++            Ok(Self(Phy::ready(
++                dp::orientation(&read_typec_status()).unwrap(),
++            )))
++        }
++    }
++    impl Registers for DisplayPhy {
++        fn read(&self, index: usize) -> u32 {
++            (&self.0).read(index)
++        }
++        fn write(&self, index: usize, value: u32) {
++            (&self.0).write(index, value);
++            if index == 0xc008 {
++                EVENTS
++                    .lock()
++                    .unwrap()
++                    .push(if value == 0xc101 { "A0" } else { "A2" });
++            }
++        }
++        fn route_to_phy0(&self) {
++            (&self.0).route_to_phy0();
++        }
++        fn delay(&self, duration: Duration) {
++            (&self.0).delay(duration);
++        }
++    }
++    pub fn usb3_power_on(port: u8, reverse: bool) -> Result<(), String> {
++        assert_eq!(port, 0);
++        EVENTS
++            .lock()
++            .unwrap()
++            .push(if reverse { "reverse" } else { "normal" });
++        Ok(())
++    }
++}
++
++#[path = "../src/platform/typec.rs"]
++mod worker;
++
++#[test]
++fn watcher_serializes_grants_release_and_orientation_across_clients() {
++    use worker::DisplayPort;
++    let post = |s: &str| *TEXT.lock().unwrap() = s.to_owned();
++    assert_eq!(DisplayPort::open().unwrap_err(), Error(ENOENT));
++    worker::start(false);
++    assert_eq!(DisplayPort::open().unwrap_err(), Error(ENODEV));
++    post(STATUS);
++    let mut first = DisplayPort::open().unwrap();
++    assert_eq!(DisplayPort::open().unwrap_err(), Error(EBUSY));
++    let mut buf = [0; 128];
++    assert_eq!(first.read(&mut buf[..10], 0), Ok(10));
++    post(&STATUS.replace("hpd=1", "hpd=0"));
++    let n = first.read(&mut buf[10..], 10).unwrap() + 10;
++    assert!(std::str::from_utf8(&buf[..n]).unwrap().contains("dp_hpd=1"));
++    assert_eq!(first.read(&mut buf, n), Ok(0));
++    let n = first.read(&mut buf, 0).unwrap();
++    assert!(std::str::from_utf8(&buf[..n]).unwrap().contains("dp_hpd=0"));
++
++    post(&STATUS.replace("normal", "reverse").replace("51", "52"));
++    assert_eq!(first.read(&mut buf, 0), Err(Error(ENODEV)));
++    let mut second = DisplayPort::open().unwrap();
++    drop(first);
++    assert!(second.read(&mut buf, 0).is_ok());
++    drop(second);
++    post("orientation=normal\npd_mode=off\n");
++    assert_eq!(DisplayPort::open().unwrap_err(), Error(ENODEV));
++    assert_eq!(
++        *EVENTS.lock().unwrap(),
++        ["A0", "A2", "reverse", "A0", "A2", "normal", "replug"]
++    );
++
++    post(STATUS);
++    let mut idle = DisplayPort::open().unwrap();
++    post("");
++    // Detach must release the PHY even if the client is asleep.
++    let deadline = std::time::Instant::now() + Duration::from_secs(2);
++    while EVENTS.lock().unwrap().last() != Some(&"A2") {
++        assert!(std::time::Instant::now() < deadline);
++        std::thread::sleep(Duration::from_millis(5));
++    }
++    assert_eq!(idle.read(&mut buf, 0), Err(Error(ENODEV)));
++}

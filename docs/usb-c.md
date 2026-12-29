@@ -206,6 +206,38 @@ closed. It also refuses suspend to RAM from Enter Mode through Exit
 Mode. Close the display client, exit the mode and disarm PD before
 sleeping. Direct kernel sleep requests bypass the device checks.
 
+## Shared PHY and AUX
+
+`xhcid --dt` already owns both pairs on Type-C PHY 0. On the Pinebook
+Pro the USB 3 pair uses lanes 0/1 in the normal orientation or 3/2
+in reverse. Assignment D leaves the other two for DisplayPort.
+The display driver requests **exclusive** use of the spare pair by
+opening `/scheme/usb.fe800000_xhci/dp` as root with `O_RDWR`.
+The xHCI directory still lists only USB ports. Directory access, stat,
+and read-only opens cannot enable DP. USB-only boards, a disabled or
+failed USB 3 PHY, a missing power service or an incomplete configuration
+cannot grant a lease.
+
+On open the orientation worker checks the 5 V source contract and lane
+assignment, verifies the PHY polarity and A2 state, routes the transmitter
+to PHY 0, calibrates AUX, requests A0 and rechecks the session. Its
+[register reference](https://github.com/torvalds/linux/blob/666539eecdf4db623f5e3c3e55cf9f2dfad24aa4/drivers/phy/rockchip/phy-rockchip-typec.c#L588-L719)
+uses the same signed adjustments and bias settling intervals. Each mode
+transition has at most 100 polls spaced 1 ms apart. USB keeps its own
+lanes and clocks. In PD mode changing orientation skips the ordinary
+VBUS replug.
+
+Read at offset zero for a new snapshot. Subsequent offsets finish that
+snapshot. The lines are `orientation`, `dp_pin`, `dp_session`, `dp_hpd`
+and `dp_irq_count` in the same format as the power scheme. A second
+open returns `EBUSY`. A new session, loss of VBUS or detach invalidates
+the handle with `ENODEV` on refresh. The worker also checks every 50 ms
+while the handle is open. Invalidation and last close return the pair
+to A2. A late close cannot revoke the next client's handle.
+
+The grant and register sequence have host simulation coverage only.
+Leave the client stopped on a daily-use image.
+
 ## Tests
 
 Run from the checkout root with dtc, a host Rust toolchain and Cargo.
@@ -214,6 +246,7 @@ Run from the checkout root with dtc, a host Rust toolchain and Cargo.
 python3 scripts/build-board-dtb.py
 PBP_BOARD_DTB="$PWD/.build/board/rk3399-pinebook-pro.dtb" scripts/test-dtb.sh
 scripts/test-powerd.sh
+scripts/test-displayport.sh
 ```
 
 The simulated controller tests exercise both CC orientations, a charger
