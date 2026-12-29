@@ -1,3 +1,5 @@
+mod locks;
+
 use std::cmp;
 use std::collections::BTreeMap;
 use std::convert::TryFrom;
@@ -275,6 +277,7 @@ impl<T: Disk> RingDiskWrapper<T> {
 }
 
 struct RingResource<D: Disk> {
+    lease: Rc<()>,
     disk: RingDiskWrapper<D>,
     partition: Option<Rc<partitionlib::Partition>>,
 }
@@ -291,7 +294,15 @@ enum RingState<Hw: Hardware, D: Disk> {
 
 enum Handle<Hw: Hardware, D: Disk> {
     List(Vec<u8>), // entries
-    Disk { num: u32, pt: Option<usize> },
+    Disk {
+        num: u32,
+        pt: Option<usize>,
+        lease: Rc<()>,
+    },
+    Stat {
+        num: u32,
+        pt: Option<usize>,
+    },
     Ring(RingState<Hw, D>),
     SchemeRoot,
 }
@@ -321,6 +332,7 @@ impl<T: Disk + Clone + 'static, Hw: Hardware> RingDiskScheme<T, Hw> {
                     .map(|(k, disk)| (k, RingDiskWrapper::new(disk, &executor))),
             ),
             handles: HandleMap::new(),
+            locks: locks::DiskLocks::default(),
             executor,
             shm_dir: libredox::Fd::open(&shm_dir_name, flag::O_DIRECTORY | flag::O_CLOEXEC, 0)
                 .expect("failed to open shm direcotry"),
@@ -405,40 +417,13 @@ struct RingDiskSchemeInner<T: Disk, Hw: Hardware> {
     socket: Socket,
     disks: BTreeMap<u32, RingDiskWrapper<T>>,
     handles: HandleMap<Handle<Hw, T>>,
+    locks: locks::DiskLocks,
     executor: Rc<LocalExecutor<Hw>>,
     shm_dir: Fd,
     pipe_root: Fd,
 }
 
 impl<T: Disk + Clone + 'static, Hw: Hardware> RingDiskSchemeInner<T, Hw> {
-    // Checks if any conflicting handles already exist
-    fn check_locks(&self, disk_i: u32, part_i_opt: Option<usize>) -> Result<()> {
-        for (_, handle) in self.handles.iter() {
-            let Handle::Disk { num, pt } = handle else {
-                continue;
-            };
-
-            let i = *num;
-            if let Some(p) = pt {
-                if disk_i == i {
-                    match part_i_opt {
-                        Some(part_i) => {
-                            if part_i == *p {
-                                return Err(Error::new(ENOLCK));
-                            }
-                        }
-                        None => {
-                            return Err(Error::new(ENOLCK));
-                        }
-                    }
-                }
-            } else if disk_i == i {
-                return Err(Error::new(ENOLCK));
-            }
-        }
-        Ok(())
-    }
-
     fn on_close(&mut self, id: usize) {
         let Some(handle) = self.handles.remove(id) else {
             return;
@@ -534,11 +519,19 @@ impl<T: Disk + Clone + 'static, Hw: Hardware> SchemeAsync for RingDiskSchemeInne
                     return Err(Error::new(ENOENT));
                 }
 
-                self.check_locks(nsid, None)?;
                 (nsid, None)
             };
 
-            Handle::Disk { num: nsid, pt }
+            if flags & O_STAT != 0 {
+                Handle::Stat { num: nsid, pt }
+            } else {
+                let lease = self.locks.acquire(nsid, pt).ok_or(Error::new(ENOLCK))?;
+                Handle::Disk {
+                    num: nsid,
+                    pt,
+                    lease,
+                }
+            }
         };
 
         let id = self.handles.insert(handle);
@@ -686,7 +679,7 @@ impl<T: Disk + Clone + 'static, Hw: Hardware> SchemeAsync for RingDiskSchemeInne
                     .iter()
                     .map(|&id| {
                         self.handles.get(id).and_then(|handle| match handle {
-                            Handle::Disk { num, pt } => {
+                            Handle::Disk { num, pt, lease } => {
                                 let disk = self.disks.get(num).ok_or(Error::new(EBADF))?.clone();
                                 let partition = if let Some(part_num) = pt {
                                     Some(
@@ -702,7 +695,11 @@ impl<T: Disk + Clone + 'static, Hw: Hardware> SchemeAsync for RingDiskSchemeInne
                                     None
                                 };
 
-                                Ok(RingResource { disk, partition })
+                                Ok(RingResource {
+                                    disk,
+                                    partition,
+                                    lease: lease.clone(),
+                                })
                             }
                             _ => Err(Error::new(EINVAL)),
                         })
@@ -740,7 +737,7 @@ impl<T: Disk + Clone + 'static, Hw: Hardware> SchemeAsync for RingDiskSchemeInne
                 stat.st_size = data.len() as u64;
                 Ok(())
             }
-            Handle::Disk { num, pt, .. } => {
+            Handle::Disk { num, pt, .. } | Handle::Stat { num, pt } => {
                 let disk = self.disks.get(&num).ok_or(Error::new(EBADF))?;
                 if let Some(part_num) = pt {
                     let block_size = disk.block_size();
@@ -797,7 +794,7 @@ impl<T: Disk + Clone + 'static, Hw: Hardware> SchemeAsync for RingDiskSchemeInne
 
         match handle {
             Handle::List(_) => (),
-            Handle::Disk { num, pt, .. } => {
+            Handle::Disk { num, pt, .. } | Handle::Stat { num, pt } => {
                 let number_str = if let Some(part_num) = pt {
                     format!("{num}p{part_num}")
                 } else {
@@ -839,7 +836,7 @@ impl<T: Disk + Clone + 'static, Hw: Hardware> SchemeAsync for RingDiskSchemeInne
                 Ok(count)
             }
 
-            Handle::Disk { num, pt } => {
+            Handle::Disk { num, pt, .. } => {
                 let disk = self.disks.get_mut(&num).ok_or(Error::new(EBADF))?;
                 // Any offset and length: whole blocks go straight to the
                 // disk, anything else through one bounce block (a short
@@ -860,6 +857,7 @@ impl<T: Disk + Clone + 'static, Hw: Hardware> SchemeAsync for RingDiskSchemeInne
                 Ok(n)
             }
 
+            Handle::Stat { .. } => Err(Error::new(EBADF)),
             Handle::SchemeRoot | Handle::Ring { .. } => Err(Error::new(EOPNOTSUPP)),
         }
     }
@@ -873,7 +871,7 @@ impl<T: Disk + Clone + 'static, Hw: Hardware> SchemeAsync for RingDiskSchemeInne
         _ctx: &CallerCtx,
     ) -> Result<usize> {
         match *self.handles.get_mut(id)? {
-            Handle::Disk { num, pt } => {
+            Handle::Disk { num, pt, .. } => {
                 let disk = self.disks.get_mut(&num).ok_or(Error::new(EBADF))?;
                 // Whole blocks only: rounding the offset down would write
                 // the data into the wrong block.
@@ -884,6 +882,7 @@ impl<T: Disk + Clone + 'static, Hw: Hardware> SchemeAsync for RingDiskSchemeInne
                 disk.write(pt, offset / bs, buf).await
             }
 
+            Handle::Stat { .. } => Err(Error::new(EBADF)),
             Handle::List(_) | Handle::SchemeRoot | Handle::Ring { .. } => {
                 Err(Error::new(EOPNOTSUPP))
             }
@@ -893,7 +892,7 @@ impl<T: Disk + Clone + 'static, Hw: Hardware> SchemeAsync for RingDiskSchemeInne
     async fn fsize(&mut self, id: usize, _ctx: &CallerCtx) -> Result<u64> {
         match *self.handles.get_mut(id)? {
             Handle::List(ref handle) => Ok(handle.len() as u64),
-            Handle::Disk { num, pt, .. } => {
+            Handle::Disk { num, pt, .. } | Handle::Stat { num, pt } => {
                 let disk = self.disks.get_mut(&num).ok_or(Error::new(EBADF))?;
                 if let Some(part_num) = pt {
                     let part = disk
@@ -1003,6 +1002,7 @@ async fn ring_worker_task<Hw: Hardware, D: Disk + Clone + 'static>(
 
             let cq = Rc::clone(&cq);
             let mut worker = DiskWorker {
+                _lease: resource.lease.clone(),
                 cq,
                 partition: resource.partition.clone(),
                 disk: resource.disk.clone(),
@@ -1037,6 +1037,7 @@ async fn ring_worker_task<Hw: Hardware, D: Disk + Clone + 'static>(
 }
 
 pub struct DiskWorker<D: Disk> {
+    _lease: Rc<()>,
     cq: Rc<Mutex<BlockingProducer<DiskOpCqe>>>,
     disk: RingDiskWrapper<D>,
     partition: Option<Rc<partitionlib::Partition>>,

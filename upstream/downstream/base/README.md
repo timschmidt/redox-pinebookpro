@@ -336,6 +336,7 @@ Base `9aa20b1a39cdbc55b7db23a798ef16e97ea1a198`. [Replay manifest](series.json).
 | [329](329-cpufreq-selector-retry.patch) | Recover one transient RK3399 selector read timeout (Codex) | 3377e954b |
 | [330](330-stage-slot.patch) | Stage an A/B root without writing the boot partition (Codex) | 4be323398 |
 | [331](331-sd-phase.patch) | Validate the chosen SD sample phase (Codex) | 72f89b77b |
+| [332](332-ring-access.patch) | Keep exclusive disk access while a ring owns the file (Codex) | 969310499 |
 
 ### Review note for 298
 
@@ -776,3 +777,17 @@ fallback to default speed. Cards without an MBR are still supported.
 The host tests cover the observed phase pattern and a failed final
 transfer. Cross-built the driver for AArch64. The initial observation
 comes from the earlier driver.
+
+### Review note for 332
+
+A physical Pinebook Pro showed a question mark for the NVMe disk in
+lsblk despite identifying a partition. A six-CPU AArch64 guest also
+allowed a second data open of its mounted root. The fixed file table
+outlives the original RedoxFS descriptor.
+
+Please review the distinction between metadata and data opens and
+the lifetime of a registered file. Host tests cover both orders of
+conflicting opens, table replacement and pending requests. On QEMU
+with ACPI and device tree, stat returned the disk and partition sizes,
+conflicting reads returned ENOLCK, and reading an unused partition
+succeeded. The physical observation is from before this change.

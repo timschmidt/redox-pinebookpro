@@ -1,4 +1,6 @@
 //! Host checks for hardware-independent PCIe, NVMe and SD decisions.
+#[path = "../sources/base/drivers/storage/driver-block/src/ring/locks.rs"]
+mod locks;
 #[path = "../sources/base/drivers/storage/rk3399-mmcd/src/phase.rs"]
 mod phase;
 #[path = "../sources/base/drivers/storage/nvmed/src/nvme/controller.rs"]

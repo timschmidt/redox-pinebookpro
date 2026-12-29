@@ -12,6 +12,37 @@ namespace geometry and a successful first read, in that order. An
 earlier boot with a visible disk does not establish that the next one
 will complete. Avoid writing to the drive while diagnosing it.
 
+## Inspecting a mounted disk
+
+On the first [desktop trial](board-checks.md#desktop-trial-on-emmc),
+`lsblk` showed a question mark for the whole namespace. The partition
+reported 14,402,191,360 bytes. The ring disk driver now handles `O_STAT`
+separately. It can report both sizes while a filesystem owns a partition.
+Root can check the next boot without reading raw sectors.
+
+```sh
+lsblk
+stat -c '%s' /scheme/disk.pci-0000-01-00.0-nvme/1 /scheme/disk.pci-0000-01-00.0-nvme/1p0
+```
+
+A regular open still needs exclusive access. RedoxFS hands the open
+disk to the ring's fixed file table and closes the original descriptor.
+The lock lasts through the registration and pending requests. This
+excludes the whole disk and the mounted partition and leaves other
+partitions available. Metadata descriptors cannot issue I/O.
+
+Run the following on the host with the standard BIOS, EFI and REDOX
+partition layout. The probe compares the guest's sizes to the host
+image length and `sfdisk --json`. It requires both conflicting reads
+to fail with `ENOLCK` and one sector of the BIOS partition to be
+readable. It uses QEMU's disposable overlay.
+
+```sh
+work=.build/reproduction
+scripts/test-redox-qemu.py --image "$work/redox/build/aarch64/minimal/harddrive.img" \
+    --cpus 6 --nvme-access --nvme-limits --seconds 150 --output "$work/nvme-access"
+```
+
 ## RK3399 link and address assignment
 
 Before mapping registers, `pcid` reads the named AXI and APB windows

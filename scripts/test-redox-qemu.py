@@ -132,6 +132,30 @@ class FreezeProbe(IrqProbe):
         return True
 
 
+def nvme_access_command(device):
+    """Probe the standard three-partition image while RedoxFS holds its root."""
+    def read(suffix):
+        return b"dd if=" + device + suffix + b" bs=512 count=1 of=/dev/null"
+
+    return (b"printf '%s_%s\\n' PBP ACCESS && stat -c '%s' " + device + b" " + device + b"p2 "
+            b"|| echo STAT_FAILED && " + read(b"") + b" || echo BUSY_DISK && "
+            + read(b"p2") + b" || echo BUSY_ROOT && " + read(b"p0")
+            + b" && printf '%s_%s\\n' PBP ACCESS_END && ")
+
+
+def nvme_access_verified(serial, device, sizes):
+    _, start, rest = serial.partition(b"\nPBP_ACCESS\n")
+    output, end, _ = rest.partition(b"\nPBP_ACCESS_END\n")
+    if not start or not end:
+        return False
+    lines = output.splitlines()
+    expected = [str(size).encode() for size in sizes]
+    for path, marker in [(device, b"BUSY_DISK"), (device + b"p2", b"BUSY_ROOT")]:
+        expected += [b"dd: failed to open '" + path + b"': No record locks available", marker]
+    return (lines[:len(expected)] == expected and output.count(b"512 bytes copied") == 1
+            and b"512 bytes copied" in lines[-1])
+
+
 def nvme_error_verified(serial, healthy, failed, mode):
     """Require a real failed read and a surviving, independently listed root."""
     before, start, rest = serial.partition(b"\nPBP_DISKS\n")
@@ -292,6 +316,8 @@ def main():
                         help="limit the boot drive to 128 I/O queue entries and 128 KiB commands")
     probe.add_argument("--nvme-probe", choices=("error", "timeout", "mixed", "metadata"),
                        help="test isolation of failed or unsupported NVMe namespaces")
+    probe.add_argument("--nvme-access", action="store_true",
+                       help="check sizes and exclusive access on a standard NVMe root image")
     park_fault = parser.add_mutually_exclusive_group()
     park_fault.add_argument("--missed-ipi", action="store_true",
                             help="first expect a cancelled round on a test-only missed-park-ipi kernel")
@@ -345,8 +371,8 @@ def main():
         parser.error("Multi-boot checks run unattended and cannot use a debugger")
     if (args.slot_test or args.migration_test or args.install_test) and args.disk != "nvme":
         parser.error("Slot checks require NVMe")
-    if (args.nvme_probe or args.nvme_limits) and args.disk != "nvme":
-        parser.error("--nvme-probe and --nvme-limits require NVMe")
+    if (args.nvme_probe or args.nvme_limits or args.nvme_access) and args.disk != "nvme":
+        parser.error("NVMe probes require --disk nvme")
     if args.gdb_port is not None and not 1 <= args.gdb_port <= 65535:
         parser.error("GDB port must be in 1..65535")
     if args.gdb_wait and args.gdb_port is None and not args.gdb_pipe:
@@ -363,6 +389,15 @@ def main():
 def boot(args, *, change=None):
     args.output.mkdir(parents=True, exist_ok=True)
     image = change.image if change else args.image
+    if args.nvme_access:
+        from persistent_image import partitions
+        table = json.loads(subprocess.check_output(["sfdisk", "--json", image]))["partitiontable"]
+        length = image.stat().st_size
+        partitions(table, length)
+        if [p.get("name") for p in table["partitions"]] != ["BIOS", "EFI", "REDOX"]:
+            raise ValueError("--nvme-access expects BIOS, EFI and REDOX in that order")
+        sizes = (length, table["partitions"][2]["size"] * table["sectorsize"])
+        device = f"/scheme/disk.pci-0000-00-{args.pci_slot:02x}.0-nvme/1".encode()
     drive = f"if=none,id=redox,file={str(image).replace(',', ',,')},format=raw"
     if not change:
         drive += ",snapshot=on"
@@ -504,6 +539,8 @@ def boot(args, *, change=None):
                         if args.package_test:
                             prefix = (b"printf '%s_%s\\n' PBP PACKAGES && pkg --yes list && "
                                       b"printf '%s_%s\\n' PBP PACKAGES_END && ")
+                        if args.nvme_access:
+                            prefix = nvme_access_command(device)
                         if args.nvme_probe:
                             prefix = (b"printf '%s_%s\\n' PBP DISKS && ls -1 /scheme && "
                                       b"printf '%s_%s\\n' PBP DISKS_END && ")
@@ -602,6 +639,8 @@ def boot(args, *, change=None):
         limitations.append("Incomplete CPU parking or an unexpected system suspend.")
     if args.nvme_probe and not nvme_error_verified(clean, good_disk, bad_disk, args.nvme_probe):
         limitations.append("Missing NVMe probe evidence or unexpected disk publication.")
+    if args.nvme_access and not nvme_access_verified(clean, device, sizes):
+        limitations.append("Incorrect NVMe sizes, locks or sibling partition access.")
     if args.nvme_limits and (b"Max transfer per command: 128 KiB (MDTS 5)" not in clean
                              or b"nvmed: I/O queue entries SQ=64 CQ=128" not in clean):
         limitations.append("Missing NVMe transfer or queue limits.")
@@ -649,6 +688,7 @@ def boot(args, *, change=None):
         "test": ("static userspace yield/register probe" if args.yield_probe else
                  "shared high interrupt delivery and mask checks" if args.irq_test else
                  "timer, SPI 287 and repeated timer wake from light sleep" if args.freeze_test else
+                 "mounted NVMe disk sizes and exclusive access" if args.nvme_access else
                  "secondary NVMe namespace checks and healthy root isolation" if args.nvme_probe else
                  "two CPU park/restart cycles, resume count, uname and timed sleep" if args.park_test else
                  "installed package list, uname and timed sleep" if args.package_test else
@@ -664,6 +704,7 @@ def boot(args, *, change=None):
         "shared_irqs_verified": list(irq.IDS) if success and args.irq_test else [],
         "freeze_wake_verified": ["timer", "SPI 287", "timer"] if success and args.freeze_test else [],
         "nvme_probe_verified": args.nvme_probe if success else None,
+        "nvme_access_verified": success and args.nvme_access,
         "nvme_limits_verified": success and args.nvme_limits,
         "installed_packages": packages,
         "verified_slots": slot_result,

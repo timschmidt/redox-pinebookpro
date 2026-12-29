@@ -149,6 +149,22 @@ class BootReports(unittest.TestCase):
         self.assertFalse(probe.verified(spi + timer + timer + b"PBP_RESUMES\n0\n"))
         self.assertFalse(probe.verified(log + b"SYSTEM_SUSPEND entry=0x1234"))
 
+    def test_mounted_nvme_requires_correct_sizes_and_both_conflicts(self):
+        verify = runner["nvme_access_verified"]
+        path = b"/scheme/disk.test/1"
+        log = (b"\nPBP_ACCESS\n536870912\n400556032\n"
+               b"dd: failed to open '/scheme/disk.test/1': No record locks available\nBUSY_DISK\n"
+               b"dd: failed to open '/scheme/disk.test/1p2': No record locks available\nBUSY_ROOT\n"
+               b"1+0 records in\n1+0 records out\n512 bytes copied, 0.02 s, 25 kB/s\n"
+               b"PBP_ACCESS_END\n")
+        sizes = (536870912, 400556032)
+        self.assertTrue(verify(log, path, sizes))
+        self.assertFalse(verify(log, path, sizes[::-1]))
+        for token in (b"536870912", b"400556032", b"BUSY_DISK", b"BUSY_ROOT", b"1p2",
+                      b"No record locks available", b"512 bytes copied", b"PBP_ACCESS_END"):
+            with self.subTest(token=token):
+                self.assertFalse(verify(log.replace(token, b""), path, sizes))
+
     def test_offline_nvme_needs_one_error_and_no_published_scheme(self):
         verify = runner["nvme_error_verified"]
         log = (b"Serial: PBPFAIL\nnvmed: first read OK on good/1\n"
