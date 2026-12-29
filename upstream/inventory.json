@@ -42,8 +42,8 @@
   "kernel": {
     "snapshot": "kernel",
     "base": "8f0e965e99856fc6215294663fa1a9d1018a7eb2",
-    "tip": "a3b845feaa4c1d33368d0c7157ced447f7522950",
-    "changes": 116,
+    "tip": "4295970a2f2528edcf54fba3f91928dafee72867",
+    "changes": 117,
     "claude_trailers": 98,
     "group": "downstream"
   },

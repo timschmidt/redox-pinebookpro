@@ -243,15 +243,14 @@ pub(crate) fn freeze(seconds: u8, wake: Option<u32>) -> Result<(u64, bool, u32)>
     let cpu = crate::cpu_id().get() as usize;
     let freq = u64::from(config.clk_freq);
     let span = freq * u64::from(seconds);
-    // No scheduler tick is due with the other CPUs parked. Without a
-    // wake SPI we can sleep until the deadline. TVAL is signed, so split
-    // long waits on platforms with a high counter frequency.
-    let step = if wake.is_some() {
-        2 * u64::from(config.reload_count)
-    } else {
-        i32::MAX as u64
-    };
-    let result = irqchip::idle::with_timer(config.hwirq, wake, |signalled| {
+    let result = irqchip::idle::with_timer(config.hwirq, wake, |signalled, poll| {
+        // TVAL is signed. Only poll if the chosen interrupt cannot
+        // wake this CPU directly with the scheduler suspended.
+        let step = if poll {
+            2 * u64::from(config.reload_count)
+        } else {
+            i32::MAX as u64
+        };
         let start = counter();
         let mut waits = 0;
         loop {

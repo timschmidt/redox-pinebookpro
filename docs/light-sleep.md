@@ -201,6 +201,28 @@ sleep. Repeat with `--cpus 1` to exercise the path without an AP trampoline.
 See the [parking tests](../README.md#boot-test-an-image-without-the-board)
 for separate interrupt loss and late shutdown fixtures.
 
+### Direct interrupt wake
+
+The basic test above watches an unclaimed SPI, exercising the polling
+fallback. To test a driver-owned level interrupt, use a probe copy
+created from the same checkout.
+
+```sh
+scripts/check-image.py --redox "$work/redox" --profile minimal \
+    --qemu-copy "$work/wake.img"
+scripts/test-redox-qemu.py --image "$work/wake.img" --firmware "$efi" \
+    --cpus 6 --freeze-test --wake-irq --output "$work/wake-irq"
+```
+
+The guest requests SPIs 286 and 287 and selects only 287 for wake.
+QEMU raises 286, waits 150 ms, then raises 287. The guest must receive
+each IRQ exactly once and acknowledge both after the host lowers the
+lines. On GICv3 the host also reads back both priorities and checks
+that both interrupts stay active until acknowledged. A six-core run
+took 30 WFI entries for the interrupt wait before direct wake and one
+afterwards. The tests with ACPI and the device tree both passed on
+GICv2 and GICv3. See `wake_irq_delivery_verified` and `freeze_waits`.
+
 ## Firmware suspend in QEMU
 
 To cover the boot CPU's physical resume entry and PSCI
@@ -384,8 +406,13 @@ limit and one wait with the dedicated deadline. The four-core GICv2
 test also took one wait. See `freeze_waits` in the probe result.
 This counts WFI entries and does not measure battery savings.
 
-The kernel checks the optional `wake-spi=ID` for pending or active
-state at intervals of about 20 ms. Device drivers retain ownership
+If `wake-spi=ID` selects a driver-enabled level interrupt routed to the
+boot CPU, the kernel raises its priority for the wait and restores the
+previous setting on exit. The same disable, priority change and enable
+sequence applies to the SPI. See [Arm GIC architecture, section 4.8.8](https://documentation-service.arm.com/static/67eaa4d098aa3c3b6eea7351#page=83).
+Lines that are disabled, edge-triggered, pending, active or routed
+elsewhere keep their settings. The kernel checks their pending or
+active state about every 20 ms. Device drivers retain ownership
 of acknowledgement and completion. Normal timer delivery is rearmed
 immediately after the wait.
 

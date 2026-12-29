@@ -153,6 +153,46 @@ class FreezeProbe(IrqProbe):
         return True
 
 
+class OwnedWakeProbe(FreezeProbe):
+    """Exercise WFI with a driver listening on two level-triggered lines."""
+
+    def __init__(self, channel, gic_version, cpus):
+        super().__init__(channel, gic_version, cpus)
+        self.steps[1] = (b"\nPBP_WAKE_HELD\n", 0)
+
+    def service(self, serial, send):
+        if self.index == len(self.steps):
+            return
+        marker, level = self.steps[self.index]
+        if marker not in serial:
+            return
+        if level:
+            time.sleep(0.45)
+        if self.split_eoi:
+            # Inspect the two priority bytes in a single distributor read.
+            # Check restoration while both IRQs are still owned by the guest.
+            priorities = self.command(f"readl {self.GICD + 0x400 + 284:#x}")
+            expected = 0x40A0 if level else 0xA0A0
+            if priorities is None or priorities >> 16 != expected:
+                raise ValueError(f"unexpected wake interrupt priorities {priorities!r}")
+        for pin in (254, 255):
+            if not level and self.split_eoi:
+                self.check_state(pin + 32, True, True)
+            self.command(f"set_irq_in {self.gic} unnamed-gpio-in {pin} {level}")
+            if level and pin == 254:
+                # A non-wake SPI at ordinary priority must not keep WFI returning.
+                time.sleep(0.15)
+        if not level:
+            send(b"go\r")
+        self.index += 1
+
+    def verified(self, serial):
+        return (super().verified(serial)
+                and int(self.measurements(serial)[1][2]) <= 4
+                and re.findall(rb"^PBP_WAKE_(\w+)$", serial, re.MULTILINE)
+                == [b"HELD", b"DELIVERED"])
+
+
 def nvme_access_command(device, sibling_size):
     """Probe the standard three-partition image while RedoxFS holds its root."""
     def read(suffix):
@@ -445,6 +485,8 @@ def main():
                         help="with --suspend-test, check OHCI keyboard LEDs and EHCI reads before and after wake")
     probe.add_argument("--freeze-test", action="store_true",
                        help="exercise timer and SPI wake from bounded light sleep")
+    parser.add_argument("--wake-irq", action="store_true",
+                        help="with --freeze-test, check direct wake and IRQ delivery using --qemu-copy")
     parser.add_argument("--nvme-limits", action="store_true",
                         help="limit the boot drive to 128 I/O queue entries and 128 KiB commands")
     probe.add_argument("--nvme-probe", choices=("error", "timeout", "mixed", "metadata"),
@@ -503,6 +545,8 @@ def main():
     usb_test = args.usb2_test or args.usb3_test
     if usb_test and not args.suspend_test:
         parser.error("--usb2-test and --usb3-test require --suspend-test")
+    if args.wake_irq and not args.freeze_test:
+        parser.error("--wake-irq requires --freeze-test")
     if args.inhibit_test and not args.park_test:
         parser.error("--inhibit-test requires --park-test")
     if args.suspend_test:
@@ -710,6 +754,8 @@ def boot(args, *, change=None, usb_image=None):
             parent, child = (channels.enter_context(s) for s in socket.socketpair())
             parent.settimeout(5)
             probe = FreezeProbe if args.freeze_test else IrqProbe
+            if args.wake_irq:
+                probe = OwnedWakeProbe
             irq = probe(channels.enter_context(parent.makefile("rwb")), args.gic_version, args.cpus)
             fds = (child.fileno(),)
             command += ["-chardev", f"socket,id=qt,fd={fds[0]}", "-qtest", "chardev:qt"]
@@ -794,6 +840,8 @@ def boot(args, *, change=None, usb_image=None):
                                         b"test -f /scheme/sys/trial_ok && test -s /scheme/sys/resume_count && ")
                             timer = b"printf 'timeout=1' | cat > /scheme/sys/freeze && "
                             early_wake = b"printf 'timeout=5 wake-spi=287' | cat > /scheme/sys/freeze && "
+                            if args.wake_irq:
+                                early_wake = b"port-check-irq --qemu-freeze && "
                             prefix = (controls + timer + early_wake + timer
                                       + b"printf '%s_%s\\n' PBP RESUMES && cat /scheme/sys/resume_count && ")
                         if slot_probe:
@@ -911,7 +959,11 @@ def boot(args, *, change=None, usb_image=None):
                              or b"nvmed: I/O queue entries SQ=64 CQ=128" not in clean):
         limitations.append("Missing NVMe transfer or queue limits.")
     if irq is not None and not irq.verified(clean):
-        limitations.append(irq_error or f"IRQ probe stopped after {irq.index} of {len(irq.steps)} steps.")
+        detail = f"IRQ probe reached {irq.index} of {len(irq.steps)} steps."
+        if args.freeze_test:
+            waits = [int(row[2]) for row in FreezeProbe.measurements(clean)]
+            detail += f" Check wake order, IRQ delivery, CPU restarts and WFI counts {waits}."
+        limitations.append(irq_error or detail)
     packages = package_inventory(clean) if args.package_test else None
     if args.package_test and packages is None:
         limitations.append("Missing or incomplete guest package inventory.")
@@ -984,6 +1036,7 @@ def boot(args, *, change=None, usb_image=None):
         "compiler_script_sha256": toolchain_sha256,
         "shared_irqs_verified": list(irq.IDS) if success and args.irq_test else [],
         "freeze_wake_verified": ["timer", "SPI 287", "timer"] if success and args.freeze_test else [],
+        "wake_irq_delivery_verified": bool(success and args.wake_irq),
         "freeze_waits": ([int(row[2]) for row in FreezeProbe.measurements(clean)]
                          if args.freeze_test else []),
         "nvme_probe_verified": args.nvme_probe if success else None,

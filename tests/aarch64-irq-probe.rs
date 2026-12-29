@@ -67,10 +67,32 @@ fn counts(id: u32) -> (usize, usize) {
     (count.parse().unwrap(), field.parse().unwrap())
 }
 
+// Two unrelated level-triggered SPIs. The ordinary interrupt must
+// remain pending until the selected line wakes the BSP. Neither may be
+// acknowledged on behalf of this process.
+fn freeze(dir: &Path) {
+    let before = [counts(286), counts(287)];
+    let normal = shared(dir, 286);
+    let wake = shared(dir, 287);
+    fs::write("/scheme/sys/freeze", b"timeout=5 wake-spi=287").unwrap();
+    let first = pending(&normal);
+    let second = pending(&wake);
+    assert_eq!(first, before[0].0 + 1);
+    assert_eq!(second, before[1].0 + 1);
+    println!("PBP_WAKE_HELD");
+    wait_host();
+    ack(&normal, first);
+    ack(&wake, second);
+    for (id, (scheme, hardware)) in [286, 287].into_iter().zip(before) {
+        assert_eq!(counts(id), (scheme + 1, hardware + 1));
+    }
+    println!("PBP_WAKE_DELIVERED");
+}
+
 fn main() {
     let pins = match std::env::args().nth(1).as_deref() {
         Some("--qemu-v2") => true,
-        Some("--qemu-v3") => false,
+        Some("--qemu-v3" | "--qemu-freeze") => false,
         _ => panic!("requires a QEMU test harness"),
     };
     let dirs: Vec<_> = fs::read_dir("/scheme/irq")
@@ -85,6 +107,9 @@ fn main() {
         .collect();
     assert_eq!(dirs.len(), 1);
     let dir = &dirs[0];
+    if std::env::args().nth(1).as_deref() == Some("--qemu-freeze") {
+        return freeze(dir);
+    }
     let phandle: u32 = dir
         .file_name()
         .unwrap()

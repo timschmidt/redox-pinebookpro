@@ -1,0 +1,184 @@
+diff --git a/src/arch/aarch64/device/generic_timer.rs b/src/arch/aarch64/device/generic_timer.rs
+index f6596aa50f773212c3d98b17b4d946e06d00ea67..a3b0f277489d2089bd66b65f4a993796f62c4bcd 100644
+--- a/src/arch/aarch64/device/generic_timer.rs
++++ b/src/arch/aarch64/device/generic_timer.rs
+@@ -243,15 +243,14 @@ pub(crate) fn freeze(seconds: u8, wake: Option<u32>) -> Result<(u64, bool, u32)>
+     let cpu = crate::cpu_id().get() as usize;
+     let freq = u64::from(config.clk_freq);
+     let span = freq * u64::from(seconds);
+-    // No scheduler tick is due with the other CPUs parked. Without a
+-    // wake SPI we can sleep until the deadline. TVAL is signed, so split
+-    // long waits on platforms with a high counter frequency.
+-    let step = if wake.is_some() {
+-        2 * u64::from(config.reload_count)
+-    } else {
+-        i32::MAX as u64
+-    };
+-    let result = irqchip::idle::with_timer(config.hwirq, wake, |signalled| {
++    let result = irqchip::idle::with_timer(config.hwirq, wake, |signalled, poll| {
++        // TVAL is signed. Only poll if the chosen interrupt cannot
++        // wake this CPU directly with the scheduler suspended.
++        let step = if poll {
++            2 * u64::from(config.reload_count)
++        } else {
++            i32::MAX as u64
++        };
+         let start = counter();
+         let mut waits = 0;
+         loop {
+diff --git a/src/arch/aarch64/device/irqchip/idle.rs b/src/arch/aarch64/device/irqchip/idle.rs
+index 65f3dfac6104482bf811489374e9fa62cb96e3b8..6d7b14ddd9583c2a564d6854924fd9cfeaac2cf9 100644
+--- a/src/arch/aarch64/device/irqchip/idle.rs
++++ b/src/arch/aarch64/device/irqchip/idle.rs
+@@ -1,6 +1,6 @@
+-//! Temporarily admit only the architected timer while the BSP waits in
+-//! WFI. Interrupts stay masked in DAIF. Do not acknowledge or deactivate
+-//! any pending peripheral IRQs on behalf of their drivers.
++//! Admit the architected timer and an optional local wake SPI during WFI.
++//! Keep interrupts masked in DAIF. Drivers retain responsibility for
++//! acknowledging and completing every peripheral interrupt.
+ 
+ use core::arch::asm;
+ use core::ptr::{read_volatile, write_volatile};
+@@ -13,7 +13,7 @@ const ACTIVE: usize = 0x300;
+ const PRIORITY: usize = 0x400;
+ 
+ // Both drivers initialize all priorities to 0xa0.
+-const TIMER_PRIORITY: u8 = 0x40;
++const WAKE_PRIORITY: u8 = 0x40;
+ const IDLE_MASK: u32 = 0x80;
+ 
+ /// A validated view of the current CPU's GIC. The BSP owns it for the
+@@ -64,31 +64,66 @@ impl Local {
+         sync();
+     }
+ 
+-    fn priority(&self, ppi: u32) -> u8 {
+-        unsafe { read_volatile((self.private + PRIORITY + ppi as usize) as *const u8) }
++    fn bank(&self, irq: u32) -> usize {
++        if irq < 32 { self.private } else { self.dist }
+     }
+ 
+-    fn set_priority(&self, ppi: u32, priority: u8) -> bool {
+-        // Disable just this PPI while changing priority. The priority of
+-        // an enabled, already pending interrupt can remain unchanged.
+-        let bit = 1 << ppi;
+-        unsafe { write_volatile((self.private + DISABLE) as *mut u32, bit) };
++    fn enabled(&self, irq: u32) -> bool {
++        let offset = ENABLE + (irq / 32) as usize * 4;
++        read(self.bank(irq), offset) & (1 << (irq % 32)) != 0
++    }
++
++    fn priority(&self, irq: u32) -> u8 {
++        unsafe { read_volatile((self.bank(irq) + PRIORITY + irq as usize) as *const u8) }
++    }
++
++    fn set_priority(&self, irq: u32, priority: u8) -> bool {
++        // Only used for enabled interrupts. Changing the priority of
++        // an enabled, already pending interrupt can leave it unchanged.
++        let base = self.bank(irq);
++        let offset = (irq / 32) as usize * 4;
++        let bit = 1 << (irq % 32);
++        unsafe { write_volatile((base + DISABLE + offset) as *mut u32, bit) };
+         sync();
+         let ready = match self.interface {
+             Interface::V2 { .. } => true,
+             Interface::V3 { redistributor } => {
+-                // GICR_CTLR.RWP covers the preceding ICENABLER write.
+-                (0..100_000).any(|_| read(redistributor, 0) & (1 << 3) == 0)
++                // GICR_CTLR and GICD_CTLR use different RWP bits.
++                let (ctlr, rwp) = if irq < 32 { (redistributor, 3) } else { (self.dist, 31) };
++                (0..100_000).any(|_| read(ctlr, 0) & (1 << rwp) == 0)
+             }
+         };
+-        let disabled = ready && read(self.private, ENABLE) & bit == 0;
++        let disabled = ready && !self.enabled(irq);
+         if disabled {
+-            unsafe { write_volatile((self.private + PRIORITY + ppi as usize) as *mut u8, priority) };
++            unsafe { write_volatile((base + PRIORITY + irq as usize) as *mut u8, priority) };
+             sync();
+         }
+-        unsafe { write_volatile((self.private + ENABLE) as *mut u32, bit) };
++        unsafe { write_volatile((base + ENABLE + offset) as *mut u32, bit) };
+         sync();
+-        disabled && self.priority(ppi) == priority && read(self.private, ENABLE) & bit != 0
++        disabled && self.priority(irq) == priority && self.enabled(irq)
++    }
++
++    /// Leave disabled, edge-triggered, active and remotely routed lines
++    /// untouched. Those can still be observed by polling pending state.
++    fn local_wake(&self, spi: u32) -> bool {
++        let config = read(self.dist, 0xc00 + (spi / 16) as usize * 4);
++        if !self.enabled(spi) || self.signalled(spi) || config & (2 << ((spi % 16) * 2)) != 0 {
++            return false;
++        }
++        match self.interface {
++            Interface::V2 { .. } => {
++                let address = self.dist + 0x800 + spi as usize;
++                let targets = unsafe { read_volatile(address as *const u8) };
++                super::gic::current_cpu_target_mask() == Some(targets)
++            }
++            Interface::V3 { .. } => {
++                let address = self.dist + 0x6000 + spi as usize * 8;
++                let route = unsafe { read_volatile(address as *const u64) };
++                // Include IRM. One-of-N routing cannot guarantee this CPU.
++                let mask = super::gicv3_regs::MPIDR_AFFINITY_MASK | (1 << 31);
++                super::gicv3::target_for(crate::percpu::PercpuBlock::current()) == Some(route & mask)
++            }
++        }
+     }
+ 
+     fn signalled(&self, spi: u32) -> bool {
+@@ -98,12 +133,12 @@ impl Local {
+     }
+ }
+ 
+-/// Run a bounded wait with the current timer as the only high-priority
+-/// interrupt. The callback may observe a selected shared interrupt.
++/// Prioritize the current timer and, where possible, a selected SPI.
++/// The callback receives the pending test and whether polling is needed.
+ pub(crate) fn with_timer<T>(
+     ppi: u32,
+     wake: Option<u32>,
+-    wait: impl FnOnce(&dyn Fn() -> bool) -> T,
++    wait: impl FnOnce(&dyn Fn() -> bool, bool) -> T,
+ ) -> Result<T> {
+     let local = if super::gicv3::active() {
+         super::gicv3::idle_registers()?
+@@ -117,18 +152,29 @@ pub(crate) fn with_timer<T>(
+     }
+     let priority = local.priority(ppi);
+     let mask = local.mask();
+-    if read(local.private, ENABLE) & (1 << ppi) == 0 || u32::from(priority) >= mask {
++    if !local.enabled(ppi) || u32::from(priority) >= mask {
+         return Err(Error::new(EIO));
+     }
+     let mut result = Err(Error::new(EIO));
+-    if local.set_priority(ppi, TIMER_PRIORITY) {
+-        local.set_mask(IDLE_MASK);
+-        if local.mask() == IDLE_MASK {
+-            result = Ok(wait(&|| wake.is_some_and(|spi| local.signalled(spi))));
++    let mut restored = true;
++    if local.set_priority(ppi, WAKE_PRIORITY) {
++        let direct = wake.filter(|&spi| local.local_wake(spi))
++            .map(|spi| (spi, local.priority(spi)));
++        if direct.is_none_or(|(spi, _)| local.set_priority(spi, WAKE_PRIORITY)) {
++            local.set_mask(IDLE_MASK);
++            if local.mask() == IDLE_MASK {
++                result = Ok(wait(
++                    &|| wake.is_some_and(|spi| local.signalled(spi)),
++                    wake.is_some() && direct.is_none(),
++                ));
++            }
++            local.set_mask(mask);
++        }
++        if let Some((spi, priority)) = direct {
++            restored = local.set_priority(spi, priority);
+         }
+-        local.set_mask(mask);
+     }
+-    if !local.set_priority(ppi, priority) || local.mask() != mask {
++    if !local.set_priority(ppi, priority) || !restored || local.mask() != mask {
+         return Err(Error::new(EIO));
+     }
+     result

@@ -122,6 +122,7 @@ Base `8f0e965e99856fc6215294663fa1a9d1018a7eb2`. [Replay manifest](series.json).
 | [115](115-diagnostic-pl011.patch) | Select the correct lock-free status register on PL011 and DesignWare UARTs (Codex) | 3ef84ec37 |
 | [116](116-wait-for-idle.patch) | Let short driver activity settle before AArch64 suspend (Codex) | dbe53b8cd |
 | [117](117-freeze-deadline.patch) | Avoid periodic timer wakes during deadline-only light sleep (Codex) | a3b845fea |
+| [118](118-freeze-irq.patch) | Wake directly on a selected local SPI during light sleep (Codex) | 4295970a2 |
 
 ### Review note for 100
 
@@ -336,3 +337,7 @@ Physical deep sleep remains unverified on this revision.
 ### Review note for 117
 
 With a one-second timeout, QEMU virt used to enter WFI 49 to 50 times. The new timer path did so once before and after a wake-SPI cycle on one and six CPUs with GICv3 and four CPUs with GICv2. The scheduler and ordinary sleeper timer keep their existing bounds. Battery impact is unmeasured.
+
+### Review note for 118
+
+With DAIF masked, a level-triggered wake source can end WFI without kernel acknowledgement. The guest test claims two high SPIs, leaves the first pending, wakes on the second and completes each exactly once. On QEMU GICv3 the host also reads both priorities back. One wait replaced 30 for a 600 ms wake. ACPI and device-tree trials pass with both GIC versions. Physical GPIO0 wake remains unverified.

@@ -209,6 +209,18 @@ class BootReports(unittest.TestCase):
         self.assertFalse(probe.verified(spi + timer + timer + b"PBP_RESUMES\n0\n"))
         self.assertFalse(probe.verified(log + b"SYSTEM_SUSPEND entry=0x1234"))
 
+    def test_direct_wake_requires_both_driver_deliveries_and_no_periodic_poll(self):
+        probe = runner["OwnedWakeProbe"](None, "3", 6)
+        timer = b"suspend: freeze ended by timer after 1000 ms, 1 waits, 5 of 5 CPUs restarted\n"
+        spi = timer.replace(b"timer", b"interrupt").replace(b"1000", b"600")
+        log = timer + spi + b"PBP_WAKE_HELD\nPBP_WAKE_DELIVERED\n" + timer + b"PBP_RESUMES\n0\n"
+        probe.index = 2
+        self.assertTrue(probe.verified(log))
+        for old, new in [(b"600 ms, 1 waits", b"600 ms, 30 waits"),
+                         (b"PBP_WAKE_HELD\n", b""), (b"PBP_WAKE_DELIVERED", b""),
+                         (b"PBP_WAKE_HELD", b"PBP_WAKE_DELIVERED\nPBP_WAKE_HELD")]:
+            self.assertFalse(probe.verified(log.replace(old, new)))
+
     def test_input_probe_requires_both_stages_before_shell_success(self):
         verified = runner["input_verified"]
         log = b"PBP_INPUT_CLOSE\nPBP_INPUT_OK\nPBP_SHELL_OK\n"

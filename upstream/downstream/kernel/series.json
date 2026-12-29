@@ -1,6 +1,6 @@
 {
   "base": "8f0e965e99856fc6215294663fa1a9d1018a7eb2",
-  "tree": "48d000305889da30613549f3ee8f024dcfb333fa",
+  "tree": "f67c55a83027ef916749b3d126140664f66fad02",
   "patches": [
     {
       "file": "001-cpu-discovery-boot-interrupts-and-time.patch",
@@ -703,6 +703,12 @@
       "file": "117-freeze-deadline.patch",
       "source": [
         "a3b845feaa4c1d33368d0c7157ced447f7522950"
+      ]
+    },
+    {
+      "file": "118-freeze-irq.patch",
+      "source": [
+        "4295970a2f2528edcf54fba3f91928dafee72867"
       ]
     }
   ]
