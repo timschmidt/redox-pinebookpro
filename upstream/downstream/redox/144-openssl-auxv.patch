@@ -1,0 +1,33 @@
+diff --git a/recipes/libs/openssl3/auxv.patch b/recipes/libs/openssl3/auxv.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..0ccce6f9ac5dba8b91800bace0ec80b96cd8ab36
+--- /dev/null
++++ b/recipes/libs/openssl3/auxv.patch
+@@ -0,0 +1,14 @@
++--- a/crypto/armcap.c
+++++ b/crypto/armcap.c
++@@ -71,6 +71,11 @@
++ #include <sys/auxv.h>
++ #define OSSL_IMPLEMENT_GETAUXVAL
++ #endif
+++#elif defined(__redox__) && defined(__aarch64__) && defined(__has_include)
+++# if __has_include(<sys/auxv.h>)
+++#  include <sys/auxv.h>
+++#  define OSSL_IMPLEMENT_GETAUXVAL
+++# endif
++ #elif defined(__ANDROID_API__)
++ /* see https://developer.android.google.cn/ndk/guides/cpu-features */
++ #if __ANDROID_API__ >= 18
+diff --git a/recipes/libs/openssl3/recipe.toml b/recipes/libs/openssl3/recipe.toml
+index c93884f08e74b94dfea05b4e5f73a9af9f0fba6b..a97777849d94798cbef18ac5172476d02654b010 100644
+--- a/recipes/libs/openssl3/recipe.toml
++++ b/recipes/libs/openssl3/recipe.toml
+@@ -4,7 +4,7 @@ description = "Library for SSL/TLS (API version 3.x)"
+ [source]
+ tar = "https://github.com/openssl/openssl/releases/download/openssl-3.5.9/openssl-3.5.9.tar.gz"
+ blake3 = "be2f7530fe5cd02a06e67d8916e6574f1c53b8071393aae2364b4ed817cf0354"
+-patches = [ "redox.patch" ]
++patches = [ "redox.patch", "auxv.patch" ]
+ 
+ [build]
+ template = "custom"

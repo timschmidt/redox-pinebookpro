@@ -148,6 +148,7 @@ Base `f71658dfca2b978bee55a4c19d95ab926a948c21`. [Replay manifest](series.json).
 | [141](141-rust-demo-locks.patch) | Lock the remaining Rust examples in the full system (Codex) | f52d1af20 |
 | [142](142-shared-cxx-unwind.patch) | Use the cross toolchain unwinder in every Pinebook Pro profile (Codex) | b7bbf3fae |
 | [143](143-launcher-battery.patch) | Display power scheme measurements without blocking Orbital (Codex) | b6527f54c |
+| [144](144-openssl-auxv.patch) | Use the AArch64 CPU features already exported by relibc (Codex) | 88a1ec61c |
 
 ### Review note for 119
 
@@ -428,3 +429,15 @@ Orbutils after the Wi-Fi changes. Its Rust tests cover unprofiled
 gauges, high voltage, unavailable measurements and stale data. The
 desktop cross-build and a graphical QEMU login passed. QEMU has no
 gauge. Visual verification of physical readings is still pending.
+
+### Review note for 144
+
+Please consider using the existing getauxval path in armcap.c on
+AArch64 Redox. This recipe change requires sys/auxv.h and falls back
+to the existing behavior with older headers. No algorithm is changed.
+
+With the stock recipe I saw 14 handled illegal instructions for two
+Cargo starts in a six-CPU QEMU guest. The revised libcrypto imports
+getauxval and the exceptions disappeared in three repeat boots.
+This depends on the kernel hwcap scheme entry and the corresponding
+relibc implementation. The minimal upstream delta is auxv.patch.

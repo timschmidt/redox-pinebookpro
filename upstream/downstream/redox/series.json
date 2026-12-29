@@ -1,6 +1,6 @@
 {
   "base": "f71658dfca2b978bee55a4c19d95ab926a948c21",
-  "tree": "f6b4720eb72a26657a7b391d33621c1330b9e2ec",
+  "tree": "7a732e57f99c9fe4f093c981694a6f8198b193cd",
   "patches": [
     {
       "file": "001-src-cook-script-rs.patch",
@@ -1017,6 +1017,12 @@
       "file": "143-launcher-battery.patch",
       "source": [
         "b6527f54c7385dd6fc43268c1b69c2962ee25bea"
+      ]
+    },
+    {
+      "file": "144-openssl-auxv.patch",
+      "source": [
+        "88a1ec61c781a104db9cd3842e9890b80a128679"
       ]
     }
   ]

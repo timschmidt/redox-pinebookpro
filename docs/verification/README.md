@@ -101,6 +101,18 @@ where `stage` is the unstripped relibc installation directory or an
 extracted relibc package. Both modes passed in QEMU. The tests also
 require an unknown entry to set ENOENT.
 
+### CPU feature discovery
+
+Starting Cargo twice on the first full image produced 14 synchronous
+exceptions in the kernel log. The program caught the signals and
+continued. Its shared OpenSSL library was probing for optional AArch64
+instructions. The Redox build now queries `getauxval(AT_HWCAP)` where
+the header is available. Check `cat /scheme/sys/hwcap` and compare
+`/scheme/sys/log` before and after `cargo --version`. In three QEMU
+trials with the rebuilt library no Cargo instruction exceptions
+appeared. The library imports `getauxval` as verified by
+`readelf -Ws /usr/lib/libcrypto.so.3`.
+
 ## Use a local binary repository
 
 Cookbook accepts `COOKBOOK_BINARY_REPO=/absolute/path/to/pkg`. The

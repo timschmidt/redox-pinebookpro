@@ -46,8 +46,8 @@
   },
   "redox": {
     "branch": "pinebookpro",
-    "revision": "b6527f54c7385dd6fc43268c1b69c2962ee25bea",
-    "tree": "32a5bc633026cb9b20844e59859fddf55fca6aeb"
+    "revision": "88a1ec61c781a104db9cd3842e9890b80a128679",
+    "tree": "ae5fe094727956d819d13146a3275a4b5485ce5c"
   },
   "relibc": {
     "branch": "pinebookpro",
