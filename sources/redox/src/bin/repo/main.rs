@@ -781,9 +781,9 @@ fn parse_args(args: Vec<String>) -> Result<(CliConfig, CliCommand, Vec<CookRecip
                 if let Some(SourceRecipe::Git { rev, branch, .. }) = &mut recipe.recipe.source {
                     *rev = Some(gitrev.clone());
                     *branch = None;
-                } else {
-                    println!(
-                        "DEBUG: Recipe {:?} contains into git rev but recipe source is not git",
+                } else if get_config().cook.verbose {
+                    eprintln!(
+                        "DEBUG: Recipe {:?} has a locked Git revision but is not using a Git source",
                         recipe.name.as_str()
                     );
                 }
@@ -849,7 +849,7 @@ fn apply_special_rules(
             if recipe.rule == "binary" && !repository.packages.contains_key(recipe.name.as_str()) {
                 if config.cook.verbose {
                     // TODO: this should be printed at fetch log, not here
-                    println!(
+                    eprintln!(
                         "DEBUG: Recipe {:?} has no binary package",
                         recipe.name.as_str()
                     );
@@ -904,7 +904,7 @@ fn apply_special_rules_by_names(
             if *rule == RecipeRule::Binary && !repository.packages.contains_key(name.as_str()) {
                 if config.cook.verbose {
                     // TODO: this should be printed at fetch log, not here
-                    println!("DEBUG: Recipe {:?} has no binary package", name.as_str());
+                    eprintln!("DEBUG: Recipe {:?} has no binary package", name.as_str());
                 }
                 *rule = RecipeRule::Source;
             }

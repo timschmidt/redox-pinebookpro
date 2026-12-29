@@ -1,7 +1,6 @@
 use pkg::{Package, PackageName};
 use std::{
     collections::{HashMap, HashSet},
-    fmt::Write,
     path::PathBuf,
     str::FromStr,
 };
@@ -296,6 +295,10 @@ pub fn walk_tree_entry(
         return Ok(());
     }
 
+    // Traversal order determines which parent first displays a
+    // dependency shared between multiple recipes.
+    let mut dependencies: Vec<_> = dependencies.into_iter().collect();
+    dependencies.sort_unstable();
     let deps_count = dependencies.len();
     let child_prefix = if is_last { "    " } else { "│   " };
     for (i, dep_name) in dependencies.iter().enumerate() {
@@ -349,25 +352,17 @@ fn display_path_fn(item: TreeItem) -> Result<bool> {
     Ok(false)
 }
 
+fn csv_names<'a>(names: impl Iterator<Item = &'a PackageName>) -> String {
+    let mut names: Vec<_> = names.map(|n| n.as_str()).collect();
+    names.sort_unstable();
+    names.join(";")
+}
+
 fn display_csv_fn(item: TreeItem) -> Result<bool> {
     // name, path, status, dependencies, dependents
     if item.entry.is_valid() {
-        let mut deps = String::new();
-        let mut depz = String::new();
-        for dep in item.dependencies.unwrap() {
-            if !deps.is_empty() {
-                let _ = deps.write_char(';');
-            }
-            let _ = deps.write_str(dep.as_str());
-        }
-        if let Some(dependents) = item.dependents {
-            for dep in dependents {
-                if !depz.is_empty() {
-                    let _ = depz.write_char(';');
-                }
-                let _ = depz.write_str(dep.as_str());
-            }
-        }
+        let deps = csv_names(item.dependencies.into_iter().flatten().copied());
+        let depz = csv_names(item.dependents.into_iter().flatten());
         println!(
             "{},{},{:?},{},{}",
             item.recipe.name.as_str(),
@@ -439,4 +434,13 @@ pub fn walk_file_tree(
 
 pub fn format_size(bytes: u64) -> String {
     redox_installer::format_bytes(bytes)
+}
+
+#[cfg(test)]
+#[test]
+fn dependency_fields_are_stable() {
+    let names = ["xz", "bzip2", "libc"].map(|n| PackageName::new(n).unwrap());
+    assert_eq!(csv_names(names.iter()), "bzip2;libc;xz");
+    assert_eq!(csv_names(names.iter().rev()), "bzip2;libc;xz");
+    assert!(csv_names(std::iter::empty()).is_empty());
 }

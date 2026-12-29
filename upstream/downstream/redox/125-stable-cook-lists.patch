@@ -1,0 +1,105 @@
+diff --git a/src/bin/repo/main.rs b/src/bin/repo/main.rs
+index 8d9a07a48f256a75f94b6e7ee5ba8cf7adb78c05..24a310bb3dcc252336c26d67817d93bb2c56d7c5 100644
+--- a/src/bin/repo/main.rs
++++ b/src/bin/repo/main.rs
+@@ -781,9 +781,9 @@ fn parse_args(args: Vec<String>) -> Result<(CliConfig, CliCommand, Vec<CookRecip
+                 if let Some(SourceRecipe::Git { rev, branch, .. }) = &mut recipe.recipe.source {
+                     *rev = Some(gitrev.clone());
+                     *branch = None;
+-                } else {
+-                    println!(
+-                        "DEBUG: Recipe {:?} contains into git rev but recipe source is not git",
++                } else if get_config().cook.verbose {
++                    eprintln!(
++                        "DEBUG: Recipe {:?} has a locked Git revision but is not using a Git source",
+                         recipe.name.as_str()
+                     );
+                 }
+@@ -849,7 +849,7 @@ fn apply_special_rules(
+             if recipe.rule == "binary" && !repository.packages.contains_key(recipe.name.as_str()) {
+                 if config.cook.verbose {
+                     // TODO: this should be printed at fetch log, not here
+-                    println!(
++                    eprintln!(
+                         "DEBUG: Recipe {:?} has no binary package",
+                         recipe.name.as_str()
+                     );
+@@ -904,7 +904,7 @@ fn apply_special_rules_by_names(
+             if *rule == RecipeRule::Binary && !repository.packages.contains_key(name.as_str()) {
+                 if config.cook.verbose {
+                     // TODO: this should be printed at fetch log, not here
+-                    println!("DEBUG: Recipe {:?} has no binary package", name.as_str());
++                    eprintln!("DEBUG: Recipe {:?} has no binary package", name.as_str());
+                 }
+                 *rule = RecipeRule::Source;
+             }
+diff --git a/src/cook/tree.rs b/src/cook/tree.rs
+index c1fcb6c19047e602acc7bd1fb6bd82f2c68b0f2e..12056c1763ac68c666bd902c05ef5bfea6da59ac 100644
+--- a/src/cook/tree.rs
++++ b/src/cook/tree.rs
+@@ -1,7 +1,6 @@
+ use pkg::{Package, PackageName};
+ use std::{
+     collections::{HashMap, HashSet},
+-    fmt::Write,
+     path::PathBuf,
+     str::FromStr,
+ };
+@@ -296,6 +295,10 @@ pub fn walk_tree_entry(
+         return Ok(());
+     }
+ 
++    // Traversal order determines which parent first displays a
++    // dependency shared between multiple recipes.
++    let mut dependencies: Vec<_> = dependencies.into_iter().collect();
++    dependencies.sort_unstable();
+     let deps_count = dependencies.len();
+     let child_prefix = if is_last { "    " } else { "│   " };
+     for (i, dep_name) in dependencies.iter().enumerate() {
+@@ -349,25 +352,17 @@ fn display_path_fn(item: TreeItem) -> Result<bool> {
+     Ok(false)
+ }
+ 
++fn csv_names<'a>(names: impl Iterator<Item = &'a PackageName>) -> String {
++    let mut names: Vec<_> = names.map(|n| n.as_str()).collect();
++    names.sort_unstable();
++    names.join(";")
++}
++
+ fn display_csv_fn(item: TreeItem) -> Result<bool> {
+     // name, path, status, dependencies, dependents
+     if item.entry.is_valid() {
+-        let mut deps = String::new();
+-        let mut depz = String::new();
+-        for dep in item.dependencies.unwrap() {
+-            if !deps.is_empty() {
+-                let _ = deps.write_char(';');
+-            }
+-            let _ = deps.write_str(dep.as_str());
+-        }
+-        if let Some(dependents) = item.dependents {
+-            for dep in dependents {
+-                if !depz.is_empty() {
+-                    let _ = depz.write_char(';');
+-                }
+-                let _ = depz.write_str(dep.as_str());
+-            }
+-        }
++        let deps = csv_names(item.dependencies.into_iter().flatten().copied());
++        let depz = csv_names(item.dependents.into_iter().flatten());
+         println!(
+             "{},{},{:?},{},{}",
+             item.recipe.name.as_str(),
+@@ -440,3 +435,12 @@ pub fn walk_file_tree(
+ pub fn format_size(bytes: u64) -> String {
+     redox_installer::format_bytes(bytes)
+ }
++
++#[cfg(test)]
++#[test]
++fn dependency_fields_are_stable() {
++    let names = ["xz", "bzip2", "libc"].map(|n| PackageName::new(n).unwrap());
++    assert_eq!(csv_names(names.iter()), "bzip2;libc;xz");
++    assert_eq!(csv_names(names.iter().rev()), "bzip2;libc;xz");
++    assert!(csv_names(std::iter::empty()).is_empty());
++}

@@ -129,6 +129,7 @@ Base `f71658dfca2b978bee55a4c19d95ab926a948c21`. [Replay manifest](series.json).
 | [122](122-published-repository.patch) | Refresh images after package publication (Codex) | dc80507a9 |
 | [123](123-libgmp-shared.patch) | Use the target linker flags when configuring GMP (Codex) | 8a09adff9 |
 | [124](124-binary-index-cache.patch) | Reuse the package index between online and offline builds (Codex) | dd2533124 |
+| [125](125-stable-cook-lists.patch) | Keep dependency reports ordered and separate from diagnostics (Codex) | 1f179a59e |
 
 ### Review note for 119
 
@@ -194,3 +195,15 @@ malformed TOML. Online and offline AArch64 minimal cook-list runs
 selected the same packages and dependency sets. An independent
 ordering issue in the CSV display changed two dependency names'
 positions. This change does not affect locally built repo.toml.
+
+### Review note for 125
+
+An online/offline comparison of the same plan in two invocations
+emitted xz;bzip2 and bzip2;xz. The CSV also included messages for
+Git revisions on recipes using binary packages. Sort traversal and
+both list fields and send diagnostics to stderr.
+
+Ran the 16 library tests, then five fresh cook-list processes for
+each AArch64 profile using an initial online plan and four offline
+plans. All five reports matched in each profile. Each of the 2,400
+rows contained exactly five fields.
