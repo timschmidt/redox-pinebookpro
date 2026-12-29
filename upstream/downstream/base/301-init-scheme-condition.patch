@@ -1,0 +1,79 @@
+diff --git a/init.d/20_audiod.service b/init.d/20_audiod.service
+index 572d1c9d2cf6f3126cd9184ce36339b15c511c7b..974754ce3410683f3378d55ab033dff67e96fa97 100644
+--- a/init.d/20_audiod.service
++++ b/init.d/20_audiod.service
+@@ -2,7 +2,10 @@
+ description = "Audio multiplexer"
+ requires_weak = [
+     "00_base.target",
++    "15_rk3399-audiod.service",
+ ]
++# Either PCI discovery or the board driver can supply the audio device.
++condition_scheme = "audiohw"
+ 
+ [service]
+ cmd = "audiod"
+diff --git a/init/src/scheduler.rs b/init/src/scheduler.rs
+index d42a4e5700e9e7b5dcd88aa1a4637a9e40816265..f65fe93905db80ba0f73c4fd64b920006ea997a0 100644
+--- a/init/src/scheduler.rs
++++ b/init/src/scheduler.rs
+@@ -73,7 +73,18 @@ impl Scheduler {
+                         }
+                     }
+ 
+-                    run(unit, init_config);
++                    match unit.runtime_conditions_met() {
++                        Ok(true) => run(unit, init_config),
++                        Ok(false) => {
++                            if init_config.log_debug {
++                                eprintln!("init: skipping {} (scheme absent)", unit.id.0);
++                            }
++                        }
++                        Err(err) => {
++                            eprintln!("init: cannot check schemes for {}: {err}", unit.id.0);
++                            run(unit, init_config);
++                        }
++                    }
+                 }
+             }
+         }
+diff --git a/init/src/unit.rs b/init/src/unit.rs
+index 2050651457d8e3bd37e96ad70dbd014af2b99ca2..8919c870f7bcc371a87ec40952c40211862c8577 100644
+--- a/init/src/unit.rs
++++ b/init/src/unit.rs
+@@ -125,6 +125,8 @@ pub struct UnitInfo {
+     pub condition_architecture: Option<Vec<String>>,
+     // FIXME replace this with hwd reading from the devicetree
+     pub condition_board: Option<Vec<String>>,
++    /// Check for this registered scheme after dependencies have started.
++    pub condition_scheme: Option<String>,
+ }
+ 
+ fn true_bool() -> bool {
+@@ -190,6 +192,7 @@ impl Unit {
+                     requires_weak: script.1,
+                     condition_architecture: None,
+                     condition_board: None,
++                    condition_scheme: None,
+                 },
+                 kind: UnitKind::LegacyScript { script: script.0 },
+             });
+@@ -246,4 +249,18 @@ impl Unit {
+ 
+         true
+     }
++
++    pub fn runtime_conditions_met(&self) -> io::Result<bool> {
++        let Some(name) = &self.info.condition_scheme else {
++            return Ok(true);
++        };
++        // Opening a device to test its presence can claim it or require
++        // specific access flags. Inspect the namespace instead.
++        for entry in fs::read_dir("/scheme")? {
++            if entry?.file_name() == name.as_str() {
++                return Ok(true);
++            }
++        }
++        Ok(false)
++    }
+ }

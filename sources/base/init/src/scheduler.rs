@@ -73,7 +73,18 @@ impl Scheduler {
                         }
                     }
 
-                    run(unit, init_config);
+                    match unit.runtime_conditions_met() {
+                        Ok(true) => run(unit, init_config),
+                        Ok(false) => {
+                            if init_config.log_debug {
+                                eprintln!("init: skipping {} (scheme absent)", unit.id.0);
+                            }
+                        }
+                        Err(err) => {
+                            eprintln!("init: cannot check schemes for {}: {err}", unit.id.0);
+                            run(unit, init_config);
+                        }
+                    }
                 }
             }
         }

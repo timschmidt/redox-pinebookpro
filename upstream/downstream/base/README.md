@@ -305,6 +305,7 @@ Base `9aa20b1a39cdbc55b7db23a798ef16e97ea1a198`. [Replay manifest](series.json).
 | [298](298-rk3399-i2c-progress.patch) | RK3399 I²C polling deadlines (Codex) | 7edff0660 |
 | [299](299-standalone-target-flags.patch) | Keep Redoxer target flags for redox-slot (Codex) | 4c5029640 |
 | [300](300-optional-init-tools.patch) | Handle missing overlay and sync (Codex) | 008303fb4 |
+| [301](301-init-scheme-condition.patch) | Require a registered device before starting audiod (Codex) | eb1bc15eb |
 
 ### Review note for 298
 
@@ -336,3 +337,14 @@ a failed unit in the boot log. A six-CPU boot no longer reported either
 failure. Please verify that adding an overlay still installs its files,
 failed copies still propagate and the full installation still runs sync.
 These are Ion commands.
+
+### Review note for 301
+
+The virtual board has no audio by default. Starting audiod there failed
+before it could send the scheme handle. Check the namespace after
+dependencies complete, including the RK3399 driver. A directory error
+is reported and preserves the previous behavior. Please review provider
+ordering for other architectures and late devices. This condition runs
+once at startup. QEMU skipped audiod with no hardware, and a temporary
+one-shot service conditioned on the existing sys scheme printed its
+marker. The physical audio path still needs a boot with these units.

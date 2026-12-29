@@ -1,6 +1,6 @@
 {
   "base": "9aa20b1a39cdbc55b7db23a798ef16e97ea1a198",
-  "tree": "6002481e600ac4b808ac9d7501058973894933da",
+  "tree": "8240e075fa2b2d621f6554c65a967fd48c15b753",
   "patches": [
     {
       "file": "001-hwd-only-start-pcid-when-the-device-tree-has-an-ecam-pci-host.patch",
@@ -1832,6 +1832,12 @@
       "file": "300-optional-init-tools.patch",
       "source": [
         "008303fb4afac134ff631a9b043df2a81648e30f"
+      ]
+    },
+    {
+      "file": "301-init-scheme-condition.patch",
+      "source": [
+        "eb1bc15ebddb487f4be8055816a81dc6a0a2d8f7"
       ]
     }
   ]

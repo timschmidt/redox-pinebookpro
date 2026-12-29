@@ -2,7 +2,10 @@
 description = "Audio multiplexer"
 requires_weak = [
     "00_base.target",
+    "15_rk3399-audiod.service",
 ]
+# Either PCI discovery or the board driver can supply the audio device.
+condition_scheme = "audiohw"
 
 [service]
 cmd = "audiod"

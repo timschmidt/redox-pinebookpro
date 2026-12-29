@@ -125,6 +125,8 @@ pub struct UnitInfo {
     pub condition_architecture: Option<Vec<String>>,
     // FIXME replace this with hwd reading from the devicetree
     pub condition_board: Option<Vec<String>>,
+    /// Check for this registered scheme after dependencies have started.
+    pub condition_scheme: Option<String>,
 }
 
 fn true_bool() -> bool {
@@ -190,6 +192,7 @@ impl Unit {
                     requires_weak: script.1,
                     condition_architecture: None,
                     condition_board: None,
+                    condition_scheme: None,
                 },
                 kind: UnitKind::LegacyScript { script: script.0 },
             });
@@ -245,5 +248,19 @@ impl Unit {
         }
 
         true
+    }
+
+    pub fn runtime_conditions_met(&self) -> io::Result<bool> {
+        let Some(name) = &self.info.condition_scheme else {
+            return Ok(true);
+        };
+        // Opening a device to test its presence can claim it or require
+        // specific access flags. Inspect the namespace instead.
+        for entry in fs::read_dir("/scheme")? {
+            if entry?.file_name() == name.as_str() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 }
