@@ -386,6 +386,7 @@ Base `9aa20b1a39cdbc55b7db23a798ef16e97ea1a198`. [Replay manifest](series.json).
 | [379](379-xhci-child-errno.patch) | Preserve the class driver launch error in xhcid (Codex) | 044221661 |
 | [380](380-xhci-resume.patch) | Restore the xHCI host after a system suspend (Codex) | 571293278 |
 | [381](381-xhci-pci-irq.patch) | Enable AArch64 PCI xHCI completion interrupts (Codex) | 4020b5894 |
+| [382](382-input-last-close.patch) | Release held keys and mouse buttons on producer close (Codex) | 065d33e40 |
 
 ### Review note for 298
 
@@ -1110,3 +1111,7 @@ Could you review cancellation and DMA ownership across a reset? The reactor reta
 ### Review note for 381
 
 The platform IRQ reactor can also serve the AArch64 PCI legacy line. Could you review the mask and pending-bit handling on shared interrupts? Six-CPU QEMU verified xHCI and a mounted NVMe root sharing a level-triggered SPI, including transfer completions after two PSCI wakes. Forced polling retained working input and storage on the same routing.
+
+### Review note for 382
+
+Could you review input ownership on driver exit? A guest probe pressed Shift, closed the original producer and its duplicate, then pressed A from a different keyboard. The existing scheme sent uppercase A without a Shift release. The change also keeps the other keyboard's Shift and a second mouse button down across disconnect. Four host tests, real scheme tests on one and six AArch64 CPUs and an Orbital keyboard swap passed.

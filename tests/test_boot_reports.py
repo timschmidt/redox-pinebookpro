@@ -208,6 +208,15 @@ class BootReports(unittest.TestCase):
         self.assertFalse(probe.verified(spi + timer + timer + b"PBP_RESUMES\n0\n"))
         self.assertFalse(probe.verified(log + b"SYSTEM_SUSPEND entry=0x1234"))
 
+    def test_input_probe_requires_both_stages_before_shell_success(self):
+        verified = runner["input_verified"]
+        log = b"PBP_INPUT_CLOSE\nPBP_INPUT_OK\nPBP_SHELL_OK\n"
+        self.assertTrue(verified(log))
+        for marker in log.splitlines():
+            self.assertFalse(verified(log.replace(marker, b"other")))
+            self.assertFalse(verified(log + marker + b"\n"))
+        self.assertFalse(verified(b"PBP_INPUT_OK\nPBP_INPUT_CLOSE\nPBP_SHELL_OK\n"))
+
     def test_system_suspend_requires_complete_ordered_firmware_and_disk_evidence(self):
         times = runner["suspend_times"]
         log = (b"NOTICE:  BL31: v2.16.0\nPSCI 1.1 using smc conduit from device tree\n"

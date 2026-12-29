@@ -1,6 +1,6 @@
 {
   "base": "9aa20b1a39cdbc55b7db23a798ef16e97ea1a198",
-  "tree": "6586a17b674e58f9e473d67c01e6a92e4d94d23a",
+  "tree": "df369e679c27c58082b6f0eeb6dd1227dbfc164e",
   "patches": [
     {
       "file": "001-hwd-only-start-pcid-when-the-device-tree-has-an-ecam-pci-host.patch",
@@ -2318,6 +2318,12 @@
       "file": "381-xhci-pci-irq.patch",
       "source": [
         "4020b5894de334a6d6e3a501789d3b7115bc8fe0"
+      ]
+    },
+    {
+      "file": "382-input-last-close.patch",
+      "source": [
+        "065d33e40a10a81e02dcf378ce70254e9858d04f"
       ]
     }
   ]

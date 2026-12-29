@@ -170,8 +170,17 @@ clicks the first launcher after the menu and types a 142-character
 running processes. Success requires the entire fresh name, ownership by
 `user`, the launcher and terminal running as UID 1000, both HID drivers
 and no lost completion or keyboard LED error. QEMU uses a disk snapshot.
-The output includes `login.ppm`, `desktop.ppm`, `terminal.ppm`, the serial
-log and `result.json`. The test depends on the stock desktop layout.
+The output includes `login.ppm`, `desktop.ppm`, `pointer.ppm`,
+`terminal.ppm`, the serial log and `result.json`. The test checks that
+the pointer is over the terminal launcher before clicking. It depends on
+the stock desktop layout.
+
+Add `--desktop-hotplug` to type an extra uppercase Z with Shift held.
+QMP removes that keyboard, plugs in a new one on the same connector,
+waits for a second HID driver and types the lowercase suffix. A six-CPU
+run took 99.28 s. See `desktop_hotplug_verified`. A normal unplug also
+worked with the previous input multiplexer. The descriptor test below
+isolates the case where a producer exits without reporting key-up.
 
 On December 29 the original driver twice logged a lost transfer event
 (type 32, completion code 1). Tracing showed the hardware could finish
@@ -180,6 +189,32 @@ desktop rebuild with the waiter registered before changing the cycle bit
 passed the command and ownership checks. This tests the shared xHCI
 code on QEMU PCI. The Rockchip DWC3, OHCI and built-in keyboard paths
 still require separate hardware checks.
+
+## Input device removal
+
+The `inputd` scheme tracks held scancodes and pointer buttons for each
+open producer. Last close generates releases for keys and buttons that
+no other producer still holds. This also covers forced class driver
+exit during USB controller recovery.
+
+Run on a disposable minimal image. The test opens and activates a fresh
+virtual terminal. The diagnostic copy includes the interrupt and
+inhibitor tests as well. `--irq-copy` is an alias for `--qemu-copy`.
+
+```sh
+python3 scripts/check-image.py --qemu-copy .build/producers.img
+python3 scripts/test-redox-qemu.py --cpus 6 --input-test \
+    --image .build/producers.img --output .build/producer-test
+```
+
+The probe keeps a duplicate of a producer open after pressing Shift.
+Closing only the original must leave uppercase input intact. Last close
+must deliver a Shift release before the next lowercase letter. The old
+driver sent another uppercase A with no release. The probe then overlaps
+two Shift keys and two sets of mouse buttons. It checks the exact events
+on each disconnect. Look for `PBP_INPUT_CLOSE`, `PBP_INPUT_OK` and
+`input_verified`. The six-CPU run passed in 37.26 s and the single-CPU
+run in 23.30 s.
 
 ## Use a local binary repository
 

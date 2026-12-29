@@ -31,6 +31,7 @@ use syscall::{
 };
 
 pub mod keymap;
+mod pressed;
 
 use keymap::KeymapKind;
 
@@ -79,11 +80,9 @@ struct InputScheme<'a> {
 
     active_display: ActiveDisplay,
     vts: BTreeSet<usize>,
-    super_key: bool,
+    pressed: pressed::Pressed,
     active_vt: Option<usize>,
     active_keymap: KeymapData,
-    lshift: bool,
-    rshift: bool,
     /// Caps Lock: letters as if Shift were inverted.
     caps_lock: bool,
 
@@ -101,15 +100,38 @@ impl<'a> InputScheme<'a> {
 
             active_display: ActiveDisplay::Unknown,
             vts: BTreeSet::new(),
-            super_key: false,
+            pressed: pressed::Pressed::default(),
             active_vt: None,
             // TODO: configurable init?
             active_keymap: KeymapData::new(KeymapKind::US),
-            lshift: false,
-            rshift: false,
             caps_lock: false,
             has_new_events: false,
             pending_activate: None,
+        }
+    }
+
+    fn deliver(&mut self, events: &[Event]) {
+        if events.is_empty() {
+            return;
+        }
+        if let Some(active) = self.active_vt {
+            for handle in self.handles.values_mut() {
+                if let Handle::Consumer {
+                    vt,
+                    pending,
+                    notified,
+                    ..
+                } = handle
+                {
+                    if *vt == active {
+                        for event in events {
+                            pending.extend_from_slice(event);
+                        }
+                        *notified = false;
+                        self.has_new_events = true;
+                    }
+                }
+            }
         }
     }
 
@@ -364,12 +386,11 @@ impl SchemeSync for InputScheme<'_> {
         _fcntl_flags: u32,
         _ctx: &CallerCtx,
     ) -> syscall::Result<usize> {
-        self.has_new_events = true;
-
         let handle = self.handles.get_mut(id)?;
 
         match handle {
             Handle::Control => {
+                self.has_new_events = true;
                 if buf.len() != size_of::<ControlEvent>() {
                     log::error!("control tried to write incorrectly sized command");
                     return Err(SysError::new(EINVAL));
@@ -412,28 +433,26 @@ impl SchemeSync for InputScheme<'_> {
             )
         });
 
+        let mut kept = 0;
         for i in 0..events.len() {
             let mut new_active_opt = None;
             match events[i].to_option() {
+                EventOption::Key(key) if !self.pressed.key(id, key.scancode, key.pressed) => {
+                    continue;
+                }
                 EventOption::Key(mut key_event) => match key_event.scancode {
-                    f @ orbclient::K_F1..=orbclient::K_F10 if self.super_key => {
+                    f @ orbclient::K_F1..=orbclient::K_F10
+                        if self.pressed.down(orbclient::K_SUPER) =>
+                    {
                         new_active_opt = Some((f - 0x3A) as usize);
                     }
-                    orbclient::K_F11 if self.super_key => {
+                    orbclient::K_F11 if self.pressed.down(orbclient::K_SUPER) => {
                         new_active_opt = Some(11);
                     }
-                    orbclient::K_F12 if self.super_key => {
+                    orbclient::K_F12 if self.pressed.down(orbclient::K_SUPER) => {
                         new_active_opt = Some(12);
                     }
-                    orbclient::K_SUPER => {
-                        self.super_key = key_event.pressed;
-                    }
-                    orbclient::K_LEFT_SHIFT => {
-                        self.lshift = key_event.pressed;
-                    }
-                    orbclient::K_RIGHT_SHIFT => {
-                        self.rshift = key_event.pressed;
-                    }
+                    orbclient::K_SUPER | orbclient::K_LEFT_SHIFT | orbclient::K_RIGHT_SHIFT => {}
                     orbclient::K_CAPS => {
                         if key_event.pressed {
                             self.caps_lock = !self.caps_lock;
@@ -441,7 +460,8 @@ impl SchemeSync for InputScheme<'_> {
                     }
 
                     key => {
-                        let shift = self.lshift | self.rshift;
+                        let shift = self.pressed.down(orbclient::K_LEFT_SHIFT)
+                            || self.pressed.down(orbclient::K_RIGHT_SHIFT);
                         let mut ev = self.active_keymap.get_char(key, shift);
                         if self.caps_lock {
                             // Only letters: digits and punctuation keep Shift's meaning.
@@ -455,6 +475,18 @@ impl SchemeSync for InputScheme<'_> {
                     }
                 },
 
+                EventOption::Button(button) => {
+                    let [left, middle, right] = self
+                        .pressed
+                        .pointer(id, [button.left, button.middle, button.right]);
+                    events.to_mut()[i] = orbclient::ButtonEvent {
+                        left,
+                        middle,
+                        right,
+                    }
+                    .to_event();
+                }
+
                 // Set ID for controller events
                 EventOption::ControllerAxis(mut axis_event) => {
                     //TODO: what to do with overflow?
@@ -467,46 +499,21 @@ impl SchemeSync for InputScheme<'_> {
                     events.to_mut()[i] = button_event.to_event();
                 }
 
-                _ => continue,
+                _ => {}
             }
 
+            if i != kept {
+                let event = events[i];
+                events.to_mut()[kept] = event;
+            }
+            kept += 1;
             if let Some(new_active) = new_active_opt {
                 self.switch_vt(new_active);
             }
         }
 
-        let handle = self.handles.get_mut(id)?;
-        assert!(matches!(handle, Handle::Producer));
-
-        let buf = unsafe {
-            core::slice::from_raw_parts(
-                (events.as_ptr()) as *const u8,
-                events.len() * size_of::<Event>(),
-            )
-        };
-
-        if let Some(active_vt) = self.active_vt {
-            for handle in self.handles.values_mut() {
-                match handle {
-                    Handle::Consumer {
-                        pending,
-                        notified,
-                        vt,
-                        ..
-                    } => {
-                        if *vt != active_vt {
-                            continue;
-                        }
-
-                        pending.extend_from_slice(buf);
-                        *notified = false;
-                    }
-                    _ => continue,
-                }
-            }
-        }
-
-        Ok(buf.len())
+        self.deliver(&events[..kept]);
+        Ok(events.len() * size_of::<Event>())
     }
 
     fn on_sendfd(
@@ -605,7 +612,28 @@ impl SchemeSync for InputScheme<'_> {
     }
 
     fn on_close(&mut self, id: usize) {
-        if let Handle::Consumer { vt, .. } = self.handles.remove(id).unwrap() {
+        let Some(handle) = self.handles.remove(id) else {
+            return;
+        };
+        if matches!(handle, Handle::Producer) {
+            let (keys, buttons) = self.pressed.disconnect(id);
+            for scancode in keys {
+                let key = orbclient::KeyEvent {
+                    scancode,
+                    character: '\0',
+                    pressed: false,
+                };
+                self.deliver(&[key.to_event()]);
+            }
+            if let Some([left, middle, right]) = buttons {
+                self.deliver(&[orbclient::ButtonEvent {
+                    left,
+                    middle,
+                    right,
+                }
+                .to_event()]);
+            }
+        } else if let Handle::Consumer { vt, .. } = handle {
             self.vts.remove(&vt);
             if self.active_vt == Some(vt) {
                 if let Some(&new_vt) = self.vts.last() {

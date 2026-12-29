@@ -368,6 +368,12 @@ def boot_failures(serial, yield_probe=False):
     return list(dict.fromkeys(errors))
 
 
+def input_verified(log):
+    lines = log.splitlines()
+    return ([line for line in lines if line in (b"PBP_INPUT_CLOSE", b"PBP_INPUT_OK", b"PBP_SHELL_OK")]
+            == [b"PBP_INPUT_CLOSE", b"PBP_INPUT_OK", b"PBP_SHELL_OK"])
+
+
 def displayport_verified(log):
     """Require real guest output in order, before any transmitter access."""
     markers = (b"\nRK3399 DPTX firmware 3.1 verified\n",
@@ -418,6 +424,8 @@ def main():
                         help="check driver suspend holds before --park-test (requires --irq-copy)")
     probe.add_argument("--park-test", action="store_true",
                        help="park and restart all secondary CPUs twice without suspending the system")
+    parser.add_argument("--desktop-hotplug", action="store_true",
+                        help="during --desktop-test unplug the keyboard with Shift held and attach another")
     probe.add_argument("--desktop-test", action="store_true",
                        help="log in to the desktop image and exercise USB HID through Orbital Terminal")
     probe.add_argument("--suspend-test", action="store_true",
@@ -448,6 +456,8 @@ def main():
                        help="verify the installed transmitter firmware and the missing-board guard")
     probe.add_argument("--compiler-test", action="store_true",
                        help="build and run C, C++ and offline Rust/C programs on the full system")
+    probe.add_argument("--input-test", action="store_true",
+                       help="check producer removal using the --qemu-copy input probe")
     probe.add_argument("--irq-test", action="store_true",
                        help="inject high shared SPIs into a copy made with check-image.py --irq-copy")
     probe.add_argument("--slot-test", action="store_true",
@@ -499,6 +509,8 @@ def main():
         args.seconds = 900 if args.compiler_test else 200 if args.desktop_test or usb_test else 90
     if (args.missed_ipi or args.delayed_off) and not args.park_test:
         parser.error("CPU parking fault checks require --park-test")
+    if args.desktop_hotplug and not args.desktop_test:
+        parser.error("--desktop-hotplug requires --desktop-test")
     if args.desktop_test and args.virtio_gpu:
         parser.error("The desktop check uses the firmware framebuffer")
     if (args.peer_image or args.slot_switch or args.slot_rollback or args.slot_readonly) and not args.slot_test:
@@ -679,9 +691,9 @@ def boot(args, *, change=None, usb_image=None):
             command += ["-chardev", f"socket,id=qmp,fd={fds[0]}", "-mon", "chardev=qmp,mode=control"]
             if args.desktop_test:
                 import orbital_probe
-                desktop = orbital_probe.DesktopProbe(stream, args.output)
+                desktop = orbital_probe.DesktopProbe(stream, args.output, hotplug=args.desktop_hotplug)
                 command += ["-device", f"qemu-xhci,id=xhc,addr=0x{next(free):x}",
-                            "-device", "usb-kbd,bus=xhc.0", "-device", "usb-mouse,bus=xhc.0"]
+                            "-device", "usb-kbd,bus=xhc.0,id=kbd,port=1", "-device", "usb-mouse,bus=xhc.0,port=2"]
             else:
                 from usb_host_probe import UsbHosts
                 usb_slots = (next(free),) if args.usb3_test else (next(free), next(free))
@@ -720,7 +732,7 @@ def boot(args, *, change=None, usb_image=None):
                 if ready and desktop:
                     stage = "orbital"
                     try:
-                        desktop.service()
+                        desktop.service(clean)
                     except (OSError, ValueError) as exc:
                         desktop_error = str(exc)
                         break
@@ -746,6 +758,8 @@ def boot(args, *, change=None, usb_image=None):
                                 prefix = (write + b" || printf '%s_%s\\n' PBP CANCELLED && " + prefix)
                             if args.inhibit_test:
                                 prefix = b"port-check-inhibit --qemu && " + prefix
+                        if args.input_test:
+                            prefix = b"port-check-input --qemu && "
                         if args.package_test:
                             prefix = (b"printf '%s_%s\\n' PBP PACKAGES && pkg --yes list && "
                                       b"printf '%s_%s\\n' PBP PACKAGES_END && ")
@@ -801,6 +815,8 @@ def boot(args, *, change=None, usb_image=None):
                     send(b"\x1b[24;1R")
                 queries = total_queries
                 clean = ansi.sub(b"", data).replace(b"\r", b"")
+                if args.input_test and (b"panicked at " in clean or b"NAME /usr/bin/port-check-input" in clean):
+                    break
                 if args.compiler_test and b"\nPBP_TOOLS_FAILED\n" in clean:
                     break
                 if irq is not None and command_time is not None:
@@ -869,6 +885,8 @@ def boot(args, *, change=None, usb_image=None):
             limitations.append("Missing ACPI PCI interrupt route for the disk.")
     elif b"using devicetree backend" not in clean:
         limitations.append("Missing device-tree hardware discovery.")
+    if args.input_test and not input_verified(clean):
+        limitations.append("Missing ordered input producer close and shared keyboard checks.")
     if args.inhibit_test and (clean.count(b"\nPBP_INHIBIT_OK\n") != 1
                               or clean.find(b"PBP_INHIBIT_OK") > clean.find(b"suspend: park-test:")):
         limitations.append("Missing driver suspend inhibition before CPU parking.")
@@ -933,6 +951,7 @@ def boot(args, *, change=None, usb_image=None):
         "ap_sgi_timer_self_tests": ap_self_tests,
         "status": "passed" if success else "failed",
         "test": ("static userspace yield/register probe" if args.yield_probe else
+                 "input scheme key and button release on last producer close" if args.input_test else
                  "shared high interrupt delivery and mask checks" if args.irq_test else
                  "USB keyboard and mouse, graphical login and Orbital Terminal" if desktop else
                  "timer, SPI 287 and repeated timer wake from light sleep" if args.freeze_test else
@@ -963,7 +982,9 @@ def boot(args, *, change=None, usb_image=None):
         "nvme_access_verified": success and args.nvme_access,
         "nvme_limits_verified": success and args.nvme_limits,
         "installed_packages": packages,
+        "input_verified": success and args.input_test,
         "desktop_verified": success and args.desktop_test,
+        "desktop_hotplug_verified": success and args.desktop_hotplug,
         "usb2_resume_verified": success and args.usb2_test,
         "usb3_resume_verified": success and args.usb3_test,
         "usb3_interrupts_verified": success and args.usb3_test and not args.usb3_poll,

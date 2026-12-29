@@ -7,7 +7,7 @@ ROOT = Path(__file__).resolve().parents[1]
 TARGET = "aarch64-unknown-redox"
 PROBES = ("static", "dynamic", "unwind", "cxx")
 # Always separate from the diagnostics accepted by pbp-status on a board.
-QEMU_PROBES = ("irq", "inhibit")
+QEMU_PROBES = ("irq", "inhibit", "input")
 
 
 def build_report(redox, directory):

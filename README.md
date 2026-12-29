@@ -202,7 +202,9 @@ disk capacity, an active display and DHCP through QEMU's restricted
 user network. The last two options need the virtio GPU and user networking
 modules on split QEMU installations. The test passed on GICv3 with
 device-tree discovery, and on GICv2 with `--acpi on --pci-slot 7`.
-QEMU does not exercise RK3399 peripherals or verify graphical login.
+For [graphical login, typing and keyboard hotplug](docs/verification/README.md#usb-input-through-orbital)
+use `--desktop-test` with the desktop image. The virtual devices leave
+the RK3399 hardware checks to the [board session](docs/board-checks.md).
 
 To test IRQ sharing, use `--acpi on --require-shared-intx --virtio-gpu
 --virtio-net` with `--disk virtio --pci-slot 5` (GPU and disk on GSI
@@ -242,7 +244,9 @@ CPU portion of the suspend path without powering down the system.
 The physical board still needs the [attended checks](docs/board-checks.md).
 
 With the `--irq-copy` image, `--park-test --inhibit-test` first checks
-[driver holds](docs/light-sleep.md#driver-suspend-inhibitors).
+[driver holds](docs/light-sleep.md#driver-suspend-inhibitors). The same
+diagnostic image accepts [`--input-test`](docs/verification/README.md#input-device-removal)
+to check modifier and button releases when a driver exits.
 
 For a bounded light-sleep test, see [timer and GPIO wake](docs/light-sleep.md).
 Use the new `freeze` files only. The older installed kernel can interpret
