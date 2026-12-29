@@ -127,6 +127,7 @@ Base `f71658dfca2b978bee55a4c19d95ab926a948c21`. [Replay manifest](series.json).
 | [120](120-profiled-readiness.patch) | profiled startup without profiling (Codex) | fa180f233 |
 | [121](121-aarch64-libgcc.patch) | Link the AArch64 unwind helpers (Codex) | 65597dd22 |
 | [122](122-published-repository.patch) | Refresh images after package publication (Codex) | dc80507a9 |
+| [123](123-libgmp-shared.patch) | Use the target linker flags when configuring GMP (Codex) | 8a09adff9 |
 
 ### Review note for 119
 
@@ -168,3 +169,13 @@ publication after a build. Please check profile switching, where a
 source-built package and a downloaded binary may have the same name.
 The change intentionally re-evaluates selection after other profiles
 publish packages. It does not watch uncommitted source edits.
+
+### Review note for 123
+
+A clean AArch64 build of MPFR failed with R_AARCH64_ADR_PREL_PG_HI21
+relocations from non-PIC libgmp.a members. GMP's generated Makefile
+still contained --static. Preserve the host-toolchain setup and point
+the target configure helper at the regenerated script. The fresh build
+now installs both libgmp.a and libgmp.so.10.5.0, and readelf reports
+libgmp.so.10 in libmpfr.so's NEEDED entries. Please check a native
+toolchain build and other architectures before generalizing the result.

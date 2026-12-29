@@ -1,0 +1,18 @@
+diff --git a/recipes/libs/libgmp/recipe.toml b/recipes/libs/libgmp/recipe.toml
+index f4f0eeab098ae055cd1211105a8d51b422b0be52..e178fc15ad2af3e9dbb35d238185c23b0ec51a76 100644
+--- a/recipes/libs/libgmp/recipe.toml
++++ b/recipes/libs/libgmp/recipe.toml
+@@ -20,9 +20,10 @@ rsync -a --delete "${COOKBOOK_SOURCE}/" ./
+ COOKBOOK_SOURCE="${COOKBOOK_BUILD}"
+ if [ "$TARGET" != "$COOKBOOK_HOST_TARGET" ]; then
+     autotools_recursive_regenerate
+-    # need to invoke configure in specific way to make shared libs work
+-    ./configure --host="${GNU_TARGET}" --prefix="/usr"
+-    COOKBOOK_CONFIGURE=true
++    # Use the regenerated in-tree script, after DYNAMIC_STATIC_INIT has
++    # replaced --static in LDFLAGS. Otherwise libtool omits libgmp.so and
++    # consumers such as MPFR try to link non-PIC archive members.
++    COOKBOOK_CONFIGURE=./configure
+ fi
+ 
+ DYNAMIC_STATIC_INIT
