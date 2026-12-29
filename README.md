@@ -77,6 +77,40 @@ curl, wget, patch, pkg-config and FUSE development files are installed.
 The Rust toolchain file selects nightly-2026-05-24. Run the actual build
 as your regular user with access to `/dev/fuse`.
 
+### Build and verify in a separate directory
+
+For a clean build with a boot test, install `mtools`, `sfdisk`, AArch64
+QEMU and EDK II as well. Start from the checkout root. The following
+command creates an independent source tree and Cargo home under
+`.build/reproduction`. It does its own setup and leaves any existing
+`redox/` development tree alone.
+
+```sh
+scripts/reproduce-images.py --all --work .build/reproduction \
+    --firmware /usr/share/edk2/aarch64/QEMU_EFI.silent.fd
+```
+
+Omit `--all` for minimal alone, or repeat `--profile` to select images.
+The script prepares pinned binary inputs, builds each persistent disk,
+boots a snapshot on six emulated cores and compares the guest's installed
+packages with the installer log before starting the next build. Look in
+`redox/build/aarch64/<profile>/harddrive.img` and
+`evidence/<profile>/{inputs.json,result.json,serial.log}` **under the
+work directory**. A complete three-image run also writes
+`evidence/images.json` and `evidence/packages.tsv`.
+
+If a step fails after setup, repeat the command with `--resume`. Check
+the named log first. A boot timeout can be increased with `--seconds`.
+The checkpoint records input fingerprints, generated source revisions,
+completed disks and pending boot tests. Resume requires the same checkout
+inputs, work path, profiles and firmware. Use a new directory for changed
+sources. Keep that directory private, including local signing keys and
+build logs. `--cache` selects a shared [binary input cache](inputs/README.md).
+`--offline-inputs` requires a populated cache and still allows recipe and
+Cargo source downloads.
+
+### Build in the development tree
+
 ```sh
 # From the checkout root. Full needs Autoconf 2.69 and X11 macros.
 scripts/build-host-tools.sh
