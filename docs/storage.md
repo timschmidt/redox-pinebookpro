@@ -48,6 +48,41 @@ hold. Earlier eMMC hardware tests used the size-only check. Other
 devices may still be active. Keep storage idle for the
 [attended suspend test](board-checks.md#one-attended-session).
 
+## SPI1 boot flash
+
+The Pinebook Pro routes SPI1 CS0 to the soldered GD25Q128. The boot
+ROM checks this flash before eMMC. Inspect it with
+`cat /scheme/spinor/info` or `rk3399-spinord --probe`. The latter
+uses the active scheme if it exists. Without the scheme it initializes
+the controller and reads status and identity. Neither path programs flash.
+Use a single driver instance.
+
+The `flash` file exports at most 16 MiB with three-byte addresses.
+A root write must fit entirely in that window. A request holds
+`/scheme/sys/suspend_inhibit` across read, merge, any necessary 4 KiB
+erase, 256-byte page programs and readback. A kernel with a resume
+counter but no inhibitor can still serve reads. A changed resume count
+or a previous transfer error causes the next access to restore the
+clock, pins and controller and recheck the three JEDEC bytes. This
+identifies the part type and capacity. Identical parts share the same ID.
+
+A failed request can have changed the flash. For example, a page
+program may complete despite a controller timeout. The driver polls
+the busy bit and issues Write Disable if the write enable latch
+remains set. It reports the error without replaying the command.
+If even the status read fails, it retains the hold through the
+operation timeout. Read back the affected sectors against a known
+good copy before deciding how to recover. The driver cannot guarantee
+atomicity across power loss.
+
+`scripts/test-bringup.sh --quiet` exercises the production byte loop
+and sector updater using a loopback FIFO and simulated NOR. This
+checks timeouts, stale FIFO state, partial commands, erasing across
+a sector boundary, changed identity and failed readback without a board.
+For command and status semantics see the
+[GD25Q128C data sheet](https://www.tme.eu/Document/b992068fc8881a955b88cc005a910ccb/gd25q128c.pdf)
+and the SPI_ENR and SPI_BAUDR definitions in the RK3399 TRM.
+
 ## NVMe bring-up
 
 The Pinebook Pro boots Redox from the SD card or eMMC. After switching

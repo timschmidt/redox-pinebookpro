@@ -31,6 +31,8 @@ const FIFO_TIMEOUT: Duration = Duration::from_millis(100);
 
 pub struct Spi {
     regs: Mmio,
+    base: usize,
+    max_hz: u32,
     fifo: usize,
     /// The bus clock.
     pub hz: u32,
@@ -79,9 +81,17 @@ impl Spi {
         }
         Ok(Self {
             regs,
+            base,
+            max_hz,
             fifo,
             hz: input_hz / div,
         })
+    }
+
+    /// Power loss can reset both the CRU and the SPI controller.
+    pub fn restore(&mut self) -> Result<(), String> {
+        *self = Self::new(self.base, crate::setup_spi1()?, self.max_hz)?;
+        Ok(())
     }
 
     pub fn fifo_depth(&self) -> usize {

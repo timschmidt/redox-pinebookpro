@@ -91,7 +91,7 @@ fn find_flash() -> Result<FlashNode, String> {
             _ => continue,
         };
         let cs = prop_u32s(&node, "reg").first().copied().unwrap_or(0);
-        if cs > 1 {
+        if cs != 0 {
             warn!("flash on chip select {cs}: unsupported");
             continue;
         }
@@ -134,17 +134,19 @@ fn open_flash() -> Result<nor::Nor, String> {
     if node.base != SPI1_BASE {
         return Err(format!("flash on the SPI controller at {:#x}: only SPI1 is supported", node.base));
     }
-    let input = setup_spi1()?;
-    let spi = spi::Spi::new(node.base, input, node.max_hz)?;
-    info!(
-        "SPI1 at {:#x}: input {} MHz, bus {} kHz (limit {} kHz), FIFO {}",
-        node.base,
-        input / 1_000_000,
-        spi.hz / 1000,
-        node.max_hz / 1000,
-        spi.fifo_depth()
-    );
-    nor::Nor::probe(spi, node.cs)
+    nor::Nor::probe(node.cs, || {
+        let input = setup_spi1()?;
+        let spi = spi::Spi::new(node.base, input, node.max_hz)?;
+        info!(
+            "SPI1 at {:#x}: input {} MHz, bus {} kHz (limit {} kHz), FIFO {}",
+            node.base,
+            input / 1_000_000,
+            spi.hz / 1000,
+            node.max_hz / 1000,
+            spi.fifo_depth()
+        );
+        Ok(spi)
+    })
 }
 
 fn daemon_main(daemon: daemon::Daemon) -> ! {
@@ -181,7 +183,26 @@ fn daemon_main(daemon: daemon::Daemon) -> ! {
 }
 
 fn main() {
-    if std::env::args().nth(1).as_deref() == Some("--probe") {
+    // An active scheme owns the controller. Never reset it from a
+    // second probe while a flash command may be in progress.
+    let probe = std::env::args().nth(1).as_deref() == Some("--probe");
+    match std::fs::read_to_string("/scheme/spinor/info") {
+        Ok(info) if probe => {
+            print!("{info}");
+            return;
+        }
+        Ok(_) => {
+            eprintln!("rk3399-spinord: spinor is already running");
+            process::exit(1);
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound
+            || err.raw_os_error() == Some(syscall::error::ENODEV) => {}
+        Err(err) => {
+            eprintln!("rk3399-spinord: cannot check spinor scheme: {err}");
+            process::exit(1);
+        }
+    }
+    if probe {
         common::init();
         common::setup_logging("storage", "spi", "rk3399-spinord", common::output_level(), common::file_level());
         match open_flash() {

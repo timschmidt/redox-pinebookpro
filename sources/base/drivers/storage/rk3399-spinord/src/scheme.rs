@@ -121,11 +121,11 @@ impl SchemeSync for SpiNorScheme {
             return Err(Error::new(EACCES));
         }
         let start = usize::try_from(offset).map_err(|_| Error::new(EINVAL))?;
-        if start >= self.nor.size && !buf.is_empty() {
+        let n = buf.len();
+        if !self.nor.contains(start, n) {
             return Err(Error::new(ENOSPC));
         }
-        let n = buf.len().min(self.nor.size - start.min(self.nor.size));
-        self.nor.write(start, &buf[..n]).map_err(|err| {
+        self.nor.write(start, buf).map_err(|err| {
             error!("write {start:#x}+{n:#x}: {err}");
             Error::new(EIO)
         })?;

@@ -5,6 +5,18 @@ use std::collections::VecDeque;
 #[path = "../src/spi.rs"]
 mod spi;
 
+fn setup_spi1() -> Result<u32, String> {
+    Ok(48_000_000)
+}
+
+#[test]
+fn restore_recalculates_the_divider_for_the_current_input() {
+    let mut spi = controller();
+    spi.restore().unwrap();
+    assert_eq!(spi.hz, 8_000_000);
+    deselected();
+}
+
 #[derive(Default)]
 struct Controller {
     enabled: bool,
