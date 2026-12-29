@@ -919,6 +919,28 @@ mod tests {
     }
 
     #[test]
+    fn dma_requests_must_fit_the_partition_and_disk() {
+        let mut d = disk();
+        let mut part = d.pt.as_ref().unwrap().partitions[0].clone();
+        let overflow = Err(Error::new(syscall::EOVERFLOW));
+        for (volume, last) in [(None, 4095), (Some(&part), 99)] {
+            // The memory disk has no DMA implementation. EOPNOTSUPP
+            // means the complete request reached the disk.
+            assert_eq!(run(d.read_dma(volume, last, PhysAddr(0), 1)), Err(Error::new(EOPNOTSUPP)));
+            assert_eq!(run(d.write_dma(volume, last, PhysAddr(0), 1)), Err(Error::new(EOPNOTSUPP)));
+            assert_eq!(run(d.read_dma(volume, last + 1, PhysAddr(0), 0)), Ok(()));
+            for block in [last, last + 1, u64::MAX] {
+                assert_eq!(run(d.read_dma(volume, block, PhysAddr(0), 2)), overflow);
+                assert_eq!(run(d.write_dma(volume, block, PhysAddr(0), 2)), overflow);
+            }
+        }
+        for start in [4095, u64::MAX] {
+            part.start_lba = start;
+            assert_eq!(run(d.write_dma(Some(&part), 1, PhysAddr(0), 1)), overflow);
+        }
+    }
+
+    #[test]
     fn unaligned_reads() {
         let mut d = disk();
         let ones = vec![1u8; 2 * 512];

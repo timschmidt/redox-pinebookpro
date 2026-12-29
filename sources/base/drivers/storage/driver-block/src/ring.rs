@@ -67,6 +67,27 @@ impl<'a, Ev: EventSource> WaitNotifyAsync for RingEventSource<'a, Ev> {
 pub type RingDiskWrapper<T> = super::DiskWrapper<T>;
 
 impl<T: Disk> super::DiskWrapper<T> {
+    /// A ring completion has no byte count. The entire request must
+    /// fit both the open partition and the underlying disk.
+    fn dma_lba(
+        &self,
+        partition: Option<&partitionlib::Partition>,
+        block: u64,
+        count: u32,
+    ) -> Result<u64> {
+        let disk_blocks = self.size().checked_div(u64::from(self.block_size()))
+            .ok_or(Error::new(EINVAL))?;
+        let (base, size) = partition.map_or((0, disk_blocks), |p| (p.start_lba, p.size));
+        if block > size || u64::from(count) > size - block {
+            return Err(Error::new(EOVERFLOW));
+        }
+        let absolute = base.checked_add(block).ok_or(Error::new(EOVERFLOW))?;
+        if absolute > disk_blocks || u64::from(count) > disk_blocks - absolute {
+            return Err(Error::new(EOVERFLOW));
+        }
+        Ok(absolute)
+    }
+
     pub async fn read_dma(
         &mut self,
         partition: Option<&partitionlib::Partition>,
@@ -74,17 +95,11 @@ impl<T: Disk> super::DiskWrapper<T> {
         phys_addr: PhysAddr,
         num_sectors: u32,
     ) -> syscall::Result<()> {
-        if let Some(partition) = partition {
-            let end_lba = start_lba + u64::from(num_sectors);
-            if end_lba > partition.size {
-                return Err(Error::new(EOVERFLOW));
-            }
-
-            let abs_lba = partition.start_lba + start_lba;
-            unsafe { self.disk.read_dma(abs_lba, phys_addr, num_sectors) }.await
-        } else {
-            unsafe { self.disk.read_dma(start_lba, phys_addr, num_sectors) }.await
+        let absolute = self.dma_lba(partition, start_lba, num_sectors)?;
+        if num_sectors == 0 {
+            return Ok(());
         }
+        unsafe { self.disk.read_dma(absolute, phys_addr, num_sectors) }.await
     }
 
     pub async fn write_dma(
@@ -94,17 +109,11 @@ impl<T: Disk> super::DiskWrapper<T> {
         phys_addr: PhysAddr,
         num_sectors: u32,
     ) -> syscall::Result<()> {
-        if let Some(partition) = partition {
-            let end_lba = start_lba + u64::from(num_sectors);
-            if end_lba > partition.size {
-                return Err(Error::new(EOVERFLOW));
-            }
-
-            let abs_lba = partition.start_lba + start_lba;
-            unsafe { self.disk.write_dma(abs_lba, phys_addr, num_sectors) }.await
-        } else {
-            unsafe { self.disk.write_dma(start_lba, phys_addr, num_sectors) }.await
+        let absolute = self.dma_lba(partition, start_lba, num_sectors)?;
+        if num_sectors == 0 {
+            return Ok(());
         }
+        unsafe { self.disk.write_dma(absolute, phys_addr, num_sectors) }.await
     }
 }
 
@@ -868,7 +877,9 @@ pub struct DiskWorker<D: Disk> {
 
 impl<D: Disk> DiskWorker<D> {
     pub async fn handle_request(&mut self, req: DiskOpSqe) -> std::result::Result<(), String> {
-        if req.buf_offset as usize + req.buf_len as usize > self.pool_size {
+        let offset = req.buf_offset as usize;
+        let len = req.buf_len as usize;
+        if offset > self.pool_size || len > self.pool_size - offset {
             log::error!(
                 "Bounds Check Failed: Offset {} + Len {} > Pool {}",
                 req.buf_offset,
@@ -887,7 +898,10 @@ impl<D: Disk> DiskWorker<D> {
             );
         }
 
-        let phys_addr = PhysAddr(self.shm_base.as_usize() + req.buf_offset as usize);
+        let start = self.shm_base.as_usize().checked_add(offset)
+            .ok_or("DMA buffer offset overflow")?;
+        start.checked_add(len).ok_or("DMA buffer length overflow")?;
+        let phys_addr = PhysAddr(start);
         let num_sectors = req.buf_len / block_size;
 
         let result = if let Some(opcode) = DiskOpKind::try_from_raw(req.opcode) {

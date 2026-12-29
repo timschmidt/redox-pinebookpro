@@ -369,6 +369,7 @@ Base `9aa20b1a39cdbc55b7db23a798ef16e97ea1a198`. [Replay manifest](series.json).
 | [362](362-pcid-channel-claims.patch) | Keep PCI channel ownership independent of metadata handles (Codex) | 2b4c407d4 |
 | [363](363-pcid-power-restore.patch) | Re-establish the RK3399 PCIe root and verify all function mappings (Codex) | ab3c870e3 |
 | [364](364-pcid-try-config.patch) | Let driver clients handle failure when reading a PCI register (Codex) | c43ba36b7 |
+| [365](365-ring-dma-extent.patch) | Validate complete DMA requests in the shared disk ring (Codex) | a66bc44e6 |
 
 ### Review note for 298
 
@@ -989,3 +990,7 @@ This handles the root complex. Clients with mapped BARs must separately inhibit 
 ### Review note for 364
 
 The new try_read_config lets a resumed client avoid BAR access when pcid cannot recover its controller. API users still choose when a configuration register is safe to read. The request and response types are unchanged. Four interface tests and ten PCI service tests passed. The NVMe client cross-build also passed.
+
+### Review note for 365
+
+The tests cover both sides of the partition and whole-disk limit, including the final valid block, a zero-length request and offsets outside the representable range. cargo test --locked -p driver-block --lib passed seven tests. The NVMe consumer cross-built.

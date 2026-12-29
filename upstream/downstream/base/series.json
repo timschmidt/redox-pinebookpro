@@ -1,6 +1,6 @@
 {
   "base": "9aa20b1a39cdbc55b7db23a798ef16e97ea1a198",
-  "tree": "8777f733dc86a4504810433803f13525cd9b9be7",
+  "tree": "b9a4b749b5fa3b077f958318b2cf6b67f22af871",
   "patches": [
     {
       "file": "001-hwd-only-start-pcid-when-the-device-tree-has-an-ecam-pci-host.patch",
@@ -2216,6 +2216,12 @@
       "file": "364-pcid-try-config.patch",
       "source": [
         "c43ba36b7c93974476ac97f6a0eac46cdaaca3b8"
+      ]
+    },
+    {
+      "file": "365-ring-dma-extent.patch",
+      "source": [
+        "a66bc44e635bffe73e1d861288eb622559de7381"
       ]
     }
   ]
