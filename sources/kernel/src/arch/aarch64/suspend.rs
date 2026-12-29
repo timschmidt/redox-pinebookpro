@@ -22,14 +22,17 @@ use core::{
 
 use alloc::{format, vec::Vec};
 use syscall::{
-    error::{Error, EBUSY, EIO, EOPNOTSUPP},
+    error::{Error, EBUSY, EINVAL, EIO, EOPNOTSUPP},
     Result,
 };
+
+mod request;
+use request::Request;
 
 use crate::{
     arch::device::{
         cpu::{boot, registers::control_regs},
-        psci,
+        hangdiag, psci,
     },
     cpu_set::LogicalCpuId,
     percpu::PercpuBlock,
@@ -236,7 +239,7 @@ unsafe fn power_down(function: u32, args: impl FnOnce(usize, usize) -> [u64; 3])
     stage(3);
     let system = function == psci::PSCI_SYSTEM_SUSPEND_64;
     if system {
-        led_signal(0, LED_GREEN.load(Ordering::Relaxed));
+        hangdiag::resume_led(true);
         use core::fmt::Write;
         let _ = writeln!(crate::arch::device::hangdiag::Raw, "suspend: resume entry reached ({})", result as i32);
     }
@@ -246,7 +249,7 @@ unsafe fn power_down(function: u32, args: impl FnOnce(usize, usize) -> [u64; 3])
     }
     reinit_local();
     if system {
-        led_signal(LED_RED.load(Ordering::Relaxed), 0);
+        hangdiag::resume_led(false);
     }
     Ok(())
 }
@@ -261,38 +264,6 @@ fn reinit_local() {
     }
     // SGIs that were pending were dropped with the redistributor state.
     PercpuBlock::current().maybe_handle_tlb_shootdown();
-}
-
-/// Diagnostic LEDs (`led=PHYS,RED,GREEN` in the suspend request): a GPIO
-/// data register and its bits. The requester lights red before suspending;
-/// the kernel lights green on resume entry and turns red off once local
-/// state is restored, so a hang shows where it happened.
-static LED_REG: AtomicUsize = AtomicUsize::new(0);
-static LED_RED: AtomicUsize = AtomicUsize::new(0);
-static LED_GREEN: AtomicUsize = AtomicUsize::new(0);
-
-fn led_signal(clear: usize, set: usize) {
-    let reg = LED_REG.load(Ordering::Relaxed);
-    if reg != 0 {
-        unsafe {
-            let v = core::ptr::read_volatile(reg as *const u32);
-            core::ptr::write_volatile(reg as *mut u32, (v & !(clear as u32)) | set as u32);
-        }
-    }
-}
-
-fn parse_led(arg: &[u8]) -> Option<(usize, usize, usize)> {
-    let text = core::str::from_utf8(arg).ok()?;
-    let spec = text.split_ascii_whitespace().find_map(|w| w.strip_prefix("led="))?;
-    let mut it = spec.split(',').map(|v| {
-        let v = v.trim();
-        match v.strip_prefix("0x") {
-            Some(h) => usize::from_str_radix(h, 16).ok(),
-            None => v.parse().ok(),
-        }
-    });
-    let (phys, red, green) = (it.next()??, it.next()??, it.next()??);
-    (red < 32 && green < 32).then_some((phys, 1 << red, 1 << green))
 }
 
 /// Completed system suspends; drivers poll `/scheme/sys/resume_count` to
@@ -392,20 +363,19 @@ fn unpark(cpus: &[(LogicalCpuId, u64)]) -> usize {
 ///
 /// Writing `park-test` parks and restarts the other CPUs without suspending.
 pub fn system_suspend(arg: &[u8], token: &mut CleanLockToken) -> Result<usize> {
-    let park_test = arg.trim_ascii() == b"park-test";
-    if let Some((phys, red, green)) = parse_led(arg) {
-        if LED_REG.load(Ordering::Relaxed) == 0 {
-            let page = unsafe { crate::memory::map_device_memory(rmm::PhysicalAddress::new(phys & !0xfff), 0x1000) };
-            LED_REG.store(page.data() + (phys & 0xfff), Ordering::Relaxed);
-        }
-        LED_RED.store(red, Ordering::Relaxed);
-        LED_GREEN.store(green, Ordering::Relaxed);
-    }
-    if !psci::supports(psci::PSCI_SYSTEM_SUSPEND_64) || psci::uses_hvc().is_none() {
+    let request = Request::parse(arg).ok_or(Error::new(EINVAL))?;
+    let park_test = request == Request::ParkTest;
+    // Testing CPU_OFF/CPU_ON does not require SYSTEM_SUSPEND. In
+    // particular, QEMU virt can exercise this path without sleep support.
+    if psci::uses_hvc().is_none() || (!park_test && !psci::supports(psci::PSCI_SYSTEM_SUSPEND_64)) {
         return Err(Error::new(EOPNOTSUPP));
     }
     if SUSPENDING.swap(true, Ordering::AcqRel) {
         return Err(Error::new(EBUSY));
+    }
+    if !hangdiag::prepare_resume_led(matches!(request, Request::Mem { led: true })) {
+        SUSPENDING.store(false, Ordering::Release);
+        return Err(Error::new(EOPNOTSUPP));
     }
     // Firmware resumes the system on the boot CPU (Linux also suspends from
     // CPU 0), so move this context there first.
@@ -509,6 +479,15 @@ fn suspend_on_bsp(park_test: bool, token: &mut CleanLockToken) -> Result<usize> 
     }
     let freq = u64::from(unsafe { control_regs::cntfrq_el0() }).max(1);
     let failed = PARK_FAILED.load(Ordering::Acquire);
+    let resumed = RESUMED.load(Ordering::Acquire);
+    if park_test && outcome.is_ok() {
+        if resumed != others.len() || restarted != others.len() || failed != 0 {
+            warn!("suspend: park-test incomplete: {} of {} CPUs restarted", resumed, others.len());
+            return Err(Error::new(EIO));
+        }
+        info!("suspend: park-test: {} of {} CPUs restarted", resumed, others.len());
+        return Ok(0);
+    }
     match &outcome {
         Ok(_) => {
             info!(

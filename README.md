@@ -136,6 +136,14 @@ Emulated NVMe uses INTx. The optional `--disk virtio` reproduces an
 AArch64 MSI-X driver abort with persistent images. QEMU does not
 exercise RK3399 peripherals or verify graphical login.
 
+Add `--park-test` to run two CPU parking cycles on a fresh guest.
+The test calls PSCI CPU_OFF on each secondary CPU, restarts it with
+CPU_ON and checks the kernel log and a zero system resume count. The
+guest must still run `uname` and complete its timed sleep. Both GIC
+versions passed on six CPUs using the device tree. This exercises the
+CPU portion of the suspend path without powering down the system.
+The physical board still needs the [attended checks](docs/board-checks.md).
+
 ### Check the installed files and runtime
 
 With Cargo, `sfdisk` and mtools installed, compare the image's EFI loader,

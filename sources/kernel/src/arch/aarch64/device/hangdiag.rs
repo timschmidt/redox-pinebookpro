@@ -103,6 +103,45 @@ pub unsafe fn init(fdt: &Fdt<'_>) {
     info!("hang diagnostics: {} CoreSight debug interfaces", n);
 }
 
+/// Optional Pinebook Pro suspend progress indicator. The requester lights
+/// red. Turn green on at resume entry and clear red after local GIC/timer
+/// setup. Only a request on the matching board may use this register.
+static PBP_GPIO0: AtomicUsize = AtomicUsize::new(0);
+static RESUME_LED: AtomicUsize = AtomicUsize::new(0);
+
+/// Called before parking, under the suspend exclusion flag. Keep the
+/// mapping across cycles but never reuse a previous request's enable.
+pub(crate) fn prepare_resume_led(enable: bool) -> bool {
+    if !enable {
+        RESUME_LED.store(0, Ordering::Relaxed);
+        return true;
+    }
+    let mut reg = PBP_GPIO0.load(Ordering::Relaxed);
+    if reg == 0 {
+        let Some(Ok(dt)) = crate::dtb::global_dtb() else {
+            return false;
+        };
+        let compatible = |name| dt.root().compatible().all().any(|c| c == name);
+        if !compatible("pine64,pinebook-pro") || !compatible("rockchip,rk3399") {
+            return false;
+        }
+        reg = map(0xff72_0000, 0x100);
+        PBP_GPIO0.store(reg, Ordering::Relaxed);
+    }
+    RESUME_LED.store(reg, Ordering::Relaxed);
+    true
+}
+
+pub(crate) fn resume_led(entering: bool) {
+    let reg = RESUME_LED.load(Ordering::Relaxed) as *mut u32;
+    if !reg.is_null() {
+        unsafe {
+            let value = read_volatile(reg);
+            write_volatile(reg, if entering { value | (1 << 11) } else { value & !(1 << 2) });
+        }
+    }
+}
+
 fn putc(c: u8) {
     let base = UART.load(Ordering::Acquire);
     if base == 0 {

@@ -1,6 +1,6 @@
 {
   "base": "8f0e965e99856fc6215294663fa1a9d1018a7eb2",
-  "tree": "4704e8101b35b16147e93e2c64e3cf9c926abde3",
+  "tree": "1fc752f9adddac76912efb0c9175c2a747b7e3e3",
   "patches": [
     {
       "file": "001-cpu-discovery-boot-interrupts-and-time.patch",
@@ -613,6 +613,12 @@
       "file": "102-psci-boot-mpidr.patch",
       "source": [
         "57879d01234df4dff2b5bd5296ee228cf29a58ff"
+      ]
+    },
+    {
+      "file": "103-guard-suspend-requests.patch",
+      "source": [
+        "530f4522e98869481baf017566086825d48ab6ca"
       ]
     }
   ]

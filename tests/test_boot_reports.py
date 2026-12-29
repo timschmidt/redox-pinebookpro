@@ -5,13 +5,26 @@ import tempfile
 import unittest
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
-boot_failures = runpy.run_path(str(SCRIPTS / "test-redox-qemu.py"))["boot_failures"]
+runner = runpy.run_path(str(SCRIPTS / "test-redox-qemu.py"))
+boot_failures = runner["boot_failures"]
 recorder = runpy.run_path(str(SCRIPTS / "record-images.py"))
 image_check = runpy.run_path(str(SCRIPTS / "check-image.py"))
 selected_packages = recorder["selected_packages"]
 
 
 class BootReports(unittest.TestCase):
+    def test_park_needs_two_complete_restarts_without_sleep(self):
+        verify = runner["park_verified"]
+        cycle = b"suspend: park-test: 5 of 5 CPUs restarted\n"
+        count = b"PBP_RESUMES\n0\n"
+        self.assertTrue(verify(cycle * 2 + count, 6))
+        for invalid in (cycle + count, cycle * 2, cycle * 2 + b"PBP_RESUMES\n1\n",
+                        cycle * 2 + count + b"stuck at stage 2",
+                        cycle * 2 + count + b"SYSTEM_SUSPEND entry=0xffff",
+                        cycle + cycle.replace(b"5 of", b"4 of") + count):
+            self.assertFalse(verify(invalid, 6))
+        self.assertFalse(verify(cycle * 2 + count, 4))
+
     def test_shell_success_does_not_erase_daemon_failure(self):
         panic = b"thread 'main' (1) panicked at src/bin/profiled.rs:131:39:"
         self.assertEqual(boot_failures(panic + b"\r\nPBP_SHELL_OK\r\n"), [panic.decode()])

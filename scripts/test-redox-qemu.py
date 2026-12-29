@@ -14,6 +14,16 @@ import subprocess
 import time
 
 ROOT = Path(__file__).resolve().parent.parent
+PARK_CYCLES = 2
+
+
+def park_verified(serial, cpus):
+    """Each PSCI round trip must restore every AP and leave the system awake."""
+    counts = re.findall(rb"suspend: park-test: (\d+) of (\d+) CPUs restarted", serial)
+    aps = str(cpus - 1).encode()
+    return (cpus >= 2 and counts == [(aps, aps)] * PARK_CYCLES
+            and b"\nPBP_RESUMES\n0\n" in serial
+            and b"stuck at stage" not in serial and b"SYSTEM_SUSPEND entry=" not in serial)
 
 
 def boot_failures(serial, yield_probe=False):
@@ -53,11 +63,15 @@ def main():
                        help="run the installed static port-yield-probe instead of the default uname/sleep test")
     probe.add_argument("--runtime-probe", action="store_true",
                        help="also check the C and Rust probes installed by check-image.py --runtime-copy")
+    probe.add_argument("--park-test", action="store_true",
+                       help="park and restart all secondary CPUs twice without suspending the system")
     args = parser.parse_args()
     if not args.image.is_file() or not args.firmware.is_file():
         parser.error("image and firmware must exist")
     if args.cpus < 1:
         parser.error("CPU count must be positive")
+    if args.park_test and args.cpus < 2:
+        parser.error("--park-test needs at least two CPUs")
     if args.gdb_port is not None and not 1 <= args.gdb_port <= 65535:
         parser.error("GDB port must be in 1..65535")
     if args.gdb_wait and args.gdb_port is None and not args.gdb_pipe:
@@ -83,6 +97,7 @@ def main():
     if args.gdb_wait:
         command += ["-S"]
     data = bytearray()
+    clean = b""
     stage = "firmware"
     entered = False
     password_time = None
@@ -111,6 +126,9 @@ def main():
                     else:
                         prefix = (b"port-check-static > /dev/null && port-check-dynamic > /dev/null "
                                   b"&& port-check-unwind && " if args.runtime_probe else b"")
+                        if args.park_test:
+                            prefix = (b"printf park-test > /scheme/sys/suspend && " * PARK_CYCLES
+                                      + b"printf '%s_%s\\n' PBP RESUMES && cat /scheme/sys/resume_count && ")
                         send(prefix + b"uname -a && sleep 2 && printf '%s_%s\\n' PBP SHELL_OK\r")
                     command_time = time.monotonic()
                     stage = "shell-command"
@@ -166,6 +184,8 @@ def main():
                 process.wait()
             selector.close()
     limitations = boot_failures(data, args.yield_probe)
+    if args.park_test and not park_verified(clean, args.cpus):
+        limitations.append("Incomplete CPU parking or an unexpected system suspend.")
     if limitations:
         success = False
     if b"MSI-X is not implemented on this architecture" in data:
@@ -193,6 +213,7 @@ def main():
         "ap_sgi_timer_self_tests": ap_self_tests,
         "status": "passed" if success else "failed",
         "test": ("static userspace yield/register probe" if args.yield_probe else
+                 "two CPU park/restart cycles, resume count, uname and timed sleep" if args.park_test else
                  "static and dynamic headers, unwinding, uname and timed sleep" if args.runtime_probe else
                  "uname and timed sleep"),
         "last_stage": stage,
@@ -200,6 +221,7 @@ def main():
         "serial_login_and_sleep_verified": success and not args.yield_probe,
         "userspace_yield_probe_verified": success and args.yield_probe,
         "runtime_probe_verified": success and args.runtime_probe,
+        "cpu_park_cycles_verified": PARK_CYCLES if success and args.park_test else 0,
         "gicv3_initialized": gic_initialized,
         "virtual_timer_initialized": timer_initialized,
         "limitations": limitations,

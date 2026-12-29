@@ -107,6 +107,7 @@ Base `8f0e965e99856fc6215294663fa1a9d1018a7eb2`. [Replay manifest](series.json).
 | [100](100-spurious-gic-ids.patch) | Skip special GIC IDs before dispatch (Codex) | 9149f027f |
 | [101](101-gicv2-driver-completion.patch) | Complete GICv2 user interrupts locally (Codex) | 0728882fc |
 | [102](102-psci-boot-mpidr.patch) | Restart suspended CPUs at their firmware MPIDRs (Codex) | 57879d012 |
+| [103](103-guard-suspend-requests.patch) | Require explicit sleep and test CPU parking independently (Codex) | 530f4522e |
 
 ### Review note for 100
 
@@ -141,3 +142,16 @@ strand a core.
 With the companion park-test change, a six-CPU QEMU virt guest
 completed two CPU_OFF/CPU_ON rounds and a timed userspace sleep on
 both GICv2 and GICv3. No SYSTEM_SUSPEND was issued.
+
+### Review note for 103
+
+Please review the suspend scheme ABI. The original path treated an
+unrecognised string as a request for system sleep. Reject malformed
+input first and accept the options sent by earlier powerd versions.
+Only enable the legacy progress LEDs on the matching machine.
+
+The park-test operation now runs even on firmware without system
+suspend. On QEMU virt with the companion MPIDR fix both GIC versions
+completed two rounds with five of five secondary CPUs restarted and
+resume_count still zero. The kernel request parser includes host tests.
+This checks the CPU path only. Device wake needs a board test.

@@ -91,6 +91,10 @@ rustc --edition=2021 --test tests/rk3399_wake.rs -o /tmp/pbp-wake
 5. Leave deep suspend until last, with saved work, a recovery path
    and someone present to power the machine back on. See the
    [suspend limitations](../README.md#current-state-verified-on-hardware).
+   On the new kernel, start with `printf park-test > /scheme/sys/suspend`.
+   Look for five of five CPUs restarted, unchanged `resume_count` and
+   a responsive keyboard. For actual sleep use the power scheme so it
+   can prepare the wake source and restore the peripherals.
    Even `mem edge` can leave the board asleep. Record the power key
    response and `/scheme/sys/resume_count` before and after any cycle.
    If resume works, leave the Ethernet adapter attached for a cycle.
