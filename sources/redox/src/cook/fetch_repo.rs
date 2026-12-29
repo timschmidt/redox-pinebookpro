@@ -19,14 +19,13 @@ thread_local! {
 static BINARY_REPO: RefCell<Option<(RepoManager, Repository)>> = const { RefCell::new(None) };
 }
 
-fn load_cached_repo(path: &Path) -> Option<Repository> {
+fn load_cached_repo(path: &Path, offline: bool) -> Option<Repository> {
     let metadata = std::fs::metadata(path).ok()?;
 
-    if !crate::config::get_config().cook.offline {
+    if !offline {
         let stale_time = std::time::SystemTime::now().checked_sub(Duration::from_secs(8 * 3600))?;
         if metadata.modified().ok()? < stale_time {
-            // stale cache
-            let _ = std::fs::remove_file(path);
+            // Keep the old copy usable offline if refresh fails.
             return None;
         }
     }
@@ -46,31 +45,75 @@ fn init_binary_repo() -> (RepoManager, Repository) {
 
     let repo_path = PathBuf::from("build/remotes");
     repo.set_download_path(repo_path.clone());
+    let offline = crate::config::get_config().cook.offline;
+    if offline
+        && !repo_path
+            .join(format!("pub_key_{}.toml", repo.remotes[0]))
+            .is_file()
+    {
+        eprintln!(
+            "Missing cached repository public key for {}",
+            repo.remotes[0]
+        );
+        return (repo, Repository::default());
+    }
     repo.sync_keys().expect("Unable to sync keys");
 
-    let repo_toml =
-        load_cached_repo(&repo_path.join(format!("repo_{}_{target}.toml", repo.remotes[0])))
-            .unwrap_or_else(|| {
-                download_repo(&repo, repo_path)
-                .map_err(|e| {
-                    eprintln!(
-                        "Unable to load server repo.toml, all recipes will build from source: {e}"
-                    );
-                    e
-                })
-                .unwrap_or_default()
-            });
+    let cache = repo_path.join(format!("repo_{}_{target}.toml", repo.remotes[0]));
+    let repo_toml = load_cached_repo(&cache, offline).unwrap_or_else(|| {
+        if offline {
+            eprintln!("Missing or invalid cached repository {}", cache.display());
+            return Repository::default();
+        }
+        download_repo(&repo, &cache)
+            .map_err(|e| {
+                eprintln!(
+                    "Unable to load server repo.toml, all recipes will build from source: {e}"
+                );
+                e
+            })
+            .unwrap_or_default()
+    });
     // reset here to not clobber pty
     repo.callback = Rc::new(RefCell::new(PlainCallback::new()));
     (repo, repo_toml)
 }
 
-fn download_repo(repo: &RepoManager, repo_path: PathBuf) -> crate::Result<Repository> {
+fn download_repo(repo: &RepoManager, cache: &Path) -> crate::Result<Repository> {
     let (toml_str, _) = repo.get_package_toml(&PackageName::new("repo").unwrap())?;
     let repo = Repository::from_toml(&toml_str)?;
-    let target = redoxer::target();
-    fs::serialize_and_write(&repo_path.join(format!("{target}_repo.toml")), &repo)?;
+    save_cached_repo(cache, &repo)?;
     Ok(repo)
+}
+
+fn save_cached_repo(cache: &Path, repo: &Repository) -> crate::Result<()> {
+    let tmp = cache.with_added_extension(format!(
+        "{}-{:?}.tmp",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    fs::serialize_and_write(&tmp, repo)?;
+    fs::rename(&tmp, cache)
+}
+
+#[cfg(test)]
+#[test]
+fn cache_round_trip_and_offline_expiry() {
+    let path = std::env::temp_dir().join(format!("repo-test-{}.toml", std::process::id()));
+    let index = Repository {
+        build_id: "cached".to_string(),
+        ..Repository::default()
+    };
+    save_cached_repo(&path, &index).unwrap();
+    assert_eq!(load_cached_repo(&path, false).as_ref(), Some(&index));
+    let file = std::fs::File::open(&path).unwrap();
+    file.set_modified(std::time::SystemTime::now() - Duration::from_secs(9 * 3600))
+        .unwrap();
+    assert_eq!(load_cached_repo(&path, false), None);
+    assert_eq!(load_cached_repo(&path, true), Some(index));
+    std::fs::write(&path, "bad = [").unwrap();
+    assert_eq!(load_cached_repo(&path, true), None);
+    std::fs::remove_file(path).unwrap();
 }
 
 pub fn get_binary_repo() -> (RepoManager, Repository) {

@@ -128,6 +128,7 @@ Base `f71658dfca2b978bee55a4c19d95ab926a948c21`. [Replay manifest](series.json).
 | [121](121-aarch64-libgcc.patch) | Link the AArch64 unwind helpers (Codex) | 65597dd22 |
 | [122](122-published-repository.patch) | Refresh images after package publication (Codex) | dc80507a9 |
 | [123](123-libgmp-shared.patch) | Use the target linker flags when configuring GMP (Codex) | 8a09adff9 |
+| [124](124-binary-index-cache.patch) | Reuse the package index between online and offline builds (Codex) | dd2533124 |
 
 ### Review note for 119
 
@@ -179,3 +180,17 @@ the target configure helper at the regenerated script. The fresh build
 now installs both libgmp.a and libgmp.so.10.5.0, and readelf reports
 libgmp.so.10 in libmpfr.so's NEEDED entries. Please check a native
 toolchain build and other architectures before generalizing the result.
+
+### Review note for 124
+
+The index reader used repo_<host>_<target>.toml and the writer used
+<target>_repo.toml. Repeated invocations kept downloading the index.
+Pass one path to both operations, publish via rename, and keep stale
+data available for offline access. Avoid initiating a network request
+for a missing public key or missing index in offline mode.
+
+Ran the 15 Cookbook tests, including cache population, expiry and
+malformed TOML. Online and offline AArch64 minimal cook-list runs
+selected the same packages and dependency sets. An independent
+ordering issue in the CSV display changed two dependency names'
+positions. This change does not affect locally built repo.toml.

@@ -1,6 +1,6 @@
 {
   "base": "f71658dfca2b978bee55a4c19d95ab926a948c21",
-  "tree": "79233491cb921eda88ba066a487714da87b54682",
+  "tree": "23af2b41dbff9c927a45d24f0e28c6de362e523f",
   "patches": [
     {
       "file": "001-src-cook-script-rs.patch",
@@ -897,6 +897,12 @@
       "file": "123-libgmp-shared.patch",
       "source": [
         "8a09adff96e72bc595c077968cb05fd90eca6fcb"
+      ]
+    },
+    {
+      "file": "124-binary-index-cache.patch",
+      "source": [
+        "dd25331242547db7dbfc233457d97383209fdf54"
       ]
     }
   ]
