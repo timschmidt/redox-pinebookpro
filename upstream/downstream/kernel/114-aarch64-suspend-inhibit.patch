@@ -1,0 +1,247 @@
+diff --git a/src/arch/aarch64/suspend.rs b/src/arch/aarch64/suspend.rs
+index 6af2dcc271e85e8a4d94510e2f0db3f17928dca0..52d612a4d517ace51b8c299af951ec3ebed5765a 100644
+--- a/src/arch/aarch64/suspend.rs
++++ b/src/arch/aarch64/suspend.rs
+@@ -26,6 +26,7 @@ use syscall::{
+     Result,
+ };
+ 
++pub(crate) mod inhibit;
+ mod park;
+ mod request;
+ use park::Park;
+@@ -288,7 +289,7 @@ fn park(cpu: LogicalCpuId) -> &'static Park {
+     &PARK[cpu.get() as usize]
+ }
+ 
+-static SUSPENDING: AtomicBool = AtomicBool::new(false);
++pub(crate) static SUSPEND_GATE: inhibit::Gate = inhibit::Gate::new();
+ static PARKED: AtomicUsize = AtomicUsize::new(0);
+ static RESUMED: AtomicUsize = AtomicUsize::new(0);
+ static PARK_FAILED: AtomicUsize = AtomicUsize::new(0);
+@@ -406,11 +407,8 @@ fn suspend(request: Request, len: usize, token: &mut CleanLockToken) -> Result<u
+     {
+         return Err(Error::new(EOPNOTSUPP));
+     }
+-    if SUSPENDING.swap(true, Ordering::AcqRel) {
+-        return Err(Error::new(EBUSY));
+-    }
++    let _exclusive = SUSPEND_GATE.try_suspend().ok_or(Error::new(EBUSY))?;
+     if !hangdiag::prepare_resume_led(matches!(request, Request::Mem { led: true })) {
+-        SUSPENDING.store(false, Ordering::Release);
+         return Err(Error::new(EOPNOTSUPP));
+     }
+     // Firmware resumes the system on the boot CPU (Linux also suspends from
+@@ -431,7 +429,6 @@ fn suspend(request: Request, len: usize, token: &mut CleanLockToken) -> Result<u
+         .write(token.token())
+         .sched_affinity
+         .override_from(&old_affinity);
+-    SUSPENDING.store(false, Ordering::Release);
+     // The result is the write count: report the whole argument as written,
+     // so a writer does not repeat the rest (and suspend again).
+     outcome.map(|_| len)
+diff --git a/src/arch/aarch64/suspend/inhibit.rs b/src/arch/aarch64/suspend/inhibit.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..fdd08df02b639cdb8a01e46f3869077fef6919db
+--- /dev/null
++++ b/src/arch/aarch64/suspend/inhibit.rs
+@@ -0,0 +1,74 @@
++//! Suspend and non-interruptible driver operations must exclude one
++//! another. Neither side waits for the other while holding kernel locks.
++
++use core::sync::atomic::{AtomicUsize, Ordering};
++
++// The machine is either suspending, or has zero or more inhibitors.
++// Using a single atomic avoids a check-then-park race on another CPU.
++const SUSPENDING: usize = usize::MAX;
++
++pub(crate) struct Gate(AtomicUsize);
++
++#[must_use]
++pub(crate) struct Permit<'a> {
++    gate: &'a Gate,
++    count: usize,
++}
++
++impl Gate {
++    pub(crate) const fn new() -> Self {
++        Self(AtomicUsize::new(0))
++    }
++
++    pub(crate) fn try_suspend(&self) -> Option<Permit<'_>> {
++        self.0
++            .compare_exchange(0, SUSPENDING, Ordering::AcqRel, Ordering::Relaxed)
++            .ok()?;
++        Some(Permit { gate: self, count: SUSPENDING })
++    }
++
++    pub(crate) fn inhibit(&self) -> Option<Permit<'_>> {
++        self.0
++            .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |count| {
++                (count < SUSPENDING - 1).then(|| count + 1)
++            })
++            .ok()?;
++        Some(Permit { gate: self, count: 1 })
++    }
++}
++
++impl Drop for Permit<'_> {
++    fn drop(&mut self) {
++        self.gate.0.fetch_sub(self.count, Ordering::Release);
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn suspend_and_inhibitors_are_mutually_exclusive() {
++        let gate = Gate::new();
++        let a = gate.inhibit().unwrap();
++        let b = gate.inhibit().unwrap();
++        assert!(gate.try_suspend().is_none());
++        drop(a);
++        assert!(gate.try_suspend().is_none());
++        drop(b);
++        let suspend = gate.try_suspend().unwrap();
++        assert!(gate.inhibit().is_none());
++        assert!(gate.try_suspend().is_none());
++        drop(suspend);
++        drop(gate.inhibit().unwrap());
++        drop(gate.try_suspend().unwrap());
++    }
++
++    #[test]
++    fn saturation_cannot_set_the_exclusive_bit_pattern() {
++        let gate = Gate(AtomicUsize::new(SUSPENDING - 1));
++        assert!(gate.inhibit().is_none());
++        assert!(gate.try_suspend().is_none());
++        assert_eq!(gate.0.load(Ordering::Relaxed), SUSPENDING - 1);
++    }
++}
+diff --git a/src/scheme/sys/mod.rs b/src/scheme/sys/mod.rs
+index c1163ec0f29a51f34a19637661af1d3c329228f9..16cec8cf69fcfadd8d7b9e6145edf8b4a8674769 100644
+--- a/src/scheme/sys/mod.rs
++++ b/src/scheme/sys/mod.rs
+@@ -55,6 +55,8 @@ enum Handle {
+         path: &'static str,
+         kind: Kind,
+         data: Arc<RwLock<L1, Option<Vec<u8>>>>,
++        #[cfg(target_arch = "aarch64")]
++        inhibitor: Option<crate::arch::suspend::inhibit::Permit<'static>>,
+     },
+     SchemeRoot,
+ }
+@@ -63,16 +65,22 @@ enum Handle {
+ enum Kind {
+     Rd(fn(&mut CleanLockToken) -> Result<Vec<u8>>),
+     Wr(fn(&[u8], &mut CleanLockToken) -> Result<usize>),
++    #[cfg(target_arch = "aarch64")]
++    Inhibit,
+     /// Like Rd, but regenerated by every read at offset 0, so a handle can
+     /// be polled with pread.
+     Live(fn(&mut CleanLockToken) -> Result<Vec<u8>>),
+ }
+ use Kind::{Live, Rd, Wr};
+ impl Kind {
++    fn write_only(&self) -> bool {
++        !matches!(self, Rd(_) | Live(_))
++    }
++
+     fn generate_data(&self, token: &mut CleanLockToken) -> Result<Vec<u8>> {
+         match self {
+             Rd(handler) | Live(handler) => handler(token),
+-            Wr(_) => Err(Error::new(EISDIR)),
++            _ => Err(Error::new(EISDIR)),
+         }
+     }
+ 
+@@ -81,7 +89,7 @@ impl Kind {
+         data_lock: &RwLock<L1, Option<Vec<u8>>>,
+         token: &mut CleanLockToken,
+     ) -> Result<u64> {
+-        if matches!(self, Kind::Wr(_)) {
++        if self.write_only() {
+             return Ok(0);
+         }
+         let is_data_none = data_lock.read(token.token()).is_none();
+@@ -143,6 +151,8 @@ const FILES: &[(&str, Kind)] = &[
+     #[cfg(target_arch = "aarch64")]
+     ("freeze", Wr(crate::arch::suspend::system_freeze)),
+     #[cfg(target_arch = "aarch64")]
++    ("suspend_inhibit", Kind::Inhibit),
++    #[cfg(target_arch = "aarch64")]
+     ("trial_ok", Wr(crate::arch::device::watchdog::trial_ok)),
+     #[cfg(target_arch = "aarch64")]
+     ("resume_count", Live(crate::arch::suspend::resume_count)),
+@@ -189,7 +199,7 @@ impl KernelScheme for SysScheme {
+                 .find(|(entry_path, _)| *entry_path == path)
+                 .ok_or(Error::new(ENOENT))?;
+ 
+-            if matches!(entry.1, Wr(_)) && ctx.uid != 0 {
++            if entry.1.write_only() && ctx.uid != 0 {
+                 return Err(Error::new(EPERM));
+             }
+ 
+@@ -198,6 +208,8 @@ impl KernelScheme for SysScheme {
+                 path: entry.0,
+                 kind: entry.1,
+                 data: Arc::new(RwLock::new(None)),
++                #[cfg(target_arch = "aarch64")]
++                inhibitor: None,
+             });
+             Ok(OpenResult::SchemeLocal(id, InternalFlags::POSITIONED))
+         }
+@@ -281,7 +293,29 @@ impl KernelScheme for SysScheme {
+         _stored_flags: u32,
+         token: &mut CleanLockToken,
+     ) -> Result<usize> {
+-        let handler = match *HANDLES.read(token.token()).get(id)? {
++        // Copy before taking HANDLES. A page fault can require a
++        // userspace filesystem, which may itself need the inhibitor.
++        let mut intermediate = [0_u8; 256];
++        let len = buffer.copy_common_bytes_to_slice(&mut intermediate)?;
++        let handler = match *HANDLES.write(token.token()).get_mut(id)? {
++            #[cfg(target_arch = "aarch64")]
++            Handle::Resource {
++                kind: Kind::Inhibit,
++                ref mut inhibitor,
++                ..
++            } => {
++                // Exactly one hold per open description. Closing the
++                // last descriptor also drops the permit on process exit.
++                match &intermediate[..len] {
++                    b"hold" if inhibitor.is_none() => {
++                        let gate = &crate::arch::suspend::SUSPEND_GATE;
++                        *inhibitor = Some(gate.inhibit().ok_or(Error::new(::syscall::EBUSY))?);
++                    }
++                    b"release" if inhibitor.is_some() => *inhibitor = None,
++                    _ => return Err(Error::new(EINVAL)),
++                }
++                return Ok(len);
++            }
+             Handle::TopLevel
+             | Handle::Resource {
+                 kind: Kind::Rd(_) | Kind::Live(_),
+@@ -293,8 +327,6 @@ impl KernelScheme for SysScheme {
+             } => handler,
+             Handle::SchemeRoot => return Err(Error::new(EBADF)),
+         };
+-        let mut intermediate = [0_u8; 256];
+-        let len = buffer.copy_common_bytes_to_slice(&mut intermediate)?;
+         handler(&intermediate[..len], token)
+     }
+     fn getdents(
+@@ -336,10 +368,7 @@ impl KernelScheme for SysScheme {
+         };
+         let stat = if let Some((kind, data_lock)) = stat_base {
+             let size = kind.size(&data_lock, token)?;
+-            let permissions = match kind {
+-                Kind::Wr(_) => 0o200,
+-                Kind::Rd(_) | Kind::Live(_) => 0o444,
+-            };
++            let permissions = if kind.write_only() { 0o200 } else { 0o444 };
+             Stat {
+                 st_mode: permissions | MODE_FILE,
+                 st_uid: 0,

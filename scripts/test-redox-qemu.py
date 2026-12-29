@@ -342,6 +342,8 @@ def main():
                        help="run the installed static port-yield-probe instead of the default uname/sleep test")
     probe.add_argument("--runtime-probe", action="store_true",
                        help="check the C, Rust and C++ probes installed by check-image.py --runtime-copy")
+    parser.add_argument("--inhibit-test", action="store_true",
+                        help="check driver suspend holds before --park-test (requires --irq-copy)")
     probe.add_argument("--park-test", action="store_true",
                        help="park and restart all secondary CPUs twice without suspending the system")
     probe.add_argument("--desktop-test", action="store_true",
@@ -395,6 +397,8 @@ def main():
         parser.error("--pci-slot must be between 1 and 31")
     if args.require_shared_intx and (args.acpi != "on" or not (args.virtio_gpu or args.virtio_net)):
         parser.error("--require-shared-intx needs --acpi on and a virtio GPU or NIC")
+    if args.inhibit_test and not args.park_test:
+        parser.error("--inhibit-test requires --park-test")
     if args.park_test and args.cpus < 2:
         parser.error("--park-test needs at least two CPUs")
     if args.seconds is None:
@@ -623,6 +627,8 @@ def boot(args, *, change=None):
                                       + b"printf '%s_%s\\n' PBP RESUMES && cat /scheme/sys/resume_count && ")
                             if args.missed_ipi or args.delayed_off:
                                 prefix = (write + b" || printf '%s_%s\\n' PBP CANCELLED && " + prefix)
+                            if args.inhibit_test:
+                                prefix = b"port-check-inhibit --qemu && " + prefix
                         if args.package_test:
                             prefix = (b"printf '%s_%s\\n' PBP PACKAGES && pkg --yes list && "
                                       b"printf '%s_%s\\n' PBP PACKAGES_END && ")
@@ -738,6 +744,9 @@ def boot(args, *, change=None):
             limitations.append("Missing ACPI PCI interrupt route for the disk.")
     elif b"using devicetree backend" not in clean:
         limitations.append("Missing device-tree hardware discovery.")
+    if args.inhibit_test and (clean.count(b"\nPBP_INHIBIT_OK\n") != 1
+                              or clean.find(b"PBP_INHIBIT_OK") > clean.find(b"suspend: park-test:")):
+        limitations.append("Missing driver suspend inhibition before CPU parking.")
     if args.park_test and not park_verified(clean, args.cpus, args.missed_ipi, args.delayed_off):
         limitations.append("Incomplete CPU parking or an unexpected system suspend.")
     if args.nvme_probe and not nvme_error_verified(clean, good_disk, bad_disk, args.nvme_probe):
@@ -822,6 +831,7 @@ def boot(args, *, change=None):
         "installed_packages": packages,
         "desktop_verified": success and args.desktop_test,
         "verified_slots": slot_result,
+        "suspend_inhibition_verified": bool(success and args.inhibit_test),
         "cpu_park_cycles_verified": PARK_CYCLES if success and args.park_test else 0,
         "missed_park_ipi_verified": success and args.missed_ipi,
         "late_cpu_off_verified": success and args.delayed_off,

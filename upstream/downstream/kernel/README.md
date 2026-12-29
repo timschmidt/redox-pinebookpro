@@ -118,6 +118,7 @@ Base `8f0e965e99856fc6215294663fa1a9d1018a7eb2`. [Replay manifest](series.json).
 | [111](111-late-cpu-off.patch) | Restart CPUs that finish powering down during error recovery (Codex) | 2c58ec48a |
 | [112](112-timed-light-sleep.patch) | Wait in WFI with a bounded timer and optional SPI wake (Codex) | a15bd4853 |
 | [113](113-sys-stat.patch) | Support metadata lookups on write-only sys files (Codex) | 40bf6b046 |
+| [114](114-aarch64-suspend-inhibit.patch) | Coordinate CPU parking and driver operations (Codex) | 609988833 |
 
 ### Review note for 100
 
@@ -311,3 +312,7 @@ mode 0200 and size zero. Do not write to it. An automated test on this
 port checks three other write-only resources and a live counter before
 timed sleep. It failed before the patch and passed on both GIC versions
 with six virtual CPUs.
+
+### Review note for 114
+
+Please review the lifetime of the sys/suspend_inhibit hold and the use of EBUSY on both sides of the transition. A six-CPU QEMU test with GICv2/ACPI and GICv3/DT checks two holds, descriptor duplication, last close and two subsequent park cycles. The light sleep regression also passes. No claim of board deep sleep is made.

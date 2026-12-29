@@ -7,7 +7,7 @@ ROOT = Path(__file__).resolve().parents[1]
 TARGET = "aarch64-unknown-redox"
 PROBES = ("static", "dynamic", "unwind", "cxx")
 # Always separate from the diagnostics accepted by pbp-status on a board.
-QEMU_PROBES = ("irq",)
+QEMU_PROBES = ("irq", "inhibit")
 
 
 def build_report(redox, directory):
@@ -46,7 +46,7 @@ def build_probe(redox, kind, directory):
     env["PATH"] = str(prefix) + os.pathsep + env["PATH"]
     cc = prefix / (TARGET + "-gcc")
     binary = directory / kind
-    if kind in ("unwind", "irq"):
+    if kind == "unwind" or kind in QEMU_PROBES:
         panic = "unwind" if kind == "unwind" else "abort"
         command = [prefix / "rustc", "--edition=2024", "--target", TARGET,
                    "-Ctarget-feature=+crt-static", f"-Cpanic={panic}", "-Copt-level=2",

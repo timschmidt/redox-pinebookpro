@@ -140,7 +140,7 @@ def main():
     parser.add_argument("--image", type=Path, help="defaults to this profile's harddrive.img")
     probe = parser.add_mutually_exclusive_group()
     probe.add_argument("--runtime-copy", type=Path, help="create a diagnostic copy at this new path")
-    probe.add_argument("--irq-copy", type=Path, help="create a QEMU-only interrupt test copy")
+    probe.add_argument("--irq-copy", type=Path, help="create a QEMU-only interrupt and suspend inhibitor test copy")
     probe.add_argument("--trial-copy", type=Path,
                        help="add pbp-report to a copy and require manual trial confirmation")
     args = parser.parse_args()

@@ -20,6 +20,38 @@ deep sleep. Both light-sleep files are new. A missing file indicates that
 the corresponding component needs an update. The driver never falls
 back to the old suspend file.
 
+## Driver suspend inhibitors
+
+The AArch64 kernel exposes `/scheme/sys/suspend_inhibit` to root.
+Drivers can open it for writing before entering the null namespace.
+Write the exact bytes `hold` before starting a transfer. Keep the same
+file open and write `release` after stopping the hardware. Neither
+command includes a newline. Each open file description holds at most
+one inhibitor. Duplicates share it. Last close releases an outstanding
+hold, including on process exit. A repeated hold or an unmatched
+release returns `EINVAL`.
+
+All three kernel operations (CPU parking, freeze and deep sleep)
+and driver holds use the same atomic counter. The kernel returns
+`EBUSY` before parking if any driver holds an inhibitor. A hold
+attempt during a transition also returns `EBUSY`. Check the resume
+count **after** successfully acquiring the hold. Do not operate on
+a controller until reinitialization has succeeded. Keep holds short.
+A device that needs a continuous stream requires its own stop policy.
+
+On a disposable minimal image run the following command pair to
+exercise the controls, including duplicate descriptors, overlapping
+holds and release on close. It then requires two successful CPU
+parking cycles. The test never requests deep suspend.
+
+```sh
+work=.build/reproduction
+scripts/check-image.py --redox "$work/redox" --profile minimal \
+    --irq-copy "$work/inhibit.img"
+scripts/test-redox-qemu.py --image "$work/inhibit.img" --cpus 6 \
+    --park-test --inhibit-test --output "$work/inhibit-test"
+```
+
 ## QEMU checks
 
 Start with a newly built [minimal image](../README.md#building-an-image)

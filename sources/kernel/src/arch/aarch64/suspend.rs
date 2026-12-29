@@ -26,6 +26,7 @@ use syscall::{
     Result,
 };
 
+pub(crate) mod inhibit;
 mod park;
 mod request;
 use park::Park;
@@ -288,7 +289,7 @@ fn park(cpu: LogicalCpuId) -> &'static Park {
     &PARK[cpu.get() as usize]
 }
 
-static SUSPENDING: AtomicBool = AtomicBool::new(false);
+pub(crate) static SUSPEND_GATE: inhibit::Gate = inhibit::Gate::new();
 static PARKED: AtomicUsize = AtomicUsize::new(0);
 static RESUMED: AtomicUsize = AtomicUsize::new(0);
 static PARK_FAILED: AtomicUsize = AtomicUsize::new(0);
@@ -406,11 +407,8 @@ fn suspend(request: Request, len: usize, token: &mut CleanLockToken) -> Result<u
     {
         return Err(Error::new(EOPNOTSUPP));
     }
-    if SUSPENDING.swap(true, Ordering::AcqRel) {
-        return Err(Error::new(EBUSY));
-    }
+    let _exclusive = SUSPEND_GATE.try_suspend().ok_or(Error::new(EBUSY))?;
     if !hangdiag::prepare_resume_led(matches!(request, Request::Mem { led: true })) {
-        SUSPENDING.store(false, Ordering::Release);
         return Err(Error::new(EOPNOTSUPP));
     }
     // Firmware resumes the system on the boot CPU (Linux also suspends from
@@ -431,7 +429,6 @@ fn suspend(request: Request, len: usize, token: &mut CleanLockToken) -> Result<u
         .write(token.token())
         .sched_affinity
         .override_from(&old_affinity);
-    SUSPENDING.store(false, Ordering::Release);
     // The result is the write count: report the whole argument as written,
     // so a writer does not repeat the rest (and suspend again).
     outcome.map(|_| len)

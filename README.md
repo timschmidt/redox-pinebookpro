@@ -235,6 +235,9 @@ versions passed on six CPUs using the device tree. This exercises the
 CPU portion of the suspend path without powering down the system.
 The physical board still needs the [attended checks](docs/board-checks.md).
 
+With the `--irq-copy` image, `--park-test --inhibit-test` first checks
+[driver holds](docs/light-sleep.md#driver-suspend-inhibitors).
+
 For a bounded light-sleep test, see [timer and GPIO wake](docs/light-sleep.md).
 Use the new `freeze` files only. The older installed kernel can interpret
 unknown writes to `sys/suspend` as a request for deep sleep.
