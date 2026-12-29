@@ -113,6 +113,8 @@ class UsbHosts(Monitor):
         now = time.monotonic()
         if now < self.next_action:
             return False
+        if self.xhci and b"Error: failed to get report" in serial:
+            raise ValueError("HID report stream failed during USB reset")
         if self.phase == "start":
             self.negotiate()
             self.phase = "enumeration"

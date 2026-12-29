@@ -183,6 +183,14 @@ class UsbCycles(unittest.TestCase):
                          [b"count && suspend\r", b"suspend\r"])
         self.assertTrue(self.usb.verified(log))
 
+    def test_xhci_report_error_before_resume_is_not_lost(self):
+        xhci = UsbHosts(Mock(), (1,), 2, b"", b"")
+        xhci.phase = "resume"
+        send = Mock()
+        with self.assertRaisesRegex(ValueError, "HID report stream"):
+            xhci.service(b"Error: failed to get report\n" + RETURN, send)
+        send.assert_not_called()
+
     def test_stale_lock_snapshot_stops_before_sending_a_key(self):
         self.usb.phase = "resume"
         send = Mock()

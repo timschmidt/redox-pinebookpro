@@ -1,6 +1,6 @@
 {
   "base": "9aa20b1a39cdbc55b7db23a798ef16e97ea1a198",
-  "tree": "439d8f90431c7692051e1a984b65cda6dd378219",
+  "tree": "6d6890b2e5e4fa91245f81917e95c2c67db4e735",
   "patches": [
     {
       "file": "001-hwd-only-start-pcid-when-the-device-tree-has-an-ecam-pci-host.patch",
@@ -2330,6 +2330,12 @@
       "file": "383-input-caps-snapshot.patch",
       "source": [
         "c172031255e0baa6dbbd42de8a383211c8419397"
+      ]
+    },
+    {
+      "file": "384-hid-detach.patch",
+      "source": [
+        "09b344a4709d609b3bd002861dc57277100b70fa"
       ]
     }
   ]

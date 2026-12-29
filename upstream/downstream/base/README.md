@@ -388,6 +388,7 @@ Base `9aa20b1a39cdbc55b7db23a798ef16e97ea1a198`. [Replay manifest](series.json).
 | [381](381-xhci-pci-irq.patch) | Enable AArch64 PCI xHCI completion interrupts (Codex) | 4020b5894 |
 | [382](382-input-last-close.patch) | Release held keys and mouse buttons on producer close (Codex) | 065d33e40 |
 | [383](383-input-caps-snapshot.patch) | Keep Caps Lock LEDs consistent with inputd after reconnect (Codex) | c17203125 |
+| [384](384-hid-detach.patch) | Handle device removal while reading HID reports (Codex) | 09b344a47 |
 
 ### Review note for 298
 
@@ -1120,3 +1121,7 @@ Could you review input ownership on driver exit? A guest probe pressed Shift, cl
 ### Review note for 383
 
 Would a one-byte snapshot on the producer descriptor suit inputd? It needs no new path or namespace access. USB keyboards synchronize when attached and when they next send input. This also handles controllers lost across suspend. AArch64 QEMU saw initial LED reports 00, 02 and 00 on both OHCI and xHCI through two firmware returns. The previous driver reset the LED to 00 on the first wake. A direct scheme probe checked lock state and key translation on a new producer.
+
+### Review note for 384
+
+A host reset can disconnect the device while usbhidd is waiting on its interrupt endpoint. Treat ENODEV as an orderly end of input. A unit test distinguishes it from EBADF, EIO and unrelated errors. In a six-core AArch64 QEMU guest, both xHCI resets ended the old stream and the new driver accepted input after each wake.

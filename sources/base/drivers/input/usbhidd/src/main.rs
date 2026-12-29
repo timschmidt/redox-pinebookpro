@@ -86,6 +86,12 @@ fn stream_main(name: &str) -> Result<()> {
     Ok(())
 }
 
+fn disconnected(err: &anyhow::Error) -> bool {
+    err.root_cause()
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|cause| cause.raw_os_error() == Some(syscall::ENODEV))
+}
+
 fn main() -> Result<()> {
     let mut args = env::args().skip(1);
     if env::args().nth(1).as_deref() == Some("--stream") {
@@ -190,7 +196,7 @@ fn main() -> Result<()> {
     let mut led_caps_lock = caps_lock;
     loop {
         let timer = time::Instant::now();
-        report_reader::read(
+        if let Err(err) = report_reader::read(
             &timer,
             &mut endpoint_opt,
             &handle,
@@ -198,7 +204,15 @@ fn main() -> Result<()> {
             report_id,
             interface_num,
             &mut report_buffer,
-        )?;
+        ) {
+            // An in-flight interrupt read can complete with ENODEV on
+            // detach or after the host has reset its transfer rings.
+            if disconnected(&err) {
+                log::info!("USB HID device detached");
+                return Ok(());
+            }
+            return Err(err);
+        }
 
         input::process_report(
             &mut handler,
@@ -225,5 +239,20 @@ fn main() -> Result<()> {
         }
 
         // log::trace!("took {}ms", timer.elapsed().as_millis())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn report_read_requires_an_actual_device_removal() {
+        for errno in [syscall::ENODEV, syscall::EBADF, syscall::EIO] {
+            let err = anyhow::Error::from(std::io::Error::from_raw_os_error(errno))
+                .context("read endpoint")
+                .context("failed to get report");
+            assert_eq!(disconnected(&err), errno == syscall::ENODEV);
+        }
+        assert!(!disconnected(&anyhow::anyhow!("No such device")));
     }
 }
