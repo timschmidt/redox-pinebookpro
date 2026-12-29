@@ -37,6 +37,17 @@ class UsbCycles(unittest.TestCase):
             log += b"\nPBP_AWAKE\n"
         return log
 
+    def test_spawn_failure_does_not_wait_for_keyboard_or_disk(self):
+        for name, prefix, generation in (
+            ("usbhidd", b"cannot start /usr/lib/drivers/", 0),
+            ("usbscsid", b"port 2: failed to spawn ", 1),
+        ):
+            with self.subTest(name=name):
+                log = RETURN * generation + prefix + name.encode() + b" on port 5: File exists"
+                with self.assertRaisesRegex(ValueError, f"{name} in USB generation {generation}"):
+                    self.usb.service(log, self.fail)
+                self.usb.negotiate.assert_not_called()
+
     def test_read_only_disk_and_temporary_lifetime(self):
         with tempfile.TemporaryDirectory(prefix="test,usb") as tmp:
             with ExitStack() as channels:

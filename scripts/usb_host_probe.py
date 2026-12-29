@@ -11,6 +11,9 @@ import time
 from qemu_monitor import Monitor
 
 RETURN = b"suspend: back from SYSTEM_SUSPEND: Ok(())"
+SPAWN_FAILED = re.compile(
+    rb"(?:cannot start|failed to spawn) (?:/usr/lib/drivers/)?(usbhidd|usbscsid)\b"
+)
 INITIAL = b"keyboard LEDs: output report [00] accepted"
 LOCKED = b"keyboard LEDs: output report [02] accepted"
 ON = b"Caps Lock LED on"
@@ -113,6 +116,9 @@ class UsbHosts(Monitor):
         now = time.monotonic()
         if now < self.next_action:
             return False
+        if failed := SPAWN_FAILED.search(serial):
+            generation = serial.count(RETURN, 0, failed.start())
+            raise ValueError(f"Failed to start {failed[1].decode()} in USB generation {generation}")
         if self.xhci and b"Error: failed to get report" in serial:
             raise ValueError("HID report stream failed during USB reset")
         if self.phase == "start":
@@ -227,5 +233,6 @@ class UsbHosts(Monitor):
 
     def verified(self, serial):
         logs = serial.split(RETURN)
-        return (self.phase == "done" and len(logs) == self.cycles + 1
+        return (self.phase == "done" and not SPAWN_FAILED.search(serial)
+                and len(logs) == self.cycles + 1
                 and all(self.check_cycle(i, log) for i, log in enumerate(logs)))
