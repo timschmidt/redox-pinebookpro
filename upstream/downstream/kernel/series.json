@@ -1,6 +1,6 @@
 {
   "base": "8f0e965e99856fc6215294663fa1a9d1018a7eb2",
-  "tree": "34518ce5a3ea2a34d89c8439c33b422bae6daaa1",
+  "tree": "24c7955d1a1f1f1f2af2c34234d673b21704ba5c",
   "patches": [
     {
       "file": "001-cpu-discovery-boot-interrupts-and-time.patch",
@@ -601,6 +601,12 @@
       "file": "100-spurious-gic-ids.patch",
       "source": [
         "9149f027fdaf1d75cca56a171d831a9e7c4c813e"
+      ]
+    },
+    {
+      "file": "101-gicv2-driver-completion.patch",
+      "source": [
+        "0728882fc3b3f28d4f62b8276870806abdcebd2b"
       ]
     }
   ]

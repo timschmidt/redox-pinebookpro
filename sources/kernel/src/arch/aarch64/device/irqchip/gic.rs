@@ -266,6 +266,26 @@ impl InterruptController for GenericInterruptController {
     fn irq_eoi(&mut self, irq_num: u32) {
         unsafe { self.gic_cpu_if.irq_eoi(irq_num) }
     }
+    fn irq_priority_drop(&mut self, irq_num: u32) {
+        if irq_num >= 32 {
+            // In EOImode 0 the CPU that took the interrupt must both drop
+            // priority and deactivate it. A userspace driver might reply
+            // from another CPU. Mask this SPI first so a level-triggered
+            // line cannot immediately interrupt us again.
+            self.irq_disable(irq_num);
+            unsafe { core::arch::asm!("dsb sy", options(nostack, preserves_flags)) };
+            self.irq_eoi(irq_num);
+        }
+    }
+    fn irq_user_ack(&mut self, irq_num: u32) {
+        if irq_num >= 32 {
+            // Complete the driver's device accesses before unmasking.
+            unsafe { core::arch::asm!("dsb sy", options(nostack, preserves_flags)) };
+            self.irq_enable(irq_num);
+        } else {
+            self.irq_eoi(irq_num);
+        }
+    }
     fn irq_enable(&mut self, irq_num: u32) {
         unsafe { self.gic_dist_if.irq_enable(irq_num) }
     }
@@ -359,20 +379,16 @@ impl GicDistIf {
     pub unsafe fn irq_enable(&mut self, irq: u32) {
         unsafe {
             let offset = GICD_ISENABLER + (4 * (irq / 32));
-            let shift = 1 << (irq % 32);
-            let mut val = self.read(offset);
-            val |= shift;
-            self.write(offset, val);
+            self.write(offset, 1 << (irq % 32));
         }
     }
 
     pub unsafe fn irq_disable(&mut self, irq: u32) {
         unsafe {
             let offset = GICD_ICENABLER + (4 * (irq / 32));
-            let shift = 1 << (irq % 32);
-            let mut val = self.read(offset);
-            val |= shift;
-            self.write(offset, val);
+            // Write-one-to-clear. Reading the enabled peers and writing
+            // them back would mask every active source in this word.
+            self.write(offset, 1 << (irq % 32));
         }
     }
 

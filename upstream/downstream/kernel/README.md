@@ -105,6 +105,7 @@ Base `8f0e965e99856fc6215294663fa1a9d1018a7eb2`. [Replay manifest](series.json).
 | [98](098-scheme-keep-the-detach-notification-once-a-scheme-asks-for-it.patch) | scheme: keep the detach notification once a scheme asks for it | ec8905b0b |
 | [99](099-proc-a-context-killed-before-it-started-exits-at-its-first-instruc.patch) | proc: a context killed before it started exits at its first instruction | db9e0ba42 |
 | [100](100-spurious-gic-ids.patch) | Skip special GIC IDs before dispatch (Codex) | 9149f027f |
+| [101](101-gicv2-driver-completion.patch) | Complete GICv2 user interrupts locally (Codex) | 0728882fc |
 
 ### Review note for 100
 
@@ -114,3 +115,15 @@ path skips EOI, accounting and handler dispatch. The early return is
 specific to 1020–1023, preserving unexpected interrupt reports for
 unmapped sources. Boot with GICv3 and repeat the SGI and timer tests
 to catch a lost real interrupt.
+
+### Review note for 101
+
+In two six-core GICv2 NVMe boots the guest stalled at controller or
+namespace identification. A single core reached the shell. Masking the
+SPI before local EOI and unmasking on user acknowledgement restored
+three consecutive six-core boots, all with SGI and timer checks.
+The GICv3 path is independent and still passed. Compare the
+[Linux distributor writes](https://github.com/torvalds/linux/blob/master/drivers/irqchip/irq-gic.c#L167-L202)
+for the one-bit mask. Please review device ordering at EOI and unmask,
+edge sources and closing a driver handle with an interrupt outstanding.
+Physical GICv2 testing is outstanding. The Pinebook Pro uses GICv3.
