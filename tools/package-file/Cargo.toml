@@ -1,0 +1,18 @@
+[package]
+name = "pbp-package-file"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+blake3 = "1.8"
+pkgar = { path = "../../sources/pkgutils/pkgar" }
+pkgar-core = { path = "../../sources/pkgutils/pkgar-core" }
+pkgar-keys = { path = "../../sources/pkgutils/pkgar-keys" }
+redox-initfs = { path = "../../sources/base/initfs" }
+
+[dev-dependencies]
+redox-initfs-tools = { path = "../../sources/base/initfs/tools" }
+tempfile = "3"

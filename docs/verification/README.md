@@ -106,18 +106,30 @@ diff -u docs/verification/packages.tsv "$out/packages.tsv"
 A cached Make target that skips the installer produces no package list.
 Use the original complete build log for that image. The recorder checks
 the disk hash against each successful smoke report, the package archive
-sizes against the local metadata and the initfs executable against the
-staged server. It now also extracts selected files from the EFI and Redox
-partitions and compares them to the staged binaries. Run `--capture`
+sizes against the local metadata and selected files on the EFI and Redox
+partitions against their recipes. Run `--capture`
 before changing profiles so a later package of the same name cannot
 replace the metadata for that build. Distinct variants occupy separate
 rows. If an image or boot test changes, repeat its capture. These checks
 do not independently authenticate downloads.
 
+`COOKBOOK_CLEAN_TARGET=true` discards extracted stages and intermediate
+build directories. [The package reader](../../tools/package-file/src/main.rs)
+uses the checked-in pkgar and initfs libraries. It checks each selected
+file in `stage.pkgar` against its signed entry with the build's local
+public key and compares it with the extracted stage when present.
+It follows `/bin/redoxfs` inside the packed initfs, checks that it is
+executable and compares its contents with `/usr/bin/redoxfs` in the
+RedoxFS package. The disk check also compares the entire installed
+initfs with the one from the base package. Run `scripts/check-initfs.sh`
+to check the embedded server separately. This command also works with
+unpackaged build trees.
+
 For the standalone checks after setup, run from the checkout root.
 
 ```bash
 python3 -m unittest discover -s tests
+cargo test --locked --manifest-path tools/package-file/Cargo.toml --target-dir .build/host-tools-target
 rustc --edition=2021 --test tests/rk3399_i2c.rs -o .build/test-i2c
 .build/test-i2c
 scripts/test-bringup.sh

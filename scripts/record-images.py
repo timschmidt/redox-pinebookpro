@@ -71,7 +71,6 @@ def capture(redox, profile, image, packages):
 
     tools = {name: sha256(prefix / name) for name in
              ("clang-install.tar.gz", "gcc-install.tar.gz", "rust-install.tar.gz")}
-    subprocess.run([ROOT / "scripts/check-initfs.sh"], cwd=redox, check=True)
     hashes = json.loads(subprocess.check_output(
         [ROOT / "scripts/check-image.py", "--redox", redox, "--profile", profile]))
     return dict(image=image, packages=variants, toolchain_sha256=tools, installed_sha256=hashes)

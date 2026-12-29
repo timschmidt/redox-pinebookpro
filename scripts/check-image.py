@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 
 from persistent_image import image_tool, partitions, redoxfs, sha256
+from image_packages import RecipeFiles
 
 ROOT = Path(__file__).resolve().parents[1]
 TARGET = "aarch64-unknown-redox"
@@ -37,26 +38,25 @@ def compare(actual, expected, name):
 
 
 def check(redox, image, offsets, tool, full=False):
-    recipes = redox / "recipes/core"
     paths = dict(FILES)
     if full:
         paths["profiled"] = ["usr/bin/profiled"]
     hashes = {}
     with tempfile.TemporaryDirectory() as tmp:
         directory = Path(tmp)
+        packaged = RecipeFiles(redox, TARGET, directory)
+        packaged.check_initfs()
         target = directory / "installed"
         for recipe, files in paths.items():
-            stage = recipes / recipe / "target" / TARGET / "stage"
             for path in files:
                 guest = "/" + path
                 redoxfs(tool, image, offsets["REDOX"], "get", guest, target)
-                hashes[guest] = compare(target, stage / path, guest)
+                hashes[guest] = compare(target, packaged.file(recipe, path), guest)
 
         efi = directory / "BOOTAA64.EFI"
         path = "::/EFI/BOOT/BOOTAA64.EFI"
         subprocess.run(["mcopy", "-i", f"{image}@@{offsets['EFI']}", path, efi], check=True)
-        hashes[path] = compare(efi, recipes / "bootloader/target" / TARGET /
-                               "stage/usr/lib/boot/bootloader.efi", path)
+        hashes[path] = compare(efi, packaged.file("bootloader", "usr/lib/boot/bootloader.efi"), path)
     return hashes
 
 

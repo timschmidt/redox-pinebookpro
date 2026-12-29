@@ -17,15 +17,4 @@ if [ -f recipes/core/base/recipe.toml ]; then
 else
     R=$(cd "$(dirname "$0")/../redox" && pwd)
 fi
-initfs=$R/recipes/core/base/target/$T/build/initfs/bin/redoxfs
-recipe=$R/recipes/core/redoxfs/target/$T/stage/usr/bin/redoxfs
-for f in "$initfs" "$recipe"; do
-    [ -f "$f" ] || { echo "check-initfs: missing $f" >&2; exit 1; }
-done
-a=$(sha256sum "$initfs" | cut -d" " -f1)
-b=$(sha256sum "$recipe" | cut -d" " -f1)
-if [ "$a" != "$b" ]; then
-    echo "check-initfs: initfs redoxfs $a differs from the redoxfs recipe's $b; run 'make cr.base' and rebuild the image" >&2
-    exit 1
-fi
-echo "check-initfs: initfs redoxfs matches the recipe ($a)"
+exec python3 "$(dirname "$0")/image_packages.py" "$R" "$T"
