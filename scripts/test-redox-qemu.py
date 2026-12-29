@@ -228,12 +228,17 @@ def package_inventory(serial):
     return sorted(names)
 
 
-def suspend_command(device):
+def suspend_steps(device):
     """Require firmware entry, a new generation and fresh block I/O twice."""
     count = b"printf '%s_%s\\n' PBP GENERATION && cat /scheme/sys/resume_count && "
     cycle = (b"printf mem | cat > /scheme/sys/suspend && " + count
              + b"sleep 1 && dd if=" + device + b"p0 bs=512 count=1 of=/dev/null && "
              + b"printf '%s_%s\\n' PBP AWAKE && ")
+    return count, cycle
+
+
+def suspend_command(device):
+    count, cycle = suspend_steps(device)
     return count + cycle * SUSPEND_CYCLES
 
 
@@ -388,7 +393,7 @@ def main():
                         or str(ROOT / ".build/qemu-local/usr/bin/qemu-system-aarch64"))
     parser.add_argument("--output", type=Path, default=ROOT / ".build/redox-qemu")
     parser.add_argument("--seconds", type=int,
-                        help="wall time limit (90 s, 200 s for --desktop-test, 900 s for --compiler-test)")
+                        help="wall time limit (90 s, 200 s for desktop/USB, 900 s for --compiler-test)")
     parser.add_argument("--gic-version", choices=("2", "3"), default="3")
     parser.add_argument("--acpi", choices=("off", "on"), default="off")
     parser.add_argument("--pci-slot", type=int, default=1,
@@ -419,6 +424,8 @@ def main():
                        help="log in to the desktop image and exercise USB HID through Orbital Terminal")
     probe.add_argument("--suspend-test", action="store_true",
                        help="run two PSCI SYSTEM_SUSPEND cycles and NVMe checks with the QEMU EL3 ROM")
+    parser.add_argument("--usb2-test", action="store_true",
+                        help="with --suspend-test, check OHCI keyboard LEDs and EHCI reads before and after wake")
     probe.add_argument("--freeze-test", action="store_true",
                        help="exercise timer and SPI wake from bounded light sleep")
     parser.add_argument("--nvme-limits", action="store_true",
@@ -471,6 +478,8 @@ def main():
         parser.error("--pci-slot must be between 1 and 31")
     if args.require_shared_intx and (args.acpi != "on" or not (args.virtio_gpu or args.virtio_net)):
         parser.error("--require-shared-intx needs --acpi on and a virtio GPU or NIC")
+    if args.usb2_test and not args.suspend_test:
+        parser.error("--usb2-test requires --suspend-test")
     if args.inhibit_test and not args.park_test:
         parser.error("--inhibit-test requires --park-test")
     if args.suspend_test:
@@ -480,7 +489,7 @@ def main():
     if args.park_test and args.cpus < 2:
         parser.error("--park-test needs at least two CPUs")
     if args.seconds is None:
-        args.seconds = 900 if args.compiler_test else 200 if args.desktop_test else 90
+        args.seconds = 900 if args.compiler_test else 200 if args.desktop_test or args.usb2_test else 90
     if (args.missed_ipi or args.delayed_off) and not args.park_test:
         parser.error("CPU parking fault checks require --park-test")
     if args.desktop_test and args.virtio_gpu:
@@ -617,6 +626,8 @@ def boot(args, *, change=None):
     irq_error = None
     desktop = None
     desktop_error = None
+    usb = None
+    usb_error = None
     toolchain_sha256 = None
     started = time.monotonic()
     ansi = re.compile(rb"\x1b\[[0-?]*[ -/]*[@-~]")
@@ -649,16 +660,21 @@ def boot(args, *, change=None):
             change.interrupt(args, command, environment)
             started = time.monotonic()
         fds = ()
-        if args.desktop_test:
-            import orbital_probe
+        if args.desktop_test or args.usb2_test:
             parent, child = (channels.enter_context(s) for s in socket.socketpair())
             parent.settimeout(5)
-            desktop = orbital_probe.DesktopProbe(channels.enter_context(parent.makefile("rwb")),
-                                                 args.output)
+            stream = channels.enter_context(parent.makefile("rwb"))
             fds = (child.fileno(),)
-            command += ["-chardev", f"socket,id=qmp,fd={fds[0]}", "-mon", "chardev=qmp,mode=control",
-                        "-device", f"qemu-xhci,id=xhc,addr=0x{next(free):x}",
-                        "-device", "usb-kbd,bus=xhc.0", "-device", "usb-mouse,bus=xhc.0"]
+            command += ["-chardev", f"socket,id=qmp,fd={fds[0]}", "-mon", "chardev=qmp,mode=control"]
+            if args.desktop_test:
+                import orbital_probe
+                desktop = orbital_probe.DesktopProbe(stream, args.output)
+                command += ["-device", f"qemu-xhci,id=xhc,addr=0x{next(free):x}",
+                            "-device", "usb-kbd,bus=xhc.0", "-device", "usb-mouse,bus=xhc.0"]
+            else:
+                from usb_host_probe import UsbHosts
+                usb = UsbHosts(stream, (next(free), next(free)), SUSPEND_CYCLES, *suspend_steps(device))
+                command += usb.devices(channels, args.output)
         if args.irq_test or args.freeze_test:
             parent, child = (channels.enter_context(s) for s in socket.socketpair())
             parent.settimeout(5)
@@ -681,6 +697,13 @@ def boot(args, *, change=None):
             while process.poll() is None and time.monotonic() - started < args.seconds:
                 ready = (password_time is not None and command_time is None
                          and time.monotonic() - password_time >= 1)
+                if ready and usb:
+                    stage = "usb-hosts"
+                    try:
+                        ready = usb.service(clean, send)
+                    except (OSError, ValueError) as exc:
+                        usb_error = str(exc)
+                        break
                 if ready and desktop:
                     stage = "orbital"
                     try:
@@ -721,7 +744,7 @@ def boot(args, *, change=None):
                             prefix = toolchain
                         if args.nvme_access:
                             prefix = nvme_access_command(device, sibling_size)
-                            if args.suspend_test:
+                            if args.suspend_test and not usb:
                                 prefix = suspend_command(device) + prefix
                         if args.nvme_probe:
                             prefix = (b"printf '%s_%s\\n' PBP DISKS && ls -1 /scheme && "
@@ -750,7 +773,7 @@ def boot(args, *, change=None):
                         send(early + prefix + shell + b"\r")
                     command_time = time.monotonic()
                     stage = "shell-command"
-                if not selector.select(0.02 if stage == "orbital" else 0.2):
+                if not selector.select(0.02 if stage in ("orbital", "usb-hosts") else 0.2):
                     continue
                 chunk = os.read(process.stdout.fileno(), 65536)
                 if not chunk:
@@ -776,9 +799,11 @@ def boot(args, *, change=None):
                     if b"panicked at " in clean or b"NAME /usr/bin/port-check-irq" in clean:
                         break
                 if not entered and b"Press e to edit boot environment" in clean:
-                    send(b"s\r" if args.slot_switch else b"\r")
+                    send(b"e" if usb else b"s\r" if args.slot_switch else b"\r")
                     entered = True
                     stage = "kernel-boot"
+                if usb and stage == "kernel-boot":
+                    usb.configure(clean, send)
                 if stage == "kernel-boot" and b"redox login:" in clean:
                     send(b"root\r")
                     stage = "login"
@@ -817,6 +842,8 @@ def boot(args, *, change=None):
         if desktop_error:
             limitations.append(desktop_error)
         limitations.extend(orbital_probe.failures(clean, desktop.directory))
+    if usb and not usb.verified(clean):
+        limitations.append(usb_error or f"USB check stopped in generation {usb.generation} at {usb.phase}.")
     limitations.extend(virtio_failures(clean, slots))
     disk_gsi = acpi_disk_gsi(clean, args.pci_slot)
     peers = shared_peers(clean, args.pci_slot, slots)
@@ -893,6 +920,7 @@ def boot(args, *, change=None):
                  "shared high interrupt delivery and mask checks" if args.irq_test else
                  "USB keyboard and mouse, graphical login and Orbital Terminal" if desktop else
                  "timer, SPI 287 and repeated timer wake from light sleep" if args.freeze_test else
+                 "TF-A suspend with OHCI keyboard, EHCI disk and mounted NVMe root" if usb else
                  "TF-A PSCI system suspend, CPU restart and mounted NVMe access" if args.suspend_test else
                  "mounted NVMe disk sizes and exclusive access" if args.nvme_access else
                  "secondary NVMe namespace checks and healthy root isolation" if args.nvme_probe else
@@ -919,6 +947,7 @@ def boot(args, *, change=None):
         "nvme_limits_verified": success and args.nvme_limits,
         "installed_packages": packages,
         "desktop_verified": success and args.desktop_test,
+        "usb2_resume_verified": success and args.usb2_test,
         "verified_slots": slot_result,
         "suspend_inhibition_verified": bool(success and args.inhibit_test),
         "system_suspend_ms": suspended if success else None,

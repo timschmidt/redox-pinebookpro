@@ -157,7 +157,9 @@ pub trait HostController {
     fn reset_port(&mut self, port: u8) -> Result<Speed>;
 
     fn enable_completion_interrupt(&mut self);
-    fn clear_completion_interrupt(&mut self);
+    /// A shared line may have been raised by another device. Report
+    /// whether this controller actually signalled a completed transfer.
+    fn clear_completion_interrupt(&mut self) -> bool;
     /// Logs (and acknowledges) controller error conditions. Returns false if the controller
     /// stopped working.
     fn check_health(&mut self) -> bool;

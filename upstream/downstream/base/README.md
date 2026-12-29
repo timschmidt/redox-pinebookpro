@@ -379,6 +379,7 @@ Base `9aa20b1a39cdbc55b7db23a798ef16e97ea1a198`. [Replay manifest](series.json).
 | [372](372-pci-dma-window.patch) | Reject stale PCI BAR mappings following a device power transition (Codex) | 86fd0eaf4 |
 | [373](373-pcid-device-memory.patch) | Preserve device memory attributes on PCI mappings (Codex) | f0dfe3900 |
 | [374](374-ohci-pci-hosts.patch) | Exercise OHCI and EHCI via pcid on AArch64 (Codex) | 7fa4cf442 |
+| [375](375-ohci-completion-status.patch) | Confirm each USB host receives a real completion interrupt (Codex) | ab9b1e2a5 |
 
 ### Review note for 298
 
@@ -1066,3 +1067,11 @@ QEMU virt guest, an OHCI keyboard completed Caps Lock LED requests
 and an EHCI USB disk returned the expected first sector before sleep
 and after two SYSTEM_SUSPEND calls. The IDs are deliberately narrow
 until other controllers and DMA arrangements are tested.
+
+### Review note for 375
+
+Please check that the status sampled before clearing reflects actual
+transfer completion. QEMU virt with two hosts on one line passed
+keyboard output and USB disk checks in three successive generations,
+including a distinct interrupt for each host. Sharing the line with
+root storage is a separate dependency under investigation.

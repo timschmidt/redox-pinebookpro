@@ -1,6 +1,6 @@
 {
   "base": "9aa20b1a39cdbc55b7db23a798ef16e97ea1a198",
-  "tree": "79daa4645edd0a158eb0e106e13c113d4149ddc0",
+  "tree": "b2eab767c12e6bdad6e6fe050200fef712657a02",
   "patches": [
     {
       "file": "001-hwd-only-start-pcid-when-the-device-tree-has-an-ecam-pci-host.patch",
@@ -2276,6 +2276,12 @@
       "file": "374-ohci-pci-hosts.patch",
       "source": [
         "7fa4cf442f401d893b57335000d6ae782a14704a"
+      ]
+    },
+    {
+      "file": "375-ohci-completion-status.patch",
+      "source": [
+        "ab9b1e2a5bc948f4cad33a49e27373c09e1c3772"
       ]
     }
   ]

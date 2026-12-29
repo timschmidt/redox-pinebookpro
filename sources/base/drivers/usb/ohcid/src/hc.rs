@@ -498,9 +498,12 @@ impl Hc {
     }
 
     /// Clear a pending completion interrupt so the IRQ line drops.
-    pub fn clear_completion_interrupt(&mut self) {
+    pub fn clear_completion_interrupt(&mut self) -> bool {
         if self.regs.read(HC_INTERRUPT_STATUS) & INT_WDH != 0 {
             self.regs.write(HC_INTERRUPT_STATUS, INT_WDH);
+            true
+        } else {
+            false
         }
     }
 
@@ -1112,7 +1115,7 @@ impl crate::hcd::HostController for Hc {
         Hc::enable_completion_interrupt(self)
     }
 
-    fn clear_completion_interrupt(&mut self) {
+    fn clear_completion_interrupt(&mut self) -> bool {
         Hc::clear_completion_interrupt(self)
     }
 

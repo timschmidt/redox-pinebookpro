@@ -1024,11 +1024,12 @@ impl HostController for Hc {
         self.op.write(USBINTR, STS_USBINT | STS_USBERRINT);
     }
 
-    fn clear_completion_interrupt(&mut self) {
+    fn clear_completion_interrupt(&mut self) -> bool {
         let sts = self.op.read(USBSTS) & (STS_USBINT | STS_USBERRINT | STS_PCD);
         if sts != 0 {
             self.op.write(USBSTS, sts);
         }
+        sts & STS_USBINT != 0
     }
 
     fn quiesce(&mut self) -> Result<()> {

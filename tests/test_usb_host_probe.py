@@ -1,0 +1,102 @@
+"""Require independent evidence for every active USB host across wake."""
+from contextlib import ExitStack
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from usb_host_probe import INITIAL, OFF, ON, READ, RETURN, UsbHosts
+
+
+class UsbCycles(unittest.TestCase):
+    def setUp(self):
+        self.usb = UsbHosts(Mock(), (2, 3), 2, b"count && ", b"suspend && ")
+        self.usb.negotiate = Mock()
+        self.usb.key = Mock()
+        self.usb.marker = b"unique-media"
+
+    def enumeration(self, generation):
+        log = b""
+        for host in ("02.0_ohci", "03.0_ehci"):
+            name = f"usb.pci-0000-00-{host}: "
+            if generation:
+                log += f"{name}host controller restored for resume {generation}\n".encode()
+            log += f"{name}completion interrupt in generation {generation}\n".encode()
+        log += (b"USB HID driver spawned with scheme `usb.pci-0000-00-02.0_ohci`\n"
+                b"USB SCSI driver spawned with scheme `usb.pci-0000-00-03.0_ehci`\n"
+                b"SCSI initialized\n" + INITIAL + b"\n")
+        if generation:
+            log += b"\nPBP_AWAKE\n"
+        return log
+
+    def test_read_only_disk_and_temporary_lifetime(self):
+        with tempfile.TemporaryDirectory(prefix="test,usb") as tmp:
+            with ExitStack() as channels:
+                devices = self.usb.devices(channels, tmp)
+                self.assertIn("usb-kbd,bus=oh.0,port=1", devices)
+                drive = devices[devices.index("-drive") + 1]
+                self.assertIn("readonly=on", drive)
+                self.assertIn("test,,usb", drive)
+                disk = Path(drive.split("file=")[1].replace(",,", ","))
+                with disk.open("rb") as f:
+                    sector = f.read(512)
+                    self.assertEqual(len(sector), 512)
+                    self.assertTrue(sector.endswith(b"\nunique-media\n"))
+                    self.assertEqual(f.read(512), bytes(512))
+            self.assertFalse(disk.exists())
+
+    def test_one_missing_irq_or_a_reused_marker_fails_the_whole_boot(self):
+        self.usb.phase = "done"
+        cycles = [self.enumeration(i) + ON + b"\n" + OFF + b"\nunique-media" + READ
+                  for i in range(3)]
+        log = RETURN.join(cycles)
+        self.assertTrue(self.usb.verified(log))
+        for event in (INITIAL, ON, OFF, b"unique-media", READ, b"SCSI initialized",
+                      b"02.0_ohci: completion", b"03.0_ehci: completion",
+                      b"02.0_ohci: host controller", b"03.0_ehci: host controller",
+                      b"generation 1", b"resume 2"):
+            with self.subTest(event=event):
+                self.assertFalse(self.usb.verified(log.replace(event, b"X", 1)))
+        self.assertFalse(self.usb.verified(log + b"unique-media"))
+        self.assertFalse(self.usb.verified(log.replace(OFF, ON)))
+        self.assertFalse(self.usb.verified(log + RETURN))
+        self.assertFalse(self.usb.verified(log.replace(b"02.0_ohci", b"03.0_ehci")))
+        self.assertFalse(self.usb.verified(log.replace(b"resume 2\n", b"resume 20\n")))
+
+    @patch("usb_host_probe.time.monotonic")
+    def test_key_round_trip_and_sector_read_precede_each_suspend(self, clock):
+        clock.side_effect = iter(range(100))
+        commands = []
+        send = commands.append
+        log = b""
+        for generation in range(3):
+            if generation:
+                log += RETURN + b"\n"
+            log += self.enumeration(generation)
+            self.assertFalse(self.usb.service(log, send))
+            self.assertFalse(self.usb.service(log, send))
+            self.assertEqual(self.usb.key.call_count, 2 * generation + 1)
+            log += ON + b"\n"
+            self.assertFalse(self.usb.service(log, send))
+            self.assertEqual(self.usb.key.call_count, 2 * generation + 2)
+            log += OFF + b"\n"
+            self.assertFalse(self.usb.service(log, send))
+            self.assertIn(b"dd if=/scheme/disk.usb-usb.pci-0000-00-03.0_ehci+1-scsi/0", commands[-1])
+            self.assertNotIn(self.usb.marker, commands[-1])
+            log += self.usb.marker + READ
+            self.assertEqual(self.usb.service(log, send), generation == 2)
+            self.assertFalse(self.usb.service(log, send))
+        self.assertEqual([c for c in commands if b"suspend" in c],
+                         [b"count && suspend\r", b"suspend\r"])
+        self.assertTrue(self.usb.verified(log))
+
+    def test_never_send_suspend_on_a_failed_device_or_unverified_read(self):
+        send = Mock()
+        self.usb.phase = "sector"
+        for log in (b"controller offline after resume", b"cannot set the keyboard LEDs",
+                    b"wrong media" + READ, RETURN):
+            with self.assertRaises(ValueError):
+                self.usb.service(log, send)
+        send.assert_not_called()

@@ -1,10 +1,11 @@
 """Drive the stock desktop image through QEMU's emulated USB keyboard and mouse."""
-import json
 from pathlib import Path
 import re
 import secrets
 import tempfile
 import time
+
+from qemu_monitor import Monitor
 
 
 def user_process(serial, name):
@@ -31,9 +32,9 @@ def failures(serial, directory):
     return errors
 
 
-class DesktopProbe:
+class DesktopProbe(Monitor):
     def __init__(self, stream, output):
-        self.stream = stream
+        super().__init__(stream)
         self.output = output
         self.prefix = "/tmp/pbp" + secrets.token_hex(4)
         # The command alone crosses a 256-entry endpoint ring. Checking
@@ -42,17 +43,6 @@ class DesktopProbe:
         self.todo = self.steps()
         self.ready_at = 0
         self.done = False
-
-    def request(self, command, **args):
-        msg = json.dumps({"execute": command, "arguments": args})
-        self.stream.write(msg.encode() + b"\n")
-        self.stream.flush()
-        while True:
-            reply = json.loads(self.stream.readline())
-            if "error" in reply:
-                raise ValueError(f"QMP {command}: {reply['error']}")
-            if "return" in reply:
-                return reply["return"]
 
     def frame(self, label):
         with tempfile.TemporaryDirectory(dir=self.output) as tmp:
@@ -64,9 +54,6 @@ class DesktopProbe:
                 width, height = map(int, data.readline().split())
             frame.replace(self.output / f"{label}.ppm")
             return width, height
-
-    def key(self, code):
-        self.request("send-key", keys=[{"type": "qcode", "data": code}], **{"hold-time": 40})
 
     def login_ready(self):
         # The serial getty can be ready many seconds before Orbital. Look
@@ -91,9 +78,7 @@ class DesktopProbe:
         ])
 
     def steps(self):
-        if "QMP" not in json.loads(self.stream.readline()):
-            raise ValueError("Expected a QMP greeting")
-        self.request("qmp_capabilities")
+        self.negotiate()
         yield 3
         while not self.login_ready():
             yield 1

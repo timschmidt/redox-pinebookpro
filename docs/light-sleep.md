@@ -154,6 +154,31 @@ can return immediately on a pending interrupt. A reading of zero is
 possible. The VM does not switch RK3399 rails, enter DRAM retention or
 test the lid, PMU timer or power key.
 
+### USB input and storage over two firmware cycles
+
+On the host, add both emulated USB 2 controllers to the same test.
+
+```sh
+scripts/test-redox-qemu.py --cpus 6 --suspend-test --usb2-test --nvme-limits \
+    --firmware .build/qemu-el3/flash.bin \
+    --image "$work/redox/build/aarch64/minimal/harddrive.img" \
+    --output "$work/evidence/usb-hosts"
+```
+
+The runner uses a private QMP socket and enables HID debug logging in
+the boot menu for this invocation. In each of generations 0, 1 and 2
+it waits for the keyboard and disk class drivers, sends Caps Lock twice
+and checks that the keyboard accepts LED on and off. It reads a sector
+with a new per-run marker from an 8 MiB read-only USB disk. Only then
+does it proceed. Each host must show its own completion status during
+an interrupt in every generation. Both hosts must restart and attach
+fresh class drivers on both wakes.
+
+The December 29 trial passed in 24.02 s. See `usb2_resume_verified`,
+`nvme_resume_verified` and `system_suspend_ms` in `result.json`.
+These PCI controllers do not emulate the board's companion-port handoff
+or UTMI clock gates.
+
 ## Checking a trial over Wi-Fi
 
 Use the [current diagnostic trial](diagnostic-trial.md) with the

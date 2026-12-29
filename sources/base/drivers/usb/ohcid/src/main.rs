@@ -462,6 +462,7 @@ fn serve<H: hcd::HostController>(
     let mut generation = startup.generation();
     drop(startup);
     let mut pending_irq = None;
+    let mut reported_irq = None;
     let mut retry_at = None;
     let mut next_root_poll = Instant::now();
     timer.arm(Duration::ZERO);
@@ -513,8 +514,12 @@ fn serve<H: hcd::HostController>(
         }
         if retry_at.is_none() {
             if let (Some(file), Some(count)) = (irq_file.as_mut(), pending_irq.take()) {
-                scheme.ohci.hc.clear_completion_interrupt();
+                let completed = scheme.ohci.hc.clear_completion_interrupt();
                 let _ = file.write(&count);
+                if completed && reported_irq != Some(generation) {
+                    reported_irq = Some(generation);
+                    info!("{scheme_name}: completion interrupt in generation {generation}");
+                }
             }
         }
         // The socket is non-blocking; read on every wake-up in case requests were left over
