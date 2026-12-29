@@ -1,6 +1,6 @@
 {
   "base": "9aa20b1a39cdbc55b7db23a798ef16e97ea1a198",
-  "tree": "a89129b361793d5a4cd39d8d9aefb16f59fb4943",
+  "tree": "0d684c2f032413d11c137353d69bf54c357a1b14",
   "patches": [
     {
       "file": "001-hwd-only-start-pcid-when-the-device-tree-has-an-ecam-pci-host.patch",
@@ -1910,6 +1910,12 @@
       "file": "313-slot-migration-bounds.patch",
       "source": [
         "66bed299f293a4d139e004ea19e095257d9652e6"
+      ]
+    },
+    {
+      "file": "314-slot-verify-clone.patch",
+      "source": [
+        "5d6c68be34b0c7d6701e2018758c352aac60040c"
       ]
     }
   ]

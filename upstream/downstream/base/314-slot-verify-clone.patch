@@ -1,0 +1,151 @@
+diff --git a/redox-slot/src/main.rs b/redox-slot/src/main.rs
+index 35db2157ffcad0b0e7ff04ce47d7ee141d92813b..2144d3c8ca348b1572a4c4a0d7b92839ebec0b7f 100644
+--- a/redox-slot/src/main.rs
++++ b/redox-slot/src/main.rs
+@@ -512,14 +512,69 @@ fn open_image(path: &Path) -> Result<Part> {
+     Err(format!("{}: no RedoxFS partition", path.display()))
+ }
+ 
+-/// Copy `src` into a new file system on `dst`, with progress output.
+-fn clone_into<D: redoxfs::Disk>(src: &mut FileSystem<D>, dst: Part, what: &str) -> Result<FileSystem<Part>> {
+-    let used = src.header.size() - src.allocator().free() * BLOCK_SIZE;
++fn format_slot(dst: Part, what: &str) -> Result<FileSystem<Part>> {
++    // The standalone Cargo.lock pins RedoxFS 581378a4, before the mkfs
++    // header ring fix. New generations start at zero and can lose to a
++    // stale header even after the whole clone has completed. Invalidate
++    // the other generations until we can depend on a fixed create().
++    if dst.len() < (HEADER_RING + 4) * BLOCK_SIZE {
++        return Err(format!("{what}: partition too small for RedoxFS"));
++    }
++    let blank = [0; BLOCK_SIZE as usize];
++    for i in 1..HEADER_RING {
++        dst.write_all_at(&blank, i * BLOCK_SIZE)
++            .map_err(|e| format!("{what}: clearing header {i}: {e}"))?;
++    }
+     let now = std::time::SystemTime::now()
+         .duration_since(std::time::UNIX_EPOCH)
+         .unwrap_or_default();
+-    let mut fs = pollster::block_on(FileSystem::create(dst, None, now.as_secs(), now.subsec_nanos()))
+-        .map_err(|e| format!("{what}: cannot create file system: {e}"))?;
++    pollster::block_on(FileSystem::create(dst, None, now.as_secs(), now.subsec_nanos()))
++        .map_err(|e| format!("{what}: cannot create file system: {e}"))
++}
++
++/// Check the files loaded from the root by the EFI loader before touching
++/// the inactive slot, and again from the newly opened copy.
++fn check_boot_files(fs: &mut FileSystem<Part>, what: &str) -> Result<()> {
++    pollster::block_on(fs.tx(async |tx| {
++        let mut dir = redoxfs::TreePtr::root();
++        for name in ["usr", "lib", "boot"] {
++            dir = tx.find_node(dir, name).await?.ptr();
++        }
++        for name in ["kernel", "initfs"] {
++            let file = tx.find_node(dir, name).await?;
++            if !file.data().is_file() || file.data().size() == 0 {
++                return Err(syscall::Error::new(syscall::EINVAL));
++            }
++        }
++        Ok(())
++    }))
++    .map_err(|e| format!("{what}: missing or invalid kernel or initfs: {e}"))
++}
++
++fn reopen_slot(fs: FileSystem<Part>, what: &str) -> Result<FileSystem<Part>> {
++    let id = fs.header.uuid();
++    let generation = fs.header.generation();
++    fs.disk.sync().map_err(|e| format!("{what}: sync: {e}"))?;
++    let disk = fs.disk;
++    let reopened = pollster::block_on(FileSystem::open(disk, None, Some(0), false))
++        .map_err(|e| format!("{what}: cannot reopen the copy: {e}"))?;
++    if reopened.header.uuid() != id || reopened.header.generation() != generation {
++        return Err(format!("{what}: different filesystem or generation on readback"));
++    }
++    Ok(reopened)
++}
++
++fn verify_slot(fs: FileSystem<Part>, what: &str) -> Result<()> {
++    let mut reopened = reopen_slot(fs, what)?;
++    check_boot_files(&mut reopened, what)?;
++    say!("redox-slot: verified {what} {}", uuid_string(&reopened.header.uuid()));
++    Ok(())
++}
++
++/// Copy `src` into a new file system on `dst`, with progress output.
++fn clone_into<D: redoxfs::Disk>(src: &mut FileSystem<D>, dst: Part, what: &str) -> Result<FileSystem<Part>> {
++    let used = src.header.size() - src.allocator().free() * BLOCK_SIZE;
++    let mut fs = format_slot(dst, what)?;
+     say!("redox-slot: copying {} into {what}", gib(used));
+     let start = Instant::now();
+     let mut shown = 0;
+@@ -559,6 +614,7 @@ fn install(disk: Option<PathBuf>, args: &[String]) -> Result<()> {
+     let src = open_image(Path::new(image))?;
+     let mut src_fs = pollster::block_on(FileSystem::open(src, None, None, false))
+         .map_err(|e| format!("{image}: cannot open RedoxFS: {e}"))?;
++    check_boot_files(&mut src_fs, image)?;
+     let dst = sd
+         .open_part(target.partition(), true)
+         .map_err(|e| format!("slot {target}: {e}"))?;
+@@ -578,7 +634,7 @@ fn install(disk: Option<PathBuf>, args: &[String]) -> Result<()> {
+         let copied = copy::carry_over(&mut fs, Path::new(keep_from.unwrap_or("/")), KEEP, &[Path::new(image)]).map_err(|e| format!("keeping user data: {e}"))?;
+         say!("redox-slot: kept {:.1} MiB of user data and settings", copied as f64 / 1048576.0);
+     }
+-    drop(fs);
++    verify_slot(fs, &format!("slot {target}"))?;
+ 
+     state.try_slot = Some(target);
+     state.tries = tries;
+@@ -780,6 +836,7 @@ fn migrate(disk: Option<PathBuf>, args: &[String]) -> Result<()> {
+     let migration = gpt.migration().map_err(|e| e.to_string())?;
+     let mut fs_a = pollster::block_on(FileSystem::open(part_at(&whole, &gpt.entries[1])?, None, None, false))
+         .map_err(|e| format!("cannot open the root file system: {e}"))?;
++    check_boot_files(&mut fs_a, "slot A")?;
+     let fs_offset = fs_a.block * BLOCK_SIZE;
+     let used = fs_a.header.size() - fs_a.allocator().free() * BLOCK_SIZE;
+ 
+@@ -846,7 +903,7 @@ fn migrate(disk: Option<PathBuf>, args: &[String]) -> Result<()> {
+ 
+     let b = gpt.entries[2].clone();
+     let fs_b = clone_into(&mut fs_a, part_at(&whole, &b)?, "slot B")?;
+-    drop(fs_b);
++    verify_slot(fs_b, "slot B")?;
+     drop(fs_a);
+ 
+     esp.store_slot_state(&SlotState::new(Slot::A)).map_err(|e| e.to_string())?;
+@@ -856,3 +913,37 @@ fn migrate(disk: Option<PathBuf>, args: &[String]) -> Result<()> {
+     say!("redox-slot: done: slot A is the default, slot B holds a copy");
+     Ok(())
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn reused_slot_opens_as_the_new_filesystem() {
++        std::thread::Builder::new()
++            .stack_size(16 << 20)
++            .spawn(|| {
++                let path = std::env::temp_dir().join(format!("slot-format-{}", process::id()));
++                let file = fs::File::create_new(&path).unwrap();
++                file.set_len(8 << 20).unwrap();
++                let part = Part::open(&path, 0, None, true).unwrap();
++                fs::remove_file(path).unwrap();
++                let mut old = format_slot(part, "old").unwrap();
++                pollster::block_on(old.tx(async |tx| {
++                    tx.create_node(redoxfs::TreePtr::root(), "old", redoxfs::Node::MODE_FILE, 1, 0)
++                        .await?;
++                    Ok(())
++                })).unwrap();
++                let old_id = old.header.uuid();
++                let old_generation = old.header.generation();
++                let new = format_slot(old.disk, "new").unwrap();
++                assert!(old_generation > new.header.generation());
++                let mut verified = reopen_slot(new, "new").unwrap();
++                assert_ne!(verified.header.uuid(), old_id);
++                assert!(check_boot_files(&mut verified, "empty filesystem").is_err());
++            })
++            .unwrap()
++            .join()
++            .unwrap();
++    }
++}

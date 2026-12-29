@@ -318,6 +318,7 @@ Base `9aa20b1a39cdbc55b7db23a798ef16e97ea1a198`. [Replay manifest](series.json).
 | [311](311-rk3399-fusb302-pd-sink.patch) | Add an opt-in 5 V USB PD sink with a simulated FUSB302B (Codex) | 7a4b0f982 |
 | [312](312-slot-boot-disk.patch) | Match the A/B boot disk when two media are present (Codex) | d570a6c04 |
 | [313](313-slot-migration-bounds.patch) | Validate A/B migration layout before overwriting a partition (Codex) | 66bed299f |
+| [314](314-slot-verify-clone.patch) | Verify the inactive RedoxFS before scheduling it (Codex) | 5d6c68be3 |
 
 ### Review note for 298
 
@@ -531,3 +532,19 @@ disk, I stopped the guest after the GPT rewrite. The next initfs
 recognized the pair, completed the clone and preserved an unrelated
 ESP override. The copied filesystem booted and confirmed itself.
 The experiment did not modify any physical media.
+
+### Review note for 314
+
+Please review the final readback of an installed or migrated root.
+Installing over a previously used volume left 118 new headers and
+138 older headers in the ring. The older system had the highest
+generation. The command reported success but the copy would not open.
+
+The slot tool pins 581378a4. Drop its explicit invalidation when the
+formatter includes the separate RedoxFS change in patch 25. Keep
+the checks before a trial. They test identity and boot file metadata
+and do not check every data block or guarantee power-loss durability.
+
+All ten host tests passed. A six-CPU AArch64 guest replaced slot B
+and booted the verified clone. Another guest resumed an interrupted
+migration and booted its copy. No physical storage was modified.
