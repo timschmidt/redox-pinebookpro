@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Host tool required by the GCC and GNU binutils recipes in the full image.
 set -euo pipefail
-root=$(cd "$(dirname "$0")/.." && pwd)
+root=$(cd "${1:-$(dirname "$0")/..}" && pwd)
 prefix="$root/.build/autoconf-2.69"
 mkdir -p "$root/.build/bin"
 cd "$root/.build"

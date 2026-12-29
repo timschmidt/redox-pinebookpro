@@ -78,11 +78,12 @@ The Rust toolchain file selects nightly-2026-05-24. Run the actual build
 as your regular user with access to `/dev/fuse`.
 
 ```sh
-# From the checkout root. Needed for full if autoreconf2.69 is missing.
-scripts/build-autoconf-2.69.sh
+# From the checkout root. Full needs Autoconf 2.69 and X11 macros.
+scripts/build-host-tools.sh
 
 cd redox
 export PATH="$PWD/../.build/bin:$PATH"
+export ACLOCAL_PATH="$PWD/../.build/share/aclocal${ACLOCAL_PATH:+:$ACLOCAL_PATH}"
 # Choose one image.
 make build/aarch64/minimal/harddrive.img CONFIG_NAME=minimal   # console, 512 MiB
 make build/aarch64/desktop/harddrive.img CONFIG_NAME=desktop   # Orbital, 1 GiB
@@ -172,8 +173,13 @@ fresh checkout. Synthetic commits use fixed author and committer metadata.
 Their IDs repeat for identical inputs at the same absolute path. Setup refuses to replace existing development trees.
 To try another snapshot without disturbing those trees, run
 `python3 scripts/setup-pinebookpro.py /absolute/path/to/new-build` and
-build from that directory's `redox/`. Run the Autoconf helper in the
-original checkout and include its `.build/bin` in PATH if needed.
+build from that directory's `redox/`. Run
+`scripts/build-host-tools.sh /absolute/path/to/new-build` in the original
+checkout first for the full image. Use the same exports as above from
+the new build's `redox/` directory. The helper checks the download hashes
+and installs only under the destination's `.build`. libX11 and other
+recipes need both xorg-macros.m4 and xtrans.m4 when preparing sources,
+before Cookbook creates their target sysroots.
 
 Changes in the generated checkouts stay local. To publish a change, update
 the corresponding tracked source under `sources/` and record its origin in

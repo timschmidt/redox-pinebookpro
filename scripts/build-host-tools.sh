@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# Host-only dependencies used by the full profile. Install inside the checkout.
+set -euo pipefail
+scripts=$(cd "$(dirname "$0")" && pwd)
+root=$(cd "${1:-$scripts/..}" && pwd)
+prefix="$root/.build"
+mkdir -p "$prefix/bin"
+if [[ ! -x "$prefix/bin/autoreconf2.69" ]]; then
+    "$scripts/build-autoconf-2.69.sh" "$root"
+fi
+
+fetch_archive() {
+    local url=$1 digest=$2 archive=${1##*/}
+    if [[ ! -f $archive ]]; then
+        curl -fsSL --retry 3 "$url" -o "$archive.partial"
+        echo "$digest  $archive.partial" | sha256sum -c -
+        mv "$archive.partial" "$archive"
+    fi
+    echo "$digest  $archive" | sha256sum -c -
+}
+
+cd "$prefix"
+fetch_archive https://www.x.org/releases/individual/util/util-macros-1.20.2.tar.xz \
+    9ac269eba24f672d7d7b3574e4be5f333d13f04a7712303b1821b2a51ac82e8e
+tar -xf util-macros-1.20.2.tar.xz
+cd util-macros-1.20.2
+./configure --prefix="$prefix"
+make install
+test -s "$prefix/share/aclocal/xorg-macros.m4"
+
+# libX11, libICE and others run autoreconf during source preparation,
+# before the target's xtrans dependency is available in their sysroots.
+cd "$prefix"
+fetch_archive https://xorg.freedesktop.org/archive/individual/lib/xtrans-1.6.0.tar.xz \
+    faafea166bf2451a173d9d593352940ec6404145c5d1da5c213423ce4d359e92
+tar -xOf xtrans-1.6.0.tar.xz xtrans-1.6.0/xtrans.m4 >share/aclocal/xtrans.m4
+test -s share/aclocal/xtrans.m4
+printf 'Host tools ready in %s\n' "$prefix"

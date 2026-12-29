@@ -68,7 +68,9 @@ local as they can contain user paths and terminal input.
 
 ```bash
 set -euo pipefail
+scripts/build-host-tools.sh
 export PATH="$PWD/.build/bin:$PATH"
+export ACLOCAL_PATH="$PWD/.build/share/aclocal${ACLOCAL_PATH:+:$ACLOCAL_PATH}"
 firmware=/usr/share/edk2/aarch64/QEMU_EFI.silent.fd
 out="$PWD/.build/evidence"
 mkdir -p "$out"
