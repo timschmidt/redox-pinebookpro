@@ -131,6 +131,32 @@ BootROM, DRAM initialization, TF-A, U-Boot or physical MMC work together.
   other disk refuses an explicit `mark-good` and still has the expected
   state. Both images remain unchanged.
 
+### December 29 recovery checks
+
+The minimal and desktop builds from `252a9b3` booted with 22 and 31
+packages respectively. The builder checked both lists in the guest.
+The kernel built as `d24141f8032597a9e8524c76254fd87515a2c42f` from
+tree `ff55623ecdd91dd5a296fd299af09673fddb70c5`, the result of
+[kernel patch 119](../upstream/downstream/kernel/119-fork-grant-snapshot.patch).
+The generated Git origin uses its own commit history.
+
+| Artifact | SHA-256 on this build |
+| --- | --- |
+| Minimal input | `beb56d39cd6d1abefe6f6b65cc6efa222e7620323e7ac915a616998adbad492d` |
+| Desktop input | `2c9fa4c95594192466184b343f8e8f35fc37b591f929909917ea29ba5ab87b1d` |
+| Rescue disk, 4194304 sectors | `d5731ea7628a0722da199f066308439717995a8a46b7b2a2d1e1f1ef1c9c14f4` |
+| Minimal A and desktop B, two tries | `bbd81aa406b3dd36bbcb3e209204bd8ec247ba2913eec569f0cdd6d4de3dbfdb` |
+
+Using the standard firmware, two assemblies from these same inputs
+produced byte-identical disks and identical JSON manifests, checked
+with `cmp`. The six-core rescue boot passed. The interrupted migration
+reported both `resumed` and `trial_confirmed`. The two-slot disk passed
+trial confirmation, manual switch, read-only fallback and rollback.
+The desktop disk also passed Orbital keyboard and pointer hotplug.
+These results cover QEMU and disk assembly. The
+[physical trial](board-checks.md#desktop-trial-on-emmc) used an earlier
+build.
+
 ## Updating older installations
 
 **Do not use the old installed slot manager to overwrite a used slot.**
