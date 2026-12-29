@@ -201,6 +201,28 @@ pub fn find_i2c_device(fdt: &Fdt<'_>, compatible: &[&str]) -> Option<I2cDevice> 
     None
 }
 
+/// Single sink PDO and operating power of the connector on this FUSB302.
+/// Never borrow an unrelated port's limits or truncate a property to one cell.
+pub fn typec_sink(fdt: &Fdt<'_>, base: usize, addr: u8) -> Option<(u32, u32)> {
+    let bus = fdt
+        .all_compatible(&["rockchip,rk3399-i2c"])
+        .find(|n| is_okay(n) && top_level_reg_addr(n) == Some(base))?;
+    let controller = bus.children().iter().find(|n| {
+        is_okay(n)
+            && has_compatible(n, &["fcs,fusb302"])
+            && prop_bytes(n, "reg") == Some(&u32::from(addr).to_be_bytes())
+    })?;
+    let children = controller.children();
+    let mut ports = children.iter().filter(|n| is_okay(n) && has_compatible(n, &["usb-c-connector"]));
+    let connector = ports.next()?;
+    if ports.next().is_some() || !matches!(prop_bytes(&connector, "power-role")?, b"dual\0" | b"sink\0") {
+        return None;
+    }
+    let pdo = prop_bytes(&connector, "sink-pdos")?.try_into().ok()?;
+    let power = prop_bytes(&connector, "op-sink-microwatt")?.try_into().ok()?;
+    Some((u32::from_be_bytes(pdo), u32::from_be_bytes(power)))
+}
+
 /// Use the battery linked to this gauge, not another battery in the tree.
 pub fn battery_max_design_uv(fdt: &Fdt<'_>, base: usize, addr: u8) -> Option<u32> {
     let bus = fdt

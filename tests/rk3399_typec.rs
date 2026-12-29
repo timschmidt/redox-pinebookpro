@@ -38,6 +38,7 @@ mod i2c {
     pub struct I2c {
         pub togss: Rc<Cell<u8>>,
         pub vbus: Rc<Cell<bool>>,
+        pub status: Rc<Cell<u8>>,
         pub mdac: Rc<Cell<u8>>,
         pub cc: Rc<Cell<u8>>,
         pub power: Rc<Cell<u8>>,
@@ -56,6 +57,7 @@ mod i2c {
                 0x40 => {
                     (u8::from(self.cc.get() > self.mdac.get()) << 5)
                         | (u8::from(self.vbus.get()) << 7)
+                        | self.status.get()
                 }
                 _ => panic!("unexpected read {reg:#04x}"),
             })
@@ -94,7 +96,7 @@ fn tick(p: &mut TypeC, count: u32) {
 }
 fn sourcing() -> (TypeC, I2c) {
     let bus = I2c::default();
-    let mut p = TypeC::new(bus.clone()).unwrap();
+    let mut p = TypeC::new(bus.clone(), None).unwrap();
     bus.cc.set(15);
     bus.togss.set(1);
     tick(&mut p, 5);
@@ -138,7 +140,7 @@ fn replacing_a_device_with_a_charger_or_accessory_keeps_vbus_off() {
 fn charger_keeps_its_pulls_unless_configuration_was_lost() {
     for toggling in [5, 6] {
         let bus = I2c::default();
-        let mut p = TypeC::new(bus.clone()).unwrap();
+        let mut p = TypeC::new(bus.clone(), None).unwrap();
         bus.togss.set(toggling);
         bus.vbus.set(true);
         tick(&mut p, 5);
@@ -173,4 +175,25 @@ fn failed_reinitialization_retries_before_claiming_an_attachment() {
     bus.togss.set(2);
     tick(&mut p, 5);
     assert!(p.text().contains("vbus_out=1"));
+}
+
+#[test]
+fn cc_level_and_board_limits_are_distinct() {
+    let bus = I2c::default();
+    let mut p = TypeC::new(bus.clone(), Some((0x040190fa, 1_000_000))).unwrap();
+    assert!(p.text().contains("sink_max_ma_at_5v=2500"));
+    assert!(!p.text().contains("cc_advertisement"));
+    bus.togss.set(6);
+    bus.vbus.set(true);
+    tick(&mut p, 5);
+    for (level, text) in [(0, "unknown"), (1, "default"), (2, "1500mA"), (3, "3000mA")] {
+        bus.status.set(level);
+        assert!(p.text().contains(&format!("cc_advertisement={text}")));
+        assert!(p.text().contains("vbus_out=0"));
+    }
+    bus.status.set(0x40 | 3);
+    assert!(!p.text().contains("cc_advertisement"));
+    bus.status.set(3);
+    bus.vbus.set(false);
+    assert!(!p.text().contains("cc_advertisement"));
 }

@@ -1,6 +1,6 @@
 {
   "base": "9aa20b1a39cdbc55b7db23a798ef16e97ea1a198",
-  "tree": "4ebd861a21cb9f66cbef4332cdd4bcf4ebf85709",
+  "tree": "fcf5b59e60b1c32b2f08123257a444cefbf058f0",
   "patches": [
     {
       "file": "001-hwd-only-start-pcid-when-the-device-tree-has-an-ecam-pci-host.patch",
@@ -1886,6 +1886,12 @@
       "file": "309-battery-design-limit.patch",
       "source": [
         "8cc10a21ea534116b77b66d236cf32e0dfa543e3"
+      ]
+    },
+    {
+      "file": "310-typec-sink-policy.patch",
+      "source": [
+        "86617b425aa008acdf46f6818365a2a37a225fa8"
       ]
     }
   ]

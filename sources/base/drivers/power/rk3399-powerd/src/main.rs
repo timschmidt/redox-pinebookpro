@@ -309,13 +309,18 @@ fn daemon_main(daemon: daemon::Daemon) -> ! {
     // USB-C port (FUSB302 and the port's VBUS switch).
     let typec = if is_pbp {
         locate(&fdt, "FUSB302", &["fcs,fusb302"], Some((soc::I2C4.base, typec::FUSB302_ADDR)))
-            .and_then(|(bus, _)| {
+            .and_then(|(bus, addr)| {
+                if addr != typec::FUSB302_ADDR || bus.base != soc::I2C4.base {
+                    warn!("USB-C: unexpected Pinebook Pro controller location");
+                    return None;
+                }
                 soc.prepare_gpio_clock(1);
                 if soc.iomux_get(1, 3) != Some(0) {
                     soc.apply_pinmux("USB-C VBUS", &[dt::PinMux { bank: 1, pin: 3, func: 0 }]);
                 }
                 let i2c = setup_bus(&soc, &bus)?;
-                typec::TypeC::new(i2c).inspect_err(|err| warn!("USB-C: {err}")).ok()
+                let sink = dt::typec_sink(&fdt, bus.base, addr);
+                typec::TypeC::new(i2c, sink).inspect_err(|err| warn!("USB-C: {err}")).ok()
             })
     } else {
         None

@@ -314,6 +314,7 @@ Base `9aa20b1a39cdbc55b7db23a798ef16e97ea1a198`. [Replay manifest](series.json).
 | [307](307-pcid-share-intx.patch) | Allow PCI functions on the same level-triggered line (Codex) | 1c063d206 |
 | [308](308-pmu-wake-timeout.patch) | Offer an additional timer wake source for RK3399 suspend (Codex) | 2252aa5d3 |
 | [309](309-battery-design-limit.patch) | Qualify charge readings against the monitored battery (Codex) | 8cc10a21e |
+| [310](310-typec-sink-policy.patch) | Validate the connector and report USB-C current limits (Codex) | 86617b425 |
 
 ### Review note for 298
 
@@ -471,3 +472,16 @@ unrelated second battery. Host I2C tests replayed the 4,815,950 uV
 sample, a configuration without UPDATE_FLG, valid discharge and
 recovery after a stale estimate. Cross-built for AArch64. The new
 daemon has not replaced the one on the machine.
+
+### Review note for 310
+
+Resolve the FUSB302 at I2C4 address 0x22 before driving the
+Pinebook's hardwired VBUS switch. A connector description only
+authorizes a single fixed 5 V sink capability within the board limit.
+Report the CC advertisement only for an idle sink with VBUS present.
+
+The AArch64 driver compiled. The simulated FUSB302 and the pinned
+Linux board DTB pass the host checks. Separate malformed DTs cover
+disabled ports, incorrect buses, duplicate connectors and oversized
+properties. This change does not transmit a PD message. Charger
+levels have not yet been sampled on this laptop.

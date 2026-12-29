@@ -24,6 +24,9 @@ use log::{info, warn};
 use crate::i2c::I2c;
 use crate::mmio::Mmio;
 
+#[path = "pd.rs"]
+mod pd;
+
 pub const FUSB302_ADDR: u8 = 0x22;
 
 const DEVICE_ID: u8 = 0x01;
@@ -47,6 +50,7 @@ const SW0_PU_EN1: u8 = 1 << 6;
 const SW0_PU_EN2: u8 = 1 << 7;
 
 const STATUS0_VBUSOK: u8 = 1 << 7;
+const STATUS0_ACTIVITY: u8 = 1 << 6;
 const STATUS0_COMP: u8 = 1 << 5;
 
 /// Comparator thresholds (MEASURE.MDAC, 42 mV steps) for a default-current
@@ -83,10 +87,11 @@ pub struct TypeC {
     /// a charger's VBUS): back off so the log is not flooded.
     rejects: u32,
     device_id: u8,
+    sink: Option<pd::Sink>,
 }
 
 impl TypeC {
-    pub fn new(i2c: I2c) -> Result<Self, String> {
+    pub fn new(i2c: I2c, limits: Option<(u32, u32)>) -> Result<Self, String> {
         let device_id = i2c
             .read_reg(FUSB302_ADDR, DEVICE_ID)
             .map_err(|err| format!("FUSB302 not answering: {err}"))?;
@@ -94,7 +99,8 @@ impl TypeC {
             return Err(format!("unexpected FUSB302 device id {device_id:#04x}"));
         }
         let gpio = Mmio::map(GPIO1_BASE, 0x100, true)?;
-        let mut this = Self { i2c, gpio, state: State::Recovering, ticks: 0, rejects: 0, device_id };
+        let sink = limits.and_then(|(pdo, uw)| pd::Sink::new(pdo, uw));
+        let mut this = Self { i2c, gpio, state: State::Recovering, ticks: 0, rejects: 0, device_id, sink };
         this.vbus(false);
         this.configure()?;
         info!("USB-C: FUSB302 (id {device_id:#04x}) toggling between source and sink");
@@ -306,6 +312,23 @@ impl TypeC {
         let _ = writeln!(s, "vbus_out={}", if self.vbus_on() { 1 } else { 0 });
         if let Ok(st) = self.r(STATUS0) {
             let _ = writeln!(s, "vbus_present={}", if st & STATUS0_VBUSOK != 0 { 1 } else { 0 });
+            // BC_LVL is meaningful only while measuring the selected CC
+            // pin as a sink and with no signalling on the line.
+            if matches!(self.state, State::Sink { .. })
+                && st & (STATUS0_VBUSOK | STATUS0_ACTIVITY) == STATUS0_VBUSOK
+            {
+                let current = match st & 3 {
+                    1 => "default",
+                    2 => "1500mA",
+                    3 => "3000mA",
+                    _ => "unknown",
+                };
+                let _ = writeln!(s, "cc_advertisement={current}");
+            }
+        }
+        if let Some(sink) = self.sink {
+            let _ = writeln!(s, "sink_max_ma_at_5v={}", sink.max_ma());
+            let _ = writeln!(s, "sink_operating_uw={}", sink.operating_uw);
         }
         let _ = writeln!(s, "fusb302_id={:#04x}", self.device_id);
         s

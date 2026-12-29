@@ -1,0 +1,184 @@
+diff --git a/drivers/power/rk3399-powerd/src/dt.rs b/drivers/power/rk3399-powerd/src/dt.rs
+index 4108da5e0b02c8e1c01ece52e2f32154058b5bbd..ff182dbc6a4e481b24850859a3996bc5b377f5d8 100644
+--- a/drivers/power/rk3399-powerd/src/dt.rs
++++ b/drivers/power/rk3399-powerd/src/dt.rs
+@@ -201,6 +201,28 @@ pub fn find_i2c_device(fdt: &Fdt<'_>, compatible: &[&str]) -> Option<I2cDevice>
+     None
+ }
+ 
++/// Single sink PDO and operating power of the connector on this FUSB302.
++/// Never borrow an unrelated port's limits or truncate a property to one cell.
++pub fn typec_sink(fdt: &Fdt<'_>, base: usize, addr: u8) -> Option<(u32, u32)> {
++    let bus = fdt
++        .all_compatible(&["rockchip,rk3399-i2c"])
++        .find(|n| is_okay(n) && top_level_reg_addr(n) == Some(base))?;
++    let controller = bus.children().iter().find(|n| {
++        is_okay(n)
++            && has_compatible(n, &["fcs,fusb302"])
++            && prop_bytes(n, "reg") == Some(&u32::from(addr).to_be_bytes())
++    })?;
++    let children = controller.children();
++    let mut ports = children.iter().filter(|n| is_okay(n) && has_compatible(n, &["usb-c-connector"]));
++    let connector = ports.next()?;
++    if ports.next().is_some() || !matches!(prop_bytes(&connector, "power-role")?, b"dual\0" | b"sink\0") {
++        return None;
++    }
++    let pdo = prop_bytes(&connector, "sink-pdos")?.try_into().ok()?;
++    let power = prop_bytes(&connector, "op-sink-microwatt")?.try_into().ok()?;
++    Some((u32::from_be_bytes(pdo), u32::from_be_bytes(power)))
++}
++
+ /// Use the battery linked to this gauge, not another battery in the tree.
+ pub fn battery_max_design_uv(fdt: &Fdt<'_>, base: usize, addr: u8) -> Option<u32> {
+     let bus = fdt
+diff --git a/drivers/power/rk3399-powerd/src/main.rs b/drivers/power/rk3399-powerd/src/main.rs
+index af68b2292d7244d87dff0edce492e6db567c7c76..0253d1ff13daf207a257c1768065950e8d0ebdf1 100644
+--- a/drivers/power/rk3399-powerd/src/main.rs
++++ b/drivers/power/rk3399-powerd/src/main.rs
+@@ -309,13 +309,18 @@ fn daemon_main(daemon: daemon::Daemon) -> ! {
+     // USB-C port (FUSB302 and the port's VBUS switch).
+     let typec = if is_pbp {
+         locate(&fdt, "FUSB302", &["fcs,fusb302"], Some((soc::I2C4.base, typec::FUSB302_ADDR)))
+-            .and_then(|(bus, _)| {
++            .and_then(|(bus, addr)| {
++                if addr != typec::FUSB302_ADDR || bus.base != soc::I2C4.base {
++                    warn!("USB-C: unexpected Pinebook Pro controller location");
++                    return None;
++                }
+                 soc.prepare_gpio_clock(1);
+                 if soc.iomux_get(1, 3) != Some(0) {
+                     soc.apply_pinmux("USB-C VBUS", &[dt::PinMux { bank: 1, pin: 3, func: 0 }]);
+                 }
+                 let i2c = setup_bus(&soc, &bus)?;
+-                typec::TypeC::new(i2c).inspect_err(|err| warn!("USB-C: {err}")).ok()
++                let sink = dt::typec_sink(&fdt, bus.base, addr);
++                typec::TypeC::new(i2c, sink).inspect_err(|err| warn!("USB-C: {err}")).ok()
+             })
+     } else {
+         None
+diff --git a/drivers/power/rk3399-powerd/src/pd.rs b/drivers/power/rk3399-powerd/src/pd.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..9fe8e1704a9ea857034c2c554feff5df5804af6b
+--- /dev/null
++++ b/drivers/power/rk3399-powerd/src/pd.rs
+@@ -0,0 +1,51 @@
++//! Pinebook Pro fixed-voltage USB Power Delivery sink policy.
++
++const FIXED_5V: u32 = (5000 / 50) << 10;
++const CURRENT: u32 = 0x3ff;
++const USB_COMM: u32 = 1 << 26;
++const BOARD_MAX_MA: u32 = 2500;
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(super) struct Sink {
++    pdo: u32,
++    pub(super) operating_uw: u32,
++}
++
++impl Sink {
++    /// The board describes one fixed 5 V PDO with no other supply modes.
++    /// Reject unexpected limits rather than treating them as authorization
++    /// to negotiate any voltage or current outside that envelope.
++    pub(super) fn new(pdo: u32, operating_uw: u32) -> Option<Self> {
++        let sink = Self { pdo, operating_uw };
++        if pdo & !(CURRENT | USB_COMM) != FIXED_5V
++            || sink.max_ma() > BOARD_MAX_MA
++            || operating_uw == 0
++            || operating_uw > 5000 * sink.max_ma()
++        {
++            return None;
++        }
++        Some(sink)
++    }
++
++    pub(super) fn max_ma(self) -> u32 {
++        (self.pdo & CURRENT) * 10
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn pinebook_sink_limits() {
++        let pdo = FIXED_5V | USB_COMM | 250;
++        let sink = Sink::new(pdo, 1_000_000).unwrap();
++        assert_eq!(sink.max_ma(), 2500);
++        assert_eq!(Sink::new(FIXED_5V | 50, 2_500_000).unwrap().max_ma(), 500);
++        for bad in [pdo | (1 << 30), FIXED_5V, FIXED_5V | 251, (180 << 10) | 200] {
++            assert_eq!(Sink::new(bad, 1_000_000), None);
++        }
++        assert_eq!(Sink::new(pdo, 0), None);
++        assert_eq!(Sink::new(pdo, 12_500_001), None);
++    }
++}
+diff --git a/drivers/power/rk3399-powerd/src/typec.rs b/drivers/power/rk3399-powerd/src/typec.rs
+index 61a3981232042bf3689572bc5bed8b75a4425893..58da8e99fb320eac4529d6fa56643aed4fc4b253 100644
+--- a/drivers/power/rk3399-powerd/src/typec.rs
++++ b/drivers/power/rk3399-powerd/src/typec.rs
+@@ -24,6 +24,9 @@ use log::{info, warn};
+ use crate::i2c::I2c;
+ use crate::mmio::Mmio;
+ 
++#[path = "pd.rs"]
++mod pd;
++
+ pub const FUSB302_ADDR: u8 = 0x22;
+ 
+ const DEVICE_ID: u8 = 0x01;
+@@ -47,6 +50,7 @@ const SW0_PU_EN1: u8 = 1 << 6;
+ const SW0_PU_EN2: u8 = 1 << 7;
+ 
+ const STATUS0_VBUSOK: u8 = 1 << 7;
++const STATUS0_ACTIVITY: u8 = 1 << 6;
+ const STATUS0_COMP: u8 = 1 << 5;
+ 
+ /// Comparator thresholds (MEASURE.MDAC, 42 mV steps) for a default-current
+@@ -83,10 +87,11 @@ pub struct TypeC {
+     /// a charger's VBUS): back off so the log is not flooded.
+     rejects: u32,
+     device_id: u8,
++    sink: Option<pd::Sink>,
+ }
+ 
+ impl TypeC {
+-    pub fn new(i2c: I2c) -> Result<Self, String> {
++    pub fn new(i2c: I2c, limits: Option<(u32, u32)>) -> Result<Self, String> {
+         let device_id = i2c
+             .read_reg(FUSB302_ADDR, DEVICE_ID)
+             .map_err(|err| format!("FUSB302 not answering: {err}"))?;
+@@ -94,7 +99,8 @@ impl TypeC {
+             return Err(format!("unexpected FUSB302 device id {device_id:#04x}"));
+         }
+         let gpio = Mmio::map(GPIO1_BASE, 0x100, true)?;
+-        let mut this = Self { i2c, gpio, state: State::Recovering, ticks: 0, rejects: 0, device_id };
++        let sink = limits.and_then(|(pdo, uw)| pd::Sink::new(pdo, uw));
++        let mut this = Self { i2c, gpio, state: State::Recovering, ticks: 0, rejects: 0, device_id, sink };
+         this.vbus(false);
+         this.configure()?;
+         info!("USB-C: FUSB302 (id {device_id:#04x}) toggling between source and sink");
+@@ -306,6 +312,23 @@ impl TypeC {
+         let _ = writeln!(s, "vbus_out={}", if self.vbus_on() { 1 } else { 0 });
+         if let Ok(st) = self.r(STATUS0) {
+             let _ = writeln!(s, "vbus_present={}", if st & STATUS0_VBUSOK != 0 { 1 } else { 0 });
++            // BC_LVL is meaningful only while measuring the selected CC
++            // pin as a sink and with no signalling on the line.
++            if matches!(self.state, State::Sink { .. })
++                && st & (STATUS0_VBUSOK | STATUS0_ACTIVITY) == STATUS0_VBUSOK
++            {
++                let current = match st & 3 {
++                    1 => "default",
++                    2 => "1500mA",
++                    3 => "3000mA",
++                    _ => "unknown",
++                };
++                let _ = writeln!(s, "cc_advertisement={current}");
++            }
++        }
++        if let Some(sink) = self.sink {
++            let _ = writeln!(s, "sink_max_ma_at_5v={}", sink.max_ma());
++            let _ = writeln!(s, "sink_operating_uw={}", sink.operating_uw);
+         }
+         let _ = writeln!(s, "fusb302_id={:#04x}", self.device_id);
+         s

@@ -30,6 +30,10 @@ fn battery_tree(properties: &str) -> Vec<u8> {
     };
 };"#
     .replace("PROPERTIES", properties);
+    compile_dtb(&dts)
+}
+
+fn compile_dtb(dts: &str) -> Vec<u8> {
     let mut child = Command::new("dtc")
         .args(["-q", "-I", "dts", "-O", "dtb"])
         .stdin(Stdio::piped())
@@ -67,4 +71,74 @@ fn skip_disabled_or_unspecified_design_limits() {
         let fdt = dt::Fdt::new_unaligned(&blob).unwrap();
         assert_eq!(dt::battery_max_design_uv(&fdt, BASE, ADDR), None);
     }
+}
+
+#[test]
+fn sink_properties_are_bound_to_the_enabled_fusb302() {
+    let port = r#"
+        compatible = "usb-c-connector";
+        power-role = "dual";
+        op-sink-microwatt = <1000000>;
+        sink-pdos = <0x040190fa>;
+    "#;
+    let tree = |body: &str| {
+        let dts = format!(
+            r#"/dts-v1/;
+/ {{
+    #address-cells = <2>;
+    #size-cells = <2>;
+    unrelated {{ {port} }};
+    i2c@ff3d0000 {{
+        compatible = "rockchip,rk3399-i2c";
+        reg = <0 0xff3d0000 0 0x1000>;
+        #address-cells = <1>;
+        #size-cells = <0>;
+        fusb30x@22 {{
+            compatible = "fcs,fusb302";
+            reg = <0x22>;
+            {body}
+        }};
+    }};
+}};"#
+        );
+        compile_dtb(&dts)
+    };
+    let data = tree(&format!("connector {{ {port} }};"));
+    let fdt = dt::Fdt::new_unaligned(&data).unwrap();
+    assert_eq!(
+        dt::typec_sink(&fdt, BASE, 0x22),
+        Some((0x040190fa, 1_000_000))
+    );
+    assert_eq!(dt::typec_sink(&fdt, BASE, ADDR), None);
+    assert_eq!(dt::typec_sink(&fdt, BASE + 0x10000, 0x22), None);
+    for body in [
+        String::new(),
+        format!("status = \"disabled\"; connector {{ {port} }};"),
+        format!("connector {{ {port} status = \"disabled\"; }};"),
+        format!("one {{ {port} }}; two {{ {port} }};"),
+        format!("connector {{ {} }};", port.replace("dual", "source")),
+        format!("connector {{ {} }};", port.replace("1000000", "1000000 0")),
+        format!(
+            "connector {{ {} }};",
+            port.replace("0x040190fa", "0x040190fa 0")
+        ),
+    ] {
+        let data = tree(&body);
+        let fdt = dt::Fdt::new_unaligned(&data).unwrap();
+        assert_eq!(dt::typec_sink(&fdt, BASE, 0x22), None, "{body}");
+    }
+}
+
+#[test]
+fn pinned_board_power_limits() {
+    let Some(path) = std::env::var_os("PBP_BOARD_DTB") else {
+        return;
+    };
+    let data = std::fs::read(path).unwrap();
+    let fdt = dt::Fdt::new_unaligned(&data).unwrap();
+    assert_eq!(
+        dt::typec_sink(&fdt, BASE, 0x22),
+        Some((0x040190fa, 1_000_000))
+    );
+    assert_eq!(dt::battery_max_design_uv(&fdt, BASE, 0x62), Some(4_350_000));
 }
