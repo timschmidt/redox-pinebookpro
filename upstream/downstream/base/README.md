@@ -374,6 +374,7 @@ Base `9aa20b1a39cdbc55b7db23a798ef16e97ea1a198`. [Replay manifest](series.json).
 | [367](367-nvme-buffered-io.patch) | Keep one buffered NVMe transfer in flight per staging buffer (Codex) | f6cbe6e33 |
 | [368](368-nvme-system-resume.patch) | Restore legacy INTx NVMe controllers after system suspend (Codex) | 377d36871 |
 | [369](369-mali-system-resume.patch) | Keep Mali render files usable across a system suspend (Codex) | 9f16f74fc |
+| [370](370-ohci-phy-clock.patch) | Check the RK3399 USB2 clock before reading the controller (Codex) | f72b577bb |
 
 ### Review note for 298
 
@@ -1023,3 +1024,10 @@ the first ioctl and on a last close with no intervening job. Depends on
 common::resume::DevicePower. Six host checks and the AArch64 Redox
 build passed. The optional --client-test --wait-resume procedure still
 needs an attended RK3399 wake.
+
+### Review note for 370
+
+Please review the clock and port readbacks for both companion pairs.
+Requires the common MMIO window patch. Three host tests exercise the
+masked writes, companion controllers and failure paths. Cross-built
+for AArch64 Redox. A gated-clock test on physical hardware is pending.

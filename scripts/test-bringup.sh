@@ -12,6 +12,7 @@ for test in tests/rk3399_{i2c,wake,battery}.rs \
     sources/base/drivers/storage/rk3399-spinord/tests/{spi,nor}.rs \
     sources/base/drivers/common/tests/mmio_region.rs \
     sources/base/drivers/graphics/rk3399-gpud/tests/host/render.rs \
+    sources/base/drivers/usb/ohcid/tests/host/phy.rs \
     sources/base/drivers/storage/rk3399-mmcd/tests/dwmmc.rs \
     sources/base/drivers/power/rk3399-powerd/tests/{cpufreq,rk808}.rs; do
     rustc --edition=2021 --test "$test" -o "$scratch/check"

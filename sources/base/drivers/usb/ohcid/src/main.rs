@@ -37,6 +37,7 @@ mod ehci;
 mod hc;
 mod hcd;
 mod ohci;
+mod phy;
 mod regs;
 mod scheme;
 
@@ -71,97 +72,15 @@ struct Controller {
     kind: Kind,
     phys: usize,
     size: usize,
-    /// RK3399: GRF offset of the companion USB2 PHY host port's suspend
-    /// control (`phy_sus`), if this controller needs it powered.
-    rk3399_phy_sus: Option<usize>,
+    phy: Option<phy::HostPhy>,
     /// `/scheme/irq/phandle-…` path of the controller's interrupt.
     irq: Option<String>,
 }
 
-/// RK3399 GRF, which holds the USB2 PHY control registers.
-const RK3399_GRF: usize = 0xff77_0000;
-
-/// Map an RK3399 USB host controller to its USB2 PHY host-port suspend
-/// register (Linux phy-rockchip-inno-usb2.c, rk3399_phy_cfgs).
-fn rk3399_phy_sus_for(phys: usize) -> Option<usize> {
-    match phys {
-        // usb_host0_ehci / usb_host0_ohci -> u2phy0 host port
-        0xfe38_0000 | 0xfe3a_0000 => Some(0xe458),
-        // usb_host1_ehci / usb_host1_ohci -> u2phy1 host port
-        0xfe3c_0000 | 0xfe3e_0000 => Some(0xe468),
-        _ => None,
+impl Controller {
+    fn power_on(&self) -> Result<(), String> {
+        self.phy.map_or(Ok(()), phy::HostPhy::power_on)
     }
-}
-
-/// RK3399 CRU: CLKGATE_CON6 bits 5/6 gate the 24 MHz reference clocks of
-/// USB2 PHY0/PHY1 (Linux clk-rk3399.c SCLK_USB2PHY{0,1}_REF).
-const RK3399_CRU: usize = 0xff76_0000;
-const RK3399_CRU_CLKGATE_CON6: usize = 0x318;
-
-fn rk3399_phy_ref_clock_on(grf_offset: usize) {
-    let bit = if grf_offset == 0xe458 { 5 } else { 6 };
-    let base = match unsafe {
-        common::physmap(RK3399_CRU, 0x1000, common::Prot::RW, common::MemoryType::DeviceMemory)
-    } {
-        Ok(base) => base as *mut u8,
-        Err(err) => {
-            error!("failed to map RK3399 CRU: {}", err);
-            return;
-        }
-    };
-    let reg = unsafe { base.add(RK3399_CRU_CLKGATE_CON6) } as *mut u32;
-    unsafe {
-        let before = reg.read_volatile();
-        if before & (1 << bit) != 0 {
-            // Clear the gate bit; the upper half-word is the write enable mask.
-            reg.write_volatile(1 << (16 + bit));
-            info!(
-                "RK3399 USB2 PHY{} reference clock ungated (CLKGATE_CON6 {:#06x} -> {:#06x})",
-                bit - 5,
-                before & 0xffff,
-                reg.read_volatile() & 0xffff
-            );
-        }
-    }
-}
-
-/// Bring the RK3399 USB2 PHY host port back up.
-///
-/// When U-Boot stops USB at ExitBootServices it gates the PHY's 24 MHz
-/// reference clock and suspends the host port. The OHCI controller runs from
-/// the PHY's UTMI clock: with either left off, reading its registers stalls
-/// the CPU on the bus forever (and every broadcast TLB invalidate with it).
-fn rk3399_phy_power_on(grf_offset: usize) {
-    rk3399_phy_ref_clock_on(grf_offset);
-    let page = grf_offset & !0xfff;
-    let base = match unsafe {
-        common::physmap(
-            RK3399_GRF + page,
-            0x1000,
-            common::Prot::RW,
-            common::MemoryType::DeviceMemory,
-        )
-    } {
-        Ok(base) => base as *mut u8,
-        Err(err) => {
-            error!("failed to map RK3399 GRF for USB2 PHY: {}", err);
-            return;
-        }
-    };
-    let reg = unsafe { base.add(grf_offset - page) } as *mut u32;
-    unsafe {
-        let before = reg.read_volatile();
-        // phy_sus is bits [1:0]: 1 = suspend, 2 = normal. GRF registers take a
-        // write-enable mask in the upper half-word.
-        reg.write_volatile((0x3 << 16) | 0x2);
-        let after = reg.read_volatile();
-        info!(
-            "RK3399 USB2 PHY GRF+{:#x}: {:#010x} -> {:#010x} (host port resumed)",
-            grf_offset, before, after
-        );
-    }
-    // Linux waits 1.5 ms for the UTMI clock to become stable.
-    std::thread::sleep(Duration::from_millis(2));
 }
 
 fn find_controllers() -> Result<Vec<Controller>, String> {
@@ -220,7 +139,7 @@ fn find_controllers() -> Result<Vec<Controller>, String> {
                 kind,
                 phys,
                 size: entry.len,
-                rk3399_phy_sus: if rk3399 { rk3399_phy_sus_for(phys) } else { None },
+                phy: if rk3399 { phy::HostPhy::rk3399(phys) } else { None },
                 irq: irq_path(&fdt, &node),
             });
         }
@@ -307,7 +226,7 @@ fn daemon_main(daemon: daemon::Daemon) -> ! {
                         kind: Kind::Ohci,
                         phys,
                         size: MMIO_MAP_SIZE,
-                        rk3399_phy_sus: None,
+                        phy: None,
                         irq: None,
                     }
                 }
@@ -357,25 +276,25 @@ fn run(daemon: daemon::Daemon, controller: Controller) -> ! {
         controller.size
     );
 
-    if let Some(grf_offset) = controller.rk3399_phy_sus {
-        rk3399_phy_power_on(grf_offset);
+    if let Err(err) = controller.power_on() {
+        error!("cannot power the PHY before controller startup: {err}");
+        process::exit(1);
     }
 
     let map_size = controller.size.clamp(0x100, MMIO_MAP_SIZE);
-    let base = match unsafe {
-        common::physmap(
-            controller.phys,
-            map_size,
-            common::Prot::RW,
-            common::MemoryType::DeviceMemory,
-        )
-    } {
-        Ok(base) => base as *mut u8,
+    let registers = match common::PhysBorrowed::map(
+        controller.phys,
+        map_size,
+        common::Prot::RW,
+        common::MemoryType::DeviceMemory,
+    ) {
+        Ok(regs) => regs,
         Err(err) => {
             error!("failed to map registers at {:#x}: {}", controller.phys, err);
             process::exit(1);
         }
     };
+    let base = registers.as_ptr().cast::<u8>();
     let fail = |what: &str, err: syscall::Error| -> ! {
         error!("failed to {}: {}", what, err);
         process::exit(1);

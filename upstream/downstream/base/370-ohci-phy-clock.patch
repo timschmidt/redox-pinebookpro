@@ -1,0 +1,362 @@
+diff --git a/drivers/usb/ohcid/src/main.rs b/drivers/usb/ohcid/src/main.rs
+index eb070eb782017a2ee9aa569a4da7426fcb1c85a2..3baedfbaf90952732d830975cfed176578afbe11 100644
+--- a/drivers/usb/ohcid/src/main.rs
++++ b/drivers/usb/ohcid/src/main.rs
+@@ -37,6 +37,7 @@ mod ehci;
+ mod hc;
+ mod hcd;
+ mod ohci;
++mod phy;
+ mod regs;
+ mod scheme;
+ 
+@@ -71,99 +72,17 @@ struct Controller {
+     kind: Kind,
+     phys: usize,
+     size: usize,
+-    /// RK3399: GRF offset of the companion USB2 PHY host port's suspend
+-    /// control (`phy_sus`), if this controller needs it powered.
+-    rk3399_phy_sus: Option<usize>,
++    phy: Option<phy::HostPhy>,
+     /// `/scheme/irq/phandle-…` path of the controller's interrupt.
+     irq: Option<String>,
+ }
+ 
+-/// RK3399 GRF, which holds the USB2 PHY control registers.
+-const RK3399_GRF: usize = 0xff77_0000;
+-
+-/// Map an RK3399 USB host controller to its USB2 PHY host-port suspend
+-/// register (Linux phy-rockchip-inno-usb2.c, rk3399_phy_cfgs).
+-fn rk3399_phy_sus_for(phys: usize) -> Option<usize> {
+-    match phys {
+-        // usb_host0_ehci / usb_host0_ohci -> u2phy0 host port
+-        0xfe38_0000 | 0xfe3a_0000 => Some(0xe458),
+-        // usb_host1_ehci / usb_host1_ohci -> u2phy1 host port
+-        0xfe3c_0000 | 0xfe3e_0000 => Some(0xe468),
+-        _ => None,
++impl Controller {
++    fn power_on(&self) -> Result<(), String> {
++        self.phy.map_or(Ok(()), phy::HostPhy::power_on)
+     }
+ }
+ 
+-/// RK3399 CRU: CLKGATE_CON6 bits 5/6 gate the 24 MHz reference clocks of
+-/// USB2 PHY0/PHY1 (Linux clk-rk3399.c SCLK_USB2PHY{0,1}_REF).
+-const RK3399_CRU: usize = 0xff76_0000;
+-const RK3399_CRU_CLKGATE_CON6: usize = 0x318;
+-
+-fn rk3399_phy_ref_clock_on(grf_offset: usize) {
+-    let bit = if grf_offset == 0xe458 { 5 } else { 6 };
+-    let base = match unsafe {
+-        common::physmap(RK3399_CRU, 0x1000, common::Prot::RW, common::MemoryType::DeviceMemory)
+-    } {
+-        Ok(base) => base as *mut u8,
+-        Err(err) => {
+-            error!("failed to map RK3399 CRU: {}", err);
+-            return;
+-        }
+-    };
+-    let reg = unsafe { base.add(RK3399_CRU_CLKGATE_CON6) } as *mut u32;
+-    unsafe {
+-        let before = reg.read_volatile();
+-        if before & (1 << bit) != 0 {
+-            // Clear the gate bit; the upper half-word is the write enable mask.
+-            reg.write_volatile(1 << (16 + bit));
+-            info!(
+-                "RK3399 USB2 PHY{} reference clock ungated (CLKGATE_CON6 {:#06x} -> {:#06x})",
+-                bit - 5,
+-                before & 0xffff,
+-                reg.read_volatile() & 0xffff
+-            );
+-        }
+-    }
+-}
+-
+-/// Bring the RK3399 USB2 PHY host port back up.
+-///
+-/// When U-Boot stops USB at ExitBootServices it gates the PHY's 24 MHz
+-/// reference clock and suspends the host port. The OHCI controller runs from
+-/// the PHY's UTMI clock: with either left off, reading its registers stalls
+-/// the CPU on the bus forever (and every broadcast TLB invalidate with it).
+-fn rk3399_phy_power_on(grf_offset: usize) {
+-    rk3399_phy_ref_clock_on(grf_offset);
+-    let page = grf_offset & !0xfff;
+-    let base = match unsafe {
+-        common::physmap(
+-            RK3399_GRF + page,
+-            0x1000,
+-            common::Prot::RW,
+-            common::MemoryType::DeviceMemory,
+-        )
+-    } {
+-        Ok(base) => base as *mut u8,
+-        Err(err) => {
+-            error!("failed to map RK3399 GRF for USB2 PHY: {}", err);
+-            return;
+-        }
+-    };
+-    let reg = unsafe { base.add(grf_offset - page) } as *mut u32;
+-    unsafe {
+-        let before = reg.read_volatile();
+-        // phy_sus is bits [1:0]: 1 = suspend, 2 = normal. GRF registers take a
+-        // write-enable mask in the upper half-word.
+-        reg.write_volatile((0x3 << 16) | 0x2);
+-        let after = reg.read_volatile();
+-        info!(
+-            "RK3399 USB2 PHY GRF+{:#x}: {:#010x} -> {:#010x} (host port resumed)",
+-            grf_offset, before, after
+-        );
+-    }
+-    // Linux waits 1.5 ms for the UTMI clock to become stable.
+-    std::thread::sleep(Duration::from_millis(2));
+-}
+-
+ fn find_controllers() -> Result<Vec<Controller>, String> {
+     let dtb = std::fs::read("/scheme/kernel.dtb")
+         .or_else(|_| std::fs::read("kernel.dtb:"))
+@@ -220,7 +139,7 @@ fn find_controllers() -> Result<Vec<Controller>, String> {
+                 kind,
+                 phys,
+                 size: entry.len,
+-                rk3399_phy_sus: if rk3399 { rk3399_phy_sus_for(phys) } else { None },
++                phy: if rk3399 { phy::HostPhy::rk3399(phys) } else { None },
+                 irq: irq_path(&fdt, &node),
+             });
+         }
+@@ -307,7 +226,7 @@ fn daemon_main(daemon: daemon::Daemon) -> ! {
+                         kind: Kind::Ohci,
+                         phys,
+                         size: MMIO_MAP_SIZE,
+-                        rk3399_phy_sus: None,
++                        phy: None,
+                         irq: None,
+                     }
+                 }
+@@ -357,25 +276,25 @@ fn run(daemon: daemon::Daemon, controller: Controller) -> ! {
+         controller.size
+     );
+ 
+-    if let Some(grf_offset) = controller.rk3399_phy_sus {
+-        rk3399_phy_power_on(grf_offset);
++    if let Err(err) = controller.power_on() {
++        error!("cannot power the PHY before controller startup: {err}");
++        process::exit(1);
+     }
+ 
+     let map_size = controller.size.clamp(0x100, MMIO_MAP_SIZE);
+-    let base = match unsafe {
+-        common::physmap(
+-            controller.phys,
+-            map_size,
+-            common::Prot::RW,
+-            common::MemoryType::DeviceMemory,
+-        )
+-    } {
+-        Ok(base) => base as *mut u8,
++    let registers = match common::PhysBorrowed::map(
++        controller.phys,
++        map_size,
++        common::Prot::RW,
++        common::MemoryType::DeviceMemory,
++    ) {
++        Ok(regs) => regs,
+         Err(err) => {
+             error!("failed to map registers at {:#x}: {}", controller.phys, err);
+             process::exit(1);
+         }
+     };
++    let base = registers.as_ptr().cast::<u8>();
+     let fail = |what: &str, err: syscall::Error| -> ! {
+         error!("failed to {}: {}", what, err);
+         process::exit(1);
+diff --git a/drivers/usb/ohcid/src/phy.rs b/drivers/usb/ohcid/src/phy.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..5d2f5688f94d264b280af19b98bc4f840ea98ac2
+--- /dev/null
++++ b/drivers/usb/ohcid/src/phy.rs
+@@ -0,0 +1,56 @@
++//! On RK3399 even a revision read can stall the bus indefinitely when
++//! the USB2 UTMI clock is off. Bring the host PHY back before either
++//! member of the EHCI/OHCI pair accesses its controller.
++//!
++//! See Linux clk-rk3399.c (SCLK_USB2PHY{0,1}_REF) and
++//! phy-rockchip-inno-usb2.c (rk3399_phy_cfgs, host port phy_sus).
++
++use common::io::MmioRegion;
++
++const CRU_CLKGATE_CON6: usize = 0xff76_0318;
++const GRF: usize = 0xff77_0000;
++
++#[derive(Clone, Copy, Debug)]
++pub struct HostPhy {
++    gate: u32,
++    control: usize,
++}
++
++impl HostPhy {
++    pub fn rk3399(phys: usize) -> Option<Self> {
++        let (bit, offset) = match phys {
++            0xfe38_0000 | 0xfe3a_0000 => (5, 0xe458),
++            0xfe3c_0000 | 0xfe3e_0000 => (6, 0xe468),
++            _ => return None,
++        };
++        Some(Self {
++            gate: 1 << bit,
++            control: GRF + offset,
++        })
++    }
++
++    pub fn power_on(self) -> Result<(), String> {
++        let clock = MmioRegion::map(CRU_CLKGATE_CON6, 4, true)?;
++        let port = MmioRegion::map(self.control, 4, true)?;
++
++        // The upper halfword selects the bits changed by each write.
++        // The reference clock and GRF page are shared with other ports.
++        if clock.r32(0) & self.gate != 0 {
++            clock.w32(0, self.gate << 16);
++            if clock.r32(0) & self.gate != 0 {
++                return Err("USB2 PHY reference clock is gated".into());
++            }
++        }
++        // PHY_SUS = 1 suspends the port, 2 selects normal operation.
++        port.w32(0, (3 << 16) | 2);
++        if port.r32(0) & 3 != 2 {
++            return Err(format!(
++                "USB2 PHY at {:#x} is still suspended",
++                self.control
++            ));
++        }
++        // Each companion must wait even if the other just did the write.
++        std::thread::sleep(std::time::Duration::from_millis(2));
++        Ok(())
++    }
++}
+diff --git a/drivers/usb/ohcid/tests/host/phy.rs b/drivers/usb/ohcid/tests/host/phy.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..15ff187381cb2859f6928042a4ae96dcf2de89e8
+--- /dev/null
++++ b/drivers/usb/ohcid/tests/host/phy.rs
+@@ -0,0 +1,123 @@
++//! Verify write masks, readback failures and companion ports on the host.
++extern crate self as common;
++
++#[path = "../../src/phy.rs"]
++mod phy;
++
++pub mod io {
++    use std::cell::RefCell;
++    use std::collections::BTreeMap;
++
++    #[derive(Default)]
++    pub struct Bus {
++        pub regs: BTreeMap<usize, u32>,
++        pub writes: Vec<(usize, u32)>,
++        pub ignore: Option<usize>,
++        pub unmappable: Option<usize>,
++        pub mapped: usize,
++    }
++
++    thread_local! { pub static BUS: RefCell<Bus> = RefCell::default(); }
++
++    pub struct MmioRegion(usize);
++
++    impl MmioRegion {
++        pub fn map(addr: usize, len: usize, write: bool) -> Result<Self, String> {
++            assert_eq!((len, write), (4, true));
++            BUS.with_borrow_mut(|bus| {
++                if bus.unmappable == Some(addr) {
++                    return Err("cannot map".into());
++                }
++                bus.mapped += 1;
++                Ok(Self(addr))
++            })
++        }
++
++        pub fn r32(&self, off: usize) -> u32 {
++            assert_eq!(off, 0);
++            BUS.with_borrow(|bus| bus.regs[&self.0])
++        }
++
++        pub fn w32(&self, off: usize, value: u32) {
++            assert_eq!(off, 0);
++            BUS.with_borrow_mut(|bus| {
++                bus.writes.push((self.0, value));
++                if bus.ignore != Some(self.0) {
++                    let reg = bus.regs.get_mut(&self.0).unwrap();
++                    let mask = value >> 16;
++                    *reg = (*reg & !mask) | (value & mask);
++                }
++            });
++        }
++    }
++
++    impl Drop for MmioRegion {
++        fn drop(&mut self) {
++            BUS.with_borrow_mut(|bus| bus.mapped -= 1);
++        }
++    }
++}
++
++use io::BUS;
++use phy::HostPhy;
++const CLOCK: usize = 0xff76_0318;
++const PORT0: usize = 0xff77_e458;
++const PORT1: usize = 0xff77_e468;
++
++fn reset() {
++    BUS.with_borrow_mut(|bus| {
++        *bus = io::Bus::default();
++        bus.regs
++            .extend([(CLOCK, 0xffff), (PORT0, 0x5555), (PORT1, 0x5555)]);
++    });
++}
++
++#[test]
++fn each_companion_pair_enables_only_its_clock_and_host_port() {
++    for (base, bit, port) in [(0xfe38_0000, 5, PORT0), (0xfe3c_0000, 6, PORT1)] {
++        reset();
++        for phys in [base, base + 0x20000] {
++            HostPhy::rk3399(phys).unwrap().power_on().unwrap();
++        }
++        BUS.with_borrow(|bus| {
++            assert_eq!(bus.regs[&CLOCK], 0xffff ^ (1 << bit));
++            assert_eq!(bus.regs[&port], 0x5556);
++            assert_eq!(
++                bus.writes,
++                [(CLOCK, 1 << (16 + bit)), (port, 0x30002), (port, 0x30002)]
++            );
++            assert_eq!(bus.mapped, 0);
++        });
++    }
++    assert!(HostPhy::rk3399(0xfe80_0000).is_none());
++}
++
++#[test]
++fn map_failures_leave_both_registers_untouched() {
++    for addr in [CLOCK, PORT0] {
++        reset();
++        BUS.with_borrow_mut(|bus| bus.unmappable = Some(addr));
++        assert!(HostPhy::rk3399(0xfe3a_0000).unwrap().power_on().is_err());
++        BUS.with_borrow(|bus| {
++            assert!(bus.writes.is_empty());
++            assert_eq!(bus.mapped, 0);
++        });
++    }
++}
++
++#[test]
++fn ignored_write_stops_the_sequence_and_can_be_retried() {
++    for addr in [CLOCK, PORT1] {
++        reset();
++        let phy = HostPhy::rk3399(0xfe3e_0000).unwrap();
++        BUS.with_borrow_mut(|bus| bus.ignore = Some(addr));
++        assert!(phy.power_on().is_err());
++        BUS.with_borrow_mut(|bus| {
++            assert_eq!(bus.writes.last().unwrap().0, addr);
++            assert_eq!(bus.mapped, 0);
++            bus.ignore = None;
++        });
++        phy.power_on().unwrap();
++        BUS.with_borrow(|bus| assert_eq!(bus.regs[&PORT1], 0x5556));
++    }
++}

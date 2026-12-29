@@ -1,6 +1,6 @@
 {
   "base": "9aa20b1a39cdbc55b7db23a798ef16e97ea1a198",
-  "tree": "e3beda751cbd3b1d5152e99fe4c8a293070a29cd",
+  "tree": "fdbf4334189481925e88c8181cbf3ef31e64cf23",
   "patches": [
     {
       "file": "001-hwd-only-start-pcid-when-the-device-tree-has-an-ecam-pci-host.patch",
@@ -2246,6 +2246,12 @@
       "file": "369-mali-system-resume.patch",
       "source": [
         "9f16f74fcbcecb53e89c6e4816267bdee905e602"
+      ]
+    },
+    {
+      "file": "370-ohci-phy-clock.patch",
+      "source": [
+        "f72b577bbea3c6e8fd016d785186c2249c618312"
       ]
     }
   ]
