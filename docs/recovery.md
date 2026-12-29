@@ -25,11 +25,14 @@ scripts/board_image.py --image "$images/minimal/harddrive.img" \
     --slot-b "$images/desktop/harddrive.img" --tries 2 --output "$work/ab.img"
 scripts/board_image.py --image "$images/full/harddrive.img" \
     --output "$work/full.img"
+# A separate A/B disk with no pending trial. Leave desktop for the update.
+scripts/board_image.py --image "$images/minimal/harddrive.img" \
+    --slot-b "$images/full/harddrive.img" --output "$work/before-update.img"
 ```
 
 Skip the first two commands that build artifacts when using verified
 existing outputs. For just the first two disks, select `--profile minimal
---profile desktop` in place of `--all` and omit the full image command.
+--profile desktop` in place of `--all` and omit both commands that use full.
 A full production root can also occupy either slot. A and B must come
 from different filesystem creations with the same EFI loader. To build
 two copies of one profile, use two separate work directories. Copying
@@ -84,6 +87,8 @@ check_disk --image "$work/ab.img" --slot-test --slot-readonly --output "$work/ch
 check_disk --image "$work/ab.img" --slot-test --slot-rollback --output "$work/check-rollback"
 check_disk --image "$work/rescue.img" --migration-test --interrupt-copy \
     --output "$work/check-migration"
+check_disk --image "$work/before-update.img" --pci-slot 2 \
+    --install-test "$images/desktop/harddrive.img" --output "$work/check-install"
 ```
 
 Each successful boot reaches serial login on six CPUs and runs `uname`
@@ -106,11 +111,36 @@ BootROM, DRAM initialization, TF-A, U-Boot or physical MMC work together.
   override and the new RedoxFS identity, and boots the clone. With
   `--interrupt-copy` it also interrupts after the GPT change and requires
   the next boot to resume. Inspect `migration.json` and both boot reports.
+* The install check boots a private A/B copy and attaches a third,
+  independent RedoxFS in a snapshot of a Make disk. It creates a test
+  file in the running system and runs the guest's `redox-slot install`
+  against the update partition. The host checks the GPT, original root
+  identity and ESP trial record. It reopens the new filesystem and
+  compares the test file, kernel, initfs and slot manager before
+  booting the trial. Inspect `install.json` and the `install` and `trial`
+  subdirectories. Set `--default b` when assembling the A/B image to
+  test installing A instead. Allow extra time for copying larger roots.
 * To exercise two disks, supply `--pci-slot 2 --peer-image OTHER.img` to
   any `--slot-test` command. Use an independent A/B image with its own
   manifest. The peer sorts first in Redox. The test verifies that the
   other disk refuses an explicit `mark-good` and still has the expected
   state. Both images remain unchanged.
+
+## Updating older installations
+
+**Do not use the old installed slot manager to overwrite a used slot.**
+On one test it reported success while 138 headers from the previous
+filesystem still outranked the 118 headers of the new copy. Reopening
+the volume failed. The same issue can affect a resumed migration.
+The updated formatter clears the old headers. The updated manager
+checks boot files, syncs, reopens the copy and verifies its UUID and
+generation before scheduling a trial. Look for `redox-slot: verified
+slot` in the log. These checks cannot guarantee recovery from power
+loss. Back up both slots and the ESP before any real conversion.
+
+Rebuild the **running** slot manager and the migration initfs from
+this checkout. Putting the fix in the update image alone leaves the
+old installer in charge. Test on independent spare media first.
 
 ## Boot disk selection
 

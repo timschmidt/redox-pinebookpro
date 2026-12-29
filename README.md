@@ -371,6 +371,11 @@ A card without RedoxFS on its first partition is simply not mounted.
 
 ## A/B system slots and updates
 
+**Before updating an older installation, read the
+[reformat warning](docs/recovery.md#updating-older-installations).**
+The old installer can report success on an unreadable slot. Use a
+fresh build of the manager performing the install or migration.
+
 The eMMC can hold two complete systems: GPT partition 1 is the ESP,
 2 is slot A, 3 is slot B. The Redox bootloader boots the slot named in
 `redox/slot` on the ESP (a fixed 256-byte file: `default=a`, and while an

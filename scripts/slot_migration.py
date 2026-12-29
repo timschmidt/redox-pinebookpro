@@ -9,6 +9,7 @@ import uuid
 from board_image import MIB, SECTOR, fat, slot_files, source_parts, table, verify_gpt
 from persistent_image import image_tool, sha256
 from slot_probe import interrupt_boot
+from slot_install import Install, filesystem_info
 
 
 def check_layout(original, migrated):
@@ -32,6 +33,8 @@ def check_layout(original, migrated):
 
 class Migration:
     """Only instantiate inside a fresh private temporary directory."""
+    label = "migration"
+
     def __init__(self, image, scratch):
         self.report = json.loads(image.with_name(image.name + ".json").read_text())
         if (self.report["format"] != 1 or "slots" in self.report
@@ -54,6 +57,9 @@ class Migration:
         interrupt_boot(command, env, log, b"redox-slot: partition table rewritten", args.seconds)
         check_layout(self.original, table(self.image))
 
+    def command(self, slot):
+        return b"redox-slot try b --tries 1 && redox-slot status && "
+
     def verify(self, args):
         log = (args.output / "serial.log").read_bytes()
         if (b"redox-slot: done: slot A is the default, slot B holds a copy" not in log
@@ -70,11 +76,7 @@ class Migration:
                 raise ValueError(f"Unexpected redox/{name} after migration")
         tool = image_tool()
         for p in [a, b]:
-            info = subprocess.check_output([tool, self.image, str(p["start"] * SECTOR),
-                                            "info", str(p["size"] * SECTOR)], text=True)
-            values = dict(line.split("=", 1) for line in info.splitlines())
-            p["redoxfs_uuid"] = uuid.UUID(values["uuid"]).hex
-            p["redoxfs_bytes"] = int(values["size"])
+            p.update(filesystem_info(tool, self.image, p))
             p.pop("node", None)
         if (a["redoxfs_uuid"] != self.report["partitions"][1]["redoxfs_uuid"]
                 or a["redoxfs_uuid"] == b["redoxfs_uuid"]):
@@ -86,26 +88,31 @@ class Migration:
         return result
 
 
-def migrate(args, boot):
+def change_and_boot(args, boot):
+    """Give the guest write access to a new private copy and verify it on the next boot."""
     args.output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=args.output) as tmp:
-        migration = Migration(args.image, Path(tmp))
+        if args.install_test:
+            change = Install(args.image, Path(tmp), args.install_test)
+        else:
+            change = Migration(args.image, Path(tmp))
         first = copy.copy(args)
-        first.output = args.output / "migration"
-        if boot(first, migration=migration):
+        first.output = args.output / change.label
+        if boot(first, change=change):
             return 1
-        result = migration.verify(first)
+        result = change.verify(first)
         trial = copy.copy(args)
-        trial.image = migration.image
+        trial.image = change.image
         trial.output = args.output / "trial"
         trial.slot_test = True
         trial.migration_test = trial.interrupt_copy = False
+        trial.install_test = None
         if boot(trial):
             return 1
-        if sha256(args.image) != migration.report["image_sha256"]:
+        if sha256(args.image) != change.report["image_sha256"]:
             raise ValueError("The original board image changed")
-        result.update(source_sha256=migration.report["image_sha256"], status="passed",
+        result.update(source_sha256=change.report["image_sha256"], status="passed",
                       resumed=args.interrupt_copy, trial_confirmed=True)
-        (args.output / "migration.json").write_text(json.dumps(result, indent=2) + "\n")
-        print("Verified GPT, preserved overrides, cloned RedoxFS and B trial")
+        (args.output / f"{change.label}.json").write_text(json.dumps(result, indent=2) + "\n")
+        print(f"Verified GPT, ESP, cloned RedoxFS and trial boot after {change.label}")
     return 0

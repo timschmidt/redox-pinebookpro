@@ -6,6 +6,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from slot_probe import SlotProbe, nvme, roots
+from slot_install import distinct_roots, source_partition
 from slot_migration import check_layout
 
 REPORT = dict(slots=dict(default="a", trial_attempts=2, disk_id="1" * 32),
@@ -29,6 +30,21 @@ def serial(action, running, detail, default, extra=""):
 
 
 class SlotProbeTests(unittest.TestCase):
+    def test_map_sfdisk_to_zero_based_redox_partitions(self):
+        for path, node, index in [("disk.img", "disk.img3", 2), ("/tmp/p1", "/tmp/p1p4", 3),
+                                  ("a b", "a b1", 0)]:
+            self.assertEqual(source_partition(Path(path), dict(node=node)), index)
+        for name in ("3", "disk3", "disk.img0", "disk.img03", "disk.img129",
+                     "disk.img-2", "disk.imgp3", "disk.img"):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                source_partition(Path("disk.img"), dict(node=name))
+
+    def test_update_requires_a_third_filesystem_identity(self):
+        self.assertEqual(len(distinct_roots(REPORT, PEER["partitions"][1])), 3)
+        for value in roots(REPORT).values():
+            with self.assertRaises(ValueError):
+                distinct_roots(REPORT, dict(redoxfs_uuid=value))
+
     def test_migration_preserves_esp_root_and_contiguous_slot_boundaries(self):
         esp = dict(name="EFI", start=65536, size=262144, type="esp", uuid="1", attrs="boot")
         root = dict(name="REDOX", start=327680, size=3864576, type="system", uuid="2")
