@@ -322,6 +322,7 @@ Base `9aa20b1a39cdbc55b7db23a798ef16e97ea1a198`. [Replay manifest](series.json).
 | [315](315-slot-keep-failures.patch) | Preserve user directory modes and stop on copy errors (Codex) | 6669569cf |
 | [316](316-powerd-partial-resume.patch) | Restore display and time after an incomplete CPU restart (Codex) | 1d904ffed |
 | [317](317-powerd-light-sleep.patch) | Use the power key bank for short, timed light sleep (Codex) | d2cd8a296 |
+| [318](318-nvme-probe-failure.patch) | Isolate NVMe namespace probe failures (Codex) | 2d3de4f45 |
 
 ### Review note for 298
 
@@ -592,3 +593,18 @@ on a failed register write. The PMU was unchanged. The AArch64 image
 rebuilt. Six-core QEMU covered the kernel timer and synthetic IRQ path.
 The GPIO bank may also signal other sources. Physical wake, backlight
 restore and energy use still require board testing.
+
+### Review note for 318
+
+An error on LBA zero used to trigger another unbounded read during
+partition discovery. Reproduce with the NVMe fault tests in
+docs/storage.md. AArch64 QEMU returned status 0x281 twice and published
+the failed disk before this change. With it, a complete error excludes
+only that namespace. A timeout keeps the whole controller offline.
+
+Please review retention of the interrupt handler and DMA allocations
+until reboot. This avoids reusing pages while a late command can still
+complete. Controller reset and recovery during regular I/O remain open.
+Tested a four-second backing device delay, one bad namespace alongside a
+readable sibling and a failing controller on either side of the root
+controller in PCI enumeration order.

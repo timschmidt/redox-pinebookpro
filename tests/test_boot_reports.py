@@ -149,6 +149,29 @@ class BootReports(unittest.TestCase):
         self.assertFalse(probe.verified(spi + timer + timer + b"PBP_RESUMES\n0\n"))
         self.assertFalse(probe.verified(log + b"SYSTEM_SUSPEND entry=0x1234"))
 
+    def test_offline_nvme_needs_one_error_and_no_published_scheme(self):
+        verify = runner["nvme_error_verified"]
+        log = (b"Serial: PBPFAIL\nnvmed: first read OK on good/1\n"
+               b"command NvmeCmd {\n} failed with status 0x281\n"
+               b"nvmed: bad/1 first read failed: Err(EIO)\n"
+               b"nvmed: bad offline: no readable namespaces\n"
+               b"PBP_DISKS\ngood\nPBP_DISKS_END\n")
+        self.assertTrue(verify(log, "good", "bad", "error"))
+        self.assertTrue(verify(log.split(b"PBP_DISKS")[0] + log, "good", "bad", "error"))
+        retry = b"later: nvmed: bad/1 first read failed: Err(EIO)\n"
+        self.assertFalse(verify(retry + log, "good", "bad", "error"))
+        self.assertFalse(verify(b"later: command NvmeCmd {\n" + log, "good", "bad", "error"))
+        for needle in [b"PBPFAIL", b"first read OK", b"Err(", b"offline", b"\ngood\n", b"DISKS_END"]:
+            self.assertFalse(verify(log.replace(needle, b"wrong"), "good", "bad", "error"))
+        both = log.replace(b"\ngood\n", b"\ngood\nbad\n")
+        self.assertFalse(verify(both, "good", "bad", "error"))
+        mixed = both.replace(b"bad offline: no readable namespaces", b"first read OK on bad/2")
+        self.assertFalse(verify(mixed, "good", "bad", "mixed"))
+        self.assertTrue(verify(mixed + b"PBP_NS_MISSING\nPBP_NS_OK\n", "good", "bad", "mixed"))
+        self.assertFalse(verify(log, "good", "bad", "timeout"))
+        timeout = log.replace(b"no readable namespaces", b"first read timed out")
+        self.assertTrue(verify(timeout, "good", "bad", "timeout"))
+
     def test_abort_without_panic_and_failed_units(self):
         abort = b"[ProcMgr] CRASH DUMP: pid=47 (/usr/bin/audiod) sig=6 fault=0x0"
         unit = b'init: env -i "ion" failed with exit status: 1'

@@ -177,6 +177,7 @@ timer self-tests, serial login, `uname` and a timed sleep. The optional
 The test also rejects crash dumps, failed units, missing daemon readiness
 notifications and unexpected interrupts. Use `--gic-version 2` for the
 older interrupt controller. The Pinebook Pro itself uses GICv3.
+See [NVMe bring-up and fault tests](docs/storage.md) for the optional second drive.
 Both the default NVMe disk and `--disk virtio` use PCI INTx on AArch64.
 Add `--disk virtio --virtio-gpu --virtio-net` to test all three virtio
 drivers on the same boot. This checks the IRQ setup at each PCI address,

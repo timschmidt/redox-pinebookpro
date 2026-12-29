@@ -87,6 +87,28 @@ fn main() {
     pcid_interface::pci_daemon(daemon);
 }
 
+// Do not probe partitions or free queues and buffers that a late DMA
+// completion can still target. Let the spawner continue with other
+// devices and keep the executor available to acknowledge interrupts.
+async fn offline(daemon: daemon::Daemon, name: &str, marker: Option<&str>, why: &str) -> ! {
+    if let Some(path) = marker {
+        if let Err(err) = write_marker(path, "failed") {
+            log::warn!("nvmed: cannot update {path}: {err}");
+        }
+    }
+    log::error!("nvmed: {name} offline: {why}");
+    daemon.ready();
+    loop {
+        futures::future::pending::<()>().await;
+    }
+}
+
+fn write_marker(path: &str, state: &str) -> io::Result<()> {
+    let mut file = File::create(path)?;
+    file.write_all(state.as_bytes())?;
+    file.sync_all()
+}
+
 fn daemon(daemon: daemon::Daemon, mut pcid_handle: PciFunctionHandle) -> ! {
     let pci_config = pcid_handle.config();
 
@@ -104,7 +126,7 @@ fn daemon(daemon: daemon::Daemon, mut pcid_handle: PciFunctionHandle) -> ! {
         if libc::setpriority(libc::PRIO_PROCESS, 0, -10) == -1 {
             log::error!("nvmed: Failed to set nice value");
         } else {
-            log::error!("nvmed: Successfully set process priority to 10");
+            log::debug!("nvmed: set nice value to -10");
         }
     }
 
@@ -115,25 +137,24 @@ fn daemon(daemon: daemon::Daemon, mut pcid_handle: PciFunctionHandle) -> ! {
     // A marker left by a probe that never finished makes this boot skip the
     // device once. Where it cannot be written (the initfs), no guard.
     let guard = format!("/var/lib/pcid/{scheme_name}-probe");
-    let write_synced = |state: &str| {
-        File::create(&guard)
-            .and_then(|mut f| f.write_all(state.as_bytes()).and_then(|()| f.sync_all()))
-    };
     if fs::read(&guard).is_ok_and(|s| s == b"probing") {
-        let _ = write_synced("skipped");
+        let _ = write_marker(&guard, "skipped");
         log::warn!(
             "nvmed: the last boot's probe of this controller never finished; \
              leaving it alone this boot, the next boot tries again"
         );
+        daemon.ready();
         std::process::exit(0);
     }
-    let guarded = fs::create_dir_all("/var/lib/pcid").and_then(|()| write_synced("probing")).is_ok();
-    if guarded {
+    let marker = fs::create_dir_all("/var/lib/pcid")
+        .and_then(|()| write_marker(&guard, "probing"))
+        .ok().map(|_| guard.as_str());
+    if marker.is_some() {
         // A panic is a clean failure, not a stall: the next boot may try.
         let path = guard.clone();
         let default_hook = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
-            let _ = File::create(&path).and_then(|mut f| f.write_all(b"failed").and_then(|()| f.sync_all()));
+            let _ = write_marker(&path, "failed");
             default_hook(info);
         }));
     }
@@ -163,42 +184,57 @@ fn daemon(daemon: daemon::Daemon, mut pcid_handle: PciFunctionHandle) -> ! {
 
     // Try to init namespaces for 5 seconds
     time_arm(&mut time_handle, 5).expect("failed to arm timer");
-    let namespaces = executor.block_on(async {
+    let (daemon, mut namespaces) = executor.block_on(async {
         let namespaces_future = nvme.init_with_queues();
         let time_future = time_events.as_mut().next();
         futures::pin_mut!(namespaces_future);
         futures::pin_mut!(time_future);
         match futures::future::select(namespaces_future, time_future).await {
-            futures::future::Either::Left((namespaces, _)) => namespaces,
-            futures::future::Either::Right(_) => panic!("timeout on init"),
+            futures::future::Either::Left((namespaces, _)) => (daemon, namespaces),
+            futures::future::Either::Right(_) => {
+                offline(daemon, &scheme_name, marker, "namespace initialization timed out").await
+            }
         }
     });
     log::debug!("Initialized!");
 
-    // One read with a timeout before the disk layer reads partition tables
-    // without one: a host bridge whose DMA does not work shows up here.
-    if let Some(ns) = namespaces.values().next() {
-        time_arm(&mut time_handle, 3).expect("failed to arm timer");
-        let mut probe = vec![0u8; ns.block_size as usize];
-        let done = executor.block_on(async {
+    // The disk layer scans partitions without a timeout. Check every
+    // namespace first. An I/O error is local to the namespace, whereas
+    // a timeout can leave a command using the controller's bounce buffer.
+    let daemon = executor.block_on(async {
+        let mut failed = Vec::new();
+        for (&id, ns) in &namespaces {
+            time_arm(&mut time_handle, 3).expect("failed to arm timer");
+            let len = ns.block_size as usize;
+            let mut probe = vec![0u8; len];
             let read = nvme.namespace_read(ns, 0, &mut probe);
             let timeout = time_events.as_mut().next();
             futures::pin_mut!(read);
             futures::pin_mut!(timeout);
-            matches!(
-                futures::future::select(read, timeout).await,
-                futures::future::Either::Left((Ok(_), _))
-            )
-        });
-        if done {
-            log::info!("nvmed: first read OK");
-        } else {
-            log::error!("nvmed: first read did not complete");
-            nvme.log_stuck_state();
+            match futures::future::select(read, timeout).await {
+                futures::future::Either::Left((Ok(n), _)) if n == len => {
+                    log::info!("nvmed: first read OK on {scheme_name}/{id}");
+                }
+                futures::future::Either::Left((result, _)) => {
+                    log::error!("nvmed: {scheme_name}/{id} first read failed: {result:?}");
+                    failed.push(id);
+                }
+                futures::future::Either::Right(_) => {
+                    nvme.log_stuck_state();
+                    offline(daemon, &scheme_name, marker, "first read timed out").await
+                }
+            }
         }
-    }
-    if guarded {
-        let _ = write_synced("ok");
+        for id in failed {
+            namespaces.remove(&id);
+        }
+        if namespaces.is_empty() {
+            offline(daemon, &scheme_name, marker, "no readable namespaces").await
+        }
+        daemon
+    });
+    if let Some(path) = marker {
+        let _ = write_marker(path, "ok");
     }
 
     let scheme = Rc::new(RefCell::new(RingDiskScheme::new(

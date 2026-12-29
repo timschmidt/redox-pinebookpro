@@ -512,14 +512,18 @@ impl Nvme {
     ) -> Result<()> {
         let block_size = namespace.block_size;
 
-        let prp = ctxt.buffer_prp.borrow_mut();
+        // The timeout path can inspect the list while the read future
+        // is pending. Only borrow it while building the command.
         let bytes = (u64::from(blocks_1) + 1) * block_size;
-        let (ptr0, ptr1) = if bytes <= 4096 {
-            (prp[0], 0)
-        } else if bytes <= 8192 {
-            (prp[0], prp[1])
-        } else {
-            (prp[0], (prp.physical() + 8) as u64)
+        let (ptr0, ptr1) = {
+            let prp = ctxt.buffer_prp.borrow();
+            if bytes <= 4096 {
+                (prp[0], 0)
+            } else if bytes <= 8192 {
+                (prp[0], prp[1])
+            } else {
+                (prp[0], (prp.physical() + 8) as u64)
+            }
         };
 
         let mut cmd = NvmeCmd::default();

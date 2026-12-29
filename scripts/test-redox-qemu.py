@@ -132,6 +132,36 @@ class FreezeProbe(IrqProbe):
         return True
 
 
+def nvme_error_verified(serial, healthy, failed, mode):
+    """Require a real failed read and a surviving, independently listed root."""
+    before, start, rest = serial.partition(b"\nPBP_DISKS\n")
+    schemes, end, _ = rest.partition(b"\nPBP_DISKS_END\n")
+    healthy, failed = healthy.encode(), failed.encode()
+    # The ACPI boot console can replay early log records. Collapse
+    # identical lines including their timestamps, keeping distinct retries.
+    records = set(before.splitlines())
+
+    def once(needle):
+        return sum(needle in line for line in records) == 1
+
+    if not (start and end and b"Serial: PBPFAIL" in before
+            and once(b"nvmed: first read OK on " + healthy + b"/1")
+            and healthy in schemes.splitlines()):
+        return False
+    offline = b"nvmed: " + failed + b" offline: "
+    published = failed in schemes.splitlines()
+    if mode == "timeout":
+        return not published and once(offline + b"first read timed out")
+    if not (once(b"nvmed: " + failed + b"/1 first read failed: Err(")
+            and once(b"command NvmeCmd {") and b"} failed with status " in before):
+        return False
+    if mode == "mixed":
+        return (published and once(b"nvmed: first read OK on " + failed + b"/2")
+                and offline not in before and b"\nPBP_NS_MISSING\n" in rest
+                and b"\nPBP_NS_OK\n" in rest)
+    return not published and once(offline + b"no readable namespaces")
+
+
 def package_inventory(serial):
     """Read just the numbered rows emitted by pkg list between shell markers."""
     start = b"\nPBP_PACKAGES\n"
@@ -252,6 +282,8 @@ def main():
                        help="park and restart all secondary CPUs twice without suspending the system")
     probe.add_argument("--freeze-test", action="store_true",
                        help="exercise timer and SPI wake from bounded light sleep")
+    probe.add_argument("--nvme-probe", choices=("error", "timeout", "mixed"),
+                       help="check how a second NVMe controller handles a failed first read")
     park_fault = parser.add_mutually_exclusive_group()
     park_fault.add_argument("--missed-ipi", action="store_true",
                             help="first expect a cancelled round on a test-only missed-park-ipi kernel")
@@ -297,6 +329,8 @@ def main():
         parser.error("Multi-boot checks run unattended and cannot use a debugger")
     if (args.slot_test or args.migration_test or args.install_test) and args.disk != "nvme":
         parser.error("Slot checks require NVMe")
+    if args.nvme_probe and args.disk != "nvme":
+        parser.error("--nvme-probe requires NVMe")
     if args.gdb_port is not None and not 1 <= args.gdb_port <= 65535:
         parser.error("GDB port must be in 1..65535")
     if args.gdb_wait and args.gdb_port is None and not args.gdb_pipe:
@@ -318,7 +352,7 @@ def boot(args, *, change=None):
         drive += ",snapshot=on"
     disk = "nvme,drive=redox,serial=PBP0001" if args.disk == "nvme" else "virtio-blk-pci,drive=redox"
     disk += f",addr=0x{args.pci_slot:x}"
-    if args.peer_image or args.install_test:
+    if args.peer_image or args.install_test or args.nvme_probe:
         disk += ",bootindex=1"
     command = [args.qemu, "-machine", f"virt,gic-version={args.gic_version},virtualization=on,acpi={args.acpi}",
                "-cpu", "cortex-a72", "-smp", str(args.cpus), "-m", "2048", "-bios", str(args.firmware),
@@ -328,6 +362,24 @@ def boot(args, *, change=None):
     slots = {"blk": args.pci_slot} if args.disk == "virtio" else {}
     free = (slot for slot in range(1, 32) if slot != args.pci_slot)
     slot_probe = None
+    if args.nvme_probe:
+        bad_slot = next(free)
+        good_disk = f"disk.pci-0000-00-{args.pci_slot:02x}.0-nvme"
+        bad_disk = f"disk.pci-0000-00-{bad_slot:02x}.0-nvme"
+        blank = {"driver": "null-co", "size": 8 << 20, "read-zeroes": True}
+        if args.nvme_probe == "timeout":
+            fault = {**blank, "latency-ns": 4_000_000_000}
+        else:
+            fault = {"driver": "blkdebug", "image": blank,
+                     "inject-error": [{"event": "none", "iotype": "read", "errno": 5,
+                                       "sector": 0, "immediately": True}]}
+        fault["node-name"] = "iofail"
+        command += ["-blockdev", json.dumps(fault),
+                    "-device", f"nvme,id=probe,serial=PBPFAIL,addr=0x{bad_slot:x}",
+                    "-device", "nvme-ns,bus=probe,nsid=1,drive=iofail,bootindex=2"]
+        if args.nvme_probe == "mixed":
+            command += ["-blockdev", json.dumps({**blank, "node-name": "iopass"}),
+                        "-device", "nvme-ns,bus=probe,nsid=2,drive=iopass,bootindex=3"]
     update_slot = None
     if args.install_test:
         update_slot = next(free)
@@ -429,6 +481,14 @@ def boot(args, *, change=None):
                         if args.package_test:
                             prefix = (b"printf '%s_%s\\n' PBP PACKAGES && pkg --yes list && "
                                       b"printf '%s_%s\\n' PBP PACKAGES_END && ")
+                        if args.nvme_probe:
+                            prefix = (b"printf '%s_%s\\n' PBP DISKS && ls -1 /scheme && "
+                                      b"printf '%s_%s\\n' PBP DISKS_END && ")
+                            if args.nvme_probe == "mixed":
+                                path = b"/scheme/" + bad_disk.encode()
+                                prefix += (b"test -e " + path + b"/1 || printf '%s_%s\\n' PBP NS_MISSING && "
+                                           b"test -e " + path +
+                                           b"/2 && printf '%s_%s\\n' PBP NS_OK && ")
                         if args.irq_test:
                             prefix = f"port-check-irq --qemu-v{args.gic_version} && ".encode()
                         if args.freeze_test:
@@ -515,6 +575,8 @@ def boot(args, *, change=None):
         limitations.append("Missing device-tree hardware discovery.")
     if args.park_test and not park_verified(clean, args.cpus, args.missed_ipi, args.delayed_off):
         limitations.append("Incomplete CPU parking or an unexpected system suspend.")
+    if args.nvme_probe and not nvme_error_verified(clean, good_disk, bad_disk, args.nvme_probe):
+        limitations.append("Missing NVMe read failure or unexpected disk publication.")
     if irq is not None and not irq.verified(clean):
         limitations.append(irq_error or f"IRQ probe stopped after {irq.index} of {len(irq.steps)} steps.")
     packages = package_inventory(clean) if args.package_test else None
@@ -559,6 +621,7 @@ def boot(args, *, change=None):
         "test": ("static userspace yield/register probe" if args.yield_probe else
                  "shared high interrupt delivery and mask checks" if args.irq_test else
                  "timer, SPI 287 and repeated timer wake from light sleep" if args.freeze_test else
+                 "secondary NVMe first-read failure and healthy root isolation" if args.nvme_probe else
                  "two CPU park/restart cycles, resume count, uname and timed sleep" if args.park_test else
                  "installed package list, uname and timed sleep" if args.package_test else
                  "A/B disk selection, slot status, uname and timed sleep" if args.slot_test else
@@ -572,6 +635,7 @@ def boot(args, *, change=None):
         "runtime_probe_verified": success and args.runtime_probe,
         "shared_irqs_verified": list(irq.IDS) if success and args.irq_test else [],
         "freeze_wake_verified": ["timer", "SPI 287", "timer"] if success and args.freeze_test else [],
+        "nvme_probe_verified": args.nvme_probe if success else None,
         "installed_packages": packages,
         "verified_slots": slot_result,
         "cpu_park_cycles_verified": PARK_CYCLES if success and args.park_test else 0,
