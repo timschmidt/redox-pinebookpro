@@ -1,11 +1,13 @@
 """Regression tests for checks that run after an image has been assembled."""
 from pathlib import Path
 import runpy
+import sys
 import tempfile
 import unittest
 from unittest.mock import Mock
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
+sys.path.insert(0, str(SCRIPTS))
 runner = runpy.run_path(str(SCRIPTS / "test-redox-qemu.py"))
 boot_failures = runner["boot_failures"]
 recorder = runpy.run_path(str(SCRIPTS / "record-images.py"))
