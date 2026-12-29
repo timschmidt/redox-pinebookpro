@@ -337,7 +337,7 @@ orbital = "binary"
 # From source for the taskbar Wi-Fi applet (recipes/gui/orbutils/wifi.patch).
 orbutils = "source"
 patchelf = "binary"
-pkgutils = "binary"
+pkgutils = "source"
 pop-icon-theme = "binary"
 shared-mime-info = "binary"
 # From source: login writes login records (userutils branch).

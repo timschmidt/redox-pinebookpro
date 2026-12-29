@@ -39,10 +39,15 @@
     "revision": "5756c81e76ac5c8156ba13cd89d8973b20b45c56",
     "tree": "2e53056518a24d6fb95af4f713fd5837aea9c66d"
   },
+  "pkgutils": {
+    "branch": "pinebookpro",
+    "revision": "3cf8d46f68ff2ebcf9b0838e858c1076bcd8bc50",
+    "tree": "afbdc1c37c5b211f0fda46602562e3499abb965e"
+  },
   "redox": {
     "branch": "pinebookpro",
-    "revision": "e579be357742268346e944ea453b13ce043551f4",
-    "tree": "6ceb73123eec454369f338f45654ffb1b30b5dc9"
+    "revision": "31289b2bae91022c721fbadc1cf32a169e545de9",
+    "tree": "502d5aa76cdb171d7ebf0eeda864c65c9e3dd4f9"
   },
   "relibc": {
     "branch": "pinebookpro",

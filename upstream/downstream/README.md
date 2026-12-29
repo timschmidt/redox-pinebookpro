@@ -20,6 +20,7 @@ not a mail client.
 
 | Area | Review together | What to check |
 | --- | --- | --- |
+| Package archive extraction | [pkgutils](pkgutils/) and [build system](redox/) | Independent LZMA2 streams, signed binary packages and matching guest inventories. |
 | Early boot | [bootloader](bootloader/), [kernel](kernel/) 1–5, [base](base/) 1–5 | UEFI handoff, interrupt cells, GICv3, UART and root storage. Kernel scope 1–5 is one bootstrap unit. |
 | Filesystems | [RedoxFS 0.8 boot reader](redoxfs-boot/), [RedoxFS 0.9 runtime](redoxfs/), [scheme](redox-scheme/), [FAT](fatfs-0.3.6/) | Keep the boot reader separate from the runtime. Check close notifications, lock ownership and F_GETLK with the kernel and relibc. Check crash recovery before using deferred writes. |
 | Runtime | [relibc](relibc/), [openlibm](openlibm/) | Review signal frames and static TLS first. Test each changed interface with C coverage. Follow arithmetic changes in the math library separately. |

@@ -63,11 +63,19 @@
     "claude_trailers": 2,
     "group": "downstream"
   },
+  "pkgutils": {
+    "snapshot": "pkgutils",
+    "base": "01c99cadb8a86fc1102dc45d77f66d30226f0357",
+    "tip": "3cf8d46f68ff2ebcf9b0838e858c1076bcd8bc50",
+    "changes": 1,
+    "claude_trailers": 0,
+    "group": "downstream"
+  },
   "redox": {
     "snapshot": "redox",
     "base": "f71658dfca2b978bee55a4c19d95ab926a948c21",
-    "tip": "e579be357742268346e944ea453b13ce043551f4",
-    "changes": 203,
+    "tip": "31289b2bae91022c721fbadc1cf32a169e545de9",
+    "changes": 204,
     "claude_trailers": 194,
     "group": "downstream"
   },

@@ -1,0 +1,12 @@
+{
+  "base": "01c99cadb8a86fc1102dc45d77f66d30226f0357",
+  "tree": "afbdc1c37c5b211f0fda46602562e3499abb965e",
+  "patches": [
+    {
+      "file": "001-size-entry-dictionaries.patch",
+      "source": [
+        "3cf8d46f68ff2ebcf9b0838e858c1076bcd8bc50"
+      ]
+    }
+  ]
+}

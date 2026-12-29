@@ -117,8 +117,6 @@
   "pkg/aarch64-unknown-redox/patchelf.toml": "cfdfdc6ffcc0a306b3cb800589a10a4f80bf9a900c0fac965ef928774b589c6f",
   "pkg/aarch64-unknown-redox/pcre2.pkgar": "741b30c5d5636fa3f34ebb9637512c2de2ae77c0ddb9daaeaf07a807ee97082b",
   "pkg/aarch64-unknown-redox/pcre2.toml": "bf4a8f4fd7e5a4a7d3284bfd7ef395b0504265d275fe285b65b565d70fde7156",
-  "pkg/aarch64-unknown-redox/pkgutils.pkgar": "58d2bc9f9f065cc479ebc54006226266aed8ae06e0b241a4135dbb2c94d23a5e",
-  "pkg/aarch64-unknown-redox/pkgutils.toml": "7f6446c4c170630555dc5a608401af03023ff1192b794dd94db75a294fbf0afe",
   "pkg/aarch64-unknown-redox/pls.pkgar": "ad4c26ebf9777f30e4685b05d00aaee2a6c8bb567bede356ce768cd4343355aa",
   "pkg/aarch64-unknown-redox/pls.toml": "9fc9063b29fdf669bc7d1909c275fd0ba779c61eea4de5c6d0bc949c3e23598d",
   "pkg/aarch64-unknown-redox/pop-icon-theme.cursors.pkgar": "34c998c955ef87b4e8cb63c5cc0b2057590dd2fb99ce62d75c512d3540cea081",

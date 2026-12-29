@@ -12,6 +12,7 @@ bootloader = "source"
 base = "source"
 relibc = "source"
 redoxfs = "source"
+pkgutils = "source"
 # Wi-Fi firmware for rk3399-wifid (recipes/firmware).
 brcmfmac43456-firmware = "source"
 libxkbcommon = "binary"

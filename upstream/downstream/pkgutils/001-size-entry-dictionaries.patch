@@ -1,0 +1,79 @@
+diff --git a/pkgar/src/ext.rs b/pkgar/src/ext.rs
+index 908202c06aed2bc1148a545c925625f2a20e75fb..329ab0774352410027736a67c0af995d72d89f8e 100644
+--- a/pkgar/src/ext.rs
++++ b/pkgar/src/ext.rs
+@@ -208,6 +208,15 @@ pub enum DataReaderKind<R> {
+     LZMA2(lzma_rust2::Lzma2Reader<Take<R>>),
+ }
+ 
++// Each entry starts a new stream without a preset dictionary. A valid
++// back-reference can never reach farther than the bytes already emitted.
++// Keep the existing maximum for large files and verification without a
++// length. Clamp before narrowing the on-disk u64 to the decoder's u32.
++fn dictionary_size(unpacked_size: u64) -> u32 {
++    let max = lzma_rust2::LzmaOptions::DICT_SIZE_DEFAULT << 3;
++    unpacked_size.clamp(lzma_rust2::DICT_SIZE_MIN.into(), max.into()) as u32
++}
++
+ impl<R: Read + Seek + Send> DataReader<R> {
+     pub fn new(header: &Header, mut file: R, len: u64) -> std::io::Result<Self> {
+         let mut unpacked_size = len;
+@@ -222,8 +231,7 @@ impl<R: Read + Seek + Send> DataReader<R> {
+                 }
+                 let decoder = lzma_rust2::Lzma2Reader::new(
+                     file.take(len),
+-                    // same dict size with writer
+-                    lzma_rust2::LzmaOptions::DICT_SIZE_DEFAULT << 3,
++                    dictionary_size(unpacked_size),
+                     None,
+                 );
+                 DataReaderKind::LZMA2(decoder)
+@@ -338,3 +346,48 @@ impl<W: Write> Write for CountingWriter<W> {
+         self.inner.flush()
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use pkgar_core::{Architecture, HeaderFlags, Zeroable};
++    use std::io::Cursor;
++
++    #[test]
++    fn dictionary_is_bounded_before_narrowing() {
++        assert_eq!(dictionary_size(0), 4096);
++        assert_eq!(dictionary_size(1), 4096);
++        assert_eq!(dictionary_size(8193), 8193);
++        for size in [64 << 20, 1 << 32, u64::MAX] {
++            assert_eq!(dictionary_size(size), 64 << 20);
++        }
++    }
++
++    #[test]
++    fn decode_independent_entries() -> io::Result<()> {
++        let header = Header {
++            flags: HeaderFlags::latest(Architecture::Independent, Packaging::LZMA2),
++            ..Header::zeroed()
++        };
++        let pattern: Vec<_> = (0u32..4097).flat_map(u32::to_le_bytes).collect();
++        for input in [
++            vec![],
++            vec![42],
++            vec![1; 4096],
++            vec![2; 4097],
++            pattern.repeat(5),
++        ] {
++            let n = input.len() as u64;
++            let mut writer = DataWriter::new(Packaging::LZMA2, Vec::new(), n)?;
++            writer.write_all(&input)?;
++            let bytes = writer.finish()?;
++            let len = bytes.len() as u64;
++            let mut reader = DataReader::new(&header, Cursor::new(bytes), len)?;
++            let mut output = Vec::new();
++            assert_eq!(reader.unpacked_size, n);
++            reader.read_to_end(&mut output)?;
++            assert_eq!(output, input);
++        }
++        Ok(())
++    }
++}

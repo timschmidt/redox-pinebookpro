@@ -132,6 +132,7 @@ Base `f71658dfca2b978bee55a4c19d95ab926a948c21`. [Replay manifest](series.json).
 | [125](125-stable-cook-lists.patch) | Keep dependency reports ordered and separate from diagnostics (Codex) | 1f179a59e |
 | [126](126-local-binary-repository.patch) | Build from a saved repository of signed binary packages (Codex) | a655f04d2 |
 | [127](127-plan-binary-inputs.patch) | List and prefetch the binary inputs of a filesystem build (Codex) | e579be357 |
+| [128](128-pkgutils-source.patch) | Use the source-built package manager in each Pinebook profile (Codex) | 31289b2ba |
 
 ### Review note for 119
 
@@ -240,3 +241,16 @@ listed 16, 29 and 74 packages and fetched exactly their combined
 85 files plus metadata. The local repository test also exercises
 a missing binary that would otherwise fall back to a source fetch.
 No patch or message has been submitted.
+
+### Review note for 128
+
+Build the AArch64 package manager from the companion pkgutils
+snapshot, which starts at the source identifier of the prebuilt
+0.3.3 package. Local recipe URLs are omitted here as in the earlier
+component integrations. Use setup-pinebookpro.py to substitute the
+pkgutils origin in the tracked recipe. Retain the existing source
+snapshot selections of RedoxFS and desktop libxkbcommon.
+
+A persistent minimal image booted with six CPUs in QEMU. The pkg
+executable matched its recipe stage and listed every installer
+selection, including itself, with networking disabled.

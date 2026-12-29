@@ -1,0 +1,38 @@
+diff --git a/config/aarch64/pinebookpro/desktop.toml b/config/aarch64/pinebookpro/desktop.toml
+index c7451f9641a784bfe367642b2c3c78cea595a522..cb882d9f000f946151a396c76d80242fe8f7ba73 100644
+--- a/config/aarch64/pinebookpro/desktop.toml
++++ b/config/aarch64/pinebookpro/desktop.toml
+@@ -11,5 +11,8 @@ kernel = "source"
+ bootloader = "source"
+ base = "source"
+ relibc = "source"
++redoxfs = "source"
++pkgutils = "source"
+ # Wi-Fi firmware for rk3399-wifid (recipes/firmware).
+ brcmfmac43456-firmware = "source"
++libxkbcommon = "binary"
+diff --git a/config/aarch64/pinebookpro/full.toml b/config/aarch64/pinebookpro/full.toml
+index 9716ca7d6d250831638ead9e45862347e55c77e4..5058fe6795a0fbe2d5895ab498228fec09655c29 100644
+--- a/config/aarch64/pinebookpro/full.toml
++++ b/config/aarch64/pinebookpro/full.toml
+@@ -337,7 +337,7 @@ orbital = "binary"
+ # From source for the taskbar Wi-Fi applet (recipes/gui/orbutils/wifi.patch).
+ orbutils = "source"
+ patchelf = "binary"
+-pkgutils = "binary"
++pkgutils = "source"
+ pop-icon-theme = "binary"
+ shared-mime-info = "binary"
+ # From source: login writes login records (userutils branch).
+diff --git a/config/aarch64/pinebookpro/minimal.toml b/config/aarch64/pinebookpro/minimal.toml
+index d73db4f638a1bb10da4a8872f056064458763ab9..3ce16f49c907c1481d51fbc2788ee5b8c335e9a0 100644
+--- a/config/aarch64/pinebookpro/minimal.toml
++++ b/config/aarch64/pinebookpro/minimal.toml
+@@ -11,5 +11,7 @@ kernel = "source"
+ bootloader = "source"
+ base = "source"
+ relibc = "source"
++redoxfs = "source"
++pkgutils = "source"
+ # Wi-Fi firmware for rk3399-wifid (recipes/firmware).
+ brcmfmac43456-firmware = "source"

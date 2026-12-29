@@ -2,7 +2,9 @@
 description = "Standard package manager for Redox"
 
 [source]
-git = "https://gitlab.redox-os.org/redox-os/pkgutils.git"
+git = "@PBP_ROOT@/pkgutils"
+branch = "pinebookpro"
+shallow_clone = false
 
 [build]
 template = "cargo"

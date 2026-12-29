@@ -1,6 +1,6 @@
 {
   "base": "f71658dfca2b978bee55a4c19d95ab926a948c21",
-  "tree": "027f9e96326e378f025c9f661b5cd5caa95bcbb6",
+  "tree": "9fc82878db3ac57a72acbcb6223ed6423e4d26a4",
   "patches": [
     {
       "file": "001-src-cook-script-rs.patch",
@@ -921,6 +921,12 @@
       "file": "127-plan-binary-inputs.patch",
       "source": [
         "e579be357742268346e944ea453b13ce043551f4"
+      ]
+    },
+    {
+      "file": "128-pkgutils-source.patch",
+      "source": [
+        "31289b2bae91022c721fbadc1cf32a169e545de9"
       ]
     }
   ]

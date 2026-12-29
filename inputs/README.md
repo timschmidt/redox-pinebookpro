@@ -9,15 +9,15 @@ key pair under `redox/build`.
 
 | Profile | Binary packages including split packages |
 | --- | ---: |
-| minimal | 16 |
-| desktop | 29 |
-| full | 74 |
-| Union | 85 |
+| minimal | 15 |
+| desktop | 28 |
+| full | 73 |
+| Union | 84 |
 
 ## Restore
 
 After [setup](../README.md#building-an-image), run these commands from
-the repository root. Default preparation downloads about 734 MiB from
+the repository root. Default preparation downloads about 732 MiB from
 Redox. It checks every file and copies the pinned compiler archives
 into the new checkout. Cookbook checks signed package headers against
 the repository index when it imports the packages.
@@ -104,3 +104,11 @@ The second command runs the real Cookbook in temporary offline trees.
 It checks a source fallback, a valid cached package, missing files,
 a mismatched metadata record, a different signed package and a missing
 index.
+
+The board's source-built package manager and the host build both use
+the pkgar reader in `sources/pkgutils`. After preparing the desktop
+inputs, run `python3 scripts/compare-pkgar.py` with GNU time installed.
+It reverses the [decoder patch](../upstream/downstream/pkgutils/)
+in a temporary source tree, builds both versions, extracts the same
+signed libxcb archive and compares file contents, modes and symlink
+targets. Timings and peak RSS apply to the host running the comparison.
