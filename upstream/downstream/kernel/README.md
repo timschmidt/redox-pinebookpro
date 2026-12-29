@@ -120,6 +120,7 @@ Base `8f0e965e99856fc6215294663fa1a9d1018a7eb2`. [Replay manifest](series.json).
 | [113](113-sys-stat.patch) | Support metadata lookups on write-only sys files (Codex) | 40bf6b046 |
 | [114](114-aarch64-suspend-inhibit.patch) | Coordinate CPU parking and driver operations (Codex) | 609988833 |
 | [115](115-diagnostic-pl011.patch) | Select the correct lock-free status register on PL011 and DesignWare UARTs (Codex) | 3ef84ec37 |
+| [116](116-wait-for-idle.patch) | Let short driver activity settle before AArch64 suspend (Codex) | dbe53b8cd |
 
 ### Review note for 100
 
@@ -321,3 +322,12 @@ Please review the lifetime of the sys/suspend_inhibit hold and the use of EBUSY 
 ### Review note for 115
 
 With TF-A v2.16.0 on six QEMU virt CPUs, logging around SYSTEM_SUSPEND used 42,941 ms of counter time in the first cycle. After the change two cycles took 1 ms and less than 1 ms, all five secondary CPUs returned twice and the mounted NVMe tests passed. The virtual platform wakes immediately. Physical deep-sleep wake and the Pinebook UART return path still need independent checks.
+
+### Review note for 116
+
+Please check the race between the final release and a new hold, as
+well as the timeout path. Requires the AArch64 suspend inhibitor.
+The host tests cover nested holds and cancellation. On QEMU virt,
+held and duplicated descriptors still blocked parking, while two
+firmware sleeps with an active USB keyboard and disk completed.
+Physical deep sleep remains unverified on this revision.

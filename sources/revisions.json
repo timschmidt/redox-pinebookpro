@@ -26,8 +26,8 @@
   },
   "kernel": {
     "branch": "pinebookpro",
-    "revision": "3ef84ec37e7f62a09b4508dbd7153d6c4b428942",
-    "tree": "60eccaff6f7e6592be416e5539d3ae616c9978fc"
+    "revision": "dbe53b8cdd432f27b096b2497b7882cb23f9974e",
+    "tree": "64229e484e690156794505957b3b5a497cc5ebcc"
   },
   "libc": {
     "branch": "pinebookpro-0.2.189",

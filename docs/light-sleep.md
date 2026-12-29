@@ -32,9 +32,14 @@ hold, including on process exit. A repeated hold or an unmatched
 release returns `EINVAL`.
 
 All three kernel operations (CPU parking, freeze and deep sleep)
-and driver holds use the same atomic counter. The kernel returns
-`EBUSY` before parking if any driver holds an inhibitor. A hold
-attempt during a transition also returns `EBUSY`. Check the resume
+and driver holds share an atomic counter. One caller may reserve
+the next idle interval. The kernel yields for up to 50 ms to let
+active transfers finish before parking. A driver may need another
+driver to complete a transfer, so new holds remain possible until
+the count first reaches zero. The final release gives the reservation
+exclusive access. New holds and competing suspend requests then get
+`EBUSY`. On timeout the kernel releases only the reservation and
+returns `EBUSY` without parking any CPU. Check the resume
 count **after** successfully acquiring the hold. Do not operate on
 a controller until reinitialization has succeeded. Keep holds short.
 A device that needs a continuous stream requires its own stop policy.

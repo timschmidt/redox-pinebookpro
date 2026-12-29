@@ -407,7 +407,21 @@ fn suspend(request: Request, len: usize, token: &mut CleanLockToken) -> Result<u
     {
         return Err(Error::new(EOPNOTSUPP));
     }
-    let _exclusive = SUSPEND_GATE.try_suspend().ok_or(Error::new(EBUSY))?;
+    // Short I/O and IRQ batches should not make sleep depend on the
+    // instant the caller reaches this syscall. HANDLES has been released
+    // and we have not pinned the caller or parked a CPU yet. Give the
+    // active drivers up to 50 ms of scheduler time to reach an idle gap.
+    let start = ticks();
+    let budget = u64::from(unsafe { control_regs::cntfrq_el0() }) / 20;
+    let _exclusive = SUSPEND_GATE
+        .suspend_when_idle(|| {
+            if ticks().wrapping_sub(start) >= budget {
+                return false;
+            }
+            crate::context::switch(token);
+            ticks().wrapping_sub(start) < budget
+        })
+        .ok_or(Error::new(EBUSY))?;
     if !hangdiag::prepare_resume_led(matches!(request, Request::Mem { led: true })) {
         return Err(Error::new(EOPNOTSUPP));
     }
