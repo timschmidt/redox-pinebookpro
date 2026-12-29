@@ -1,4 +1,7 @@
 use common::dma::Dma;
+use syscall::error::{Error, Result, EIO};
+
+use super::geometry::IdentifyNamespaceData;
 
 use super::{Nvme, NvmeCmd, NvmeNamespace};
 
@@ -18,156 +21,21 @@ pub struct IdentifyControllerData {
     pub model_no: [u8; 40],
     /// ASCII
     pub firmware_rev: [u8; 8],
-    // TODO: Lots of fields
     pub _4k_pad: [u8; 4096 - 72],
 }
 
 const _: () = assert!(core::mem::size_of::<IdentifyControllerData>() == 4096);
 
-/// See NVME spec section 5.15.2.1.
-#[derive(Clone, Copy)]
-#[repr(C, packed)]
-pub struct IdentifyNamespaceData {
-    pub nsze: u64,
-    pub ncap: u64,
-    pub nuse: u64,
-
-    pub nsfeat: u8,
-    pub nlbaf: u8,
-    pub flbas: u8,
-    pub mc: u8,
-
-    pub dpc: u8,
-    pub dps: u8,
-    pub nmic: u8,
-    pub rescap: u8,
-    // 32
-    pub fpi: u8,
-    pub dlfeat: u8,
-    pub nawun: u16,
-
-    pub nawupf: u16,
-    pub nacwu: u16,
-    // 40
-    pub nabsn: u16,
-    pub nabo: u16,
-
-    pub nabspf: u16,
-    pub noiob: u16,
-    // 48
-    pub nvmcap: u128,
-    // 64
-    pub npwg: u16,
-    pub npwa: u16,
-    pub npdg: u16,
-    pub npda: u16,
-    // 72
-    pub nows: u16,
-    pub _rsvd1: [u8; 18],
-    // 92
-    pub anagrpid: u32,
-    pub _rsvd2: [u8; 3],
-    pub nsattr: u8,
-
-    // 100
-    pub nvmsetid: u16,
-    pub endgid: u16,
-    pub nguid: [u8; 16],
-    pub eui64: u64,
-
-    pub lba_format_support: [LbaFormat; 16],
-    pub _rsvd3: [u8; 192],
-    pub vendor_specific: [u8; 3712],
-}
-
-impl IdentifyNamespaceData {
-    pub fn size_in_blocks(&self) -> u64 {
-        self.nsze
-    }
-    pub fn capacity_in_blocks(&self) -> u64 {
-        self.ncap
-    }
-    /// Guaranteed to be within 0..=15
-    pub fn formatted_lba_size_idx(&self) -> usize {
-        (self.flbas & 0xF) as usize
-    }
-    pub fn formatted_lba_size(&self) -> &LbaFormat {
-        &self.lba_format_support[self.formatted_lba_size_idx()]
-    }
-    pub fn has_metadata_after_data(&self) -> bool {
-        (self.flbas & (1 << 4)) != 0
-    }
-}
-
-#[derive(Clone, Copy)]
-#[repr(C, packed)]
-pub struct LbaFormat(pub u32);
-
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub enum RelativePerformance {
-    Best = 0b00,
-    Better,
-    Good,
-    Degraded,
-}
-impl Ord for RelativePerformance {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        // higher performance is better, hence reversed
-        Ord::cmp(&(*self as u8), &(*other as u8)).reverse()
-    }
-}
-impl PartialOrd for RelativePerformance {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(Ord::cmp(self, other))
-    }
-}
-
-impl LbaFormat {
-    pub fn relative_performance(&self) -> RelativePerformance {
-        match (self.0 >> 24) & 0b11 {
-            0b00 => RelativePerformance::Best,
-            0b01 => RelativePerformance::Better,
-            0b10 => RelativePerformance::Good,
-            0b11 => RelativePerformance::Degraded,
-            _ => unreachable!(),
-        }
-    }
-    pub fn is_available(&self) -> bool {
-        self.log_lba_data_size() != 0
-    }
-    pub fn log_lba_data_size(&self) -> u8 {
-        ((self.0 >> 16) & 0xFF) as u8
-    }
-    pub fn lba_data_size(&self) -> Option<u64> {
-        if self.log_lba_data_size() < 9 {
-            return None;
-        }
-        if self.log_lba_data_size() >= 32 {
-            return None;
-        }
-        Some(1u64 << self.log_lba_data_size())
-    }
-    pub fn metadata_size(&self) -> u16 {
-        (self.0 & 0xFFFF) as u16
-    }
-}
-
 impl Nvme {
-    /// Returns the serial number, model, and firmware, in that order.
-    pub async fn identify_controller(&self) {
-        // TODO: Use same buffer
-        let data: Dma<IdentifyControllerData> = unsafe { Dma::zeroed().unwrap().assume_init() };
+    pub async fn identify_controller(&self) -> Result<()> {
+        let data: Dma<IdentifyControllerData> = unsafe { Dma::zeroed()?.assume_init() };
 
-        // println!("  - Attempting to identify controller");
         let comp = self
             .submit_and_complete_admin_command(|cid| {
                 NvmeCmd::identify_controller(cid, data.physical())
             })
             .await;
-        log::trace!("Completion: {:?}", comp);
-
-        // println!("  - Dumping identify controller");
+        comp.check_admin("identify controller")?;
 
         // MDTS is byte 77 of the structure (after rab at 72, ieee at 73..76
         // and cmic at 76).
@@ -187,26 +55,35 @@ impl Nvme {
             serial,
             firmware,
         );
+        Ok(())
     }
-    pub async fn identify_namespace_list(&self, base: u32) -> Vec<u32> {
-        // TODO: Use buffer
-        let data: Dma<[u32; 1024]> = unsafe { Dma::zeroed().unwrap().assume_init() };
 
-        // println!("  - Attempting to retrieve namespace ID list");
+    pub async fn identify_namespace_list(&self, base: u32) -> Result<Vec<u32>> {
+        let data: Dma<[u32; 1024]> = unsafe { Dma::zeroed()?.assume_init() };
+
         let comp = self
             .submit_and_complete_admin_command(|cid| {
                 NvmeCmd::identify_namespace_list(cid, data.physical(), base)
             })
             .await;
 
-        log::trace!("Completion2: {:?}", comp);
+        comp.check_admin("identify namespace list")?;
 
-        // println!("  - Dumping namespace ID list");
-        data.iter().copied().take_while(|&nsid| nsid != 0).collect()
+        let mut ids = Vec::new();
+        let mut previous = base;
+        for nsid in data.iter().copied().take_while(|&id| id != 0) {
+            if nsid <= previous || nsid == u32::MAX {
+                log::error!("nvmed: invalid namespace ID {nsid} after {previous}");
+                return Err(Error::new(EIO));
+            }
+            ids.push(nsid);
+            previous = nsid;
+        }
+        Ok(ids)
     }
-    pub async fn identify_namespace(&self, nsid: u32) -> NvmeNamespace {
-        //TODO: Use buffer
-        let data: Dma<IdentifyNamespaceData> = unsafe { Dma::zeroed().unwrap().assume_init() };
+
+    pub async fn identify_namespace(&self, nsid: u32) -> Result<NvmeNamespace> {
+        let data: Dma<IdentifyNamespaceData> = unsafe { Dma::zeroed()?.assume_init() };
 
         log::debug!("Attempting to identify namespace {nsid}");
         let comp = self
@@ -215,22 +92,22 @@ impl Nvme {
             })
             .await;
 
-        log::debug!("Dumping identify namespace {:?}", comp);
+        comp.check_admin("identify namespace")?;
 
         let size = data.size_in_blocks();
         let capacity = data.capacity_in_blocks();
         log::info!("NSID: {} Size: {} Capacity: {}", nsid, size, capacity);
 
-        let block_size = data
-            .formatted_lba_size()
-            .lba_data_size()
-            .expect("nvmed: error: size outside 512-2^64 range");
+        let max = self.max_transfer.load(std::sync::atomic::Ordering::Relaxed);
+        let block_size = data.block_size(max).map_err(|why| {
+            log::error!("nvmed: namespace {nsid}: {why}");
+            Error::new(EIO)
+        })?;
         log::debug!("NVME block size: {}", block_size);
-
-        NvmeNamespace {
+        Ok(NvmeNamespace {
             id: nsid,
             blocks: size,
             block_size,
-        }
+        })
     }
 }

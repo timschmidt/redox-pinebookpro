@@ -1,6 +1,5 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
-use std::convert::TryFrom;
 use std::iter;
 use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -16,6 +15,7 @@ use syscall::error::{Error, Result, EIO};
 pub mod cmd;
 mod controller;
 pub mod executor;
+mod geometry;
 pub mod identify;
 pub mod queues;
 
@@ -150,6 +150,17 @@ pub enum FullSqHandling {
     /// Tell the executor that we want to be notified when a command on the same submission queue
     /// has been completed.
     Wait,
+}
+
+impl NvmeComp {
+    fn check_admin(self, operation: &str) -> Result<()> {
+        let status = self.status >> 1;
+        if status != 0 {
+            log::error!("nvmed: {operation} failed with status {status:#x}");
+            return Err(Error::new(EIO));
+        }
+        Ok(())
+    }
 }
 
 impl Nvme {
@@ -338,69 +349,37 @@ impl Nvme {
     ) -> NvmeComp {
         self.submit_and_complete_command(0, cmd_init).await
     }
-    pub async fn create_io_completion_queue(
-        &self,
-        io_cq_id: CqId,
-        vector: Option<Iv>,
-    ) -> NvmeCompQueue {
-        let doorbell = unsafe { self.get_doorbell(2 * (io_cq_id as usize) + 1) };
-        let queue = NvmeCompQueue::new(doorbell, self.caps.io_queue_len(NvmeCompQueue::DEFAULT_LEN))
-            .expect("nvmed: failed to allocate I/O completion queue");
 
-        let len = u16::try_from(queue.data.len())
-            .expect("nvmed: internal error: I/O CQ longer than 2^16 entries");
-        let raw_len = len
-            .checked_sub(1)
-            .expect("nvmed: internal error: CQID 0 for I/O CQ");
+    async fn create_io_queues(&self) -> Result<()> {
+        // One pair on vector 0. Allocate both queues and retain ownership
+        // before publishing either address, including on partial failure.
+        let cq_len = self.caps.io_queue_len(NvmeCompQueue::DEFAULT_LEN);
+        let sq_len = self.caps.io_queue_len(NvmeCmdQueue::DEFAULT_LEN);
+        let cq = NvmeCompQueue::new(unsafe { self.get_doorbell(3) }, cq_len)?;
+        let sq = NvmeCmdQueue::new(unsafe { self.get_doorbell(2) }, sq_len)?;
+        let cq_addr = cq.data.physical();
+        let sq_addr = sq.data.physical();
+        self.cur_thread_ctxt()
+            .lock()
+            .queues
+            .borrow_mut()
+            .insert(1, (sq, cq));
 
-        let comp = self
-            .submit_and_complete_admin_command(|cid| {
-                NvmeCmd::create_io_completion_queue(
-                    cid,
-                    io_cq_id,
-                    queue.data.physical(),
-                    raw_len,
-                    vector,
-                )
-            })
-            .await;
+        self.submit_and_complete_admin_command(|cid| {
+            NvmeCmd::create_io_completion_queue(cid, 1, cq_addr, (cq_len - 1) as u16, Some(0))
+        })
+        .await
+        .check_admin("create I/O completion queue")?;
+        self.submit_and_complete_admin_command(|cid| {
+            NvmeCmd::create_io_submission_queue(cid, 1, sq_addr, (sq_len - 1) as u16, 1)
+        })
+        .await
+        .check_admin("create I/O submission queue")?;
 
-        // A queue the controller refused would swallow every command.
-        let status = comp.status >> 1;
-        if status != 0 {
-            panic!("nvmed: creating I/O completion queue {io_cq_id} ({len} entries) failed: status {status:#x}");
-        }
-
-        queue
-    }
-    pub async fn create_io_submission_queue(&self, io_sq_id: SqId, io_cq_id: CqId) -> NvmeCmdQueue {
-        let doorbell = unsafe { self.get_doorbell(2 * (io_sq_id as usize)) };
-        let q = NvmeCmdQueue::new(doorbell, self.caps.io_queue_len(NvmeCmdQueue::DEFAULT_LEN))
-            .expect("failed to create submission queue");
-
-        let len = u16::try_from(q.data.len())
-            .expect("nvmed: internal error: I/O SQ longer than 2^16 entries");
-        let raw_len = len
-            .checked_sub(1)
-            .expect("nvmed: internal error: SQID 0 for I/O SQ");
-
-        let comp = self
-            .submit_and_complete_admin_command(|cid| {
-                NvmeCmd::create_io_submission_queue(
-                    cid,
-                    io_sq_id,
-                    q.data.physical(),
-                    raw_len,
-                    io_cq_id,
-                )
-            })
-            .await;
-        let status = comp.status >> 1;
-        if status != 0 {
-            panic!("nvmed: creating I/O submission queue {io_sq_id} ({len} entries) failed: status {status:#x}");
-        }
-
-        q
+        self.sq_ivs.write().insert(1, 0);
+        self.cq_ivs.write().insert(1, 0);
+        log::info!("nvmed: I/O queue entries SQ={sq_len} CQ={cq_len}");
+        Ok(())
     }
 
     /// Logs the state of the I/O queues and the controller, for a command
@@ -436,42 +415,22 @@ impl Nvme {
         }
     }
 
-    pub async fn init_with_queues(&self) -> BTreeMap<u32, NvmeNamespace> {
-        log::trace!("preinit");
-
-        self.identify_controller().await;
-
-        let nsids = self.identify_namespace_list(0).await;
-
-        log::debug!("first commands");
-
+    pub async fn init_with_queues(&self) -> Result<BTreeMap<u32, NvmeNamespace>> {
+        self.identify_controller().await?;
+        let nsids = self.identify_namespace_list(0).await?;
         let mut namespaces = BTreeMap::new();
-
-        for nsid in nsids.iter().copied() {
-            namespaces.insert(nsid, self.identify_namespace(nsid).await);
+        for nsid in nsids {
+            match self.identify_namespace(nsid).await {
+                Ok(ns) => {
+                    namespaces.insert(nsid, ns);
+                }
+                Err(err) => log::warn!("nvmed: skipping namespace {nsid}: {err}"),
+            }
         }
-
-        // TODO: Multiple queues
-        let cq = self.create_io_completion_queue(1, Some(0)).await;
-        log::trace!("created compq");
-        let sq = self.create_io_submission_queue(1, 1).await;
-        log::info!(
-            "nvmed: I/O queue entries SQ={} CQ={}",
-            sq.data.len(),
-            cq.data.len()
-        );
-        self.thread_ctxts
-            .read()
-            .get(&0)
-            .unwrap()
-            .lock()
-            .queues
-            .borrow_mut()
-            .insert(1, (sq, cq));
-        self.sq_ivs.write().insert(1, 0);
-        self.cq_ivs.write().insert(1, 0);
-
-        namespaces
+        if !namespaces.is_empty() {
+            self.create_io_queues().await?;
+        }
+        Ok(namespaces)
     }
 
     async fn namespace_rw(
@@ -526,15 +485,7 @@ impl Nvme {
     }
 
     pub(crate) fn set_max_transfer(&self, mdts: u8) {
-        let max = if mdts == 0 {
-            MAX_TRANSFER_CAP
-        } else {
-            self.caps
-                .min_page_size()
-                .checked_shl(u32::from(mdts))
-                .unwrap_or(MAX_TRANSFER_CAP)
-                .min(MAX_TRANSFER_CAP)
-        };
+        let max = self.caps.transfer_limit(mdts, MAX_TRANSFER_CAP);
         self.max_transfer.store(max, Ordering::Relaxed);
         log::info!("  - Max transfer per command: {} KiB (MDTS {})", max / 1024, mdts);
     }

@@ -167,10 +167,22 @@ class BootReports(unittest.TestCase):
         self.assertFalse(verify(both, "good", "bad", "error"))
         mixed = both.replace(b"bad offline: no readable namespaces", b"first read OK on bad/2")
         self.assertFalse(verify(mixed, "good", "bad", "mixed"))
-        self.assertTrue(verify(mixed + b"PBP_NS_MISSING\nPBP_NS_OK\n", "good", "bad", "mixed"))
+        self.assertTrue(verify(mixed + b"PBP_NS_MISSING\n4096 bytes copied\nPBP_NS_OK\n", "good", "bad", "mixed"))
         self.assertFalse(verify(log, "good", "bad", "timeout"))
         timeout = log.replace(b"no readable namespaces", b"first read timed out")
         self.assertTrue(verify(timeout, "good", "bad", "timeout"))
+
+    def test_metadata_never_reaches_the_first_read(self):
+        verify = runner["nvme_error_verified"]
+        log = (b"Serial: PBPFAIL\nnvmed: first read OK on good/1\n"
+               b"nvmed: namespace 1: unsupported metadata\n"
+               b"NSID: 2 Size: 2048 Capacity: 2048\n"
+               b"nvmed: first read OK on bad/2\n"
+               b"PBP_DISKS\ngood\nbad\nPBP_DISKS_END\nPBP_NS_MISSING\n4096 bytes copied\nPBP_NS_OK\n")
+        self.assertTrue(verify(log, "good", "bad", "metadata"))
+        for needle in [b"unsupported metadata", b"2048", b"bad/2", b"NS_MISSING", b"4096 bytes", b"NS_OK"]:
+            self.assertFalse(verify(log.replace(needle, b"wrong"), "good", "bad", "metadata"))
+        self.assertFalse(verify(b"command NvmeCmd {\n" + log, "good", "bad", "metadata"))
 
     def test_abort_without_panic_and_failed_units(self):
         abort = b"[ProcMgr] CRASH DUMP: pid=47 (/usr/bin/audiod) sig=6 fault=0x0"

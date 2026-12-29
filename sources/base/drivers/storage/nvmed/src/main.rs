@@ -214,7 +214,10 @@ fn daemon(daemon: daemon::Daemon, mut pcid_handle: PciFunctionHandle) -> ! {
         futures::pin_mut!(namespaces_future);
         futures::pin_mut!(time_future);
         match futures::future::select(namespaces_future, time_future).await {
-            futures::future::Either::Left((namespaces, _)) => (daemon, namespaces),
+            futures::future::Either::Left((Ok(namespaces), _)) => (daemon, namespaces),
+            futures::future::Either::Left((Err(_), _)) => {
+                offline(daemon, &scheme_name, marker, "namespace initialization failed").await
+            }
             futures::future::Either::Right(_) => {
                 offline(daemon, &scheme_name, marker, "namespace initialization timed out").await
             }

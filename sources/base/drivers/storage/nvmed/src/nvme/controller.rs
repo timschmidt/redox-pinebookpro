@@ -47,6 +47,18 @@ impl Caps {
         4096 << ((self.0 >> 48) & 0xf)
     }
 
+    /// An exponent too large for usize is also above our buffer cap.
+    pub(super) fn transfer_limit(self, mdts: u8, cap: usize) -> usize {
+        if mdts == 0 {
+            return cap;
+        }
+        1usize
+            .checked_shl(u32::from(mdts))
+            .and_then(|pages| self.min_page_size().checked_mul(pages))
+            .unwrap_or(cap)
+            .min(cap)
+    }
+
     /// CAP.TO is in 500 ms units for both transitions. Preserve the
     /// previous one-second allowance for short or zero timeouts.
     pub(super) fn timeout(self) -> Duration {
@@ -92,6 +104,16 @@ mod tests {
         assert_eq!(Caps::decode(98, 1, 0x101c).unwrap().io_queue_len(256), 64);
         assert!(Caps::decode(127, 1, 0x101b).is_err());
         assert!(Caps::decode(127, 15, 0x4000).is_err());
+    }
+
+    #[test]
+    fn mdts_cannot_wrap_to_zero() {
+        let caps = Caps::decode(127, 0, 8192).unwrap();
+        let cap = 2 * 1024 * 1024;
+        for mdts in [0, 9, 20, 52, 63, 255] {
+            assert_eq!(caps.transfer_limit(mdts, cap), cap);
+        }
+        assert_eq!(caps.transfer_limit(5, cap), 128 * 1024);
     }
 
     #[test]

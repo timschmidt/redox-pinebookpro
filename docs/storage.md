@@ -30,6 +30,15 @@ to give the root disk the test M10's limits. QEMU advertises MQES 127
 and MDTS 5. The guest must report a 64-entry submission queue, a
 128-entry completion queue and 128 KiB commands.
 
+Identify commands and queue creation must complete successfully before
+the driver uses the reply. For a namespace, it checks the capacity,
+selected format, transfer limit and byte count. The
+[NVM Command Set specification, Identify Namespace](https://nvmexpress.org/wp-content/uploads/NVM-Express-NVM-Command-Set-Specification-Revision-1.2-2025.08.01-Ratified.pdf#page=83)
+defines two high bits for format indices when more than 16 formats
+are available. The driver handles all 64 indices. It skips formats
+with metadata, since the current read and write paths only supply space
+for the logical block data.
+
 ## What a failed probe does
 
 * The driver allows five seconds for namespace and I/O queue setup,
@@ -68,6 +77,7 @@ test_nvme_probe() {
 test_nvme_probe error 1 off
 test_nvme_probe error 2 on
 test_nvme_probe mixed 1 off
+test_nvme_probe metadata 1 off
 test_nvme_probe timeout 2 off
 ```
 
@@ -76,8 +86,11 @@ The second command makes the failing controller start first. For
 fix, the partition scan repeated the failing read and Redox published
 the disk anyway. The runner checks for one failed command, a missing
 disk scheme and an independent healthy root. With `mixed`, it also
-checks that namespace 1 is absent and namespace 2 is accessible on the
-same controller. For `timeout`, the backing device takes four seconds
+checks that namespace 1 is absent and reads 4,096 bytes from namespace 2
+on the same controller. The `metadata` case gives namespace 1 eight
+additional bytes per block and namespace 2 plain 4 KiB sectors. The
+first must be excluded before issuing any read. For `timeout`, the
+backing device takes four seconds
 per read. This also slows down UEFI. The shell must remain usable after
 the late completion. See `serial.log` and `result.json` in each output
 directory. These tests exercise the generic driver. The RK3399 link,

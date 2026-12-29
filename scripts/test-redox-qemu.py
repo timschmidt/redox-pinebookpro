@@ -152,13 +152,19 @@ def nvme_error_verified(serial, healthy, failed, mode):
     published = failed in schemes.splitlines()
     if mode == "timeout":
         return not published and once(offline + b"first read timed out")
-    if not (once(b"nvmed: " + failed + b"/1 first read failed: Err(")
-            and once(b"command NvmeCmd {") and b"} failed with status " in before):
+    if mode == "metadata":
+        if not (once(b"nvmed: namespace 1: unsupported metadata")
+                and once(b"NSID: 2 Size: 2048 Capacity: 2048")
+                and b"command NvmeCmd {" not in before
+                and b"nvmed: first read OK on " + failed + b"/1" not in before):
+            return False
+    elif not (once(b"nvmed: " + failed + b"/1 first read failed: Err(")
+              and once(b"command NvmeCmd {") and b"} failed with status " in before):
         return False
-    if mode == "mixed":
+    if mode in ("mixed", "metadata"):
         return (published and once(b"nvmed: first read OK on " + failed + b"/2")
                 and offline not in before and b"\nPBP_NS_MISSING\n" in rest
-                and b"\nPBP_NS_OK\n" in rest)
+                and b"\n4096 bytes " in rest and b"\nPBP_NS_OK\n" in rest)
     return not published and once(offline + b"no readable namespaces")
 
 
@@ -284,8 +290,8 @@ def main():
                        help="exercise timer and SPI wake from bounded light sleep")
     parser.add_argument("--nvme-limits", action="store_true",
                         help="limit the boot drive to 128 I/O queue entries and 128 KiB commands")
-    probe.add_argument("--nvme-probe", choices=("error", "timeout", "mixed"),
-                       help="check how a second NVMe controller handles a failed first read")
+    probe.add_argument("--nvme-probe", choices=("error", "timeout", "mixed", "metadata"),
+                       help="test isolation of failed or unsupported NVMe namespaces")
     park_fault = parser.add_mutually_exclusive_group()
     park_fault.add_argument("--missed-ipi", action="store_true",
                             help="first expect a cancelled round on a test-only missed-park-ipi kernel")
@@ -373,17 +379,21 @@ def boot(args, *, change=None):
         blank = {"driver": "null-co", "size": 8 << 20, "read-zeroes": True}
         if args.nvme_probe == "timeout":
             fault = {**blank, "latency-ns": 4_000_000_000}
+        elif args.nvme_probe == "metadata":
+            fault = blank.copy()
         else:
             fault = {"driver": "blkdebug", "image": blank,
                      "inject-error": [{"event": "none", "iotype": "read", "errno": 5,
                                        "sector": 0, "immediately": True}]}
         fault["node-name"] = "iofail"
+        metadata = ",ms=8,mset=1" if args.nvme_probe == "metadata" else ""
         command += ["-blockdev", json.dumps(fault),
                     "-device", f"nvme,id=probe,serial=PBPFAIL,addr=0x{bad_slot:x}",
-                    "-device", "nvme-ns,bus=probe,nsid=1,drive=iofail,bootindex=2"]
-        if args.nvme_probe == "mixed":
+                    "-device", "nvme-ns,bus=probe,nsid=1,drive=iofail,bootindex=2" + metadata]
+        if args.nvme_probe in ("mixed", "metadata"):
+            size = ",logical_block_size=4096,physical_block_size=4096" if metadata else ""
             command += ["-blockdev", json.dumps({**blank, "node-name": "iopass"}),
-                        "-device", "nvme-ns,bus=probe,nsid=2,drive=iopass,bootindex=3"]
+                        "-device", "nvme-ns,bus=probe,nsid=2,drive=iopass,bootindex=3" + size]
     update_slot = None
     if args.install_test:
         update_slot = next(free)
@@ -488,11 +498,11 @@ def boot(args, *, change=None):
                         if args.nvme_probe:
                             prefix = (b"printf '%s_%s\\n' PBP DISKS && ls -1 /scheme && "
                                       b"printf '%s_%s\\n' PBP DISKS_END && ")
-                            if args.nvme_probe == "mixed":
+                            if args.nvme_probe in ("mixed", "metadata"):
                                 path = b"/scheme/" + bad_disk.encode()
                                 prefix += (b"test -e " + path + b"/1 || printf '%s_%s\\n' PBP NS_MISSING && "
-                                           b"test -e " + path +
-                                           b"/2 && printf '%s_%s\\n' PBP NS_OK && ")
+                                           b"dd if=" + path + b"/2 bs=4096 count=1 of=/dev/null && "
+                                           b"printf '%s_%s\\n' PBP NS_OK && ")
                         if args.irq_test:
                             prefix = f"port-check-irq --qemu-v{args.gic_version} && ".encode()
                         if args.freeze_test:
@@ -580,7 +590,7 @@ def boot(args, *, change=None):
     if args.park_test and not park_verified(clean, args.cpus, args.missed_ipi, args.delayed_off):
         limitations.append("Incomplete CPU parking or an unexpected system suspend.")
     if args.nvme_probe and not nvme_error_verified(clean, good_disk, bad_disk, args.nvme_probe):
-        limitations.append("Missing NVMe read failure or unexpected disk publication.")
+        limitations.append("Missing NVMe probe evidence or unexpected disk publication.")
     if args.nvme_limits and (b"Max transfer per command: 128 KiB (MDTS 5)" not in clean
                              or b"nvmed: I/O queue entries SQ=64 CQ=128" not in clean):
         limitations.append("Missing NVMe transfer or queue limits.")
@@ -628,7 +638,7 @@ def boot(args, *, change=None):
         "test": ("static userspace yield/register probe" if args.yield_probe else
                  "shared high interrupt delivery and mask checks" if args.irq_test else
                  "timer, SPI 287 and repeated timer wake from light sleep" if args.freeze_test else
-                 "secondary NVMe first-read failure and healthy root isolation" if args.nvme_probe else
+                 "secondary NVMe namespace checks and healthy root isolation" if args.nvme_probe else
                  "two CPU park/restart cycles, resume count, uname and timed sleep" if args.park_test else
                  "installed package list, uname and timed sleep" if args.package_test else
                  "A/B disk selection, slot status, uname and timed sleep" if args.slot_test else

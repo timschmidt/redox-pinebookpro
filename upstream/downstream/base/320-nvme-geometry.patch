@@ -1,0 +1,731 @@
+diff --git a/drivers/storage/nvmed/src/main.rs b/drivers/storage/nvmed/src/main.rs
+index f4c32bd562d72c7eb99a421e39890106561be120..031fb4742c341b46e4a1868179b8634051e2211b 100644
+--- a/drivers/storage/nvmed/src/main.rs
++++ b/drivers/storage/nvmed/src/main.rs
+@@ -214,7 +214,10 @@ fn daemon(daemon: daemon::Daemon, mut pcid_handle: PciFunctionHandle) -> ! {
+         futures::pin_mut!(namespaces_future);
+         futures::pin_mut!(time_future);
+         match futures::future::select(namespaces_future, time_future).await {
+-            futures::future::Either::Left((namespaces, _)) => (daemon, namespaces),
++            futures::future::Either::Left((Ok(namespaces), _)) => (daemon, namespaces),
++            futures::future::Either::Left((Err(_), _)) => {
++                offline(daemon, &scheme_name, marker, "namespace initialization failed").await
++            }
+             futures::future::Either::Right(_) => {
+                 offline(daemon, &scheme_name, marker, "namespace initialization timed out").await
+             }
+diff --git a/drivers/storage/nvmed/src/nvme/controller.rs b/drivers/storage/nvmed/src/nvme/controller.rs
+index f33616415571f8ac85025ced825905b42bfdf2bb..a87fdca21083f95656c920941ed8f9683aa4efd9 100644
+--- a/drivers/storage/nvmed/src/nvme/controller.rs
++++ b/drivers/storage/nvmed/src/nvme/controller.rs
+@@ -47,6 +47,18 @@ impl Caps {
+         4096 << ((self.0 >> 48) & 0xf)
+     }
+ 
++    /// An exponent too large for usize is also above our buffer cap.
++    pub(super) fn transfer_limit(self, mdts: u8, cap: usize) -> usize {
++        if mdts == 0 {
++            return cap;
++        }
++        1usize
++            .checked_shl(u32::from(mdts))
++            .and_then(|pages| self.min_page_size().checked_mul(pages))
++            .unwrap_or(cap)
++            .min(cap)
++    }
++
+     /// CAP.TO is in 500 ms units for both transitions. Preserve the
+     /// previous one-second allowance for short or zero timeouts.
+     pub(super) fn timeout(self) -> Duration {
+@@ -94,6 +106,16 @@ mod tests {
+         assert!(Caps::decode(127, 15, 0x4000).is_err());
+     }
+ 
++    #[test]
++    fn mdts_cannot_wrap_to_zero() {
++        let caps = Caps::decode(127, 0, 8192).unwrap();
++        let cap = 2 * 1024 * 1024;
++        for mdts in [0, 9, 20, 52, 63, 255] {
++            assert_eq!(caps.transfer_limit(mdts, cap), cap);
++        }
++        assert_eq!(caps.transfer_limit(5, cap), 128 * 1024);
++    }
++
+     #[test]
+     fn unusable_controller() {
+         for (low, high) in [(0, 0), (u32::MAX, 0), (7, u32::MAX), (7, 1 << 16)] {
+diff --git a/drivers/storage/nvmed/src/nvme/geometry.rs b/drivers/storage/nvmed/src/nvme/geometry.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..1df355ba65c252ad9c83b3347c15abc679fe1f1c
+--- /dev/null
++++ b/drivers/storage/nvmed/src/nvme/geometry.rs
+@@ -0,0 +1,210 @@
++/// See NVME spec section 5.15.2.1.
++#[derive(Clone, Copy)]
++#[repr(C, packed)]
++pub(super) struct IdentifyNamespaceData {
++    pub nsze: u64,
++    pub ncap: u64,
++    pub nuse: u64,
++
++    pub nsfeat: u8,
++    pub nlbaf: u8,
++    pub flbas: u8,
++    pub mc: u8,
++
++    pub dpc: u8,
++    pub dps: u8,
++    pub nmic: u8,
++    pub rescap: u8,
++    // 32
++    pub fpi: u8,
++    pub dlfeat: u8,
++    pub nawun: u16,
++
++    pub nawupf: u16,
++    pub nacwu: u16,
++    // 40
++    pub nabsn: u16,
++    pub nabo: u16,
++
++    pub nabspf: u16,
++    pub noiob: u16,
++    // 48
++    pub nvmcap: u128,
++    // 64
++    pub npwg: u16,
++    pub npwa: u16,
++    pub npdg: u16,
++    pub npda: u16,
++    // 72
++    pub nows: u16,
++    pub _rsvd1: [u8; 18],
++    // 92
++    pub anagrpid: u32,
++    pub _rsvd2: [u8; 3],
++    pub nsattr: u8,
++
++    // 100
++    pub nvmsetid: u16,
++    pub endgid: u16,
++    pub nguid: [u8; 16],
++    pub eui64: u64,
++
++    pub lba_format_support: [LbaFormat; 64],
++    pub vendor_specific: [u8; 3712],
++}
++
++impl IdentifyNamespaceData {
++    pub fn size_in_blocks(&self) -> u64 {
++        self.nsze
++    }
++    pub fn capacity_in_blocks(&self) -> u64 {
++        self.ncap
++    }
++    /// FLBAS[6:5] contain index bits 5:4 only for namespaces with
++    /// more than sixteen formats. Bit 4 describes metadata placement.
++    fn format_index(&self) -> usize {
++        let high = if self.nlbaf >= 16 {
++            (self.flbas & 0x60) >> 1
++        } else {
++            0
++        };
++        usize::from(high | (self.flbas & 0xf))
++    }
++
++    pub(super) fn block_size(&self, max_transfer: usize) -> Result<u64, &'static str> {
++        if self.ncap == 0 || self.ncap > self.nsze {
++            return Err("invalid capacity");
++        }
++        let index = self.format_index();
++        if index > usize::from(self.nlbaf) || self.nlbaf >= 64 {
++            return Err("invalid formatted LBA index");
++        }
++        let format = self.lba_format_support[index];
++        if format.metadata_size() != 0 {
++            // Neither separate metadata buffers nor extended LBAs
++            // are part of the driver's I/O commands.
++            return Err("unsupported metadata");
++        }
++        let size = format.lba_data_size().ok_or("invalid LBA size")?;
++        if size > max_transfer as u64 {
++            return Err("block exceeds transfer limit");
++        }
++        if self.nsze.checked_mul(size).is_none() {
++            return Err("namespace size overflow");
++        }
++        Ok(size)
++    }
++}
++
++const _: () = assert!(core::mem::size_of::<IdentifyNamespaceData>() == 4096);
++const _: () = assert!(core::mem::offset_of!(IdentifyNamespaceData, lba_format_support) == 128);
++
++#[derive(Clone, Copy)]
++#[repr(C, packed)]
++pub struct LbaFormat(pub u32);
++
++#[repr(u8)]
++#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
++pub enum RelativePerformance {
++    Best = 0b00,
++    Better,
++    Good,
++    Degraded,
++}
++impl Ord for RelativePerformance {
++    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
++        // higher performance is better, hence reversed
++        Ord::cmp(&(*self as u8), &(*other as u8)).reverse()
++    }
++}
++impl PartialOrd for RelativePerformance {
++    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
++        Some(Ord::cmp(self, other))
++    }
++}
++
++impl LbaFormat {
++    pub fn relative_performance(&self) -> RelativePerformance {
++        match (self.0 >> 24) & 0b11 {
++            0b00 => RelativePerformance::Best,
++            0b01 => RelativePerformance::Better,
++            0b10 => RelativePerformance::Good,
++            0b11 => RelativePerformance::Degraded,
++            _ => unreachable!(),
++        }
++    }
++    pub fn is_available(&self) -> bool {
++        self.log_lba_data_size() != 0
++    }
++    pub fn log_lba_data_size(&self) -> u8 {
++        ((self.0 >> 16) & 0xFF) as u8
++    }
++    pub fn lba_data_size(&self) -> Option<u64> {
++        if self.log_lba_data_size() < 9 {
++            return None;
++        }
++        if self.log_lba_data_size() >= 32 {
++            return None;
++        }
++        Some(1u64 << self.log_lba_data_size())
++    }
++    pub fn metadata_size(&self) -> u16 {
++        (self.0 & 0xFFFF) as u16
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn namespace() -> IdentifyNamespaceData {
++        // The descriptor consists entirely of integer fields.
++        let mut ns: IdentifyNamespaceData = unsafe { core::mem::zeroed() };
++        ns.nsze = 1024;
++        ns.ncap = 512;
++        ns.lba_format_support[0] = LbaFormat(9 << 16);
++        ns
++    }
++
++    #[test]
++    fn format_index_depends_on_number_of_formats() {
++        let mut ns = namespace();
++        ns.flbas = 0x60;
++        assert_eq!(ns.block_size(4096), Ok(512));
++        ns.nlbaf = 47;
++        assert!(ns.block_size(4096).is_err());
++        ns.nlbaf = 48;
++        ns.lba_format_support[48] = LbaFormat(12 << 16);
++        assert_eq!(ns.block_size(4096), Ok(4096));
++        ns.flbas = 1;
++        ns.nlbaf = 0;
++        assert!(ns.block_size(4096).is_err());
++    }
++
++    #[test]
++    fn never_issue_io_with_unmapped_metadata() {
++        let mut ns = namespace();
++        ns.lba_format_support[0] = LbaFormat((9 << 16) | 8);
++        for flags in [0, 0x10] {
++            ns.flbas = flags;
++            assert_eq!(ns.block_size(4096), Err("unsupported metadata"));
++        }
++    }
++
++    #[test]
++    fn invalid_capacity_or_transfer_size() {
++        let mut ns = namespace();
++        assert_eq!(ns.size_in_blocks(), 1024);
++        assert_eq!(ns.capacity_in_blocks(), 512);
++        for exponent in [0, 8, 13, 31, 32, 255] {
++            ns.lba_format_support[0] = LbaFormat(exponent << 16);
++            assert!(ns.block_size(4096).is_err());
++        }
++        for (blocks, capacity) in [(0, 0), (1, 0), (1, 2), (u64::MAX, 1)] {
++            let mut ns = namespace();
++            ns.nsze = blocks;
++            ns.ncap = capacity;
++            assert!(ns.block_size(4096).is_err());
++        }
++    }
++}
+diff --git a/drivers/storage/nvmed/src/nvme/identify.rs b/drivers/storage/nvmed/src/nvme/identify.rs
+index bf0eb36a06aff3660e2260547f42736efd12ed5c..ff69ce6dfcc1bd918429fdd0fe4916ed94436286 100644
+--- a/drivers/storage/nvmed/src/nvme/identify.rs
++++ b/drivers/storage/nvmed/src/nvme/identify.rs
+@@ -1,4 +1,7 @@
+ use common::dma::Dma;
++use syscall::error::{Error, Result, EIO};
++
++use super::geometry::IdentifyNamespaceData;
+ 
+ use super::{Nvme, NvmeCmd, NvmeNamespace};
+ 
+@@ -18,156 +21,21 @@ pub struct IdentifyControllerData {
+     pub model_no: [u8; 40],
+     /// ASCII
+     pub firmware_rev: [u8; 8],
+-    // TODO: Lots of fields
+     pub _4k_pad: [u8; 4096 - 72],
+ }
+ 
+ const _: () = assert!(core::mem::size_of::<IdentifyControllerData>() == 4096);
+ 
+-/// See NVME spec section 5.15.2.1.
+-#[derive(Clone, Copy)]
+-#[repr(C, packed)]
+-pub struct IdentifyNamespaceData {
+-    pub nsze: u64,
+-    pub ncap: u64,
+-    pub nuse: u64,
+-
+-    pub nsfeat: u8,
+-    pub nlbaf: u8,
+-    pub flbas: u8,
+-    pub mc: u8,
+-
+-    pub dpc: u8,
+-    pub dps: u8,
+-    pub nmic: u8,
+-    pub rescap: u8,
+-    // 32
+-    pub fpi: u8,
+-    pub dlfeat: u8,
+-    pub nawun: u16,
+-
+-    pub nawupf: u16,
+-    pub nacwu: u16,
+-    // 40
+-    pub nabsn: u16,
+-    pub nabo: u16,
+-
+-    pub nabspf: u16,
+-    pub noiob: u16,
+-    // 48
+-    pub nvmcap: u128,
+-    // 64
+-    pub npwg: u16,
+-    pub npwa: u16,
+-    pub npdg: u16,
+-    pub npda: u16,
+-    // 72
+-    pub nows: u16,
+-    pub _rsvd1: [u8; 18],
+-    // 92
+-    pub anagrpid: u32,
+-    pub _rsvd2: [u8; 3],
+-    pub nsattr: u8,
+-
+-    // 100
+-    pub nvmsetid: u16,
+-    pub endgid: u16,
+-    pub nguid: [u8; 16],
+-    pub eui64: u64,
+-
+-    pub lba_format_support: [LbaFormat; 16],
+-    pub _rsvd3: [u8; 192],
+-    pub vendor_specific: [u8; 3712],
+-}
+-
+-impl IdentifyNamespaceData {
+-    pub fn size_in_blocks(&self) -> u64 {
+-        self.nsze
+-    }
+-    pub fn capacity_in_blocks(&self) -> u64 {
+-        self.ncap
+-    }
+-    /// Guaranteed to be within 0..=15
+-    pub fn formatted_lba_size_idx(&self) -> usize {
+-        (self.flbas & 0xF) as usize
+-    }
+-    pub fn formatted_lba_size(&self) -> &LbaFormat {
+-        &self.lba_format_support[self.formatted_lba_size_idx()]
+-    }
+-    pub fn has_metadata_after_data(&self) -> bool {
+-        (self.flbas & (1 << 4)) != 0
+-    }
+-}
+-
+-#[derive(Clone, Copy)]
+-#[repr(C, packed)]
+-pub struct LbaFormat(pub u32);
+-
+-#[repr(u8)]
+-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+-pub enum RelativePerformance {
+-    Best = 0b00,
+-    Better,
+-    Good,
+-    Degraded,
+-}
+-impl Ord for RelativePerformance {
+-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+-        // higher performance is better, hence reversed
+-        Ord::cmp(&(*self as u8), &(*other as u8)).reverse()
+-    }
+-}
+-impl PartialOrd for RelativePerformance {
+-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+-        Some(Ord::cmp(self, other))
+-    }
+-}
+-
+-impl LbaFormat {
+-    pub fn relative_performance(&self) -> RelativePerformance {
+-        match (self.0 >> 24) & 0b11 {
+-            0b00 => RelativePerformance::Best,
+-            0b01 => RelativePerformance::Better,
+-            0b10 => RelativePerformance::Good,
+-            0b11 => RelativePerformance::Degraded,
+-            _ => unreachable!(),
+-        }
+-    }
+-    pub fn is_available(&self) -> bool {
+-        self.log_lba_data_size() != 0
+-    }
+-    pub fn log_lba_data_size(&self) -> u8 {
+-        ((self.0 >> 16) & 0xFF) as u8
+-    }
+-    pub fn lba_data_size(&self) -> Option<u64> {
+-        if self.log_lba_data_size() < 9 {
+-            return None;
+-        }
+-        if self.log_lba_data_size() >= 32 {
+-            return None;
+-        }
+-        Some(1u64 << self.log_lba_data_size())
+-    }
+-    pub fn metadata_size(&self) -> u16 {
+-        (self.0 & 0xFFFF) as u16
+-    }
+-}
+-
+ impl Nvme {
+-    /// Returns the serial number, model, and firmware, in that order.
+-    pub async fn identify_controller(&self) {
+-        // TODO: Use same buffer
+-        let data: Dma<IdentifyControllerData> = unsafe { Dma::zeroed().unwrap().assume_init() };
++    pub async fn identify_controller(&self) -> Result<()> {
++        let data: Dma<IdentifyControllerData> = unsafe { Dma::zeroed()?.assume_init() };
+ 
+-        // println!("  - Attempting to identify controller");
+         let comp = self
+             .submit_and_complete_admin_command(|cid| {
+                 NvmeCmd::identify_controller(cid, data.physical())
+             })
+             .await;
+-        log::trace!("Completion: {:?}", comp);
+-
+-        // println!("  - Dumping identify controller");
++        comp.check_admin("identify controller")?;
+ 
+         // MDTS is byte 77 of the structure (after rab at 72, ieee at 73..76
+         // and cmic at 76).
+@@ -187,26 +55,35 @@ impl Nvme {
+             serial,
+             firmware,
+         );
++        Ok(())
+     }
+-    pub async fn identify_namespace_list(&self, base: u32) -> Vec<u32> {
+-        // TODO: Use buffer
+-        let data: Dma<[u32; 1024]> = unsafe { Dma::zeroed().unwrap().assume_init() };
+ 
+-        // println!("  - Attempting to retrieve namespace ID list");
++    pub async fn identify_namespace_list(&self, base: u32) -> Result<Vec<u32>> {
++        let data: Dma<[u32; 1024]> = unsafe { Dma::zeroed()?.assume_init() };
++
+         let comp = self
+             .submit_and_complete_admin_command(|cid| {
+                 NvmeCmd::identify_namespace_list(cid, data.physical(), base)
+             })
+             .await;
+ 
+-        log::trace!("Completion2: {:?}", comp);
+-
+-        // println!("  - Dumping namespace ID list");
+-        data.iter().copied().take_while(|&nsid| nsid != 0).collect()
++        comp.check_admin("identify namespace list")?;
++
++        let mut ids = Vec::new();
++        let mut previous = base;
++        for nsid in data.iter().copied().take_while(|&id| id != 0) {
++            if nsid <= previous || nsid == u32::MAX {
++                log::error!("nvmed: invalid namespace ID {nsid} after {previous}");
++                return Err(Error::new(EIO));
++            }
++            ids.push(nsid);
++            previous = nsid;
++        }
++        Ok(ids)
+     }
+-    pub async fn identify_namespace(&self, nsid: u32) -> NvmeNamespace {
+-        //TODO: Use buffer
+-        let data: Dma<IdentifyNamespaceData> = unsafe { Dma::zeroed().unwrap().assume_init() };
++
++    pub async fn identify_namespace(&self, nsid: u32) -> Result<NvmeNamespace> {
++        let data: Dma<IdentifyNamespaceData> = unsafe { Dma::zeroed()?.assume_init() };
+ 
+         log::debug!("Attempting to identify namespace {nsid}");
+         let comp = self
+@@ -215,22 +92,22 @@ impl Nvme {
+             })
+             .await;
+ 
+-        log::debug!("Dumping identify namespace {:?}", comp);
++        comp.check_admin("identify namespace")?;
+ 
+         let size = data.size_in_blocks();
+         let capacity = data.capacity_in_blocks();
+         log::info!("NSID: {} Size: {} Capacity: {}", nsid, size, capacity);
+ 
+-        let block_size = data
+-            .formatted_lba_size()
+-            .lba_data_size()
+-            .expect("nvmed: error: size outside 512-2^64 range");
++        let max = self.max_transfer.load(std::sync::atomic::Ordering::Relaxed);
++        let block_size = data.block_size(max).map_err(|why| {
++            log::error!("nvmed: namespace {nsid}: {why}");
++            Error::new(EIO)
++        })?;
+         log::debug!("NVME block size: {}", block_size);
+-
+-        NvmeNamespace {
++        Ok(NvmeNamespace {
+             id: nsid,
+             blocks: size,
+             block_size,
+-        }
++        })
+     }
+ }
+diff --git a/drivers/storage/nvmed/src/nvme/mod.rs b/drivers/storage/nvmed/src/nvme/mod.rs
+index 5c420b9c44163105affce312175f47398bfc0868..42de2563367e0d12d037d7a0663acdf0094e5a33 100644
+--- a/drivers/storage/nvmed/src/nvme/mod.rs
++++ b/drivers/storage/nvmed/src/nvme/mod.rs
+@@ -1,6 +1,5 @@
+ use std::cell::RefCell;
+ use std::collections::{BTreeMap, HashMap};
+-use std::convert::TryFrom;
+ use std::iter;
+ use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
+ use std::sync::Arc;
+@@ -16,6 +15,7 @@ use syscall::error::{Error, Result, EIO};
+ pub mod cmd;
+ mod controller;
+ pub mod executor;
++mod geometry;
+ pub mod identify;
+ pub mod queues;
+ 
+@@ -152,6 +152,17 @@ pub enum FullSqHandling {
+     Wait,
+ }
+ 
++impl NvmeComp {
++    fn check_admin(self, operation: &str) -> Result<()> {
++        let status = self.status >> 1;
++        if status != 0 {
++            log::error!("nvmed: {operation} failed with status {status:#x}");
++            return Err(Error::new(EIO));
++        }
++        Ok(())
++    }
++}
++
+ impl Nvme {
+     pub fn new(
+         address: usize,
+@@ -338,69 +349,37 @@ impl Nvme {
+     ) -> NvmeComp {
+         self.submit_and_complete_command(0, cmd_init).await
+     }
+-    pub async fn create_io_completion_queue(
+-        &self,
+-        io_cq_id: CqId,
+-        vector: Option<Iv>,
+-    ) -> NvmeCompQueue {
+-        let doorbell = unsafe { self.get_doorbell(2 * (io_cq_id as usize) + 1) };
+-        let queue = NvmeCompQueue::new(doorbell, self.caps.io_queue_len(NvmeCompQueue::DEFAULT_LEN))
+-            .expect("nvmed: failed to allocate I/O completion queue");
+-
+-        let len = u16::try_from(queue.data.len())
+-            .expect("nvmed: internal error: I/O CQ longer than 2^16 entries");
+-        let raw_len = len
+-            .checked_sub(1)
+-            .expect("nvmed: internal error: CQID 0 for I/O CQ");
+-
+-        let comp = self
+-            .submit_and_complete_admin_command(|cid| {
+-                NvmeCmd::create_io_completion_queue(
+-                    cid,
+-                    io_cq_id,
+-                    queue.data.physical(),
+-                    raw_len,
+-                    vector,
+-                )
+-            })
+-            .await;
+-
+-        // A queue the controller refused would swallow every command.
+-        let status = comp.status >> 1;
+-        if status != 0 {
+-            panic!("nvmed: creating I/O completion queue {io_cq_id} ({len} entries) failed: status {status:#x}");
+-        }
+-
+-        queue
+-    }
+-    pub async fn create_io_submission_queue(&self, io_sq_id: SqId, io_cq_id: CqId) -> NvmeCmdQueue {
+-        let doorbell = unsafe { self.get_doorbell(2 * (io_sq_id as usize)) };
+-        let q = NvmeCmdQueue::new(doorbell, self.caps.io_queue_len(NvmeCmdQueue::DEFAULT_LEN))
+-            .expect("failed to create submission queue");
+ 
+-        let len = u16::try_from(q.data.len())
+-            .expect("nvmed: internal error: I/O SQ longer than 2^16 entries");
+-        let raw_len = len
+-            .checked_sub(1)
+-            .expect("nvmed: internal error: SQID 0 for I/O SQ");
++    async fn create_io_queues(&self) -> Result<()> {
++        // One pair on vector 0. Allocate both queues and retain ownership
++        // before publishing either address, including on partial failure.
++        let cq_len = self.caps.io_queue_len(NvmeCompQueue::DEFAULT_LEN);
++        let sq_len = self.caps.io_queue_len(NvmeCmdQueue::DEFAULT_LEN);
++        let cq = NvmeCompQueue::new(unsafe { self.get_doorbell(3) }, cq_len)?;
++        let sq = NvmeCmdQueue::new(unsafe { self.get_doorbell(2) }, sq_len)?;
++        let cq_addr = cq.data.physical();
++        let sq_addr = sq.data.physical();
++        self.cur_thread_ctxt()
++            .lock()
++            .queues
++            .borrow_mut()
++            .insert(1, (sq, cq));
+ 
+-        let comp = self
+-            .submit_and_complete_admin_command(|cid| {
+-                NvmeCmd::create_io_submission_queue(
+-                    cid,
+-                    io_sq_id,
+-                    q.data.physical(),
+-                    raw_len,
+-                    io_cq_id,
+-                )
+-            })
+-            .await;
+-        let status = comp.status >> 1;
+-        if status != 0 {
+-            panic!("nvmed: creating I/O submission queue {io_sq_id} ({len} entries) failed: status {status:#x}");
+-        }
++        self.submit_and_complete_admin_command(|cid| {
++            NvmeCmd::create_io_completion_queue(cid, 1, cq_addr, (cq_len - 1) as u16, Some(0))
++        })
++        .await
++        .check_admin("create I/O completion queue")?;
++        self.submit_and_complete_admin_command(|cid| {
++            NvmeCmd::create_io_submission_queue(cid, 1, sq_addr, (sq_len - 1) as u16, 1)
++        })
++        .await
++        .check_admin("create I/O submission queue")?;
+ 
+-        q
++        self.sq_ivs.write().insert(1, 0);
++        self.cq_ivs.write().insert(1, 0);
++        log::info!("nvmed: I/O queue entries SQ={sq_len} CQ={cq_len}");
++        Ok(())
+     }
+ 
+     /// Logs the state of the I/O queues and the controller, for a command
+@@ -436,42 +415,22 @@ impl Nvme {
+         }
+     }
+ 
+-    pub async fn init_with_queues(&self) -> BTreeMap<u32, NvmeNamespace> {
+-        log::trace!("preinit");
+-
+-        self.identify_controller().await;
+-
+-        let nsids = self.identify_namespace_list(0).await;
+-
+-        log::debug!("first commands");
+-
++    pub async fn init_with_queues(&self) -> Result<BTreeMap<u32, NvmeNamespace>> {
++        self.identify_controller().await?;
++        let nsids = self.identify_namespace_list(0).await?;
+         let mut namespaces = BTreeMap::new();
+-
+-        for nsid in nsids.iter().copied() {
+-            namespaces.insert(nsid, self.identify_namespace(nsid).await);
++        for nsid in nsids {
++            match self.identify_namespace(nsid).await {
++                Ok(ns) => {
++                    namespaces.insert(nsid, ns);
++                }
++                Err(err) => log::warn!("nvmed: skipping namespace {nsid}: {err}"),
++            }
+         }
+-
+-        // TODO: Multiple queues
+-        let cq = self.create_io_completion_queue(1, Some(0)).await;
+-        log::trace!("created compq");
+-        let sq = self.create_io_submission_queue(1, 1).await;
+-        log::info!(
+-            "nvmed: I/O queue entries SQ={} CQ={}",
+-            sq.data.len(),
+-            cq.data.len()
+-        );
+-        self.thread_ctxts
+-            .read()
+-            .get(&0)
+-            .unwrap()
+-            .lock()
+-            .queues
+-            .borrow_mut()
+-            .insert(1, (sq, cq));
+-        self.sq_ivs.write().insert(1, 0);
+-        self.cq_ivs.write().insert(1, 0);
+-
+-        namespaces
++        if !namespaces.is_empty() {
++            self.create_io_queues().await?;
++        }
++        Ok(namespaces)
+     }
+ 
+     async fn namespace_rw(
+@@ -526,15 +485,7 @@ impl Nvme {
+     }
+ 
+     pub(crate) fn set_max_transfer(&self, mdts: u8) {
+-        let max = if mdts == 0 {
+-            MAX_TRANSFER_CAP
+-        } else {
+-            self.caps
+-                .min_page_size()
+-                .checked_shl(u32::from(mdts))
+-                .unwrap_or(MAX_TRANSFER_CAP)
+-                .min(MAX_TRANSFER_CAP)
+-        };
++        let max = self.caps.transfer_limit(mdts, MAX_TRANSFER_CAP);
+         self.max_transfer.store(max, Ordering::Relaxed);
+         log::info!("  - Max transfer per command: {} KiB (MDTS {})", max / 1024, mdts);
+     }

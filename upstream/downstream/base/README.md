@@ -324,6 +324,7 @@ Base `9aa20b1a39cdbc55b7db23a798ef16e97ea1a198`. [Replay manifest](series.json).
 | [317](317-powerd-light-sleep.patch) | Use the power key bank for short, timed light sleep (Codex) | d2cd8a296 |
 | [318](318-nvme-probe-failure.patch) | Isolate NVMe namespace probe failures (Codex) | 2d3de4f45 |
 | [319](319-nvme-ready.patch) | Check NVMe status and mapped doorbells (Codex) | ffa474af2 |
+| [320](320-nvme-geometry.patch) | Validate NVMe discovery and transfer sizes (Codex) | fd82acf2d |
 
 ### Review note for 298
 
@@ -621,3 +622,16 @@ Run the Rust tests in nvme/controller.rs with the storage harness.
 QEMU AArch64 booted with MQES 127 and MDTS 5 under both ACPI and DT.
 The observed queues had 64 and 128 entries. No CRTO extension or
 recovery from an unreturned MMIO load is assumed.
+
+### Review note for 320
+
+The driver previously interpreted failed Identify data as a geometry,
+could panic on a zero LBA size and used only four format index bits.
+Check the command status before consuming DMA data. Keep the I/O queue
+memory owned across a successful CQ creation followed by an SQ error.
+
+Review the extracted Identify Namespace layout and host tests in
+nvme/geometry.rs. The AArch64 guest skipped an extended LBA with eight
+metadata bytes and read 4 KiB from a plain sibling. A separate run
+repeated the mixed read error probe. Admin failure handling was checked
+by inspection. The guest did not simulate rejected queue creation.
