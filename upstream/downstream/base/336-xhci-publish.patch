@@ -1,0 +1,539 @@
+diff --git a/drivers/usb/xhcid/src/xhci/device/descriptors.rs b/drivers/usb/xhcid/src/xhci/device/descriptors.rs
+index 1c84110018dec8bfe1ee234a157cf11ba05904d9..b913fb04a92eee4793377314fcd0dc7fe0c94197 100644
+--- a/drivers/usb/xhcid/src/xhci/device/descriptors.rs
++++ b/drivers/usb/xhcid/src/xhci/device/descriptors.rs
+@@ -130,7 +130,7 @@ impl<const N: usize> Xhci<N> {
+             cmd.setup(
+                 usb::Setup::get_descriptor(kind, value, index, len as u16),
+                 TransferKind::In,
+-                cycle,
++                !cycle,
+             );
+ 
+             let (cmd, cycle) = ring.next();
+@@ -149,9 +149,9 @@ impl<const N: usize> Xhci<N> {
+ 
+             self.next_transfer_event_trb(
+                 RingId::default_control_pipe(port),
+-                &ring,
+-                &ring.trbs[first_index],
+-                &ring.trbs[last_index],
++                ring,
++                first_index,
++                last_index,
+                 EventDoorbell::new(self, usize::from(slot), Self::def_control_endp_doorbell()),
+             )
+         };
+diff --git a/drivers/usb/xhcid/src/xhci/transfer.rs b/drivers/usb/xhcid/src/xhci/transfer.rs
+index 17561ad272f4ed2a806a7f671b207ee760c589ed..a32cb75e81f9e2397127d6eb05aa07d840e72b56 100644
+--- a/drivers/usb/xhcid/src/xhci/transfer.rs
++++ b/drivers/usb/xhcid/src/xhci/transfer.rs
+@@ -58,14 +58,13 @@ impl<const N: usize> Xhci<N> {
+ 
+             {
+                 let command_trb = &mut command_ring.trbs[cmd_index];
+-                f(command_trb, cycle);
++                f(command_trb, !cycle);
+             }
+ 
+             // get the future here before awaiting, to destroy the lock before deadlock
+-            let command_trb = &command_ring.trbs[cmd_index];
+             self.next_command_completion_event_trb(
+-                &*command_ring,
+-                command_trb,
++                &mut command_ring,
++                cmd_index,
+                 EventDoorbell::new(self, 0, 0),
+             )
+         };
+@@ -106,7 +105,7 @@ impl<const N: usize> Xhci<N> {
+ 
+             let first_index = ring.next_index();
+             let (cmd, cycle) = (&mut ring.trbs[first_index], ring.cycle);
+-            cmd.setup(setup, tk, cycle);
++            cmd.setup(setup, tk, !cycle);
+ 
+             if tk != TransferKind::NoData {
+                 loop {
+@@ -132,8 +131,8 @@ impl<const N: usize> Xhci<N> {
+             self.next_transfer_event_trb(
+                 RingId::default_control_pipe(port_num),
+                 ring,
+-                &ring.trbs[first_index],
+-                &ring.trbs[last_index],
++                first_index,
++                last_index,
+                 EventDoorbell::new(self, usize::from(slot), Self::def_control_endp_doorbell()),
+             )
+         };
+@@ -201,36 +200,36 @@ impl<const N: usize> Xhci<N> {
+             ),
+         };
+ 
+-        let future = loop {
+-            let last_index = ring.next_index();
+-            let (trb, cycle) = (&mut ring.trbs[last_index], ring.cycle);
+-
+-            match d(trb, cycle) {
+-                ControlFlow::Break => {
+-                    break self.next_transfer_event_trb(
+-                        RingId {
+-                            port: port_num,
+-                            endpoint_num: endp_num,
+-                            stream_id,
+-                        },
+-                        ring,
+-                        //TODO: find first TRB
+-                        &ring.trbs[last_index],
+-                        &ring.trbs[last_index],
+-                        EventDoorbell::new(
+-                            self,
+-                            usize::from(slot),
+-                            if has_streams {
+-                                doorbell_data_stream
+-                            } else {
+-                                doorbell_data_no_stream
+-                            },
+-                        ),
+-                    );
+-                }
+-                ControlFlow::Continue => continue,
++        // Hold back only the first TRB. A link may toggle the cycle
++        // while the rest of a multi-TRB descriptor is being filled.
++        let first = ring.next_index();
++        let mut last = first;
++        loop {
++            let cycle = if last == first { !ring.cycle } else { ring.cycle };
++            if let ControlFlow::Break = d(&mut ring.trbs[last], cycle) {
++                break;
+             }
+-        };
++            last = ring.next_index();
++        }
++        let future = self.next_transfer_event_trb(
++            RingId {
++                port: port_num,
++                endpoint_num: endp_num,
++                stream_id,
++            },
++            ring,
++            first,
++            last,
++            EventDoorbell::new(
++                self,
++                usize::from(slot),
++                if has_streams {
++                    doorbell_data_stream
++                } else {
++                    doorbell_data_no_stream
++                },
++            ),
++        );
+ 
+         drop(port_state);
+ 
+diff --git a/drivers/usb/xhcid/src/xhci/transfer/irq_reactor.rs b/drivers/usb/xhcid/src/xhci/transfer/irq_reactor.rs
+index e97c4ecabc58326e14c607e7cb429922c2fd3114..cb1d3e97ff6bc402d32678b6793f8c773d7c2272 100644
+--- a/drivers/usb/xhcid/src/xhci/transfer/irq_reactor.rs
++++ b/drivers/usb/xhcid/src/xhci/transfer/irq_reactor.rs
+@@ -1,13 +1,12 @@
+ use std::future::Future;
+ use std::io::prelude::*;
+ use std::os::unix::io::AsRawFd;
+-use std::pin::Pin;
+ use std::sync::{Arc, Mutex};
+-use std::task;
+ 
+ use common::io::Io as _;
+ use crossbeam_channel::{Receiver, Sender};
+ use event::RawEventQueue;
++use futures::channel::oneshot;
+ use log::{debug, error, info, trace, warn};
+ use pcid_interface::irq_helpers::InterruptVector;
+ 
+@@ -18,21 +17,18 @@ use crate::xhci::device::enumerator::DeviceEnumerationRequest;
+ use crate::xhci::doorbell::Doorbell;
+ use crate::xhci::{EndpNum, PortId, Xhci};
+ 
+-/// Short-term states (as in, they are removed when the waker is consumed, but probably pushed back
+-/// by the future unless it completed).
++/// A completion may arrive before the caller polls the returned future.
+ #[derive(Debug)]
+ pub struct State {
+-    waker: task::Waker,
++    reply: oneshot::Sender<NextEventTrb>,
+     kind: StateKind,
+-    message: Arc<Mutex<Option<NextEventTrb>>>,
+     is_isoch_or_vf: bool,
+ }
+ 
+ impl State {
+-    fn finish(self, message: Option<NextEventTrb>) {
+-        *self.message.lock().unwrap() = message;
+-        trace!("Waking up future with waker: {:?}", self.waker);
+-        self.waker.wake();
++    fn finish(self, message: NextEventTrb) {
++        // The caller may have disconnected in the meantime.
++        let _ = self.reply.send(message);
+     }
+ }
+ 
+@@ -587,10 +583,10 @@ impl<const N: usize> IrqReactor<N> {
+                         };
+ 
+                         // TODO: Validate the command TRB.
+-                        state.finish(Some(NextEventTrb {
++                        state.finish(NextEventTrb {
+                             src_trb: Some(command_trb.clone()),
+                             event_trb: trb.clone(),
+-                        }));
++                        });
+ 
+                         return;
+                     } else if trb.completion_trb_pointer().is_none() {
+@@ -614,14 +610,16 @@ impl<const N: usize> IrqReactor<N> {
+                                     phys_ptr >= first_phys_ptr || phys_ptr <= last_phys_ptr
+                                 };
+                                 if matches {
+-                                    let src_trb = self.hci.get_transfer_trb(phys_ptr, ring_id);
+-                                    // Give the source transfer TRB together with the event TRB, to the future.
+-                                    let state = self.states.remove(index);
+-                                    state.finish(Some(NextEventTrb {
+-                                        src_trb: src_trb,
+-                                        event_trb: trb.clone(),
+-                                    }));
+-                                    return;
++                                    // A wrapped address range can also contain pointers
++                                    // outside this ring. Never claim another endpoint's TRB.
++                                    if let Some(src_trb) = self.hci.get_transfer_trb(phys_ptr, ring_id) {
++                                        let state = self.states.remove(index);
++                                        state.finish(NextEventTrb {
++                                            src_trb: Some(src_trb),
++                                            event_trb: trb.clone(),
++                                        });
++                                        return;
++                                    }
+                                 }
+                             }
+                             None => {
+@@ -646,18 +644,18 @@ impl<const N: usize> IrqReactor<N> {
+                     if self.hci.with_ring(ring_id, |_ring| ()).is_none() {
+                         log::debug!("State {} is a dead transfer", index);
+                         let state = self.states.remove(index);
+-                        state.finish(Some(NextEventTrb {
++                        state.finish(NextEventTrb {
+                             src_trb: None,
+                             //TODO: don't send this TRB as it may not be related
+                             event_trb: trb.clone(),
+-                        }));
++                        });
+                         continue;
+                     }
+                 }
+ 
+                 StateKind::Other(trb_type) if trb_type as u8 == trb.trb_type() => {
+                     let state = self.states.remove(index);
+-                    state.finish(None);
++                    state.finish(NextEventTrb { event_trb: trb, src_trb: None });
+                     return;
+                 }
+ 
+@@ -676,19 +674,16 @@ impl<const N: usize> IrqReactor<N> {
+     fn acknowledge_failed_transfer_trbs(&mut self, trb: Trb) {
+         let mut index = 0;
+ 
+-        loop {
++        while index < self.states.len() {
+             if !self.states[index].is_isoch_or_vf {
+                 index += 1;
+-                if index >= self.states.len() {
+-                    break;
+-                }
+                 continue;
+             }
+             let state = self.states.remove(index);
+-            state.finish(Some(NextEventTrb {
++            state.finish(NextEventTrb {
+                 event_trb: trb.clone(),
+                 src_trb: None,
+-            }));
++            });
+         }
+     }
+     /// Checks if an event TRB is a Host Controller Event, with the completion code Event Ring
+@@ -718,12 +713,6 @@ impl<const N: usize> IrqReactor<N> {
+     }
+ }
+ 
+-struct FutureState {
+-    message: Arc<Mutex<Option<NextEventTrb>>>,
+-    is_isoch_or_vf: bool,
+-    state_kind: StateKind,
+-}
+-
+ pub struct EventDoorbell {
+     dbs: Arc<Mutex<&'static mut [Doorbell]>>,
+     index: usize,
+@@ -747,57 +736,6 @@ impl EventDoorbell {
+     }
+ }
+ 
+-enum EventTrbFuture {
+-    Pending {
+-        state: FutureState,
+-        sender: Sender<State>,
+-        doorbell_opt: Option<EventDoorbell>,
+-    },
+-    Finished,
+-}
+-
+-impl Future for EventTrbFuture {
+-    type Output = NextEventTrb;
+-
+-    fn poll(self: Pin<&mut Self>, context: &mut task::Context) -> task::Poll<Self::Output> {
+-        let this = self.get_mut();
+-        trace!("Start poll!");
+-        let message = match this {
+-            &mut Self::Pending {
+-                ref state,
+-                ref sender,
+-                ref mut doorbell_opt,
+-            } => match state.message.lock().unwrap().take() {
+-                Some(message) => message,
+-
+-                None => {
+-                    // Register state with IRQ reactor
+-                    trace!("Send state {:X?}", state.state_kind);
+-                    sender
+-                        .send(State {
+-                            message: Arc::clone(&state.message),
+-                            is_isoch_or_vf: state.is_isoch_or_vf,
+-                            kind: state.state_kind,
+-                            waker: context.waker().clone(),
+-                        })
+-                        .expect("IRQ reactor thread unexpectedly stopped");
+-                    kick_reactor();
+-
+-                    // Doorbell must be rung after sending state
+-                    if let Some(doorbell) = doorbell_opt.take() {
+-                        doorbell.ring();
+-                    }
+-                    return task::Poll::Pending;
+-                }
+-            },
+-            &mut Self::Finished => panic!("Polling finished EventTrbFuture again."),
+-        };
+-        trace!("finished!");
+-        *this = Self::Finished;
+-        task::Poll::Ready(message)
+-    }
+-}
+-
+ impl<const N: usize> Xhci<N> {
+     pub fn get_transfer_trb(&self, paddr: u64, id: RingId) -> Option<Trb> {
+         self.with_ring(id, |ring| ring.phys_addr_to_entry(self.cap.ac64(), paddr))
+@@ -833,61 +771,62 @@ impl<const N: usize> Xhci<N> {
+ 
+         Some(function(ring_ref))
+     }
++    // Enqueue the waiter synchronously. An active endpoint can consume
++    // a TRB as soon as it has the right cycle bit, even before a doorbell.
++    fn listen(
++        &self,
++        kind: StateKind,
++        is_isoch_or_vf: bool,
++    ) -> impl Future<Output = NextEventTrb> + Send + Sync + 'static {
++        let (reply, receiver) = oneshot::channel();
++        self.irq_reactor_sender
++            .send(State { kind, reply, is_isoch_or_vf })
++            .expect("IRQ reactor thread unexpectedly stopped");
++        kick_reactor();
++        async move { receiver.await.expect("IRQ reactor dropped a pending event") }
++    }
++
+     pub fn next_transfer_event_trb(
+         &self,
+         ring_id: RingId,
+-        ring: &Ring,
+-        first_trb: &Trb,
+-        last_trb: &Trb,
++        ring: &mut Ring,
++        first: usize,
++        last: usize,
+         doorbell: EventDoorbell,
+     ) -> impl Future<Output = NextEventTrb> + Send + Sync + 'static {
+-        if !last_trb.is_transfer_trb() {
+-            panic!("Invalid TRB type given to next_transfer_event_trb(): {} (TRB {:?}. Expected transfer TRB.", last_trb.trb_type(), last_trb)
+-        }
+-
+-        let is_isoch_or_vf = last_trb.trb_type() == TrbType::Isoch as u8;
+-        let first_phys_ptr = ring.trb_phys_ptr(self.cap.ac64(), first_trb);
+-        let last_phys_ptr = ring.trb_phys_ptr(self.cap.ac64(), last_trb);
+-        EventTrbFuture::Pending {
+-            state: FutureState {
+-                is_isoch_or_vf,
+-                state_kind: StateKind::Transfer {
+-                    ring_id,
+-                    first_phys_ptr,
+-                    last_phys_ptr,
+-                },
+-                message: Arc::new(Mutex::new(None)),
++        let last_trb = &ring.trbs[last];
++        assert!(last_trb.is_transfer_trb());
++        let ac64 = self.cap.ac64();
++        let future = self.listen(
++            StateKind::Transfer {
++                ring_id,
++                first_phys_ptr: ring.trb_phys_ptr(ac64, &ring.trbs[first]),
++                last_phys_ptr: ring.trb_phys_ptr(ac64, last_trb),
+             },
+-            sender: self.irq_reactor_sender.clone(),
+-            doorbell_opt: Some(doorbell),
+-        }
++            last_trb.trb_type() == TrbType::Isoch as u8,
++        );
++        ring.trbs[first].publish();
++        doorbell.ring();
++        future
+     }
++
+     pub fn next_command_completion_event_trb(
+         &self,
+-        command_ring: &Ring,
+-        trb: &Trb,
++        ring: &mut Ring,
++        index: usize,
+         doorbell: EventDoorbell,
+     ) -> impl Future<Output = NextEventTrb> + Send + Sync + 'static {
+-        trace!(
+-            "Sending command at phys_ptr {:X}",
+-            command_ring.trb_phys_ptr(self.cap.ac64(), trb)
++        let trb = &ring.trbs[index];
++        assert!(trb.is_command_trb());
++        let future = self.listen(
++            StateKind::CommandCompletion { phys_ptr: ring.trb_phys_ptr(self.cap.ac64(), trb) },
++            false,
+         );
+-        if !trb.is_command_trb() {
+-            panic!("Invalid TRB type given to next_command_completion_event_trb(): {} (TRB {:?}. Expected command TRB.", trb.trb_type(), trb)
+-        }
+-        EventTrbFuture::Pending {
+-            state: FutureState {
+-                // This is only possible for transfers if they are isochronous, or for Force Event TRBs (virtualization).
+-                is_isoch_or_vf: false,
+-                state_kind: StateKind::CommandCompletion {
+-                    phys_ptr: command_ring.trb_phys_ptr(self.cap.ac64(), trb),
+-                },
+-                message: Arc::new(Mutex::new(None)),
+-            },
+-            sender: self.irq_reactor_sender.clone(),
+-            doorbell_opt: Some(doorbell),
+-        }
++        ring.trbs[index].publish();
++        doorbell.ring();
++        future
+     }
++
+     pub fn next_misc_event_trb(
+         &self,
+         trb_type: TrbType,
+@@ -903,14 +842,6 @@ impl<const N: usize> Xhci<N> {
+         if !valid_trb_types.contains(&(trb_type as u8)) {
+             panic!("Invalid TRB type given to next_misc_event_trb(): {:?}. Only event TRB types that are neither transfer events or command completion events can be used.", trb_type)
+         }
+-        EventTrbFuture::Pending {
+-            state: FutureState {
+-                is_isoch_or_vf: false,
+-                state_kind: StateKind::Other(trb_type),
+-                message: Arc::new(Mutex::new(None)),
+-            },
+-            sender: self.irq_reactor_sender.clone(),
+-            doorbell_opt: None,
+-        }
++        self.listen(StateKind::Other(trb_type), false)
+     }
+ }
+diff --git a/drivers/usb/xhcid/src/xhci/transfer/ring.rs b/drivers/usb/xhcid/src/xhci/transfer/ring.rs
+index 58241c72ae60f032a8990442c94e44a6e708816b..1d48eb535ffd6408e0d403cc5910514043a4cb06 100644
+--- a/drivers/usb/xhcid/src/xhci/transfer/ring.rs
++++ b/drivers/usb/xhcid/src/xhci/transfer/ring.rs
+@@ -1,3 +1,4 @@
++use std::convert::TryFrom;
+ use std::mem;
+ 
+ use common::dma::Dma;
+@@ -71,10 +72,7 @@ impl Ring {
+         }
+     }
+     /// Takes a physical address and returns the index into this ring, that the index represents.
+-    /// Returns `None` if the address is outside the bounds of this ring.
+-    ///
+-    /// # Panics
+-    /// Panics if paddr is not a multiple of 16 bytes, i.e. the size of a TRB.
++    /// Returns `None` for unaligned addresses and pointers outside this ring.
+     pub fn phys_addr_to_index(&self, ac64: bool, paddr: u64) -> Option<usize> {
+         let base = (self.trbs.physical() as u64)
+             & if ac64 {
+@@ -82,17 +80,14 @@ impl Ring {
+             } else {
+                 0xFFFF_FFFF
+             };
+-        let offset = paddr.checked_sub(base)? as usize;
+-
+-        assert_eq!(
+-            offset % size_of::<Trb>(),
+-            0,
+-            "unaligned TRB physical address"
+-        );
++        let offset = usize::try_from(paddr.checked_sub(base)?).ok()?;
++        if offset % size_of::<Trb>() != 0 {
++            return None;
++        }
+ 
+         let index = offset / size_of::<Trb>();
+ 
+-        if index > self.trbs.len() {
++        if index >= self.trbs.len() {
+             return None;
+         }
+ 
+@@ -120,7 +115,7 @@ impl Ring {
+ 
+         if (trb_virt_pointer as usize) < (trbs_base_virt_pointer as usize)
+             || (trb_virt_pointer as usize)
+-                > (trbs_base_virt_pointer as usize) + self.trbs.len() * size_of::<Trb>()
++                >= (trbs_base_virt_pointer as usize) + self.trbs.len() * size_of::<Trb>()
+         {
+             panic!("Gave a TRB outside of the ring, when retrieving its physical address in that ring. TRB: {:?} (at address {:p})", trb, trb);
+         }
+diff --git a/drivers/usb/xhcid/src/xhci/transfer/trb.rs b/drivers/usb/xhcid/src/xhci/transfer/trb.rs
+index 11ca480dc3d4b6f2c9e29a33d61f477513ae9af0..2207d0bbd977b2188815fa3856dc9406bc4ce27a 100644
+--- a/drivers/usb/xhcid/src/xhci/transfer/trb.rs
++++ b/drivers/usb/xhcid/src/xhci/transfer/trb.rs
+@@ -154,6 +154,26 @@ impl Trb {
+         self.control.write(control);
+     }
+ 
++    /// Give a fully prepared command or TD to the controller. The first
++    /// TRB was written with the inverse cycle bit. Order all descriptor
++    /// writes before ownership, then ownership before the MMIO doorbell.
++    pub fn publish(&mut self) {
++        fn dma_barrier() {
++            #[cfg(target_arch = "aarch64")]
++            // SAFETY: the RK3399 controller is outside the inner-shareable
++            // domain used by Rust's atomic fence.
++            unsafe {
++                core::arch::asm!("dmb oshst", options(nostack, preserves_flags));
++            }
++            #[cfg(not(target_arch = "aarch64"))]
++            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
++        }
++        let control = self.control.read();
++        dma_barrier();
++        self.control.write(control ^ 1);
++        dma_barrier();
++    }
++
+     pub fn reserved(&mut self, cycle: bool) {
+         self.set(0, 0, ((TrbType::Reserved as u32) << 10) | u32::from(cycle));
+     }

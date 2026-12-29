@@ -113,6 +113,36 @@ trials with the rebuilt library no Cargo instruction exceptions
 appeared. The library imports `getauxval` as verified by
 `readelf -Ws /usr/lib/libcrypto.so.3`.
 
+### USB input through Orbital
+
+Use the `desktop` profile with the stock Orbital Terminal launcher and
+the firmware framebuffer. Run this on the host from the repository root.
+
+```sh
+python3 scripts/test-redox-qemu.py --cpus 6 --seconds 200 --desktop-test \
+    --image redox/build/aarch64/desktop/harddrive.img \
+    --output .build/desktop-input
+```
+
+The runner attaches an xHCI controller, keyboard and relative mouse. It
+waits for the blue login screen, submits the default user's empty password,
+clicks the first launcher after the menu and types a 142-character
+`mkdir` command in Orbital Terminal. Press and release reports cross a
+256-entry transfer ring. The serial console lists the result and the
+running processes. Success requires the entire fresh name, ownership by
+`user`, the launcher and terminal running as UID 1000, both HID drivers
+and no lost completion or keyboard LED error. QEMU uses a disk snapshot.
+The output includes `login.ppm`, `desktop.ppm`, `terminal.ppm`, the serial
+log and `result.json`. The test depends on the stock desktop layout.
+
+On December 29 the original driver twice logged a lost transfer event
+(type 32, completion code 1). Tracing showed the hardware could finish
+the transfer before the future had registered its waiter. A six-CPU
+desktop rebuild with the waiter registered before changing the cycle bit
+passed the command and ownership checks. This tests the shared xHCI
+code on QEMU PCI. The Rockchip DWC3, OHCI and built-in keyboard paths
+still require separate hardware checks.
+
 ## Use a local binary repository
 
 Cookbook accepts `COOKBOOK_BINARY_REPO=/absolute/path/to/pkg`. The

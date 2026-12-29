@@ -154,6 +154,26 @@ impl Trb {
         self.control.write(control);
     }
 
+    /// Give a fully prepared command or TD to the controller. The first
+    /// TRB was written with the inverse cycle bit. Order all descriptor
+    /// writes before ownership, then ownership before the MMIO doorbell.
+    pub fn publish(&mut self) {
+        fn dma_barrier() {
+            #[cfg(target_arch = "aarch64")]
+            // SAFETY: the RK3399 controller is outside the inner-shareable
+            // domain used by Rust's atomic fence.
+            unsafe {
+                core::arch::asm!("dmb oshst", options(nostack, preserves_flags));
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        }
+        let control = self.control.read();
+        dma_barrier();
+        self.control.write(control ^ 1);
+        dma_barrier();
+    }
+
     pub fn reserved(&mut self, cycle: bool) {
         self.set(0, 0, ((TrbType::Reserved as u32) << 10) | u32::from(cycle));
     }

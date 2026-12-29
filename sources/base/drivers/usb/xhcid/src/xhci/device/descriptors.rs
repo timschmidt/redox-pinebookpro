@@ -130,7 +130,7 @@ impl<const N: usize> Xhci<N> {
             cmd.setup(
                 usb::Setup::get_descriptor(kind, value, index, len as u16),
                 TransferKind::In,
-                cycle,
+                !cycle,
             );
 
             let (cmd, cycle) = ring.next();
@@ -149,9 +149,9 @@ impl<const N: usize> Xhci<N> {
 
             self.next_transfer_event_trb(
                 RingId::default_control_pipe(port),
-                &ring,
-                &ring.trbs[first_index],
-                &ring.trbs[last_index],
+                ring,
+                first_index,
+                last_index,
                 EventDoorbell::new(self, usize::from(slot), Self::def_control_endp_doorbell()),
             )
         };

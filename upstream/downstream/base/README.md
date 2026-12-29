@@ -340,6 +340,7 @@ Base `9aa20b1a39cdbc55b7db23a798ef16e97ea1a198`. [Replay manifest](series.json).
 | [333](333-ring-eof.patch) | Use the common block driver for ordinary NVMe partition I/O (Codex) | a45cca9d4 |
 | [334](334-fixed-pd-source.patch) | Bound fixed USB PD source requests to the board supply (Codex) | 42981c550 |
 | [335](335-pd-source-switch.patch) | Gate one-shot source negotiation and cut VBUS before I²C cleanup (Codex) | 910ccb562 |
+| [336](336-xhci-publish.patch) | Publish xHCI commands and transfers after registration (Codex) | 662fc853d |
 
 ### Review note for 298
 
@@ -832,3 +833,7 @@ VBUS, Ra, double Rd, rail faults, removal and I²C errors. The driver
 cross-builds in the six-CPU AArch64 image. QEMU covers boot and timer
 and interrupt wake, with no FUSB302 emulation. Physical electrical and
 timing verification with an analyzer remains outstanding.
+
+### Review note for 336
+
+The first keyboard and mouse events could reach the reactor before the pending transfer was registered. On AArch64 QEMU I saw lost type 32 events, code 1. Please review the first-TRB ownership and waiter ordering, especially the AArch64 outer-shareable barriers. Two six-CPU PCI boots now passed graphical login, a mouse click and a 142-character terminal command verified independently from the serial console. The reproduction is in docs/verification of the port repository. Testing on a physical DWC3 controller remains open.

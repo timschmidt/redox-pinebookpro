@@ -1,3 +1,4 @@
+use std::convert::TryFrom;
 use std::mem;
 
 use common::dma::Dma;
@@ -71,10 +72,7 @@ impl Ring {
         }
     }
     /// Takes a physical address and returns the index into this ring, that the index represents.
-    /// Returns `None` if the address is outside the bounds of this ring.
-    ///
-    /// # Panics
-    /// Panics if paddr is not a multiple of 16 bytes, i.e. the size of a TRB.
+    /// Returns `None` for unaligned addresses and pointers outside this ring.
     pub fn phys_addr_to_index(&self, ac64: bool, paddr: u64) -> Option<usize> {
         let base = (self.trbs.physical() as u64)
             & if ac64 {
@@ -82,17 +80,14 @@ impl Ring {
             } else {
                 0xFFFF_FFFF
             };
-        let offset = paddr.checked_sub(base)? as usize;
-
-        assert_eq!(
-            offset % size_of::<Trb>(),
-            0,
-            "unaligned TRB physical address"
-        );
+        let offset = usize::try_from(paddr.checked_sub(base)?).ok()?;
+        if offset % size_of::<Trb>() != 0 {
+            return None;
+        }
 
         let index = offset / size_of::<Trb>();
 
-        if index > self.trbs.len() {
+        if index >= self.trbs.len() {
             return None;
         }
 
@@ -120,7 +115,7 @@ impl Ring {
 
         if (trb_virt_pointer as usize) < (trbs_base_virt_pointer as usize)
             || (trb_virt_pointer as usize)
-                > (trbs_base_virt_pointer as usize) + self.trbs.len() * size_of::<Trb>()
+                >= (trbs_base_virt_pointer as usize) + self.trbs.len() * size_of::<Trb>()
         {
             panic!("Gave a TRB outside of the ring, when retrieving its physical address in that ring. TRB: {:?} (at address {:p})", trb, trb);
         }

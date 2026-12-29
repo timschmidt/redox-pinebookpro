@@ -18,6 +18,7 @@ PROFILES = ("minimal", "desktop", "full")
 FILES = {
     "base": [
         "usr/lib/boot/initfs", "usr/bin/redox-slot", "usr/bin/audiod",
+        "usr/lib/drivers/xhcid", "usr/lib/drivers/usbhidd",
         "usr/lib/init.d/20_audiod.service",
         *(f"usr/lib/drivers/rk3399-{driver}" for driver in
           ("audiod", "btd", "gpud", "mmcd", "powerd", "spinord", "wifid")),

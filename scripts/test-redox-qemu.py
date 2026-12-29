@@ -315,6 +315,8 @@ def main():
                        help="check the C, Rust and C++ probes installed by check-image.py --runtime-copy")
     probe.add_argument("--park-test", action="store_true",
                        help="park and restart all secondary CPUs twice without suspending the system")
+    probe.add_argument("--desktop-test", action="store_true",
+                       help="log in to the desktop image and exercise USB HID through Orbital Terminal")
     probe.add_argument("--freeze-test", action="store_true",
                        help="exercise timer and SPI wake from bounded light sleep")
     parser.add_argument("--nvme-limits", action="store_true",
@@ -364,6 +366,8 @@ def main():
         parser.error("--park-test needs at least two CPUs")
     if (args.missed_ipi or args.delayed_off) and not args.park_test:
         parser.error("CPU parking fault checks require --park-test")
+    if args.desktop_test and args.virtio_gpu:
+        parser.error("The desktop check uses the firmware framebuffer")
     if (args.peer_image or args.slot_switch or args.slot_rollback or args.slot_readonly) and not args.slot_test:
         parser.error("slot options need --slot-test")
     if args.interrupt_copy and not args.migration_test:
@@ -491,6 +495,8 @@ def boot(args, *, change=None):
     success = False
     irq = None
     irq_error = None
+    desktop = None
+    desktop_error = None
     started = time.monotonic()
     ansi = re.compile(rb"\x1b\[[0-?]*[ -/]*[@-~]")
     with (args.output / "qemu.log").open("wb") as stderr, \
@@ -505,6 +511,16 @@ def boot(args, *, change=None):
             change.interrupt(args, command, environment)
             started = time.monotonic()
         fds = ()
+        if args.desktop_test:
+            import orbital_probe
+            parent, child = (channels.enter_context(s) for s in socket.socketpair())
+            parent.settimeout(5)
+            desktop = orbital_probe.DesktopProbe(channels.enter_context(parent.makefile("rwb")),
+                                                 args.output)
+            fds = (child.fileno(),)
+            command += ["-chardev", f"socket,id=qmp,fd={fds[0]}", "-mon", "chardev=qmp,mode=control",
+                        "-device", f"qemu-xhci,id=xhc,addr=0x{next(free):x}",
+                        "-device", "usb-kbd,bus=xhc.0", "-device", "usb-mouse,bus=xhc.0"]
         if args.irq_test or args.freeze_test:
             parent, child = (channels.enter_context(s) for s in socket.socketpair())
             parent.settimeout(5)
@@ -514,7 +530,7 @@ def boot(args, *, change=None):
             command += ["-chardev", f"socket,id=qt,fd={fds[0]}", "-qtest", "chardev:qt"]
         process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr,
                                    env=environment, pass_fds=fds)
-        if args.irq_test or args.freeze_test:
+        if fds:
             child.close()
         selector = selectors.DefaultSelector()
         selector.register(process.stdout, selectors.EVENT_READ)
@@ -525,7 +541,17 @@ def boot(args, *, change=None):
 
         try:
             while process.poll() is None and time.monotonic() - started < args.seconds:
-                if password_time is not None and command_time is None and time.monotonic() - password_time >= 1:
+                ready = (password_time is not None and command_time is None
+                         and time.monotonic() - password_time >= 1)
+                if ready and desktop:
+                    stage = "orbital"
+                    try:
+                        desktop.service()
+                    except (OSError, ValueError) as exc:
+                        desktop_error = str(exc)
+                        break
+                    ready = desktop.done
+                if ready:
                     # ACPI sets up the interrupt controller before the SPCR
                     # console. Recover those messages from the kernel log.
                     early = b"cat /scheme/sys/log && " if args.acpi == "on" else b""
@@ -534,6 +560,8 @@ def boot(args, *, change=None):
                     else:
                         prefix = (b"port-check-static > /dev/null && port-check-dynamic > /dev/null "
                                   b"&& port-check-unwind && port-check-cxx && " if args.runtime_probe else b"")
+                        if desktop:
+                            prefix = desktop.verification_command()
                         if args.park_test:
                             # A buffered printf retries its data at exit on
                             # EBUSY. cat uses an unbuffered writer on Redox.
@@ -571,7 +599,7 @@ def boot(args, *, change=None):
                         send(early + prefix + b"uname -a && sleep 2 && printf '%s_%s\\n' PBP SHELL_OK\r")
                     command_time = time.monotonic()
                     stage = "shell-command"
-                if not selector.select(0.2):
+                if not selector.select(0.02 if stage == "orbital" else 0.2):
                     continue
                 chunk = os.read(process.stdout.fileno(), 65536)
                 if not chunk:
@@ -632,6 +660,10 @@ def boot(args, *, change=None):
                 process.wait()
             selector.close()
     limitations = boot_failures(data, args.yield_probe)
+    if desktop:
+        if desktop_error:
+            limitations.append(desktop_error)
+        limitations.extend(orbital_probe.failures(clean, desktop.directory))
     limitations.extend(virtio_failures(clean, slots))
     disk_gsi = acpi_disk_gsi(clean, args.pci_slot)
     peers = shared_peers(clean, args.pci_slot, slots)
@@ -694,6 +726,7 @@ def boot(args, *, change=None):
         "status": "passed" if success else "failed",
         "test": ("static userspace yield/register probe" if args.yield_probe else
                  "shared high interrupt delivery and mask checks" if args.irq_test else
+                 "USB keyboard and mouse, graphical login and Orbital Terminal" if desktop else
                  "timer, SPI 287 and repeated timer wake from light sleep" if args.freeze_test else
                  "mounted NVMe disk sizes and exclusive access" if args.nvme_access else
                  "secondary NVMe namespace checks and healthy root isolation" if args.nvme_probe else
@@ -714,6 +747,7 @@ def boot(args, *, change=None):
         "nvme_access_verified": success and args.nvme_access,
         "nvme_limits_verified": success and args.nvme_limits,
         "installed_packages": packages,
+        "desktop_verified": success and args.desktop_test,
         "verified_slots": slot_result,
         "cpu_park_cycles_verified": PARK_CYCLES if success and args.park_test else 0,
         "missed_park_ipi_verified": success and args.missed_ipi,

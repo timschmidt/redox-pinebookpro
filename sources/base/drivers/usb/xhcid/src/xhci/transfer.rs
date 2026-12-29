@@ -58,14 +58,13 @@ impl<const N: usize> Xhci<N> {
 
             {
                 let command_trb = &mut command_ring.trbs[cmd_index];
-                f(command_trb, cycle);
+                f(command_trb, !cycle);
             }
 
             // get the future here before awaiting, to destroy the lock before deadlock
-            let command_trb = &command_ring.trbs[cmd_index];
             self.next_command_completion_event_trb(
-                &*command_ring,
-                command_trb,
+                &mut command_ring,
+                cmd_index,
                 EventDoorbell::new(self, 0, 0),
             )
         };
@@ -106,7 +105,7 @@ impl<const N: usize> Xhci<N> {
 
             let first_index = ring.next_index();
             let (cmd, cycle) = (&mut ring.trbs[first_index], ring.cycle);
-            cmd.setup(setup, tk, cycle);
+            cmd.setup(setup, tk, !cycle);
 
             if tk != TransferKind::NoData {
                 loop {
@@ -132,8 +131,8 @@ impl<const N: usize> Xhci<N> {
             self.next_transfer_event_trb(
                 RingId::default_control_pipe(port_num),
                 ring,
-                &ring.trbs[first_index],
-                &ring.trbs[last_index],
+                first_index,
+                last_index,
                 EventDoorbell::new(self, usize::from(slot), Self::def_control_endp_doorbell()),
             )
         };
@@ -201,36 +200,36 @@ impl<const N: usize> Xhci<N> {
             ),
         };
 
-        let future = loop {
-            let last_index = ring.next_index();
-            let (trb, cycle) = (&mut ring.trbs[last_index], ring.cycle);
-
-            match d(trb, cycle) {
-                ControlFlow::Break => {
-                    break self.next_transfer_event_trb(
-                        RingId {
-                            port: port_num,
-                            endpoint_num: endp_num,
-                            stream_id,
-                        },
-                        ring,
-                        //TODO: find first TRB
-                        &ring.trbs[last_index],
-                        &ring.trbs[last_index],
-                        EventDoorbell::new(
-                            self,
-                            usize::from(slot),
-                            if has_streams {
-                                doorbell_data_stream
-                            } else {
-                                doorbell_data_no_stream
-                            },
-                        ),
-                    );
-                }
-                ControlFlow::Continue => continue,
+        // Hold back only the first TRB. A link may toggle the cycle
+        // while the rest of a multi-TRB descriptor is being filled.
+        let first = ring.next_index();
+        let mut last = first;
+        loop {
+            let cycle = if last == first { !ring.cycle } else { ring.cycle };
+            if let ControlFlow::Break = d(&mut ring.trbs[last], cycle) {
+                break;
             }
-        };
+            last = ring.next_index();
+        }
+        let future = self.next_transfer_event_trb(
+            RingId {
+                port: port_num,
+                endpoint_num: endp_num,
+                stream_id,
+            },
+            ring,
+            first,
+            last,
+            EventDoorbell::new(
+                self,
+                usize::from(slot),
+                if has_streams {
+                    doorbell_data_stream
+                } else {
+                    doorbell_data_no_stream
+                },
+            ),
+        );
 
         drop(port_state);
 

@@ -1,13 +1,12 @@
 use std::future::Future;
 use std::io::prelude::*;
 use std::os::unix::io::AsRawFd;
-use std::pin::Pin;
 use std::sync::{Arc, Mutex};
-use std::task;
 
 use common::io::Io as _;
 use crossbeam_channel::{Receiver, Sender};
 use event::RawEventQueue;
+use futures::channel::oneshot;
 use log::{debug, error, info, trace, warn};
 use pcid_interface::irq_helpers::InterruptVector;
 
@@ -18,21 +17,18 @@ use crate::xhci::device::enumerator::DeviceEnumerationRequest;
 use crate::xhci::doorbell::Doorbell;
 use crate::xhci::{EndpNum, PortId, Xhci};
 
-/// Short-term states (as in, they are removed when the waker is consumed, but probably pushed back
-/// by the future unless it completed).
+/// A completion may arrive before the caller polls the returned future.
 #[derive(Debug)]
 pub struct State {
-    waker: task::Waker,
+    reply: oneshot::Sender<NextEventTrb>,
     kind: StateKind,
-    message: Arc<Mutex<Option<NextEventTrb>>>,
     is_isoch_or_vf: bool,
 }
 
 impl State {
-    fn finish(self, message: Option<NextEventTrb>) {
-        *self.message.lock().unwrap() = message;
-        trace!("Waking up future with waker: {:?}", self.waker);
-        self.waker.wake();
+    fn finish(self, message: NextEventTrb) {
+        // The caller may have disconnected in the meantime.
+        let _ = self.reply.send(message);
     }
 }
 
@@ -587,10 +583,10 @@ impl<const N: usize> IrqReactor<N> {
                         };
 
                         // TODO: Validate the command TRB.
-                        state.finish(Some(NextEventTrb {
+                        state.finish(NextEventTrb {
                             src_trb: Some(command_trb.clone()),
                             event_trb: trb.clone(),
-                        }));
+                        });
 
                         return;
                     } else if trb.completion_trb_pointer().is_none() {
@@ -614,14 +610,16 @@ impl<const N: usize> IrqReactor<N> {
                                     phys_ptr >= first_phys_ptr || phys_ptr <= last_phys_ptr
                                 };
                                 if matches {
-                                    let src_trb = self.hci.get_transfer_trb(phys_ptr, ring_id);
-                                    // Give the source transfer TRB together with the event TRB, to the future.
-                                    let state = self.states.remove(index);
-                                    state.finish(Some(NextEventTrb {
-                                        src_trb: src_trb,
-                                        event_trb: trb.clone(),
-                                    }));
-                                    return;
+                                    // A wrapped address range can also contain pointers
+                                    // outside this ring. Never claim another endpoint's TRB.
+                                    if let Some(src_trb) = self.hci.get_transfer_trb(phys_ptr, ring_id) {
+                                        let state = self.states.remove(index);
+                                        state.finish(NextEventTrb {
+                                            src_trb: Some(src_trb),
+                                            event_trb: trb.clone(),
+                                        });
+                                        return;
+                                    }
                                 }
                             }
                             None => {
@@ -646,18 +644,18 @@ impl<const N: usize> IrqReactor<N> {
                     if self.hci.with_ring(ring_id, |_ring| ()).is_none() {
                         log::debug!("State {} is a dead transfer", index);
                         let state = self.states.remove(index);
-                        state.finish(Some(NextEventTrb {
+                        state.finish(NextEventTrb {
                             src_trb: None,
                             //TODO: don't send this TRB as it may not be related
                             event_trb: trb.clone(),
-                        }));
+                        });
                         continue;
                     }
                 }
 
                 StateKind::Other(trb_type) if trb_type as u8 == trb.trb_type() => {
                     let state = self.states.remove(index);
-                    state.finish(None);
+                    state.finish(NextEventTrb { event_trb: trb, src_trb: None });
                     return;
                 }
 
@@ -676,19 +674,16 @@ impl<const N: usize> IrqReactor<N> {
     fn acknowledge_failed_transfer_trbs(&mut self, trb: Trb) {
         let mut index = 0;
 
-        loop {
+        while index < self.states.len() {
             if !self.states[index].is_isoch_or_vf {
                 index += 1;
-                if index >= self.states.len() {
-                    break;
-                }
                 continue;
             }
             let state = self.states.remove(index);
-            state.finish(Some(NextEventTrb {
+            state.finish(NextEventTrb {
                 event_trb: trb.clone(),
                 src_trb: None,
-            }));
+            });
         }
     }
     /// Checks if an event TRB is a Host Controller Event, with the completion code Event Ring
@@ -718,12 +713,6 @@ impl<const N: usize> IrqReactor<N> {
     }
 }
 
-struct FutureState {
-    message: Arc<Mutex<Option<NextEventTrb>>>,
-    is_isoch_or_vf: bool,
-    state_kind: StateKind,
-}
-
 pub struct EventDoorbell {
     dbs: Arc<Mutex<&'static mut [Doorbell]>>,
     index: usize,
@@ -744,57 +733,6 @@ impl EventDoorbell {
         trace!("Ring doorbell {} with data {}", self.index, self.data);
         self.dbs.lock().unwrap()[self.index].write(self.data);
         trace!("Doorbell was rung.");
-    }
-}
-
-enum EventTrbFuture {
-    Pending {
-        state: FutureState,
-        sender: Sender<State>,
-        doorbell_opt: Option<EventDoorbell>,
-    },
-    Finished,
-}
-
-impl Future for EventTrbFuture {
-    type Output = NextEventTrb;
-
-    fn poll(self: Pin<&mut Self>, context: &mut task::Context) -> task::Poll<Self::Output> {
-        let this = self.get_mut();
-        trace!("Start poll!");
-        let message = match this {
-            &mut Self::Pending {
-                ref state,
-                ref sender,
-                ref mut doorbell_opt,
-            } => match state.message.lock().unwrap().take() {
-                Some(message) => message,
-
-                None => {
-                    // Register state with IRQ reactor
-                    trace!("Send state {:X?}", state.state_kind);
-                    sender
-                        .send(State {
-                            message: Arc::clone(&state.message),
-                            is_isoch_or_vf: state.is_isoch_or_vf,
-                            kind: state.state_kind,
-                            waker: context.waker().clone(),
-                        })
-                        .expect("IRQ reactor thread unexpectedly stopped");
-                    kick_reactor();
-
-                    // Doorbell must be rung after sending state
-                    if let Some(doorbell) = doorbell_opt.take() {
-                        doorbell.ring();
-                    }
-                    return task::Poll::Pending;
-                }
-            },
-            &mut Self::Finished => panic!("Polling finished EventTrbFuture again."),
-        };
-        trace!("finished!");
-        *this = Self::Finished;
-        task::Poll::Ready(message)
     }
 }
 
@@ -833,61 +771,62 @@ impl<const N: usize> Xhci<N> {
 
         Some(function(ring_ref))
     }
+    // Enqueue the waiter synchronously. An active endpoint can consume
+    // a TRB as soon as it has the right cycle bit, even before a doorbell.
+    fn listen(
+        &self,
+        kind: StateKind,
+        is_isoch_or_vf: bool,
+    ) -> impl Future<Output = NextEventTrb> + Send + Sync + 'static {
+        let (reply, receiver) = oneshot::channel();
+        self.irq_reactor_sender
+            .send(State { kind, reply, is_isoch_or_vf })
+            .expect("IRQ reactor thread unexpectedly stopped");
+        kick_reactor();
+        async move { receiver.await.expect("IRQ reactor dropped a pending event") }
+    }
+
     pub fn next_transfer_event_trb(
         &self,
         ring_id: RingId,
-        ring: &Ring,
-        first_trb: &Trb,
-        last_trb: &Trb,
+        ring: &mut Ring,
+        first: usize,
+        last: usize,
         doorbell: EventDoorbell,
     ) -> impl Future<Output = NextEventTrb> + Send + Sync + 'static {
-        if !last_trb.is_transfer_trb() {
-            panic!("Invalid TRB type given to next_transfer_event_trb(): {} (TRB {:?}. Expected transfer TRB.", last_trb.trb_type(), last_trb)
-        }
-
-        let is_isoch_or_vf = last_trb.trb_type() == TrbType::Isoch as u8;
-        let first_phys_ptr = ring.trb_phys_ptr(self.cap.ac64(), first_trb);
-        let last_phys_ptr = ring.trb_phys_ptr(self.cap.ac64(), last_trb);
-        EventTrbFuture::Pending {
-            state: FutureState {
-                is_isoch_or_vf,
-                state_kind: StateKind::Transfer {
-                    ring_id,
-                    first_phys_ptr,
-                    last_phys_ptr,
-                },
-                message: Arc::new(Mutex::new(None)),
+        let last_trb = &ring.trbs[last];
+        assert!(last_trb.is_transfer_trb());
+        let ac64 = self.cap.ac64();
+        let future = self.listen(
+            StateKind::Transfer {
+                ring_id,
+                first_phys_ptr: ring.trb_phys_ptr(ac64, &ring.trbs[first]),
+                last_phys_ptr: ring.trb_phys_ptr(ac64, last_trb),
             },
-            sender: self.irq_reactor_sender.clone(),
-            doorbell_opt: Some(doorbell),
-        }
+            last_trb.trb_type() == TrbType::Isoch as u8,
+        );
+        ring.trbs[first].publish();
+        doorbell.ring();
+        future
     }
+
     pub fn next_command_completion_event_trb(
         &self,
-        command_ring: &Ring,
-        trb: &Trb,
+        ring: &mut Ring,
+        index: usize,
         doorbell: EventDoorbell,
     ) -> impl Future<Output = NextEventTrb> + Send + Sync + 'static {
-        trace!(
-            "Sending command at phys_ptr {:X}",
-            command_ring.trb_phys_ptr(self.cap.ac64(), trb)
+        let trb = &ring.trbs[index];
+        assert!(trb.is_command_trb());
+        let future = self.listen(
+            StateKind::CommandCompletion { phys_ptr: ring.trb_phys_ptr(self.cap.ac64(), trb) },
+            false,
         );
-        if !trb.is_command_trb() {
-            panic!("Invalid TRB type given to next_command_completion_event_trb(): {} (TRB {:?}. Expected command TRB.", trb.trb_type(), trb)
-        }
-        EventTrbFuture::Pending {
-            state: FutureState {
-                // This is only possible for transfers if they are isochronous, or for Force Event TRBs (virtualization).
-                is_isoch_or_vf: false,
-                state_kind: StateKind::CommandCompletion {
-                    phys_ptr: command_ring.trb_phys_ptr(self.cap.ac64(), trb),
-                },
-                message: Arc::new(Mutex::new(None)),
-            },
-            sender: self.irq_reactor_sender.clone(),
-            doorbell_opt: Some(doorbell),
-        }
+        ring.trbs[index].publish();
+        doorbell.ring();
+        future
     }
+
     pub fn next_misc_event_trb(
         &self,
         trb_type: TrbType,
@@ -903,14 +842,6 @@ impl<const N: usize> Xhci<N> {
         if !valid_trb_types.contains(&(trb_type as u8)) {
             panic!("Invalid TRB type given to next_misc_event_trb(): {:?}. Only event TRB types that are neither transfer events or command completion events can be used.", trb_type)
         }
-        EventTrbFuture::Pending {
-            state: FutureState {
-                is_isoch_or_vf: false,
-                state_kind: StateKind::Other(trb_type),
-                message: Arc::new(Mutex::new(None)),
-            },
-            sender: self.irq_reactor_sender.clone(),
-            doorbell_opt: None,
-        }
+        self.listen(StateKind::Other(trb_type), false)
     }
 }
