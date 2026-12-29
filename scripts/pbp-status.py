@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Get Pinebook Pro diagnostics over Wi-Fi when only UART input works.
 
-Requires an idle, logged-in Ion console on the full image. No login, reset,
-or service changes. The serial daemon must already own the board UART.
+Requires an idle, logged-in Ion console and the full image or pbp-report.
+No login, reset or service changes. The serial daemon must own the board UART.
 """
 import argparse
 import hashlib
@@ -18,6 +18,7 @@ import time
 REDOX = Path(__file__).resolve().parents[1] / "redox"
 EXPECTED = {
     "status": b"Redox ",
+    "native": b"Redox ",
     "profiled": b"0:Found no CPUs with profiling enabled, exiting",
     "static": b"0:Name: ",
     "dynamic": b"0:Name: ",
@@ -51,10 +52,14 @@ def command(board, host, port, marker):
     return f"""bash -c '{checks}' | python3 -c "{sender}"\r""".encode()
 
 
+def native_command(board, host, port, marker):
+    return f"/usr/bin/pbp-report {board}:{port} {host} {marker}\r".encode()
+
+
 def test_command(board, host, port, marker, data, name):
     # The expected digest goes over the physical console. The network
     # peer cannot select which program runs or supply command arguments.
-    if name not in EXPECTED or name == "status" or not data:
+    if name not in EXPECTED or name in ("status", "native") or not data:
         raise ValueError("Expected a known, nonempty diagnostic")
     digest = hashlib.sha256(data).hexdigest()
     argv = "[p,p+'.data']" if name == "profiled" else "[p]"
@@ -102,10 +107,12 @@ def receive(stream, marker, name="status"):
 def query(board, host, fifo, name="status", data=None):
     port = 20000 + secrets.randbelow(30000)
     marker = secrets.token_hex(12)
-    if name != "status":
-        line = test_command(board, host, port, marker, data, name)
-    else:
+    if name == "native":
+        line = native_command(board, host, port, marker)
+    elif name == "status":
         line = command(board, host, port, marker)
+    else:
+        line = test_command(board, host, port, marker, data, name)
     fd = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
     try:
         if not stat.S_ISFIFO(os.fstat(fd).st_mode):
@@ -127,7 +134,7 @@ def query(board, host, fifo, name="status", data=None):
             continue
         with conn:
             conn.settimeout(25)
-            if name != "status":
+            if name not in ("status", "native"):
                 conn.sendall(data)
             with conn.makefile("rb") as stream:
                 return receive(stream, marker, name)
@@ -140,6 +147,8 @@ if __name__ == "__main__":
     parser.add_argument("--fifo", type=Path, default=Path.home() / ".cache/pbp-serial/in.fifo")
     parser.add_argument("--redox", type=Path, default=REDOX, help="generated build checkout")
     tests = parser.add_mutually_exclusive_group()
+    tests.add_argument("--native", action="store_true",
+                       help="request a read-only report using the optional standalone pbp-report")
     tests.add_argument("--test-profiled", action="store_true",
                         help="test staged profiled in a temporary directory on a non-profiling kernel")
     tests.add_argument("--test-runtime", action="store_true",
@@ -155,7 +164,9 @@ if __name__ == "__main__":
     args = parser.parse_args()
     endpoint = args.board, args.host, args.fifo
     try:
-        if args.test_go:
+        if args.native:
+            print(query(*endpoint, "native"), end="")
+        elif args.test_go:
             from runtime_probes import build_go_probe
 
             with tempfile.TemporaryDirectory() as directory:

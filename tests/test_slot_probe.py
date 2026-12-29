@@ -30,6 +30,24 @@ def serial(action, running, detail, default, extra=""):
 
 
 class SlotProbeTests(unittest.TestCase):
+    def test_manual_confirmation_needs_both_boot_records(self):
+        probe = SlotProbe(REPORT, 2, manual=True)
+        self.assertIn(b"redox-slot mark-good", probe.command())
+        action = "trial boot, 1 more after this"
+        before = serial(action, "B", " (trial boot, not confirmed yet)", "A",
+                        "next boot: trial of slot B (1 boots left)\n")
+        after = serial(action, "B", " (trial boot, confirmed)", "B")
+        data = (before.replace(b"PBP_SLOTS_END", b"PBP_CHECKED").replace(b"PBP_SLOTS", b"PBP_PENDING")
+                + b"redox-slot: slot B confirmed, it is the default now\n" + after)
+        self.assertTrue(probe.verify(data)["manual_confirmation"])
+        for bad in [after, data.replace(b"default: slot A", b"default: slot B"),
+                    data.replace(b"not confirmed yet", b"confirmed"), data.replace(b"1 boots", b"0 boots"),
+                    data.replace(b"slot B confirmed", b"slot A confirmed")]:
+            with self.assertRaises(ValueError):
+                probe.verify(bad)
+        with self.assertRaises(ValueError):
+            SlotProbe(REPORT, 2, switch=True, manual=True)
+
     def test_map_sfdisk_to_zero_based_redox_partitions(self):
         for path, node, index in [("disk.img", "disk.img3", 2), ("/tmp/p1", "/tmp/p1p4", 3),
                                   ("a b", "a b1", 0)]:

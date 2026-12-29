@@ -39,14 +39,16 @@ def other(slot):
 
 
 def status(text, path, default, filesystems, running=None, confirmed=False, remaining=0,
-           failed=None):
+           failed=None, pending=False):
     expected = [f"disk: {path}", f"default: slot {default}"]
     if running:
         suffix = " (trial boot, confirmed)" if confirmed else ""
+        if pending:
+            suffix = " (trial boot, not confirmed yet)"
         expected.append(f"running: slot {running}{suffix}")
     else:
         expected.append("running: not booted from a slot on this disk")
-    if remaining:
+    if remaining or pending:
         expected.append(f"next boot: trial of slot {other(default)} ({remaining} boots left)")
     if failed:
         expected.append(f"last trial that did not confirm: slot {failed}")
@@ -95,7 +97,7 @@ def interrupt_boot(command, env, log, expect, timeout):
 
 class SlotProbe:
     def __init__(self, report, slot, switch=False, peer=None, peer_slot=None, rollback=False,
-                 readonly=False):
+                 readonly=False, manual=False):
         if rollback and (switch or not 1 <= report["slots"]["trial_attempts"] <= 3):
             raise ValueError("Rollback test needs 1 to 3 trial boots and no menu switch")
         self.rollback = rollback
@@ -109,6 +111,9 @@ class SlotProbe:
         if readonly and (switch or rollback or not self.tries):
             raise ValueError("Read-only test needs an automatic trial")
         self.trial = bool(self.tries and not switch and not rollback and not readonly)
+        if manual and not self.trial:
+            raise ValueError("Manual confirmation needs an active trial boot")
+        self.manual = manual
         self.running = other(self.default) if self.trial or (switch and not self.tries) else self.default
         self.disk_id = report["slots"]["disk_id"]
         self.root = self.filesystems[self.running]
@@ -149,6 +154,9 @@ class SlotProbe:
     def command(self):
         cmd = ("printf '%s_%s\\n' PBP SLOTS && redox-slot status && "
                "printf '%s_%s\\n' PBP SLOTS_END && ")
+        if self.manual:
+            cmd = ("printf '%s_%s\\n' PBP PENDING && redox-slot status && "
+                   "printf '%s_%s\\n' PBP CHECKED && redox-slot mark-good && " + cmd)
         if self.peer:
             # Deliberate failure on the snapshot of the other disk. Check
             # both the error reason and the unchanged peer's slot record.
@@ -174,6 +182,14 @@ class SlotProbe:
             raise ValueError("Loader did not select the expected slot, filesystem and ESP")
         if text.count("\nPBP_SLOTS\n") != 1 or text.count("\nPBP_SLOTS_END\n") != 1:
             raise ValueError("Missing slot report")
+        if self.manual:
+            before = text.partition("\nPBP_SLOTS\n")[0]
+            _, start, report = before.partition("\nPBP_PENDING\n")
+            report, end, result = report.partition("\nPBP_CHECKED\n")
+            if not start or not end or f"redox-slot: slot {self.running} confirmed" not in result:
+                raise ValueError("Missing manual confirmation")
+            status(report, self.path, self.default, self.filesystems, self.running,
+                   remaining=self.tries - 1, pending=True)
         local, _, peer = text.split("\nPBP_SLOTS\n")[1].partition("\nPBP_SLOTS_END\n")
         status(local, self.path, self.running if self.trial else self.default, self.filesystems,
                self.running, self.trial, self.tries if self.switch or self.readonly else 0,
@@ -187,6 +203,6 @@ class SlotProbe:
             status(peer.split("\nPBP_PEER_END\n")[0], self.peer_path, slots["default"].upper(),
                    roots(self.peer), remaining=slots["trial_attempts"])
         return dict(disk=self.path, running=self.running, filesystem=self.root,
-                    trial_confirmed=self.trial, menu_switch=self.switch,
+                    trial_confirmed=self.trial, manual_confirmation=self.manual, menu_switch=self.switch,
                     peer_refused=self.peer_path, interrupted_attempts=self.tries if self.rollback else 0,
                     readonly_fallback=self.readonly)

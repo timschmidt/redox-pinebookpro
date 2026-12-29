@@ -39,7 +39,7 @@ class BoardStatus(unittest.TestCase):
     def test_board_commands_are_single_lines(self):
         args = ("10.42.0.139", "10.42.0.1", 24000, "tag")
         cases = [STATUS["command"](*args)]
-        for name in STATUS["EXPECTED"].keys() - {"status"}:
+        for name in STATUS["EXPECTED"].keys() - {"status", "native"}:
             staged = (f"--check-{name} PBP_{name.upper()}_OK".encode()
                       if name in ("wake", "timeout") else b"staged")
             test = STATUS["test_command"](*args, staged, name)
@@ -57,6 +57,15 @@ class BoardStatus(unittest.TestCase):
             self.assertEqual(len(cmd.splitlines()), 1)
             program = cmd.split(b'python3 -c "', 1)[1].removesuffix(b'"\r')
             compile(program, "<board>", "exec")
+
+    def test_native_report_sends_no_program(self):
+        args = ("10.42.0.139", "10.42.0.1", 24000, "a" * 24)
+        self.assertEqual(STATUS["native_command"](*args),
+                         b"/usr/bin/pbp-report 10.42.0.139:24000 10.42.0.1 " + b"a" * 24 + b"\r")
+        with self.assertRaises(ValueError):
+            STATUS["test_command"](*args, b"staged", "native")
+        data = b"Redox redox\n[power/thermal]\n"
+        self.assertEqual(STATUS["receive"](io.BytesIO(report(data)), "tag", "native"), data.decode())
 
     def test_older_daemons_cannot_start_during_wake_check(self):
         for name in ("wake", "timeout"):

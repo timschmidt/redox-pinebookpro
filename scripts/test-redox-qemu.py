@@ -309,6 +309,8 @@ def main():
                        help="install a separate fresh root on a private A/B copy and boot it")
     parser.add_argument("--stage-first", action="store_true",
                         help="use stage, verify and explicitly schedule the --install-test trial")
+    parser.add_argument("--manual-confirm", action="store_true",
+                        help="expect an unconfirmed diagnostic trial, then mark it good explicitly")
     parser.add_argument("--interrupt-copy", action="store_true",
                         help="interrupt --migration-test after the GPT change, then resume")
     scenario = parser.add_mutually_exclusive_group()
@@ -337,6 +339,8 @@ def main():
         parser.error("--interrupt-copy needs --migration-test")
     if args.stage_first and not args.install_test:
         parser.error("--stage-first needs --install-test")
+    if args.manual_confirm and not (args.install_test or args.slot_test):
+        parser.error("--manual-confirm needs --install-test or --slot-test")
     if (args.slot_rollback or args.migration_test or args.install_test) and (args.gdb_port or args.gdb_pipe):
         parser.error("Multi-boot checks run unattended and cannot use a debugger")
     if (args.slot_test or args.migration_test or args.install_test) and args.disk != "nvme":
@@ -414,7 +418,8 @@ def boot(args, *, change=None):
             command += ["-drive", f"if=none,id=peer,file={path},format=raw,snapshot=on",
                         "-device", f"nvme,drive=peer,serial=PBP0002,addr=0x{peer_slot:x},bootindex=2"]
         slot_probe = SlotProbe(metadata(args.image), args.pci_slot, args.slot_switch,
-                               peer, peer_slot, args.slot_rollback, args.slot_readonly)
+                               peer, peer_slot, args.slot_rollback, args.slot_readonly,
+                               manual=args.manual_confirm)
     if args.virtio_gpu:
         slots["gpu"] = next(free)
         command += ["-device", f"virtio-gpu-pci,addr=0x{slots['gpu']:x}"]

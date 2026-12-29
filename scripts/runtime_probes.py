@@ -10,6 +10,19 @@ PROBES = ("static", "dynamic", "unwind")
 QEMU_PROBES = ("irq",)
 
 
+def build_report(redox, directory):
+    """Build the standalone, read-only report tool for a diagnostic slot."""
+    prefix = redox / "prefix" / TARGET / "sysroot/bin"
+    env = dict(os.environ, PATH=str(prefix) + os.pathsep + os.environ["PATH"])
+    binary = directory / "pbp-report"
+    subprocess.run([prefix / "rustc", "--edition=2024", "--target", TARGET,
+                    "-Ctarget-feature=+crt-static", "-Cpanic=abort", "-Copt-level=s",
+                    "-Cstrip=symbols", f"-Clinker={prefix / (TARGET + '-gcc')}",
+                    "-Clink-arg=-lgcc", ROOT / "tools/pbp-report.rs", "-o", binary],
+                   env=env, check=True)
+    return binary
+
+
 def build_go_probe(redox, directory):
     """Use Cookbook's host compiler with the Redox port, never the system Go."""
     goroot = (redox / "recipes/wip/dev/lang/go/target/x86_64-unknown-linux-gnu"

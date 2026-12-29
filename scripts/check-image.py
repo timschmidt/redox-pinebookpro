@@ -4,7 +4,6 @@ import argparse
 import json
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import tempfile
 
@@ -72,7 +71,8 @@ def prepare_runtime(redox, image, offset, tool, output, *, irq=False):
     with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
         directory = Path(tmp)
         candidate = directory / "probe.img"
-        shutil.copyfile(image, candidate)
+        subprocess.run(["cp", "--reflink=auto", "--sparse=always", "--", image, candidate],
+                       check=True)
         for kind in (QEMU_PROBES if irq else PROBES):
             binary = build_probe(redox, kind, directory)
             guest = f"/usr/bin/port-check-{kind}"
@@ -84,6 +84,38 @@ def prepare_runtime(redox, image, offset, tool, output, *, irq=False):
         os.link(candidate, output)
 
 
+def prepare_trial(redox, image, offset, tool, output):
+    """Create a diagnostic copy that leaves the fallback selected until mark-good."""
+    from runtime_probes import build_report
+
+    output = output.absolute()
+    if output.exists() or output.is_symlink():
+        raise ValueError("Choose an unused path for the diagnostic trial")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
+        directory = Path(tmp)
+        candidate = directory / "trial.img"
+        subprocess.run(["cp", "--reflink=auto", "--sparse=always", "--", image, candidate],
+                       check=True)
+        binary = build_report(redox, directory)
+        service = "/usr/lib/init.d/35_redox-slot-good.service"
+        unit = directory / "unit"
+        redoxfs(tool, candidate, offset, "get", service, unit)
+        original = unit.read_text()
+        if original.count('args = ["mark-good"]') != 1 or 'cmd = "redox-slot"' not in original:
+            raise ValueError("Unrecognised slot confirmation unit")
+        unit.write_text(original[original.index("[unit]"):]
+                        .replace("Confirm A/B system slot", "Report A/B system slot for manual confirmation")
+                        .replace('args = ["mark-good"]', 'args = ["status"]'))
+        for op, guest, src in [("create-exec", "/usr/bin/pbp-report", binary),
+                               ("put", service, unit)]:
+            redoxfs(tool, candidate, offset, op, guest, src)
+            copy = directory / "verified"
+            redoxfs(tool, candidate, offset, "get", guest, copy)
+            compare(copy, src, guest)
+        os.link(candidate, output)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--redox", type=Path, default=ROOT / "redox")
@@ -92,6 +124,8 @@ def main():
     probe = parser.add_mutually_exclusive_group()
     probe.add_argument("--runtime-copy", type=Path, help="create a diagnostic copy at this new path")
     probe.add_argument("--irq-copy", type=Path, help="create a QEMU-only interrupt test copy")
+    probe.add_argument("--trial-copy", type=Path,
+                       help="add pbp-report to a copy and require manual trial confirmation")
     args = parser.parse_args()
     redox = args.redox.resolve()
     image = args.image or redox / "build/aarch64" / args.profile / "harddrive.img"
@@ -105,6 +139,8 @@ def main():
         prepare_runtime(redox, image, offsets["REDOX"], tool, args.runtime_copy)
     if args.irq_copy:
         prepare_runtime(redox, image, offsets["REDOX"], tool, args.irq_copy, irq=True)
+    if args.trial_copy:
+        prepare_trial(redox, image, offsets["REDOX"], tool, args.trial_copy)
     print(json.dumps(hashes, indent=2, sort_keys=True))
 
 

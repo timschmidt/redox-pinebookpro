@@ -523,6 +523,11 @@ host. The protocol is plaintext. The host requests a fixed set of
 diagnostics and checks a per-run marker and length. Output can contain
 device names and filesystem IDs. Keep it local.
 
+For a desktop trial without Python or Bash, see the
+[manual confirmation procedure](docs/diagnostic-trial.md). It includes
+the `--trial-copy` image, the QEMU check and a Rust status reporter
+invoked with `scripts/pbp-status.py --native`.
+
 With the full image's normal non-profiling kernel and the rebuilt
 `profiled` staged locally, run `scripts/pbp-status.py --test-profiled`.
 The board checks the received binary against its SHA-256 sent over
