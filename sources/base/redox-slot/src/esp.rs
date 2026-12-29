@@ -82,30 +82,9 @@ impl Esp {
         f.flush().map_err(fat_err)
     }
 
-    /// Remove `KEY=...` lines from the bootloader's extra environment.
-    pub fn remove_env(&self, key: &str) -> io::Result<bool> {
-        let Some(old) = self.read(ENV_PATH)? else {
-            return Ok(false);
-        };
-        let text = String::from_utf8_lossy(&old);
-        let prefix = format!("{key}=");
-        let kept: String = text
-            .lines()
-            .filter(|l| !l.trim_start().starts_with(&prefix))
-            .map(|l| format!("{l}\n"))
-            .collect();
-        if kept.len() == old.len() {
-            return Ok(false);
-        }
-        let mut f = self
-            .fs
-            .root_dir()
-            .open_file(ENV_PATH)
-            .map_err(fat_err)?;
-        f.write_all(kept.as_bytes()).map_err(fat_err)?;
-        f.truncate().map_err(fat_err)?;
-        f.flush().map_err(fat_err)?;
-        Ok(true)
+    pub fn disk_id(&self) -> io::Result<Option<crate::identity::Id>> {
+        let env = self.read(ENV_PATH)?.unwrap_or_default();
+        crate::identity::from_env(&env).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
     }
 
     pub fn unmount(self) -> io::Result<()> {

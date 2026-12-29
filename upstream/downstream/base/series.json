@@ -1,6 +1,6 @@
 {
   "base": "9aa20b1a39cdbc55b7db23a798ef16e97ea1a198",
-  "tree": "e262244940cfaa3f279f82d95964ba55ff09acdd",
+  "tree": "978f4db7df2216b5128c25f28754a2a4bb58048b",
   "patches": [
     {
       "file": "001-hwd-only-start-pcid-when-the-device-tree-has-an-ecam-pci-host.patch",
@@ -1898,6 +1898,12 @@
       "file": "311-rk3399-fusb302-pd-sink.patch",
       "source": [
         "7a4b0f982451408d6d4fa909f55f2b62867475ed"
+      ]
+    },
+    {
+      "file": "312-slot-boot-disk.patch",
+      "source": [
+        "d570a6c048d65dcbbabe3720d341a5a968068a14"
       ]
     }
   ]

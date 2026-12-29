@@ -316,6 +316,7 @@ Base `9aa20b1a39cdbc55b7db23a798ef16e97ea1a198`. [Replay manifest](series.json).
 | [309](309-battery-design-limit.patch) | Qualify charge readings against the monitored battery (Codex) | 8cc10a21e |
 | [310](310-typec-sink-policy.patch) | Validate the connector and report USB-C current limits (Codex) | 86617b425 |
 | [311](311-rk3399-fusb302-pd-sink.patch) | Add an opt-in 5 V USB PD sink with a simulated FUSB302B (Codex) | 7a4b0f982 |
+| [312](312-slot-boot-disk.patch) | Match the A/B boot disk when two media are present (Codex) | d570a6c04 |
 
 ### Review note for 298
 
@@ -502,3 +503,17 @@ replies, suspend and controller errors. The AArch64 daemon built in
 release mode. A six-core QEMU boot of the resulting minimal image
 passed. QEMU has no FUSB302. Check bus timing, the analyzer trace and
 VBUS on the board before considering wider use.
+
+### Review note for 312
+
+Please review the ESP marker and legacy behavior in redox-slot.
+An optional REDOX_SLOT_DISK in redox/env follows the existing
+bootloader environment path. The status, install and mark-good
+commands can now distinguish which disk the slot letter refers to.
+Existing installations can still boot with a single untagged ESP.
+
+The identity tests cover duplicate IDs, reversed enumeration,
+malformed tags and preserving overrides at migration. With two
+NVMe disks in AArch64 QEMU, a trial on the second disk confirmed B
+and an explicit mark-good on the first disk was refused. Migration
+on physical hardware has not been exercised with this change.

@@ -21,6 +21,7 @@ macro_rules! say {
 mod copy;
 mod esp;
 mod gpt;
+mod identity;
 mod part;
 mod state;
 
@@ -70,7 +71,8 @@ commands:
                               --if-requested: only when REDOX_AB_MIGRATE is
                               set (to 1, or to dry-run)
 
-DISK: the whole disk, e.g. /scheme/disk.emmc/0 (default: found by itself)";
+DISK: the whole disk, e.g. /scheme/disk.emmc/0 (default: match the boot ESP).
+      install and mark-good require the running system's disk.";
 
 /// Paths of the running system that `install` copies into the new slot.
 const KEEP: &[&str] = &[
@@ -214,6 +216,18 @@ fn running_slot() -> Option<Slot> {
     boot_env("REDOX_SLOT").and_then(|s| Slot::parse(&s))
 }
 
+fn boot_target() -> Result<identity::Target> {
+    if running_slot().is_none() {
+        return Ok(identity::Target::Any);
+    }
+    let id = boot_env(identity::KEY).as_deref().map(identity::parse).transpose()?;
+    Ok(identity::Target::Boot(id))
+}
+
+fn trial_boot() -> bool {
+    boot_env("REDOX_SLOT_TRIAL").as_deref() == Some("1")
+}
+
 fn random_guid() -> Result<[u8; 16]> {
     use std::io::Read;
     let mut g = [0u8; 16];
@@ -331,25 +345,43 @@ impl SlotDisk {
     }
 }
 
-/// The disk given, or the one whose boot partition has a slot state.
+/// An SD card and the internal disk can both have slots. Enumeration order
+/// has no relationship to the firmware's boot order.
 fn slot_disk(disk: Option<PathBuf>) -> Result<SlotDisk> {
     if let Some(disk) = disk {
         return Ok(SlotDisk { disk });
     }
+    let mut candidates = Vec::new();
     for disk in whole_disks() {
         let sd = SlotDisk { disk };
-        if sd.state().is_ok() {
-            return Ok(sd);
+        let Ok(esp) = sd.esp(false) else { continue };
+        if matches!(esp.slot_state(), Ok(Some(_))) {
+            let id = esp.disk_id().map_err(|e| format!("{}: {e}", sd.disk.display()))?;
+            candidates.push((sd, id));
         }
     }
-    Err("no disk with A/B system slots found".into())
+    boot_target()?.select(candidates).map_err(str::to_string)
+}
+
+fn matches_boot(sd: &SlotDisk) -> Result<bool> {
+    Ok(boot_target()?.matches(sd.esp(false)?.disk_id().map_err(|e| e.to_string())?))
+}
+
+/// Even with --disk, the running slot only identifies a partition on
+/// the boot disk. On another disk the same letter can mean anything.
+fn running_disk(disk: Option<PathBuf>) -> Result<SlotDisk> {
+    let sd = slot_disk(disk)?;
+    if !matches_boot(&sd)? {
+        return Err(format!("{}: not the boot disk", sd.disk.display()));
+    }
+    Ok(sd)
 }
 
 fn status(disk: Option<PathBuf>) -> Result<()> {
     let sd = slot_disk(disk)?;
     let state = sd.state()?;
-    let running = running_slot();
-    let trial = boot_env("REDOX_SLOT_TRIAL").is_some();
+    let running = if matches_boot(&sd)? { running_slot() } else { None };
+    let trial = trial_boot();
     say!("disk: {}", sd.disk.display());
     match running {
         Some(s) => say!(
@@ -360,7 +392,7 @@ fn status(disk: Option<PathBuf>) -> Result<()> {
                 (false, _) => "",
             }
         ),
-        None => say!("running: not booted from a slot"),
+        None => say!("running: not booted from a slot on this disk"),
     }
     say!("default: slot {}", state.default);
     if let Some(t) = state.try_slot {
@@ -433,9 +465,15 @@ fn mark_good(disk: Option<PathBuf>) -> Result<()> {
         say!("redox-slot: not booted from a slot");
         return Ok(());
     };
-    let sd = slot_disk(disk)?;
+    let sd = running_disk(disk)?;
+    if !trial_boot() {
+        return Ok(());
+    }
     let mut state = sd.state()?;
     if state.try_slot != Some(running) {
+        if state.default != running {
+            return Err("trial no longer matches the boot partition".into());
+        }
         confirm_to_kernel();
         return Ok(());
     }
@@ -512,8 +550,11 @@ fn install(disk: Option<PathBuf>, args: &[String]) -> Result<()> {
     let keep = !args.iter().any(|a| a == "--no-keep");
     let running = running_slot().ok_or("not booted from a slot: cannot tell which one is free")?;
     let target = running.other();
-    let sd = slot_disk(disk)?;
+    let sd = running_disk(disk)?;
     let mut state = sd.state()?;
+    if trial_boot() && state.default != running {
+        return Err("confirm the trial before replacing the fallback slot".into());
+    }
 
     let src = open_image(Path::new(image))?;
     let mut src_fs = pollster::block_on(FileSystem::open(src, None, None, false))
@@ -607,11 +648,12 @@ fn boot_put(disk: Option<PathBuf>, args: &[String]) -> Result<()> {
     };
     let path = path.trim_start_matches('/');
     let data = fs::read(file).map_err(|e| format!("{file}: {e}"))?;
-    let esp = slot_disk(disk.clone())?.esp(true)?;
+    let sd = slot_disk(disk)?;
+    let esp = sd.esp(true)?;
     esp.write(path, &data).map_err(|e| format!("{path}: {e}"))?;
     esp.unmount().map_err(|e| format!("{path}: {e}"))?;
     // Read it back through a fresh mount: what the firmware will see.
-    let back = slot_disk(disk)?
+    let back = sd
         .esp(false)?
         .read(path)
         .map_err(|e| format!("{path}: reading back: {e}"))?;
@@ -697,15 +739,18 @@ fn migrate(disk: Option<PathBuf>, args: &[String]) -> Result<()> {
     for d in candidates {
         let Ok(mut whole) = Part::open(&d, 0, None, !dry) else { continue };
         let Ok(gpt) = Gpt::read(&mut whole) else { continue };
+        let mut root = None;
         for (i, e) in gpt.entries.iter().enumerate().filter(|(_, e)| e.is_used()) {
             let Ok(part) = whole.slice(e.start_bytes(), e.len_bytes()) else { continue };
             if redoxfs_header(&part).is_some_and(|h| uuid_string(&h.uuid()) == uuid) {
-                found = Some((d.clone(), whole, gpt.clone(), i));
-                break;
+                if found.is_some() || root.is_some() {
+                    return Err(format!("more than one partition matches RedoxFS {uuid}"));
+                }
+                root = Some(i);
             }
         }
-        if found.is_some() {
-            break;
+        if let Some(i) = root {
+            found = Some((d, whole, gpt, i));
         }
     }
     let (disk, mut whole, mut gpt, root_i) = found.ok_or_else(|| format!("RedoxFS {uuid} not found"))?;
@@ -714,10 +759,20 @@ fn migrate(disk: Option<PathBuf>, args: &[String]) -> Result<()> {
         return Err("unsupported layout: expected the boot partition first and the root second".into());
     }
     let esp = Esp::open(part_at(&whole, &gpt.entries[0])?).map_err(|e| e.to_string())?;
+    // Validate the old environment before changing either filesystem.
+    let id = u128::from_be_bytes(gpt.entries[0].unique_guid);
+    let old_env = esp.read(esp::ENV_PATH).map_err(|e| e.to_string())?.unwrap_or_default();
+    let new_env = identity::migrated_env(&old_env, id)?;
+    let finish = || -> Result<()> {
+        if new_env != old_env {
+            esp.write(esp::ENV_PATH, &new_env).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    };
     if esp.slot_state().map_err(|e| e.to_string())?.is_some() {
         say!("redox-slot: the disk has A/B slots already");
         if !dry {
-            esp.remove_env("REDOX_AB_MIGRATE").map_err(|e| e.to_string())?;
+            finish()?;
             esp.unmount().map_err(|e| e.to_string())?;
         }
         return Ok(());
@@ -802,7 +857,7 @@ fn migrate(disk: Option<PathBuf>, args: &[String]) -> Result<()> {
     drop(fs_a);
 
     esp.store_slot_state(&SlotState::new(Slot::A)).map_err(|e| e.to_string())?;
-    esp.remove_env("REDOX_AB_MIGRATE").map_err(|e| e.to_string())?;
+    finish()?;
     esp.unmount().map_err(|e| e.to_string())?;
     whole.sync().map_err(|e| e.to_string())?;
     say!("redox-slot: done: slot A is the default, slot B holds a copy");
