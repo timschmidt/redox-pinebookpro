@@ -167,6 +167,11 @@ RAM-backed variant. Either loader toggles live mode with `l` at its prompt.
 
 ### Boot-test an image without the board
 
+For the [two-cycle PSCI suspend regression](docs/light-sleep.md#firmware-suspend-in-qemu)
+use the separate QEMU EL3 firmware. The kernel reached its physical
+resume entry and restarted all five secondary CPUs in that test.
+Pinebook Pro wake remains an attended hardware check.
+
 Install QEMU's AArch64 system emulator and AArch64 EDK II firmware.
 Run from the checkout root, changing the firmware path for your host.
 Use a fresh, unmodified test image with the build's default login.

@@ -18,6 +18,7 @@ import time
 
 ROOT = Path(__file__).resolve().parent.parent
 PARK_CYCLES = 2
+SUSPEND_CYCLES = 2
 TOOLCHAIN_MARKERS = (b"PBP_TOOLS_START", b"PBP_C_OK", b"PBP_CXX_OK",
                      b"PBP_RUST_OK", b"PBP_TOOLS_DONE")
 
@@ -227,6 +228,52 @@ def package_inventory(serial):
     return sorted(names)
 
 
+def suspend_command(device):
+    """Require firmware entry, a new generation and fresh block I/O twice."""
+    count = b"printf '%s_%s\\n' PBP GENERATION && cat /scheme/sys/resume_count && "
+    cycle = (b"printf mem | cat > /scheme/sys/suspend && " + count
+             + b"sleep 1 && dd if=" + device + b"p0 bs=512 count=1 of=/dev/null && "
+             + b"printf '%s_%s\\n' PBP AWAKE && ")
+    return count + cycle * SUSPEND_CYCLES
+
+
+def suspend_times(serial, cpus):
+    """Counter intervals on QEMU can be zero. Validate the entire sequence."""
+    if (cpus < 2 or b"NOTICE:  BL31:" not in serial
+            or b"using smc conduit from device tree" not in serial
+            or serial.splitlines().count(b"PBP_AWAKE") != SUSPEND_CYCLES
+            or b"stuck at stage" in serial or b"CPU_OFF timeout" in serial):
+        return None
+    for event in (b"SYSTEM_SUSPEND entry=", b"resume entry reached", b"back from SYSTEM_SUSPEND",
+                  b"suspend: resumed after "):
+        if serial.count(event) != SUSPEND_CYCLES:
+            return None
+    parts = serial.split(b"\nPBP_GENERATION\n")
+    if len(parts) != SUSPEND_CYCLES + 2:
+        return None
+    elapsed = []
+    for index, log in enumerate(parts[1:]):
+        if not log.startswith(f"{index}\n".encode()):
+            return None
+        if index:
+            transfer, done, log = log.partition(b"\nPBP_AWAKE\n")
+            if not done or b"512 bytes copied" not in transfer:
+                return None
+        if index == SUSPEND_CYCLES:
+            if b"PBP_ACCESS" not in log.splitlines():
+                return None
+            break
+        match = re.search(
+            rb"suspend: SYSTEM_SUSPEND entry=0x[1-9a-f][0-9a-f]* ctx=0x[1-9a-f][0-9a-f]*\n"
+            rb".*?suspend: resume entry reached \(0\)\n"
+            rb".*?suspend: back from SYSTEM_SUSPEND: Ok\(\(\)\)\n"
+            rb".*?suspend: resumed after (\d+) ms of counter time; (\d+) of (\d+) CPUs restarted", log, re.S)
+        if not match or int(match[2]) != cpus - 1 or int(match[3]) != cpus - 1:
+            return None
+        elapsed.append(int(match[1]))
+    return elapsed
+
+
 def park_verified(serial, cpus, missed_ipi=False, delayed_off=False):
     """Each PSCI round trip must restore every AP and leave the system awake."""
     counts = re.findall(rb"suspend: park-test: (\d+) of (\d+) CPUs restarted", serial)
@@ -314,7 +361,8 @@ def displayport_verified(log):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--image", type=Path, default=ROOT / "redox/build/aarch64/minimal/harddrive.img")
-    parser.add_argument("--firmware", type=Path, default=ROOT / ".build/firmware-local/usr/share/edk2/aarch64/QEMU_EFI.silent.fd")
+    parser.add_argument("--firmware", type=Path,
+                        help="EL3 flash.bin for --suspend-test or ordinary QEMU_EFI firmware")
     parser.add_argument("--qemu", default=os.environ.get("QEMU_AARCH64") or shutil.which("qemu-system-aarch64")
                         or str(ROOT / ".build/qemu-local/usr/bin/qemu-system-aarch64"))
     parser.add_argument("--output", type=Path, default=ROOT / ".build/redox-qemu")
@@ -348,6 +396,8 @@ def main():
                        help="park and restart all secondary CPUs twice without suspending the system")
     probe.add_argument("--desktop-test", action="store_true",
                        help="log in to the desktop image and exercise USB HID through Orbital Terminal")
+    probe.add_argument("--suspend-test", action="store_true",
+                       help="run two PSCI SYSTEM_SUSPEND cycles and NVMe checks with the QEMU EL3 ROM")
     probe.add_argument("--freeze-test", action="store_true",
                        help="exercise timer and SPI wake from bounded light sleep")
     parser.add_argument("--nvme-limits", action="store_true",
@@ -389,6 +439,9 @@ def main():
                           help="mark redox/slot read-only on a private copy and check fallback")
     parser.add_argument("--peer-image", type=Path, help="second independent A/B disk for --slot-test")
     args = parser.parse_args()
+    if args.firmware is None:
+        args.firmware = (ROOT / ".build/qemu-el3/flash.bin" if args.suspend_test else
+                         ROOT / ".build/firmware-local/usr/share/edk2/aarch64/QEMU_EFI.silent.fd")
     if not args.image.is_file() or not args.firmware.is_file():
         parser.error("image and firmware must exist")
     if args.cpus < 1:
@@ -399,6 +452,10 @@ def main():
         parser.error("--require-shared-intx needs --acpi on and a virtio GPU or NIC")
     if args.inhibit_test and not args.park_test:
         parser.error("--inhibit-test requires --park-test")
+    if args.suspend_test:
+        if args.acpi != "off" or args.gic_version != "3" or args.cpus < 2:
+            parser.error("--suspend-test requires GICv3, ACPI off and at least two CPUs")
+        args.nvme_access = True
     if args.park_test and args.cpus < 2:
         parser.error("--park-test needs at least two CPUs")
     if args.seconds is None:
@@ -456,7 +513,10 @@ def boot(args, *, change=None):
         disk += ",mqes=127,mdts=5"
     if args.peer_image or args.install_test or args.nvme_probe or args.compiler_test:
         disk += ",bootindex=1"
-    command = [args.qemu, "-machine", f"virt,gic-version={args.gic_version},virtualization=on,acpi={args.acpi}",
+    machine = f"virt,gic-version={args.gic_version},virtualization=on,acpi={args.acpi}"
+    if args.suspend_test:
+        machine += ",secure=on"
+    command = [args.qemu, "-machine", machine,
                "-cpu", "cortex-a72", "-smp", str(args.cpus), "-m", "2048", "-bios", str(args.firmware),
                "-drive", drive,
                "-device", disk, "-device", "ramfb", "-display", "none",
@@ -640,6 +700,8 @@ def boot(args, *, change=None):
                             prefix = toolchain
                         if args.nvme_access:
                             prefix = nvme_access_command(device, sibling_size)
+                            if args.suspend_test:
+                                prefix = suspend_command(device) + prefix
                         if args.nvme_probe:
                             prefix = (b"printf '%s_%s\\n' PBP DISKS && ls -1 /scheme && "
                                       b"printf '%s_%s\\n' PBP DISKS_END && ")
@@ -747,6 +809,9 @@ def boot(args, *, change=None):
     if args.inhibit_test and (clean.count(b"\nPBP_INHIBIT_OK\n") != 1
                               or clean.find(b"PBP_INHIBIT_OK") > clean.find(b"suspend: park-test:")):
         limitations.append("Missing driver suspend inhibition before CPU parking.")
+    suspended = suspend_times(clean, args.cpus) if args.suspend_test else None
+    if args.suspend_test and suspended is None:
+        limitations.append("Missing ordered TF-A suspend, CPU restart, resume count or disk evidence.")
     if args.park_test and not park_verified(clean, args.cpus, args.missed_ipi, args.delayed_off):
         limitations.append("Incomplete CPU parking or an unexpected system suspend.")
     if args.nvme_probe and not nvme_error_verified(clean, good_disk, bad_disk, args.nvme_probe):
@@ -805,6 +870,7 @@ def boot(args, *, change=None):
                  "shared high interrupt delivery and mask checks" if args.irq_test else
                  "USB keyboard and mouse, graphical login and Orbital Terminal" if desktop else
                  "timer, SPI 287 and repeated timer wake from light sleep" if args.freeze_test else
+                 "TF-A PSCI system suspend, CPU restart and mounted NVMe access" if args.suspend_test else
                  "mounted NVMe disk sizes and exclusive access" if args.nvme_access else
                  "secondary NVMe namespace checks and healthy root isolation" if args.nvme_probe else
                  "two CPU park/restart cycles, resume count, uname and timed sleep" if args.park_test else
@@ -832,6 +898,8 @@ def boot(args, *, change=None):
         "desktop_verified": success and args.desktop_test,
         "verified_slots": slot_result,
         "suspend_inhibition_verified": bool(success and args.inhibit_test),
+        "system_suspend_ms": suspended if success else None,
+        "firmware_sha256": hashlib.sha256(args.firmware.read_bytes()).hexdigest(),
         "cpu_park_cycles_verified": PARK_CYCLES if success and args.park_test else 0,
         "missed_park_ipi_verified": success and args.missed_ipi,
         "late_cpu_off_verified": success and args.delayed_off,

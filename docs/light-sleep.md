@@ -89,6 +89,37 @@ sleep. Repeat with `--cpus 1` to exercise the path without an AP trampoline.
 See the [parking tests](../README.md#boot-test-an-image-without-the-board)
 for separate interrupt loss and late shutdown fixtures.
 
+## Firmware suspend in QEMU
+
+To cover the boot CPU's physical resume entry and PSCI
+`SYSTEM_SUSPEND`, build the [QEMU EL3 boot ROM](firmware.md#qemu-virt-el3-firmware).
+Use a standard three-partition image on a snapshot NVMe drive.
+
+```sh
+work=.build/reproduction
+scripts/qemu_firmware.py --redox "$work/redox" --output .build/qemu-el3
+scripts/test-redox-qemu.py --cpus 6 --suspend-test --nvme-limits \
+    --firmware .build/qemu-el3/flash.bin \
+    --image "$work/redox/build/aarch64/minimal/harddrive.img" \
+    --output "$work/evidence/system-suspend"
+```
+
+The runner enables the secure world and checks that DT selected the
+SMC conduit. TF-A parks the non-boot CPUs, accepts a resume entry and
+context, waits for interrupt and calls back into the kernel. On each
+of two cycles the test requires the return through the resume entry,
+a successful PSCI result, five secondary CPUs restarted, an incremented
+`resume_count`, a timer wait and a fresh sector read from the unmounted
+BIOS partition. It then checks the disk size, locks and end-of-partition
+behavior and runs `uname` and a final sleep. Inspect `serial.log` and
+`result.json`, including `system_suspend_ms`.
+
+The two-cycle test passed on December 29 with intervals of 1 and 3 ms
+of guest counter time. The [QEMU firmware implementation](https://github.com/ARM-software/arm-trusted-firmware/blob/v2.16.0/plat/qemu/common/qemu_pm.c)
+can return immediately on a pending interrupt. A reading of zero is
+possible. The VM does not switch RK3399 rails, enter DRAM retention or
+test the lid, PMU timer or power key.
+
 ## Checking a trial over Wi-Fi
 
 Use the [current diagnostic trial](diagnostic-trial.md) with the

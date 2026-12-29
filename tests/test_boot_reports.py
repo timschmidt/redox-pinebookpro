@@ -208,6 +208,29 @@ class BootReports(unittest.TestCase):
         self.assertFalse(probe.verified(spi + timer + timer + b"PBP_RESUMES\n0\n"))
         self.assertFalse(probe.verified(log + b"SYSTEM_SUSPEND entry=0x1234"))
 
+    def test_system_suspend_requires_complete_ordered_firmware_and_disk_evidence(self):
+        times = runner["suspend_times"]
+        log = (b"NOTICE:  BL31: v2.16.0\nPSCI 1.1 using smc conduit from device tree\n"
+               b"PBP_GENERATION\n0\n")
+        for n, ms in [(1, 0), (2, 3)]:
+            log += (b"suspend: SYSTEM_SUSPEND entry=0x1a0 ctx=0x22\n"
+                    b"suspend: resume entry reached (0)\n"
+                    b"suspend: back from SYSTEM_SUSPEND: Ok(())\n"
+                    b"suspend: resumed after %d ms of counter time; 5 of 5 CPUs restarted\n"
+                    b"PBP_GENERATION\n%d\n512 bytes copied\nPBP_AWAKE\n" % (ms, n))
+        log += b"PBP_ACCESS\n"
+        self.assertEqual(times(log, 6), [0, 3])
+        self.assertIsNone(times(log, 4))
+        for before, after in [(b"BL31", b"BL33"), (b"smc", b"hvc"),
+                              (b"entry=0x1a0", b"entry=0x0"), (b"Ok(())", b"Err(-1)"),
+                              (b"PBP_GENERATION\n2", b"PBP_GENERATION\n1"),
+                              (b"resume entry reached (0)", b"resume entry reached (-1)"),
+                              (b"5 of 5", b"4 of 5"), (b"512 bytes copied", b""),
+                              (b"PBP_AWAKE", b"PBP_AWAKE\nPBP_AWAKE"),
+                              (b"PBP_ACCESS", b"PBP_OTHER")]:
+            with self.subTest(event=before):
+                self.assertIsNone(times(log.replace(before, after, 1), 6))
+
     def test_mounted_nvme_requires_correct_sizes_and_both_conflicts(self):
         verify = runner["nvme_access_verified"]
         path = b"/scheme/disk.test/1"
