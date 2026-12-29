@@ -6,5 +6,5 @@ description = "Development overlay: copy /scheme/initfs/overlay over the root fi
 # initfs (e.g. from the boot partition) instead of rebuilding the whole image.
 # Does nothing unless the initfs contains an overlay directory.
 cmd = "/usr/bin/ion"
-args = ["-c", "test -d /scheme/initfs/overlay && cp -rv /scheme/initfs/overlay/. /"]
+args = ["-c", "test -d /scheme/initfs/overlay || exit 0; cp -rv /scheme/initfs/overlay/. /"]
 type = "oneshot"

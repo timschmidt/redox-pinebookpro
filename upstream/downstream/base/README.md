@@ -304,6 +304,7 @@ Base `9aa20b1a39cdbc55b7db23a798ef16e97ea1a198`. [Replay manifest](series.json).
 | [297](297-procmgr-sigkill-a-child-that-was-never-started.patch) | procmgr: SIGKILL a child that was never started | 4c297598a, 2d0356c47 |
 | [298](298-rk3399-i2c-progress.patch) | RK3399 I²C polling deadlines (Codex) | 7edff0660 |
 | [299](299-standalone-target-flags.patch) | Keep Redoxer target flags for redox-slot (Codex) | 4c5029640 |
+| [300](300-optional-init-tools.patch) | Handle missing overlay and sync (Codex) | 008303fb4 |
 
 ### Review note for 298
 
@@ -326,3 +327,12 @@ the `RUSTFLAGS` fallback and that redox-slot still uses the initfs random
 source. The [Makefile test](../../../tests/test_image_sources.py) exercises
 both environments. The standalone executable linked with the fresh
 GCC 13 prefix and the matching Cookbook change.
+
+### Review note for 300
+
+The overlay is normally absent and the binary uutils package in the
+minimal and desktop profiles lacks sync. Neither condition should leave
+a failed unit in the boot log. A six-CPU boot no longer reported either
+failure. Please verify that adding an overlay still installs its files,
+failed copies still propagate and the full installation still runs sync.
+These are Ion commands.

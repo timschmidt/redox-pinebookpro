@@ -5,5 +5,14 @@ description = "Keep the previous boots' kernel logs in /var/log/kernel"
 # /scheme/sys/prevlog only holds the boot before this one, so a crash log is
 # gone after one more reboot. Keep the last four: prev.1 is the newest.
 cmd = "/usr/bin/ion"
-args = ["-c", "mkdir -p /var/log/kernel; test -e /var/log/kernel/prev.3 && mv -f /var/log/kernel/prev.3 /var/log/kernel/prev.4; test -e /var/log/kernel/prev.2 && mv -f /var/log/kernel/prev.2 /var/log/kernel/prev.3; test -e /var/log/kernel/prev.1 && mv -f /var/log/kernel/prev.1 /var/log/kernel/prev.2; cp /scheme/sys/prevlog /var/log/kernel/prev.1; sync"]
+# Minimal installations can lack sync. Always check the copy itself.
+args = ["-c", """
+mkdir -p /var/log/kernel || exit 1
+test -e /var/log/kernel/prev.3 && mv -f /var/log/kernel/prev.3 /var/log/kernel/prev.4
+test -e /var/log/kernel/prev.2 && mv -f /var/log/kernel/prev.2 /var/log/kernel/prev.3
+test -e /var/log/kernel/prev.1 && mv -f /var/log/kernel/prev.1 /var/log/kernel/prev.2
+cp /scheme/sys/prevlog /var/log/kernel/prev.1 || exit 1
+test -e /usr/bin/sync || exit 0
+/usr/bin/sync
+"""]
 type = "oneshot"
