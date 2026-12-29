@@ -149,6 +149,10 @@ impl DisplayPort {
             )
     }
 
+    pub(super) fn connected_session(&self) -> Option<u64> {
+        (self.state == State::Configured && self.status & HPD != 0).then_some(self.session)
+    }
+
     pub(super) fn exit_failed(&self) -> bool {
         self.state == State::ResetNeeded
     }

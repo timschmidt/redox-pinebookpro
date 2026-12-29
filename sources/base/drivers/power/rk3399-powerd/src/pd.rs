@@ -232,6 +232,13 @@ impl Session {
         }
     }
 
+    pub(super) fn connected_session(&self) -> Option<u64> {
+        if self.phase != Phase::Ready {
+            return None;
+        }
+        self.display.connected_session()
+    }
+
     pub(super) fn display_active(&self) -> bool {
         self.display.active()
     }

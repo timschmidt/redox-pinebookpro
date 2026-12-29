@@ -1,6 +1,6 @@
 {
   "base": "9aa20b1a39cdbc55b7db23a798ef16e97ea1a198",
-  "tree": "677d3ba7275e74643b5d84da72e1e52d614d22b2",
+  "tree": "ac492bab04df505b0665031d8035c58016fad74a",
   "patches": [
     {
       "file": "001-hwd-only-start-pcid-when-the-device-tree-has-an-ecam-pci-host.patch",
@@ -2084,6 +2084,12 @@
       "file": "342-powerd-register-mappings.patch",
       "source": [
         "14476426089ad96b8119a5099a3ed9b6248d1249"
+      ]
+    },
+    {
+      "file": "343-powerd-dptx.patch",
+      "source": [
+        "1a681936c26bf14715d6aef15ae7ed6fd2b0b322"
       ]
     }
   ]

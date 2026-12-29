@@ -24,7 +24,7 @@ use scheme_utils::{FpathWriter, HandleMap};
 use syscall::data::Stat;
 use syscall::dirent::{DirEntry, DirentBuf, DirentKind};
 use syscall::error::{Error, Result, EACCES, EBADF, EBUSY, EINVAL, EIO, EISDIR, ENODEV, ENOENT, ENOTDIR};
-use syscall::flag::{MODE_DIR, MODE_FILE, O_ACCMODE, O_DIRECTORY, O_RDONLY, O_STAT, O_WRONLY};
+use syscall::flag::{MODE_DIR, MODE_FILE, O_ACCMODE, O_DIRECTORY, O_RDONLY, O_RDWR, O_STAT, O_WRONLY};
 use syscall::schemev2::NewFdFlags;
 
 use crate::charger::DcCharger;
@@ -418,6 +418,7 @@ enum Kind {
     Suspend,
     Freeze,
     Typec,
+    DisplayPort,
 }
 
 const FILES: &[(&str, Kind)] = &[
@@ -432,6 +433,7 @@ const FILES: &[(&str, Kind)] = &[
     ("freeze", Kind::Freeze),
     ("thermal", Kind::Thermal),
     ("typec", Kind::Typec),
+    ("displayport", Kind::DisplayPort),
 ];
 
 struct Handle {
@@ -444,6 +446,8 @@ pub struct PowerScheme {
     hw: Hw,
     handles: HandleMap<Handle>,
     root_id: Option<usize>,
+    dptx_available: bool,
+    dptx: Option<crate::dptx::Transmitter>,
 }
 
 impl PowerScheme {
@@ -452,6 +456,8 @@ impl PowerScheme {
             hw,
             handles: HandleMap::new(),
             root_id: None,
+            dptx_available: false,
+            dptx: None,
         }
     }
 
@@ -463,6 +469,10 @@ impl PowerScheme {
                 Some(t) => t.text(),
                 None => return Err(Error::new(ENODEV)),
             },
+            Kind::DisplayPort => {
+                let tx = self.display_port()?;
+                format!("dp_session={}\ncore_mhz=100\n", tx.session)
+            }
             Kind::Rtc => self.hw.rtc_text()?,
             Kind::Thermal => self.hw.thermal_text()?,
             Kind::Backlight => match self.hw.backlight.as_ref() {
@@ -490,6 +500,20 @@ impl PowerScheme {
         self.hw.thermal_check();
     }
 
+    pub fn set_dptx_available(&mut self, available: bool) {
+        self.dptx_available = available;
+    }
+
+    fn connected_session(&self) -> Option<u64> {
+        self.hw.typec.as_ref()?.display_session()
+    }
+
+    fn display_port(&self) -> Result<&crate::dptx::Transmitter> {
+        self.dptx.as_ref()
+            .filter(|tx| tx.session != 0 && Some(tx.session) == self.connected_session())
+            .ok_or(Error::new(ENODEV))
+    }
+
     pub fn set_typec(&mut self, typec: Option<crate::typec::TypeC>) {
         self.hw.typec = typec;
     }
@@ -498,6 +522,11 @@ impl PowerScheme {
     pub fn typec_tick(&mut self) {
         if let Some(typec) = self.hw.typec.as_mut() {
             typec.tick();
+        }
+        if let Some(tx) = &mut self.dptx {
+            // Deassert HPD immediately. Preserve clocks until the client
+            // closes so that outstanding APB accesses can finish.
+            tx.observe(self.hw.typec.as_ref().and_then(|port| port.display_session()));
         }
     }
 
@@ -621,6 +650,9 @@ impl SchemeSync for PowerScheme {
                 .ok_or(Error::new(ENOENT))?
         };
         let is_dir = kind == Kind::Root;
+        if kind == Kind::DisplayPort && !self.dptx_available {
+            return Err(Error::new(ENOENT));
+        }
         if !stat {
             if is_dir && flags & O_DIRECTORY != O_DIRECTORY {
                 return Err(Error::new(EISDIR));
@@ -630,6 +662,19 @@ impl SchemeSync for PowerScheme {
             }
             let accmode = flags & O_ACCMODE;
             match kind {
+                Kind::DisplayPort => {
+                    if accmode != O_RDWR || ctx.uid != 0 {
+                        return Err(Error::new(EACCES));
+                    }
+                    if self.dptx.is_some() {
+                        return Err(Error::new(EBUSY));
+                    }
+                    let session = self.connected_session().ok_or(Error::new(ENODEV))?;
+                    self.dptx = Some(crate::dptx::Transmitter::open(session).map_err(|err| {
+                        warn!("DisplayPort: {err}");
+                        Error::new(EIO)
+                    })?);
+                }
                 Kind::Poweroff | Kind::Suspend | Kind::Freeze => {
                     if accmode != O_WRONLY || ctx.uid != 0 {
                         return Err(Error::new(EACCES));
@@ -647,7 +692,7 @@ impl SchemeSync for PowerScheme {
                 }
             }
         }
-        let data = if stat || flags & O_ACCMODE == O_WRONLY {
+        let data = if stat || flags & O_ACCMODE == O_WRONLY || kind == Kind::DisplayPort {
             Vec::new()
         } else {
             self.generate(kind)?
@@ -701,11 +746,23 @@ impl SchemeSync for PowerScheme {
         ctx: &CallerCtx,
     ) -> Result<usize> {
         let h = self.handles.get(id)?;
-        if h.stat || !matches!(h.kind, Kind::Poweroff | Kind::Rtc | Kind::Backlight | Kind::Suspend | Kind::Freeze | Kind::Typec) {
+        if h.stat || !matches!(h.kind, Kind::Poweroff | Kind::Rtc | Kind::Backlight | Kind::Suspend | Kind::Freeze | Kind::Typec | Kind::DisplayPort) {
             return Err(Error::new(EBADF));
         }
         if ctx.uid != 0 {
             return Err(Error::new(EACCES));
+        }
+        if h.kind == Kind::DisplayPort {
+            let tx = self.display_port()?;
+            match buf.trim_ascii() {
+                b"hpd" => tx.hpd(true),
+                b"off" => tx.hpd(false),
+                _ => return Err(Error::new(EINVAL)),
+            }
+            return Ok(buf.len());
+        }
+        if matches!(h.kind, Kind::Suspend | Kind::Freeze) && self.dptx.is_some() {
+            return Err(Error::new(EBUSY));
         }
         if h.kind == Kind::Backlight {
             let text = std::str::from_utf8(buf).map_err(|_| Error::new(EINVAL))?.trim();
@@ -774,6 +831,7 @@ impl SchemeSync for PowerScheme {
         match h.kind {
             Kind::Root => stat.st_mode = MODE_DIR | 0o555,
             Kind::Poweroff | Kind::Suspend | Kind::Freeze => stat.st_mode = MODE_FILE | 0o200,
+            Kind::DisplayPort => stat.st_mode = MODE_FILE | 0o600,
             Kind::Rtc | Kind::Backlight | Kind::Typec => stat.st_mode = MODE_FILE | 0o644,
             _ => stat.st_mode = MODE_FILE | 0o444,
         }
@@ -801,7 +859,10 @@ impl SchemeSync for PowerScheme {
         if self.handles.get(id)?.kind != Kind::Root {
             return Err(Error::new(ENOTDIR));
         }
-        for (idx, (name, _)) in FILES.iter().enumerate().skip(opaque_offset as usize) {
+        for (idx, (name, kind)) in FILES.iter().enumerate().skip(opaque_offset as usize) {
+            if *kind == Kind::DisplayPort && !self.dptx_available {
+                continue;
+            }
             buf.entry(DirEntry {
                 inode: 0,
                 next_opaque_id: idx as u64 + 1,
@@ -814,6 +875,9 @@ impl SchemeSync for PowerScheme {
 
     fn on_close(&mut self, id: usize) {
         if Some(id) != self.root_id {
+            if self.handles.get(id).is_ok_and(|h| h.kind == Kind::DisplayPort && !h.stat) {
+                self.dptx = None;
+            }
             let _ = self.handles.remove(id);
         }
     }

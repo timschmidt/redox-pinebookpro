@@ -1,0 +1,618 @@
+diff --git a/drivers/power/rk3399-powerd/src/dp_vdm.rs b/drivers/power/rk3399-powerd/src/dp_vdm.rs
+index 85db82f2de7b8fe84285f61744a53dba51908520..71df9d25c3e8b7e2560eb010e168683ac8cfa2eb 100644
+--- a/drivers/power/rk3399-powerd/src/dp_vdm.rs
++++ b/drivers/power/rk3399-powerd/src/dp_vdm.rs
+@@ -149,6 +149,10 @@ impl DisplayPort {
+             )
+     }
+ 
++    pub(super) fn connected_session(&self) -> Option<u64> {
++        (self.state == State::Configured && self.status & HPD != 0).then_some(self.session)
++    }
++
+     pub(super) fn exit_failed(&self) -> bool {
+         self.state == State::ResetNeeded
+     }
+diff --git a/drivers/power/rk3399-powerd/src/dptx.rs b/drivers/power/rk3399-powerd/src/dptx.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..b6e4851150b386fb6f920d187b0d71d4e0fbd678
+--- /dev/null
++++ b/drivers/power/rk3399-powerd/src/dptx.rs
+@@ -0,0 +1,139 @@
++//! RK3399 Cadence DP clock and reset ownership. The transmitter runs
++//! only while a root driver holds the power scheme file open. The video
++//! protocol, firmware and link training are outside the PD polling loop.
++//!
++//! RK3399 TRM v1.4 Part 1, CRU_CLKSEL_CON46, CRU_CLKGATE_CON11/29,
++//! CRU_SOFTRST_CON15/20, GRF_SOC_CON26 and PMU_BUS_IDLE_*.
++
++use crate::mmio::Mmio;
++
++const CRU: usize = 0xff76_0000;
++const GRF: usize = 0xff77_0000;
++const PMU: usize = 0xff31_0000;
++const CORE: usize = 0x1b8;
++const GATE11: usize = 0x32c;
++const GATE29: usize = 0x374;
++const RESET15: usize = 0x43c;
++const RESET20: usize = 0x450;
++const SOC26: usize = 0x6268;
++const HPD: u32 = 3 << 12;
++const HDCP_DOMAIN: u32 = 1 << 24;
++const HDCP_BUS: u32 = 1 << 11;
++
++// DP core, HDCP bus clocks, their NoC gates, PCLK_DP_CTRL and PCLK_VIO_GRF.
++// Do not change any shared PLL or the USB pipe/PHY reset lines.
++const CLOCKS: [(usize, u32); 5] = [
++    (CORE, 0xdf),
++    (GATE11, 0x1508),
++    (GATE29, 0x10b8),
++    (RESET15, 1 << 13),
++    (RESET20, (1 << 8) | (1 << 10)),
++];
++
++fn masked(bank: &Mmio, reg: usize, mask: u32, value: u32) {
++    bank.w32(reg, (mask << 16) | (value & mask));
++}
++
++fn domain_ready(pmu: &Mmio) -> bool {
++    (pmu.r32(0x14) | pmu.r32(0x18)) & HDCP_DOMAIN == 0
++        && (pmu.r32(0x60) | pmu.r32(0x64) | pmu.r32(0x68)) & HDCP_BUS == 0
++}
++
++/// Use a locked, integer-mode PLL with an exact 100 MHz divider. Try
++/// GPLL, CPLL and NPLL in that order. The firmware takes whole MHz.
++fn clock(cru: &Mmio) -> Option<u32> {
++    for (base, select) in [(0x80, 2), (0x60, 1), (0xa0, 0)] {
++        let mode = cru.r32(base + 12);
++        if mode & 0x309 != 0x108 || cru.r32(base + 8) & (1 << 31) == 0 {
++            continue;
++        }
++        let fb = cru.r32(base) & 0xfff;
++        let con1 = cru.r32(base + 4);
++        let divider = (con1 & 63) * ((con1 >> 8) & 7) * ((con1 >> 12) & 7);
++        if divider == 0 || (24 * fb) % (100 * divider) != 0 {
++            continue;
++        }
++        let divisor = 24 * fb / (100 * divider);
++        if (1..=32).contains(&divisor) {
++            return Some((select << 6) | (divisor - 1));
++        }
++    }
++    None
++}
++
++pub struct Transmitter {
++    cru: Mmio,
++    grf: Mmio,
++    saved: [u32; CLOCKS.len()],
++    hpd: Option<u32>,
++    pub session: u64,
++}
++
++impl Transmitter {
++    pub fn open(session: u64) -> Result<Self, String> {
++        let pmu = Mmio::map(PMU, 0x100, false)?;
++        if !domain_ready(&pmu) {
++            return Err("HDCP domain is powered down or its bus is idle".into());
++        }
++        let cru = Mmio::map(CRU, 0x500, true)?;
++        let grf = Mmio::map(GRF, 0x7000, true)?;
++        let select = clock(&cru).ok_or("no locked 100 MHz DP clock source")?;
++        let saved = CLOCKS.map(|(reg, mask)| cru.r32(reg) & mask);
++        masked(&cru, GATE11, 1 << 8, 1 << 8);
++        masked(&cru, CORE, 0xdf, select);
++        masked(&cru, GATE11, 0x1508, 0);
++        masked(&cru, GATE29, 0x10b8, 0);
++        let mut tx = Self {
++            hpd: None,
++            session,
++            cru,
++            grf,
++            saved,
++        };
++        if tx.cru.r32(CORE) & 0xdf != select
++            || tx.cru.r32(GATE11) & 0x1508 != 0
++            || tx.cru.r32(GATE29) & 0x10b8 != 0
++            || !domain_ready(&pmu)
++        {
++            return Err("DP clock or bus not ready".into());
++        }
++        tx.hpd = Some(tx.grf.r32(SOC26) & HPD);
++        // Pulse the core, UPHY0_DPTX and UPHY0_APB resets from the DT.
++        for assert in [true, false] {
++            for (reg, bit) in [(RESET15, 13), (RESET20, 8), (RESET20, 10)] {
++                masked(&tx.cru, reg, 1 << bit, u32::from(assert) << bit);
++            }
++        }
++        if tx.cru.r32(RESET15) & 0x2000 != 0 || tx.cru.r32(RESET20) & 0x500 != 0 {
++            return Err("DP reset still asserted".into());
++        }
++        Ok(tx)
++    }
++
++    pub fn observe(&mut self, session: Option<u64>) {
++        if self.session != 0 && session != Some(self.session) {
++            self.session = 0;
++            self.hpd(false);
++        }
++    }
++
++    /// The USB-C connector carries HPD in Status/Attention VDMs.
++    /// Forward it only once the driver has acquired the two PHY lanes.
++    pub fn hpd(&self, high: bool) {
++        masked(&self.grf, SOC26, HPD, if high { HPD } else { 2 << 12 });
++    }
++}
++
++impl Drop for Transmitter {
++    fn drop(&mut self) {
++        if let Some(saved) = self.hpd {
++            self.hpd(false);
++            masked(&self.cru, RESET15, 1 << 13, 1 << 13);
++            masked(&self.grf, SOC26, HPD, saved);
++        }
++        masked(&self.cru, GATE11, 1 << 8, 1 << 8);
++        for ((reg, mask), value) in CLOCKS.into_iter().zip(self.saved) {
++            masked(&self.cru, reg, mask, value);
++        }
++    }
++}
+diff --git a/drivers/power/rk3399-powerd/src/dt.rs b/drivers/power/rk3399-powerd/src/dt.rs
+index 7f1d5e3a749a457d92b85ee61c7f9491c8e95284..0c9fc5c1ebf1d6e6be154a7118a2e66a35699aaa 100644
+--- a/drivers/power/rk3399-powerd/src/dt.rs
++++ b/drivers/power/rk3399-powerd/src/dt.rs
+@@ -512,3 +512,35 @@ pub fn rk808_clock_consumers(fdt: &Fdt<'_>, compatible: &[&str], index: u32) ->
+     }
+     out
+ }
++
++/// The power scheme pulses three resets and borrows the clock tree, so
++/// require the enabled Pinebook Pro wiring, including provider phandles.
++/// In particular, a disabled controller in a generic DT is not consent
++/// to probe the APB window.
++pub fn pinebook_dptx(fdt: &Fdt<'_>) -> bool {
++    fn wiring(fdt: &Fdt<'_>) -> Option<bool> {
++        let node = |path: &str| fdt.find_node(path).filter(is_okay);
++        let phandle = |path: &str| prop_u32(&node(path)?, "phandle").filter(|p| *p != 0);
++        let dp = node("/dp@fec00000")?;
++        let cru = phandle("/clock-controller@ff760000")?;
++        let grf = phandle("/syscon@ff770000")?;
++        let domain = phandle("/power-management@ff310000/power-controller")?;
++        let phy = phandle("/phy@ff7c0000/dp-port")?;
++        Some(machine_is(fdt, &["pine64,pinebook-pro"])
++            && machine_is(fdt, &["rockchip,rk3399"])
++            && has_compatible(&dp, &["rockchip,rk3399-cdn-dp"])
++            && prop_u32s(&dp, "reg") == [0, 0xfec00000, 0, 0x100000]
++            && find_reg_by_compatible(fdt, "rockchip,rk3399-cru") == Some(0xff760000)
++            && find_reg_by_compatible(fdt, "rockchip,rk3399-grf") == Some(0xff770000)
++            && find_reg_by_compatible(fdt, "rockchip,rk3399-pmu") == Some(0xff310000)
++            && prop_u32s(&node("/phy@ff7c0000")?, "reg") == [0, 0xff7c0000, 0, 0x40000]
++            && prop_u32(&dp, "phys") == Some(phy)
++            && prop_u32s(&dp, "rockchip,grf") == [grf]
++            && prop_u32s(&dp, "power-domains") == [domain, 21]
++            && prop_u32s(&dp, "clocks") == [cru, 114, cru, 373, cru, 161, cru, 367]
++            && prop_u32s(&dp, "assigned-clocks").starts_with(&[cru, 114])
++            && prop_u32(&dp, "assigned-clock-rates") == Some(100_000_000)
++            && prop_u32s(&dp, "resets") == [cru, 259, cru, 328, cru, 330, cru, 253])
++    }
++    wiring(fdt).unwrap_or(false)
++}
+diff --git a/drivers/power/rk3399-powerd/src/main.rs b/drivers/power/rk3399-powerd/src/main.rs
+index a7d046eadb1d61b257083a449de620c44996c4ec..6c8817517beb1484ac7558e46e886b4afc0bd7f1 100644
+--- a/drivers/power/rk3399-powerd/src/main.rs
++++ b/drivers/power/rk3399-powerd/src/main.rs
+@@ -36,6 +36,7 @@ mod charger;
+ mod cpufreq;
+ mod cw2015;
+ mod display;
++mod dptx;
+ mod dt;
+ mod i2c;
+ mod mmio;
+@@ -348,6 +349,7 @@ fn daemon_main(daemon: daemon::Daemon) -> ! {
+     }
+     power.init_lid(keys.lid_closed());
+     power.set_typec(typec);
++    power.set_dptx_available(dt::pinebook_dptx(&fdt));
+     power.log_summary();
+ 
+     let socket = match Socket::nonblock() {
+diff --git a/drivers/power/rk3399-powerd/src/pd.rs b/drivers/power/rk3399-powerd/src/pd.rs
+index 84beab8c444e071d1101c85cb28181cace13ec39..4612f5afcc2e1e502872316372f964ebb97b81b0 100644
+--- a/drivers/power/rk3399-powerd/src/pd.rs
++++ b/drivers/power/rk3399-powerd/src/pd.rs
+@@ -232,6 +232,13 @@ impl Session {
+         }
+     }
+ 
++    pub(super) fn connected_session(&self) -> Option<u64> {
++        if self.phase != Phase::Ready {
++            return None;
++        }
++        self.display.connected_session()
++    }
++
+     pub(super) fn display_active(&self) -> bool {
+         self.display.active()
+     }
+diff --git a/drivers/power/rk3399-powerd/src/scheme.rs b/drivers/power/rk3399-powerd/src/scheme.rs
+index 4fcfc69cc2bbe8118be480fd849159ff0b238408..a2c62d053d1e69501d87489e265d4061b9649231 100644
+--- a/drivers/power/rk3399-powerd/src/scheme.rs
++++ b/drivers/power/rk3399-powerd/src/scheme.rs
+@@ -24,7 +24,7 @@ use scheme_utils::{FpathWriter, HandleMap};
+ use syscall::data::Stat;
+ use syscall::dirent::{DirEntry, DirentBuf, DirentKind};
+ use syscall::error::{Error, Result, EACCES, EBADF, EBUSY, EINVAL, EIO, EISDIR, ENODEV, ENOENT, ENOTDIR};
+-use syscall::flag::{MODE_DIR, MODE_FILE, O_ACCMODE, O_DIRECTORY, O_RDONLY, O_STAT, O_WRONLY};
++use syscall::flag::{MODE_DIR, MODE_FILE, O_ACCMODE, O_DIRECTORY, O_RDONLY, O_RDWR, O_STAT, O_WRONLY};
+ use syscall::schemev2::NewFdFlags;
+ 
+ use crate::charger::DcCharger;
+@@ -418,6 +418,7 @@ enum Kind {
+     Suspend,
+     Freeze,
+     Typec,
++    DisplayPort,
+ }
+ 
+ const FILES: &[(&str, Kind)] = &[
+@@ -432,6 +433,7 @@ const FILES: &[(&str, Kind)] = &[
+     ("freeze", Kind::Freeze),
+     ("thermal", Kind::Thermal),
+     ("typec", Kind::Typec),
++    ("displayport", Kind::DisplayPort),
+ ];
+ 
+ struct Handle {
+@@ -444,6 +446,8 @@ pub struct PowerScheme {
+     hw: Hw,
+     handles: HandleMap<Handle>,
+     root_id: Option<usize>,
++    dptx_available: bool,
++    dptx: Option<crate::dptx::Transmitter>,
+ }
+ 
+ impl PowerScheme {
+@@ -452,6 +456,8 @@ impl PowerScheme {
+             hw,
+             handles: HandleMap::new(),
+             root_id: None,
++            dptx_available: false,
++            dptx: None,
+         }
+     }
+ 
+@@ -463,6 +469,10 @@ impl PowerScheme {
+                 Some(t) => t.text(),
+                 None => return Err(Error::new(ENODEV)),
+             },
++            Kind::DisplayPort => {
++                let tx = self.display_port()?;
++                format!("dp_session={}\ncore_mhz=100\n", tx.session)
++            }
+             Kind::Rtc => self.hw.rtc_text()?,
+             Kind::Thermal => self.hw.thermal_text()?,
+             Kind::Backlight => match self.hw.backlight.as_ref() {
+@@ -490,6 +500,20 @@ impl PowerScheme {
+         self.hw.thermal_check();
+     }
+ 
++    pub fn set_dptx_available(&mut self, available: bool) {
++        self.dptx_available = available;
++    }
++
++    fn connected_session(&self) -> Option<u64> {
++        self.hw.typec.as_ref()?.display_session()
++    }
++
++    fn display_port(&self) -> Result<&crate::dptx::Transmitter> {
++        self.dptx.as_ref()
++            .filter(|tx| tx.session != 0 && Some(tx.session) == self.connected_session())
++            .ok_or(Error::new(ENODEV))
++    }
++
+     pub fn set_typec(&mut self, typec: Option<crate::typec::TypeC>) {
+         self.hw.typec = typec;
+     }
+@@ -499,6 +523,11 @@ impl PowerScheme {
+         if let Some(typec) = self.hw.typec.as_mut() {
+             typec.tick();
+         }
++        if let Some(tx) = &mut self.dptx {
++            // Deassert HPD immediately. Preserve clocks until the client
++            // closes so that outstanding APB accesses can finish.
++            tx.observe(self.hw.typec.as_ref().and_then(|port| port.display_session()));
++        }
+     }
+ 
+     pub fn typec_fast_poll(&self) -> bool {
+@@ -621,6 +650,9 @@ impl SchemeSync for PowerScheme {
+                 .ok_or(Error::new(ENOENT))?
+         };
+         let is_dir = kind == Kind::Root;
++        if kind == Kind::DisplayPort && !self.dptx_available {
++            return Err(Error::new(ENOENT));
++        }
+         if !stat {
+             if is_dir && flags & O_DIRECTORY != O_DIRECTORY {
+                 return Err(Error::new(EISDIR));
+@@ -630,6 +662,19 @@ impl SchemeSync for PowerScheme {
+             }
+             let accmode = flags & O_ACCMODE;
+             match kind {
++                Kind::DisplayPort => {
++                    if accmode != O_RDWR || ctx.uid != 0 {
++                        return Err(Error::new(EACCES));
++                    }
++                    if self.dptx.is_some() {
++                        return Err(Error::new(EBUSY));
++                    }
++                    let session = self.connected_session().ok_or(Error::new(ENODEV))?;
++                    self.dptx = Some(crate::dptx::Transmitter::open(session).map_err(|err| {
++                        warn!("DisplayPort: {err}");
++                        Error::new(EIO)
++                    })?);
++                }
+                 Kind::Poweroff | Kind::Suspend | Kind::Freeze => {
+                     if accmode != O_WRONLY || ctx.uid != 0 {
+                         return Err(Error::new(EACCES));
+@@ -647,7 +692,7 @@ impl SchemeSync for PowerScheme {
+                 }
+             }
+         }
+-        let data = if stat || flags & O_ACCMODE == O_WRONLY {
++        let data = if stat || flags & O_ACCMODE == O_WRONLY || kind == Kind::DisplayPort {
+             Vec::new()
+         } else {
+             self.generate(kind)?
+@@ -701,12 +746,24 @@ impl SchemeSync for PowerScheme {
+         ctx: &CallerCtx,
+     ) -> Result<usize> {
+         let h = self.handles.get(id)?;
+-        if h.stat || !matches!(h.kind, Kind::Poweroff | Kind::Rtc | Kind::Backlight | Kind::Suspend | Kind::Freeze | Kind::Typec) {
++        if h.stat || !matches!(h.kind, Kind::Poweroff | Kind::Rtc | Kind::Backlight | Kind::Suspend | Kind::Freeze | Kind::Typec | Kind::DisplayPort) {
+             return Err(Error::new(EBADF));
+         }
+         if ctx.uid != 0 {
+             return Err(Error::new(EACCES));
+         }
++        if h.kind == Kind::DisplayPort {
++            let tx = self.display_port()?;
++            match buf.trim_ascii() {
++                b"hpd" => tx.hpd(true),
++                b"off" => tx.hpd(false),
++                _ => return Err(Error::new(EINVAL)),
++            }
++            return Ok(buf.len());
++        }
++        if matches!(h.kind, Kind::Suspend | Kind::Freeze) && self.dptx.is_some() {
++            return Err(Error::new(EBUSY));
++        }
+         if h.kind == Kind::Backlight {
+             let text = std::str::from_utf8(buf).map_err(|_| Error::new(EINVAL))?.trim();
+             let text = text.strip_prefix("brightness=").unwrap_or(text);
+@@ -774,6 +831,7 @@ impl SchemeSync for PowerScheme {
+         match h.kind {
+             Kind::Root => stat.st_mode = MODE_DIR | 0o555,
+             Kind::Poweroff | Kind::Suspend | Kind::Freeze => stat.st_mode = MODE_FILE | 0o200,
++            Kind::DisplayPort => stat.st_mode = MODE_FILE | 0o600,
+             Kind::Rtc | Kind::Backlight | Kind::Typec => stat.st_mode = MODE_FILE | 0o644,
+             _ => stat.st_mode = MODE_FILE | 0o444,
+         }
+@@ -801,7 +859,10 @@ impl SchemeSync for PowerScheme {
+         if self.handles.get(id)?.kind != Kind::Root {
+             return Err(Error::new(ENOTDIR));
+         }
+-        for (idx, (name, _)) in FILES.iter().enumerate().skip(opaque_offset as usize) {
++        for (idx, (name, kind)) in FILES.iter().enumerate().skip(opaque_offset as usize) {
++            if *kind == Kind::DisplayPort && !self.dptx_available {
++                continue;
++            }
+             buf.entry(DirEntry {
+                 inode: 0,
+                 next_opaque_id: idx as u64 + 1,
+@@ -814,6 +875,9 @@ impl SchemeSync for PowerScheme {
+ 
+     fn on_close(&mut self, id: usize) {
+         if Some(id) != self.root_id {
++            if self.handles.get(id).is_ok_and(|h| h.kind == Kind::DisplayPort && !h.stat) {
++                self.dptx = None;
++            }
+             let _ = self.handles.remove(id);
+         }
+     }
+diff --git a/drivers/power/rk3399-powerd/src/typec.rs b/drivers/power/rk3399-powerd/src/typec.rs
+index d7bb2dbcf0755a5795c6b8d5c617aced71789930..98f2f8605a658b85faa2b6f1799e84da1fb2fc32 100644
+--- a/drivers/power/rk3399-powerd/src/typec.rs
++++ b/drivers/power/rk3399-powerd/src/typec.rs
+@@ -274,6 +274,13 @@ impl TypeC {
+         self.mode != PdMode::Off
+     }
+ 
++    pub fn display_session(&self) -> Option<u64> {
++        if self.mode != PdMode::Source || !matches!(self.state, State::Source { .. }) || !self.vbus_on() {
++            return None;
++        }
++        self.link.as_ref()?.session.connected_session()
++    }
++
+     pub fn display_active(&self) -> bool {
+         self.link.as_ref().is_some_and(|link| link.session.display_active())
+     }
+diff --git a/drivers/power/rk3399-powerd/tests/dptx.rs b/drivers/power/rk3399-powerd/tests/dptx.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..99a2c0ccdfa556de7b8468d54feef5ccb6d79334
+--- /dev/null
++++ b/drivers/power/rk3399-powerd/tests/dptx.rs
+@@ -0,0 +1,150 @@
++//! rustc --edition=2021 --test tests/dptx.rs -o /tmp/pbp-dptx && /tmp/pbp-dptx
++#[path = "../src/dptx.rs"]
++mod dptx;
++
++use dptx::Transmitter;
++use std::cell::RefCell;
++use std::collections::BTreeMap;
++
++const PMU: usize = 0xff31_0000;
++const CRU: usize = 0xff76_0000;
++const GRF: usize = 0xff77_0000;
++
++#[derive(Default)]
++struct Bus {
++    regs: BTreeMap<usize, u32>,
++    writes: Vec<(usize, u32)>,
++    stuck: Option<(usize, u32)>,
++}
++
++thread_local! {
++    static BUS: RefCell<Bus> = RefCell::new(Bus::default());
++}
++
++mod mmio {
++    use super::*;
++
++    pub struct Mmio(usize, usize, bool);
++
++    impl Mmio {
++        pub fn map(base: usize, len: usize, writable: bool) -> Result<Self, String> {
++            assert!(matches!(base, PMU | CRU | GRF));
++            assert_eq!(writable, base != PMU);
++            Ok(Self(base, len, writable))
++        }
++
++        pub fn r32(&self, offset: usize) -> u32 {
++            assert!(offset < self.1 && offset % 4 == 0);
++            read(self.0 + offset)
++        }
++
++        pub fn w32(&self, offset: usize, value: u32) {
++            assert!(self.2);
++            let addr = self.0 + offset;
++            let mut mask = value >> 16;
++            assert_ne!(mask, 0);
++            assert_eq!(value & 0xffff & !mask, 0);
++            let old = self.r32(offset);
++            BUS.with_borrow_mut(|bus| {
++                bus.writes.push((addr, value));
++                if let Some((stuck, bits)) = bus.stuck {
++                    if stuck == addr {
++                        mask &= !bits;
++                    }
++                }
++                bus.regs.insert(addr, (old & !mask) | (value & mask));
++            });
++        }
++    }
++}
++
++fn read(addr: usize) -> u32 {
++    BUS.with_borrow(|bus| bus.regs.get(&addr).copied().unwrap_or(0))
++}
++
++fn prepare(pll: usize, fb: u32) {
++    BUS.with_borrow_mut(|bus| {
++        *bus = Bus::default();
++        bus.regs.extend([
++            (CRU + pll, fb),
++            (CRU + pll + 4, 0x1103),
++            (CRU + pll + 8, 1 << 31),
++            (CRU + pll + 12, 0x108),
++            (CRU + 0x1b8, 0xbeef),
++            (CRU + 0x32c, 0xffff),
++            (CRU + 0x374, 0xafff),
++            (CRU + 0x43c, 0x50),
++            (CRU + 0x450, 0x1000),
++            (GRF + 0x6268, 0x4210),
++        ]);
++    });
++}
++
++#[test]
++fn core_clock_reset_hpd_and_close_preserve_all_unowned_fields() {
++    for (pll, fb, expected) in [(0x80, 100, 0x87), (0x60, 125, 0x49), (0xa0, 75, 5)] {
++        prepare(pll, fb);
++        let before = BUS.with_borrow(|b| b.regs.clone());
++        let mut tx = Transmitter::open(8).unwrap();
++        assert_eq!(read(CRU + 0x1b8) & 0xdf, expected);
++        assert_eq!(read(CRU + 0x32c), 0xeaf7);
++        assert_eq!(read(CRU + 0x374), 0xaf47);
++        // The USB Type-C PHY reset shares the register with APB and DPTX.
++        assert_eq!(read(CRU + 0x450), 0x1000);
++        assert_eq!(read(GRF + 0x6268), 0x4210);
++        tx.hpd(true);
++        tx.observe(Some(8));
++        assert_eq!(read(GRF + 0x6268), 0x7210);
++        tx.observe(Some(9));
++        assert_eq!(tx.session, 0);
++        assert_eq!(read(GRF + 0x6268), 0x6210);
++        tx.observe(Some(8));
++        assert_eq!(tx.session, 0);
++        drop(tx);
++        BUS.with_borrow(|b| {
++            assert_eq!(b.regs, before);
++            let reset: Vec<_> = b
++                .writes
++                .iter()
++                .filter(|(addr, _)| *addr == CRU + 0x450)
++                .map(|(_, v)| *v)
++                .collect();
++            assert_eq!(
++                reset,
++                [0x1000100, 0x4000400, 0x1000000, 0x4000000, 0x5000000]
++            );
++        });
++    }
++}
++
++#[test]
++fn powered_down_idle_or_transitioning_domains_block_register_writes() {
++    for (reg, bit) in [(0x14, 24), (0x18, 24), (0x60, 11), (0x64, 11), (0x68, 11)] {
++        prepare(0x80, 100);
++        BUS.with_borrow_mut(|b| b.regs.insert(PMU + reg, 1 << bit));
++        assert!(Transmitter::open(1).is_err());
++        BUS.with_borrow(|b| assert!(b.writes.is_empty()));
++    }
++}
++
++#[test]
++fn reject_unlocked_fractional_and_inexact_sources() {
++    for (reg, value) in [(0, 74), (4, 0), (8, 0), (12, 8), (12, 0x100), (12, 0x109)] {
++        prepare(0x80, 100);
++        BUS.with_borrow_mut(|b| b.regs.insert(CRU + 0x80 + reg, value));
++        assert!(Transmitter::open(1).is_err());
++        BUS.with_borrow(|b| assert!(b.writes.is_empty()));
++    }
++}
++
++#[test]
++fn failed_clock_readback_rolls_back() {
++    prepare(0x80, 100);
++    let before = BUS.with_borrow(|b| b.regs.clone());
++    BUS.with_borrow_mut(|b| b.stuck = Some((CRU + 0x374, 1 << 7)));
++    assert!(Transmitter::open(1).is_err());
++    BUS.with_borrow(|b| {
++        assert_eq!(b.regs, before);
++        assert!(b.writes.iter().all(|(addr, _)| *addr < GRF));
++    });
++}
+diff --git a/drivers/power/rk3399-powerd/tests/typec.rs b/drivers/power/rk3399-powerd/tests/typec.rs
+index 56c66b1f49e2d42fee2f78804460a04b7d403119..cf71b4e1df38210d6670ca239c8252f6aafe86bf 100644
+--- a/drivers/power/rk3399-powerd/tests/typec.rs
++++ b/drivers/power/rk3399-powerd/tests/typec.rs
+@@ -773,6 +773,7 @@ fn two_lane_configuration_attention_and_exit_share_the_pd_fifo() {
+         let session = p.text().lines()
+             .find_map(|s| s.strip_prefix("dp_session=").map(str::to_owned)).unwrap();
+         assert_ne!(session.parse::<u64>().unwrap(), 0);
++        assert_eq!(p.display_session(), session.parse::<u64>().ok());
+         assert!(p.text().contains("dp_state=configured\ndp_pin=D\ndp_hpd=1\ndp_irq_count=0"));
+         for dt in [20, 24] {
+             bus.packet(0x2e4f, &[0xff018206, 0x182], 0x58449f98);
+@@ -782,6 +783,7 @@ fn two_lane_configuration_attention_and_exit_share_the_pd_fifo() {
+         bus.packet(0x204f, &[0xff018206, 2], 0x7c1d9806);
+         p.tick_at(t + ms(28));
+         assert!(p.text().contains("dp_hpd=0\ndp_irq_count=1"));
++        assert_eq!(p.display_session(), None);
+         assert!(p.text().contains(&format!("dp_session={session}\n")));
+         assert_eq!(bus.tx.borrow().len(), 9);
+         p.display_request(DisplayRequest::Exit).unwrap();

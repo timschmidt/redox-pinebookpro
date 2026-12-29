@@ -773,6 +773,7 @@ fn two_lane_configuration_attention_and_exit_share_the_pd_fifo() {
         let session = p.text().lines()
             .find_map(|s| s.strip_prefix("dp_session=").map(str::to_owned)).unwrap();
         assert_ne!(session.parse::<u64>().unwrap(), 0);
+        assert_eq!(p.display_session(), session.parse::<u64>().ok());
         assert!(p.text().contains("dp_state=configured\ndp_pin=D\ndp_hpd=1\ndp_irq_count=0"));
         for dt in [20, 24] {
             bus.packet(0x2e4f, &[0xff018206, 0x182], 0x58449f98);
@@ -782,6 +783,7 @@ fn two_lane_configuration_attention_and_exit_share_the_pd_fifo() {
         bus.packet(0x204f, &[0xff018206, 2], 0x7c1d9806);
         p.tick_at(t + ms(28));
         assert!(p.text().contains("dp_hpd=0\ndp_irq_count=1"));
+        assert_eq!(p.display_session(), None);
         assert!(p.text().contains(&format!("dp_session={session}\n")));
         assert_eq!(bus.tx.borrow().len(), 9);
         p.display_request(DisplayRequest::Exit).unwrap();

@@ -226,3 +226,54 @@ fn gpio_wake_only_uses_a_direct_enabled_spi() {
     }
     assert!(route(&dts.replace("okay", "disabled")).is_none());
 }
+
+#[test]
+fn displayport_needs_enabled_controller_usb_pair_and_correct_reset_provider() {
+    let tree = r#"/dts-v1/;
+/ {
+    #address-cells = <2>;
+    #size-cells = <2>;
+    compatible = "pine64,pinebook-pro", "rockchip,rk3399";
+    cru: clock-controller@ff760000 {
+        compatible = "rockchip,rk3399-cru"; reg = <0 0xff760000 0 0x1000>;
+        #clock-cells = <1>; #reset-cells = <1>;
+    };
+    grf: syscon@ff770000 { compatible = "rockchip,rk3399-grf"; reg = <0 0xff770000 0 0x10000>; };
+    power-management@ff310000 {
+        compatible = "rockchip,rk3399-pmu"; reg = <0 0xff310000 0 0x1000>;
+        power: power-controller { #power-domain-cells = <1>; };
+    };
+    phy@ff7c0000 {
+        reg = <0 0xff7c0000 0 0x40000>;
+        pair: dp-port { #phy-cells = <0>; };
+    };
+    dp@fec00000 {
+        status = "okay";
+        compatible = "rockchip,rk3399-cdn-dp"; reg = <0 0xfec00000 0 0x100000>;
+        clocks = <&cru 114 &cru 373 &cru 161 &cru 367>;
+        assigned-clocks = <&cru 114>; assigned-clock-rates = <100000000>;
+        resets = <&cru 259 &cru 328 &cru 330 &cru 253>;
+        power-domains = <&power 21>; phys = <&pair>; rockchip,grf = <&grf>;
+    };
+};"#;
+    let enabled = |source: &str| {
+        let bytes = compile_dtb(source);
+        dt::pinebook_dptx(&dt::Fdt::new_unaligned(&bytes).unwrap())
+    };
+    assert!(enabled(tree));
+    for (key, value) in [
+        ("okay", "disabled"),
+        ("&cru 328", "&cru 332"),
+        ("&cru 330", "&grf 330"),
+        ("&power 21", "&power 20"),
+        ("100000000", "24000000"),
+        ("<&pair>", "<&grf>"),
+        ("0xfec00000", "0xff800000"),
+    ] {
+        assert!(!enabled(&tree.replace(key, value)), "{key} -> {value}");
+    }
+    if let Some(path) = std::env::var_os("PBP_DP_DTB") {
+        let bytes = std::fs::read(path).unwrap();
+        assert!(dt::pinebook_dptx(&dt::Fdt::new_unaligned(&bytes).unwrap()));
+    }
+}

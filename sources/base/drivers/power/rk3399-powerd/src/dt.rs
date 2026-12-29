@@ -512,3 +512,35 @@ pub fn rk808_clock_consumers(fdt: &Fdt<'_>, compatible: &[&str], index: u32) -> 
     }
     out
 }
+
+/// The power scheme pulses three resets and borrows the clock tree, so
+/// require the enabled Pinebook Pro wiring, including provider phandles.
+/// In particular, a disabled controller in a generic DT is not consent
+/// to probe the APB window.
+pub fn pinebook_dptx(fdt: &Fdt<'_>) -> bool {
+    fn wiring(fdt: &Fdt<'_>) -> Option<bool> {
+        let node = |path: &str| fdt.find_node(path).filter(is_okay);
+        let phandle = |path: &str| prop_u32(&node(path)?, "phandle").filter(|p| *p != 0);
+        let dp = node("/dp@fec00000")?;
+        let cru = phandle("/clock-controller@ff760000")?;
+        let grf = phandle("/syscon@ff770000")?;
+        let domain = phandle("/power-management@ff310000/power-controller")?;
+        let phy = phandle("/phy@ff7c0000/dp-port")?;
+        Some(machine_is(fdt, &["pine64,pinebook-pro"])
+            && machine_is(fdt, &["rockchip,rk3399"])
+            && has_compatible(&dp, &["rockchip,rk3399-cdn-dp"])
+            && prop_u32s(&dp, "reg") == [0, 0xfec00000, 0, 0x100000]
+            && find_reg_by_compatible(fdt, "rockchip,rk3399-cru") == Some(0xff760000)
+            && find_reg_by_compatible(fdt, "rockchip,rk3399-grf") == Some(0xff770000)
+            && find_reg_by_compatible(fdt, "rockchip,rk3399-pmu") == Some(0xff310000)
+            && prop_u32s(&node("/phy@ff7c0000")?, "reg") == [0, 0xff7c0000, 0, 0x40000]
+            && prop_u32(&dp, "phys") == Some(phy)
+            && prop_u32s(&dp, "rockchip,grf") == [grf]
+            && prop_u32s(&dp, "power-domains") == [domain, 21]
+            && prop_u32s(&dp, "clocks") == [cru, 114, cru, 373, cru, 161, cru, 367]
+            && prop_u32s(&dp, "assigned-clocks").starts_with(&[cru, 114])
+            && prop_u32(&dp, "assigned-clock-rates") == Some(100_000_000)
+            && prop_u32s(&dp, "resets") == [cru, 259, cru, 328, cru, 330, cru, 253])
+    }
+    wiring(fdt).unwrap_or(false)
+}

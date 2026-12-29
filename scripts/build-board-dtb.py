@@ -14,6 +14,8 @@ ROOT = Path(__file__).resolve().parent.parent
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--offline", action="store_true")
+    parser.add_argument("--displayport", action="store_true",
+                        help="build a separate test DTB enabling the Cadence DP node")
     parser.add_argument("--list-missing", action="store_true", help="list missing source paths without downloading")
     args = parser.parse_args()
     origin = json.loads((ROOT / "linux-board-dtb.json").read_text())
@@ -60,16 +62,24 @@ def main():
     if missing:
         raise SystemExit("Missing sources: " + ", ".join(sorted(missing)))
     output = ROOT / ".build/board"
+    if args.displayport:
+        output = output / "displayport"
     output.mkdir(parents=True, exist_ok=True)
     preprocessed = output / "rk3399-pinebook-pro.pp.dts"
     dtb = output / "rk3399-pinebook-pro.dtb"
     subprocess.run(["cpp", "-nostdinc", "-undef", "-D__DTS__", "-x", "assembler-with-cpp",
                     "-I", str(cache / "include"), "-I", str(cache / PurePosixPath(origin["source"]).parent),
                     str(cache / origin["source"]), "-o", str(preprocessed)], check=True)
+    if args.displayport:
+        overlay = '\n&cdn_dp { status = "okay"; };\n'
+        with preprocessed.open("a") as dts:
+            dts.write(overlay)
     subprocess.run(["dtc", "-q", "-I", "dts", "-O", "dtb", "-o", str(dtb), str(preprocessed)], check=True)
     provenance = {"upstream": origin, "dtb_sha256": hashlib.sha256(dtb.read_bytes()).hexdigest(),
                   "sources": {name: hashlib.sha256(str((cache / name).readlink()).encode() if (cache / name).is_symlink()
                                                    else (cache / name).read_bytes()).hexdigest() for name in sorted(seen)}}
+    if args.displayport:
+        provenance["dts_append"] = overlay
     (output / "provenance.json").write_text(json.dumps(provenance, indent=2) + "\n")
     print(f"Built {dtb} from {len(seen)} pinned Linux source files")
 

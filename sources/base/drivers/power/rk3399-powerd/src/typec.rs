@@ -274,6 +274,13 @@ impl TypeC {
         self.mode != PdMode::Off
     }
 
+    pub fn display_session(&self) -> Option<u64> {
+        if self.mode != PdMode::Source || !matches!(self.state, State::Source { .. }) || !self.vbus_on() {
+            return None;
+        }
+        self.link.as_ref()?.session.connected_session()
+    }
+
     pub fn display_active(&self) -> bool {
         self.link.as_ref().is_some_and(|link| link.session.display_active())
     }

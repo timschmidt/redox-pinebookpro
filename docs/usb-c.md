@@ -236,7 +236,9 @@ while the handle is open. Invalidation and last close return the pair
 to A2. A late close cannot revoke the next client's handle.
 
 The grant and register sequence have host simulation coverage only.
-Leave the client stopped on a daily-use image.
+See [DisplayPort bring-up](displayport.md) for the transmitter firmware,
+power service and device-tree checks. Leave the client stopped on a
+daily-use image.
 
 ## Tests
 
