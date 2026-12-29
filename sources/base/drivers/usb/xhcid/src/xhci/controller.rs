@@ -32,6 +32,45 @@ pub(super) mod operational;
 pub(super) mod port;
 pub(super) mod runtime;
 
+fn wait_ready(op: &OperationalRegs) -> Result<()> {
+    let timeout = Timeout::from_secs(1);
+    while op.usb_sts.readf(USB_STS_CNR) {
+        timeout.run().map_err(|()| {
+            log::error!("timeout on USB_STS_CNR");
+            Error::new(EIO)
+        })?;
+    }
+    Ok(())
+}
+
+/// Wait for a stopped controller before issuing HCRST or releasing DMA.
+fn halt(op: &mut OperationalRegs) -> Result<()> {
+    wait_ready(op)?;
+    op.usb_cmd.writef(USB_CMD_RS, false);
+    let timeout = Timeout::from_secs(1);
+    while !op.usb_sts.readf(USB_STS_HCH) {
+        timeout.run().map_err(|()| {
+            log::error!("timeout on USB_STS_HCH");
+            Error::new(EIO)
+        })?;
+    }
+    Ok(())
+}
+
+fn reset(op: &mut OperationalRegs) -> Result<()> {
+    halt(op)?;
+    op.usb_cmd.writef(USB_CMD_HCRST, true);
+    let timeout = Timeout::from_secs(1);
+    while op.usb_cmd.readf(USB_CMD_HCRST) {
+        timeout.run().map_err(|()| {
+            log::error!("timeout on USB_CMD_HCRST");
+            Error::new(EIO)
+        })?;
+    }
+    // Hardware can clear HCRST before it accepts operational writes.
+    wait_ready(op)
+}
+
 impl<const N: usize> Xhci<N> {
     pub fn new(
         scheme_name: String,
@@ -50,54 +89,10 @@ impl<const N: usize> Xhci<N> {
         let op = unsafe { &mut *(op_base as *mut OperationalRegs) };
         debug!("OP REGS BASE {:X}", op_base);
 
-        //Reset the XHCI device
-        let (max_slots, max_ports) = {
-            {
-                debug!("Waiting for xHC becoming ready.");
-                let timeout = Timeout::from_secs(1);
-                while op.usb_sts.readf(USB_STS_CNR) {
-                    timeout.run().map_err(|()| {
-                        log::error!("timeout on USB_STS_CNR");
-                        Error::new(EIO)
-                    })?;
-                }
-            }
-
-            debug!("Stopping the xHC");
-            // Set run/stop to 0
-            op.usb_cmd.writef(USB_CMD_RS, false);
-
-            {
-                debug!("Waiting for the xHC to stop.");
-                let timeout = Timeout::from_secs(1);
-                while !op.usb_sts.readf(USB_STS_HCH) {
-                    timeout.run().map_err(|()| {
-                        log::error!("timeout on USB_STS_HCH");
-                        Error::new(EIO)
-                    })?;
-                }
-            }
-
-            {
-                debug!("Resetting the xHC.");
-                op.usb_cmd.writef(USB_CMD_HCRST, true);
-                let timeout = Timeout::from_secs(1);
-                while op.usb_cmd.readf(USB_CMD_HCRST) {
-                    timeout.run().map_err(|()| {
-                        log::error!("timeout on USB_CMD_HCRST");
-                        Error::new(EIO)
-                    })?;
-                }
-            }
-
-            debug!("Reading max slots.");
-
-            let max_slots = cap.max_slots();
-            let max_ports = cap.max_ports();
-
-            debug!("xHC max slots: {}, max ports: {}", max_slots, max_ports);
-            (max_slots, max_ports)
-        };
+        reset(op)?;
+        let max_slots = cap.max_slots();
+        let max_ports = cap.max_ports();
+        debug!("xHC max slots: {}, max ports: {}", max_slots, max_ports);
 
         //Get the address of the port register table
         let port_base = op_base + 0x400;
@@ -180,28 +175,7 @@ impl<const N: usize> Xhci<N> {
         Ok(xhci)
     }
 
-    pub fn init(&mut self, max_slots: u8) -> Result<()> {
-        // Set run/stop to 0
-        debug!("Stopping xHC.");
-        self.op.get_mut().unwrap().usb_cmd.writef(USB_CMD_RS, false);
-
-        // Warm reset
-        {
-            debug!("Reset xHC");
-            let timeout = Timeout::from_secs(1);
-            self.op
-                .get_mut()
-                .unwrap()
-                .usb_cmd
-                .writef(USB_CMD_HCRST, true);
-            while self.op.get_mut().unwrap().usb_cmd.readf(USB_CMD_HCRST) {
-                timeout.run().map_err(|()| {
-                    log::error!("timeout on USB_CMD_HCRST");
-                    Error::new(EIO)
-                })?;
-            }
-        }
-
+    fn init(&mut self, max_slots: u8) -> Result<()> {
         // Set enabled slots
         debug!("Setting enabled slots to {}.", max_slots);
         self.op

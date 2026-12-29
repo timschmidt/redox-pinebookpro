@@ -382,6 +382,7 @@ Base `9aa20b1a39cdbc55b7db23a798ef16e97ea1a198`. [Replay manifest](series.json).
 | [375](375-ohci-completion-status.patch) | Confirm each USB host receives a real completion interrupt (Codex) | ab9b1e2a5 |
 | [376](376-intx-cq-recheck.patch) | Let the root disk progress while another INTx handler waits on I/O (Codex) | 5e00773a2 |
 | [377](377-pci-irq-open.patch) | Report PCI interrupt routing and allow polling when unavailable (Codex) | 9b01b7096 |
+| [378](378-xhci-reset-ready.patch) | Wait for xHCI readiness before programming queues (Codex) | a2af8d188 |
 
 ### Review note for 298
 
@@ -1090,3 +1091,7 @@ passed. This does not cancel hung I/O or synthesize completions.
 ### Review note for 377
 
 Would a fallible variant of the legacy IRQ helper work for other polling drivers? This keeps existing callers intact. Tested malformed descriptors on the host and exercised real level-triggered shared and separate SPI routes with PCI OHCI, EHCI and NVMe in six-CPU AArch64 QEMU. Both USB hosts handled interrupts over two PSCI cycles.
+
+### Review note for 378
+
+Could we share this reset path between initial setup and controller recovery? The second reset previously went straight to CONFIG as soon as HCRST read zero. AArch64 cross-build and six-CPU QEMU desktop boot, keyboard input, pointer motion and terminal I/O passed. DWC3 still needs a board check.
