@@ -1,0 +1,199 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 73b0b7e389d0ef704cc53e67ebf3e05b648780e8..b2eabde3b03504560dd6a4bbcddb0cf74a983200 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -821,6 +821,7 @@ dependencies = [
+  "intrusive-collections",
+  "log",
+  "redox_event",
++ "redox_syscall 0.9.5",
+  "slab",
+ ]
+ 
+diff --git a/drivers/executor/Cargo.toml b/drivers/executor/Cargo.toml
+index 0eb09b507a08aeaa95c8d25a660b170bee567e5b..4057ac2b997cdfc219316960d687f3f674b81eeb 100644
+--- a/drivers/executor/Cargo.toml
++++ b/drivers/executor/Cargo.toml
+@@ -9,6 +9,7 @@ license = "MIT"
+ [dependencies]
+ log.workspace = true
+ redox_event.workspace = true
++redox_syscall.workspace = true
+ slab.workspace = true
+ intrusive-collections = "0.10.2"
+ 
+diff --git a/drivers/executor/src/lib.rs b/drivers/executor/src/lib.rs
+index 9b4d98203966a99f80cf8d20cc7f6dfa80f79b38..250b2c0a6741941a65aa68107364cd477ccc89fb 100644
+--- a/drivers/executor/src/lib.rs
++++ b/drivers/executor/src/lib.rs
+@@ -1,5 +1,6 @@
+ #![feature(negative_impls)]
+ 
++mod recheck;
+ mod task;
+ 
+ use std::cell::{Cell, RefCell};
+@@ -153,7 +154,7 @@ pub struct LocalExecutor<Hw: Hardware> {
+     queue: RawEventQueue,
+     vector: Hw::Iv,
+     irq_handle: File,
+-    intx: bool,
++    recheck: Option<recheck::Recheck>,
+ 
+     // TODO: One IV and SQ/CQ per core (where the admin queue can be managed by the main thread).
+     awaiting_submission: RefCell<HashMap<Hw::SqId, VecDeque<TaskRef>>>,
+@@ -287,8 +288,16 @@ impl<Hw: Hardware> LocalExecutor<Hw> {
+         retval.borrow_mut().take().unwrap()
+     }
+     fn react(&self) {
++        if let Some(timer) = &self.recheck {
++            timer.arm(self.awaiting_completion.borrow().values().any(|q| !q.is_empty()));
++        }
+         let event = self.queue.next_event().expect("failed to get next event");
+ 
++        if event.user_data == recheck::EVENT {
++            let timer = self.recheck.as_ref().expect("INTx timer on another vector");
++            timer.fired(self.poll_cqes() != 0);
++            return;
++        }
+         if event.user_data != 0 {
+             let Some((task, flags_ptr)) = self.external_event.borrow_mut().remove(&event.user_data)
+             else {
+@@ -305,7 +314,7 @@ impl<Hw: Hardware> LocalExecutor<Hw> {
+             return;
+         }
+ 
+-        if self.intx {
++        if self.recheck.is_some() {
+             let mut buf = [0_u8; size_of::<usize>()];
+             if (&self.irq_handle).read(&mut buf).unwrap() != 0 {
+                 let amount = (&self.irq_handle).write(&buf).unwrap();
+@@ -598,16 +607,16 @@ pub fn init_raw<Hw: Hardware>(
+     LocalExecutor {
+         global_ctxt,
+ 
++        recheck: intx.then(|| recheck::Recheck::new(&queue)),
+         queue,
+         vector,
+-        intx,
+         irq_handle,
+ 
+         awaiting_submission: RefCell::new(HashMap::new()),
+         awaiting_completion: RefCell::new(HashMap::new()),
+         pending_submits: RefCell::new(HashSet::new()),
+         external_event: RefCell::new(HashMap::new()),
+-        next_user_data: Cell::new(1),
++        next_user_data: Cell::new(recheck::EVENT + 1),
+         is_polling: Cell::new(false),
+         ready_queue: RefCell::new(LinkedList::new(ReadyAdapter::new())),
+     }
+diff --git a/drivers/executor/src/recheck.rs b/drivers/executor/src/recheck.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..f0cd3f9a8767a15f9615528d4b6c7f9e593503cd
+--- /dev/null
++++ b/drivers/executor/src/recheck.rs
+@@ -0,0 +1,104 @@
++//! An INTx peer waiting for disk I/O may be unable to acknowledge the
++//! shared line. Check for an already completed command on a one-shot
++//! timer. This is neither a command timeout nor permission to free DMA.
++
++use std::cell::Cell;
++use std::fs::File;
++use std::io::{self, Read, Write};
++use std::os::fd::AsRawFd;
++
++use event::{EventFlags, RawEventQueue};
++use syscall::TimeSpec;
++
++pub(super) const EVENT: usize = 1;
++const DELAY_NS: i32 = 10_000_000;
++
++pub(super) struct Recheck {
++    timer: File,
++    armed: Cell<bool>,
++    reported: Cell<bool>,
++}
++
++impl Recheck {
++    pub fn new(queue: &RawEventQueue) -> Self {
++        let timer = File::options()
++            .read(true)
++            .write(true)
++            .open(format!("/scheme/time/{}", syscall::CLOCK_MONOTONIC))
++            .expect("failed to open INTx recheck timer");
++        queue
++            .subscribe(timer.as_raw_fd() as usize, EVENT, EventFlags::READ)
++            .expect("failed to subscribe to INTx recheck timer");
++        Self {
++            timer,
++            armed: Cell::new(false),
++            reported: Cell::new(false),
++        }
++    }
++
++    pub fn arm(&self, pending: bool) {
++        schedule(&self.armed, pending, &self.timer).expect("failed to arm INTx recheck timer");
++    }
++
++    pub fn fired(&self, completions: bool) {
++        self.armed.set(false);
++        if completions && !self.reported.replace(true) {
++            log::info!("INTx timer found a pending completion");
++        }
++    }
++}
++
++/// Each write creates another event. Keep at most one outstanding
++/// deadline, even when unrelated events repeatedly wake the executor.
++fn schedule(armed: &Cell<bool>, pending: bool, mut timer: impl Read + Write) -> io::Result<()> {
++    if !pending || armed.get() {
++        return Ok(());
++    }
++    let mut time = TimeSpec::default();
++    timer.read_exact(&mut time)?;
++    time.tv_nsec += DELAY_NS;
++    if time.tv_nsec >= 1_000_000_000 {
++        time.tv_sec += 1;
++        time.tv_nsec -= 1_000_000_000;
++    }
++    if timer.write(&time)? != time.len() {
++        return Err(io::ErrorKind::WriteZero.into());
++    }
++    armed.set(true);
++    Ok(())
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::io::Cursor;
++
++    #[test]
++    fn no_idle_poll_or_duplicate_deadline() {
++        let armed = Cell::new(false);
++        let now = TimeSpec {
++            tv_sec: 10,
++            tv_nsec: 990_000_000,
++        };
++        let mut timer = Cursor::new(now.to_vec());
++        schedule(&armed, false, &mut timer).unwrap();
++        assert_eq!(timer.position(), 0);
++        schedule(&armed, true, &mut timer).unwrap();
++        assert!(armed.get());
++        schedule(&armed, true, &mut timer).unwrap();
++        assert_eq!(timer.position(), 2 * now.len() as u64);
++        timer.set_position(now.len() as u64);
++        let mut limit = TimeSpec::default();
++        timer.read_exact(&mut limit).unwrap();
++        assert_eq!((limit.tv_sec, limit.tv_nsec), (11, 0));
++    }
++
++    #[test]
++    fn failed_timer_access_does_not_claim_a_wakeup() {
++        let armed = Cell::new(false);
++        assert!(schedule(&armed, true, Cursor::new(Vec::new())).is_err());
++        let mut data = TimeSpec::default();
++        assert!(schedule(&armed, true, Cursor::new(&mut data[..])).is_err());
++        assert!(!armed.get());
++    }
++}

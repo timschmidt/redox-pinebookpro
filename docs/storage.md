@@ -231,6 +231,31 @@ a mounted NVMe root and requires two successive controller restores
 and sector reads. Run the [board checks](board-checks.md#one-attended-session)
 separately to exercise RK3399 link training and the physical drive.
 
+## A disk sharing its interrupt
+
+A shared INTx line stays masked until every registered handler has
+acknowledged it. This can stall the root disk when a peer starts a
+class driver. The peer needs to read its executable, while NVMe
+needs the peer to acknowledge the line to deliver the next completion.
+
+The queue executor now arms one monotonic timer while commands are
+in flight on INTx. After 10 ms it rechecks the hardware completion
+queue. Only real completions retire requests. A recheck cannot return
+unfinished DMA memory or acknowledge the interrupt for a peer. A timer
+already armed may fire once after the queue empties. No timer is
+rearmed while idle. MSI and MSI-X do not use this fallback.
+
+To reproduce, add `--pci-slot 5` to the
+[USB host test](light-sleep.md#usb-input-and-storage-over-two-firmware-cycles).
+The disk in slot 5 uses pin A. OHCI in slot 1 uses A and EHCI in slot
+2 uses D. On QEMU virt all three routed to interrupt 36. Two boots
+stalled at the HID driver launch for 92 and 230 seconds before the
+change. Replacing just the NVMe driver in the initfs allowed boot,
+two firmware suspend cycles and the USB and NVMe I/O checks to finish
+in 32.05 seconds. A second run with normal NVMe queue sizes took
+37.65 seconds. The first timer-assisted completion is logged if one
+occurs. Its timing depends on the host load.
+
 ## Register checks
 
 The driver needs 4 KiB pages and four doorbells, two for the admin

@@ -1,6 +1,6 @@
 {
   "base": "9aa20b1a39cdbc55b7db23a798ef16e97ea1a198",
-  "tree": "b2eab767c12e6bdad6e6fe050200fef712657a02",
+  "tree": "5f45af514d124705d5ee8a2d0b20911ea3846da9",
   "patches": [
     {
       "file": "001-hwd-only-start-pcid-when-the-device-tree-has-an-ecam-pci-host.patch",
@@ -2282,6 +2282,12 @@
       "file": "375-ohci-completion-status.patch",
       "source": [
         "ab9b1e2a5bc948f4cad33a49e27373c09e1c3772"
+      ]
+    },
+    {
+      "file": "376-intx-cq-recheck.patch",
+      "source": [
+        "5e00773a21bccf9ad73c37db0f5ea8e48bf4863a"
       ]
     }
   ]

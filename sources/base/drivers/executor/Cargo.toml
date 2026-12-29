@@ -9,6 +9,7 @@ license = "MIT"
 [dependencies]
 log.workspace = true
 redox_event.workspace = true
+redox_syscall.workspace = true
 slab.workspace = true
 intrusive-collections = "0.10.2"
 

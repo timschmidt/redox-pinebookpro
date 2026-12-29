@@ -1,5 +1,6 @@
 #![feature(negative_impls)]
 
+mod recheck;
 mod task;
 
 use std::cell::{Cell, RefCell};
@@ -153,7 +154,7 @@ pub struct LocalExecutor<Hw: Hardware> {
     queue: RawEventQueue,
     vector: Hw::Iv,
     irq_handle: File,
-    intx: bool,
+    recheck: Option<recheck::Recheck>,
 
     // TODO: One IV and SQ/CQ per core (where the admin queue can be managed by the main thread).
     awaiting_submission: RefCell<HashMap<Hw::SqId, VecDeque<TaskRef>>>,
@@ -287,8 +288,16 @@ impl<Hw: Hardware> LocalExecutor<Hw> {
         retval.borrow_mut().take().unwrap()
     }
     fn react(&self) {
+        if let Some(timer) = &self.recheck {
+            timer.arm(self.awaiting_completion.borrow().values().any(|q| !q.is_empty()));
+        }
         let event = self.queue.next_event().expect("failed to get next event");
 
+        if event.user_data == recheck::EVENT {
+            let timer = self.recheck.as_ref().expect("INTx timer on another vector");
+            timer.fired(self.poll_cqes() != 0);
+            return;
+        }
         if event.user_data != 0 {
             let Some((task, flags_ptr)) = self.external_event.borrow_mut().remove(&event.user_data)
             else {
@@ -305,7 +314,7 @@ impl<Hw: Hardware> LocalExecutor<Hw> {
             return;
         }
 
-        if self.intx {
+        if self.recheck.is_some() {
             let mut buf = [0_u8; size_of::<usize>()];
             if (&self.irq_handle).read(&mut buf).unwrap() != 0 {
                 let amount = (&self.irq_handle).write(&buf).unwrap();
@@ -598,16 +607,16 @@ pub fn init_raw<Hw: Hardware>(
     LocalExecutor {
         global_ctxt,
 
+        recheck: intx.then(|| recheck::Recheck::new(&queue)),
         queue,
         vector,
-        intx,
         irq_handle,
 
         awaiting_submission: RefCell::new(HashMap::new()),
         awaiting_completion: RefCell::new(HashMap::new()),
         pending_submits: RefCell::new(HashSet::new()),
         external_event: RefCell::new(HashMap::new()),
-        next_user_data: Cell::new(1),
+        next_user_data: Cell::new(recheck::EVENT + 1),
         is_polling: Cell::new(false),
         ready_queue: RefCell::new(LinkedList::new(ReadyAdapter::new())),
     }

@@ -821,6 +821,7 @@ dependencies = [
  "intrusive-collections",
  "log",
  "redox_event",
+ "redox_syscall 0.9.5",
  "slab",
 ]
 
