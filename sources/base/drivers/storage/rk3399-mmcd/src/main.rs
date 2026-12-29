@@ -33,6 +33,7 @@ mod dt;
 mod dwmmc;
 mod phase;
 mod hw;
+mod media;
 mod sdhci;
 
 const SD_COMPATIBLE: &[&str] = &["rockchip,rk3399-dw-mshc", "rockchip,rk3288-dw-mshc"];

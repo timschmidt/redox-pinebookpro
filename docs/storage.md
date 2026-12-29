@@ -16,6 +16,21 @@ issues no block writes on insertion. The host simulation in
 initialisation code and checks the commands, including a false
 completion. Run it with `scripts/test-bringup.sh`.
 
+## MMC recovery after deep sleep
+
+On a new kernel resume count the eMMC driver resets the host, powers
+the PHY back up and repeats card identification and bus negotiation
+before I/O. If that fails it returns `EIO` and retries initialization
+on the next request. The original capacity remains visible to the disk
+scheme. A different CID, capacity or addressing mode returns `ENODEV`.
+Even a retry of a single transfer checks for an intervening resume.
+The driver also checks for a second suspend during initialization.
+
+Host tests cover recovery failure and replacement. Earlier eMMC hardware
+tests used the size-only check. These guards cannot quiesce an in-flight
+DMA transfer before power loss. Keep storage idle for the
+[attended suspend test](board-checks.md#one-attended-session).
+
 ## NVMe bring-up
 
 The Pinebook Pro boots Redox from the SD card or eMMC. After switching

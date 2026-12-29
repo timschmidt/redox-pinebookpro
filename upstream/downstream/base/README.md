@@ -356,6 +356,7 @@ Base `9aa20b1a39cdbc55b7db23a798ef16e97ea1a198`. [Replay manifest](series.json).
 | [349](349-rk808-sleep-settings.patch) | RK808 suspend programming and restoration (Codex) | c5acde6c6 |
 | [350](350-sd-read-only-dma-probe.patch) | Make SD insertion a read-only operation (Codex) | 6688fb268 |
 | [351](351-resume-watch-errors.patch) | Expose failed reads of the kernel resume counter (Codex) | c4969e2ea |
+| [352](352-mmc-resume-recheck.patch) | Only resume MMC transfers after verified recovery (Codex) | 151feb110 |
 
 ### Review note for 298
 
@@ -924,3 +925,7 @@ Review the reduced IDMAC qualification on card insertion. Writes still use DMA f
 ### Review note for 351
 
 The existing method still returns zero on failure. The additional operation preserves the error so callers can retry before performing hardware I/O. The host regression covers missing or invalid data, missed increments and wraparound.
+
+### Review note for 352
+
+Review the failure paths after PHY power loss, particularly a failed timing setup followed by another disk request. The host tests simulate generation changes and compare identities. The AArch64 driver builds. This change does not drain in-flight I/O before PSCI entry.

@@ -364,8 +364,7 @@ pub struct Sdhci {
     base_hz: u64,
     spec_v3: bool,
     clock_hz: u32,
-    blocks: u64,
-    sector_mode: bool,
+    card: crate::media::Card,
     name: String,
     writable: bool,
     adma: Option<Adma>,
@@ -377,7 +376,7 @@ pub struct Sdhci {
     /// Kept for re-initializing after a system suspend.
     opts: Options,
     caps: u32,
-    resume: Option<common::resume::ResumeWatch>,
+    recovery: crate::media::Recovery,
 }
 
 impl Sdhci {
@@ -449,8 +448,7 @@ impl Sdhci {
             base_hz,
             spec_v3,
             clock_hz: 0,
-            blocks: 0,
-            sector_mode: false,
+            card: crate::media::Card::default(),
             name,
             writable: opts.writable,
             adma: None,
@@ -459,7 +457,7 @@ impl Sdhci {
             bus_width: 1,
             opts: *opts,
             caps,
-            resume: None,
+            recovery: crate::media::Recovery::default(),
         };
         if !opts.pio && caps & (1 << 19) != 0 {
             match Adma::new() {
@@ -881,37 +879,27 @@ impl Sdhci {
     /// Re-initialize the controller and the device when a system suspend
     /// (which powers the eMMC domain down) happened since the last request.
     pub fn set_resume_watch(&mut self, watch: common::resume::ResumeWatch) {
-        self.resume = Some(watch);
+        self.recovery.watch(watch);
     }
 
     fn check_resume(&mut self) -> Result<()> {
-        if self.resume.as_mut().is_none_or(|w| w.resumed() == 0) {
+        if !self.recovery.needs_reset()? {
             return Ok(());
         }
         warn!("{}: system resumed; re-initializing", self.name);
         let (opts, caps) = (self.opts, self.caps);
-        let blocks = self.blocks;
+        let expected = self.card;
         if let Some(phy) = self.phy.as_mut() {
             // The PHY lost power with the domain: force a full power-up.
             phy.is_on = false;
         }
         self.clock_hz = 0;
+        self.hs200 = false;
+        self.bus_width = 1;
         let result = self.init_controller(caps).and_then(|()| self.init_card(&opts, caps));
-        match result {
-            Ok(()) if self.blocks == blocks => {
-                info!("{}: re-initialized after resume, clock {} Hz", self.name, self.clock_hz);
-                Ok(())
-            }
-            Ok(()) => {
-                error!("{}: a different device after resume ({} blocks, was {blocks})", self.name, self.blocks);
-                self.blocks = blocks;
-                Err(Error::new(EIO))
-            }
-            Err(err) => {
-                error!("{}: re-initialization after resume failed: {err}", self.name);
-                Err(Error::new(EIO))
-            }
-        }
+        self.recovery.verify(&self.name, &mut self.card, expected, result)?;
+        info!("{}: re-initialized after resume, clock {} Hz", self.name, self.clock_hz);
+        Ok(())
     }
 
     /// Use the controller interrupt for DMA completion.
@@ -1076,16 +1064,17 @@ impl Sdhci {
             }
             sleep_ms(5);
         };
-        self.sector_mode = (ocr >> 29) & 3 == 2;
+        self.card.sectors = (ocr >> 29) & 3 == 2;
         info!(
             "{name}: OCR {ocr:#010x} ({} addressing)",
-            if self.sector_mode { "sector" } else { "byte" }
+            if self.card.sectors { "sector" } else { "byte" }
         );
 
         let cid = Reg128::from_sdhci(
             self.send_cmd(2, 0, Resp::R2, None)
                 .map_err(|e| format!("CMD2 failed: {e:?}"))?,
         );
+        self.card.cid = cid.raw;
         info!("{name}: CID {}", card::mmc_cid_string(&cid));
 
         self.send_cmd(3, RCA << 16, Resp::R1, None)
@@ -1154,16 +1143,16 @@ impl Sdhci {
                     ext[EXT_CSD_PARTITION_CONFIG]
                 ));
             }
-            self.blocks = if self.sector_mode && sec_count != 0 {
+            self.card.blocks = if self.card.sectors && sec_count != 0 {
                 u64::from(sec_count)
             } else {
                 csd_bytes / BLOCK_SIZE as u64
             };
         } else {
-            self.blocks = csd_bytes / BLOCK_SIZE as u64;
+            self.card.blocks = csd_bytes / BLOCK_SIZE as u64;
         }
 
-        if !self.sector_mode {
+        if !self.card.sectors {
             self.send_cmd(16, BLOCK_SIZE as u32, Resp::R1, None)
                 .map_err(|e| format!("CMD16 failed: {e:?}"))?;
         }
@@ -1236,8 +1225,8 @@ impl Sdhci {
 
         info!(
             "{name}: {} blocks ({}), {timing} timing {} Hz, {width}-bit, {}, {}",
-            self.blocks,
-            card::size_string(self.blocks),
+            self.card.blocks,
+            card::size_string(self.card.blocks),
             self.clock_hz,
             if self.adma.is_some() { "ADMA2" } else { "PIO" },
             if self.writable {
@@ -1332,7 +1321,7 @@ impl Sdhci {
     }
 
     fn block_arg(&self, block: u64) -> u32 {
-        if self.sector_mode {
+        if self.card.sectors {
             block as u32
         } else {
             (block * BLOCK_SIZE as u64) as u32
@@ -1423,31 +1412,32 @@ impl Disk for Sdhci {
     }
 
     fn size(&self) -> u64 {
-        self.blocks * BLOCK_SIZE as u64
+        self.card.blocks * BLOCK_SIZE as u64
     }
 
     async fn read(&mut self, block: u64, buffer: &mut [u8]) -> Result<usize> {
-        self.check_resume()?;
         if !buffer.len().is_multiple_of(BLOCK_SIZE) {
             return Err(Error::new(EINVAL));
         }
-        if block >= self.blocks {
+        if block >= self.card.blocks {
             return if buffer.is_empty() {
                 Ok(0)
             } else {
                 Err(Error::new(EOVERFLOW))
             };
         }
-        let avail = ((self.blocks - block) as usize).saturating_mul(BLOCK_SIZE);
+        let avail = ((self.card.blocks - block) as usize).saturating_mul(BLOCK_SIZE);
         let len = buffer.len().min(avail);
         let mut done = 0;
         while done < len {
+            self.check_resume()?;
             let chunk = (len - done).min(MAX_BLOCKS_PER_CMD * BLOCK_SIZE);
             let lba = block + (done / BLOCK_SIZE) as u64;
             if self
                 .read_blocks(lba, &mut buffer[done..done + chunk])
                 .is_err()
             {
+                self.check_resume()?;
                 self.read_blocks(lba, &mut buffer[done..done + chunk])
                     .map_err(|_| Error::new(EIO))?;
             }
@@ -1460,12 +1450,11 @@ impl Disk for Sdhci {
         if !self.writable || self.adma.is_none() {
             return Err(Error::new(EROFS));
         }
-        self.check_resume()?;
         if !buffer.len().is_multiple_of(BLOCK_SIZE) {
             return Err(Error::new(EINVAL));
         }
         let count = (buffer.len() / BLOCK_SIZE) as u64;
-        if block >= self.blocks || count > self.blocks - block {
+        if block >= self.card.blocks || count > self.card.blocks - block {
             return Err(Error::new(EOVERFLOW));
         }
         if block < PROTECTED_BLOCKS.end && block + count > PROTECTED_BLOCKS.start {
@@ -1477,9 +1466,11 @@ impl Disk for Sdhci {
         }
         let mut done = 0;
         while done < buffer.len() {
+            self.check_resume()?;
             let chunk = (buffer.len() - done).min(MAX_BLOCKS_PER_CMD * BLOCK_SIZE);
             let lba = block + (done / BLOCK_SIZE) as u64;
             if self.write_blocks(lba, &buffer[done..done + chunk]).is_err() {
+                self.check_resume()?;
                 self.write_blocks(lba, &buffer[done..done + chunk])
                     .map_err(|_| Error::new(EIO))?;
             }

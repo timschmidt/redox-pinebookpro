@@ -17,6 +17,24 @@ macro_rules! error { ($($arg:tt)*) => { eprintln!($($arg)*) } }
 
 const EINVAL: i32 = 22;
 const EIO: i32 = 5;
+const ENODEV: i32 = 19;
+
+#[path = "../src/media.rs"]
+mod media;
+mod resume {
+    use std::cell::Cell;
+    thread_local! {
+        pub static GENERATION: Cell<Option<u64>> = const { Cell::new(Some(0)) };
+    }
+    #[derive(Default)]
+    pub struct ResumeWatch(u64);
+    impl ResumeWatch {
+        pub fn try_resumed(&mut self) -> std::io::Result<u64> {
+            let now = GENERATION.get().ok_or(std::io::ErrorKind::InvalidData)?;
+            Ok(now.wrapping_sub(std::mem::replace(&mut self.0, now)))
+        }
+    }
+}
 const EOVERFLOW: i32 = 75;
 #[derive(Debug, PartialEq, Eq)]
 struct Error(i32);
@@ -238,4 +256,69 @@ fn false_completion_on_blank_card_falls_back_to_pio() {
     hw::STALE.set(true);
     disk.insert_card().unwrap();
     assert!(!disk.has_dma());
+}
+
+#[test]
+fn failed_reinitialization_preserves_original_geometry_and_retries() {
+    let mut recovery = media::Recovery::default();
+    recovery.watch(resume::ResumeWatch::default());
+    let original = media::Card {
+        cid: [123; 4],
+        blocks: 1024,
+        sectors: true,
+    };
+    assert_eq!(recovery.needs_reset(), Ok(false));
+    resume::GENERATION.set(None);
+    assert_eq!(recovery.needs_reset(), Err(Error(EIO)));
+    resume::GENERATION.set(Some(2));
+    assert_eq!(recovery.needs_reset(), Ok(true));
+    let mut found = media::Card::default();
+    let failed = Err("tuning failed".into());
+    assert_eq!(
+        recovery.verify("slot", &mut found, original, failed),
+        Err(Error(EIO))
+    );
+    assert!(found == original);
+    assert_eq!(recovery.needs_reset(), Ok(true));
+    // If a second suspend interrupts re-initialization, try again.
+    resume::GENERATION.set(Some(3));
+    assert_eq!(
+        recovery.verify("slot", &mut found, original, Ok(())),
+        Err(Error(EIO))
+    );
+    assert_eq!(recovery.needs_reset(), Ok(true));
+    recovery
+        .verify("slot", &mut found, original, Ok(()))
+        .unwrap();
+    assert_eq!(recovery.needs_reset(), Ok(false));
+}
+
+#[test]
+fn identity_size_and_address_mode_must_all_match() {
+    let original = media::Card {
+        cid: [123; 4],
+        blocks: 1024,
+        sectors: true,
+    };
+    for mut found in [
+        media::Card {
+            cid: [124; 4],
+            ..original
+        },
+        media::Card {
+            blocks: 2048,
+            ..original
+        },
+        media::Card {
+            sectors: false,
+            ..original
+        },
+    ] {
+        let mut recovery = media::Recovery::default();
+        let mismatch = recovery.verify("slot", &mut found, original, Ok(()));
+        assert_eq!(mismatch, Err(Error(ENODEV)));
+        assert!(found == original);
+        assert!(recovery.replaced());
+        assert_eq!(recovery.needs_reset(), Err(Error(ENODEV)));
+    }
 }

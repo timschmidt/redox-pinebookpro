@@ -1,6 +1,6 @@
 {
   "base": "9aa20b1a39cdbc55b7db23a798ef16e97ea1a198",
-  "tree": "e369cb1d5250eeb1e3e219688a02b26a67d1eacf",
+  "tree": "4fc0ee8710e2e1e8ecd4ae2bb46b26b0d3a58627",
   "patches": [
     {
       "file": "001-hwd-only-start-pcid-when-the-device-tree-has-an-ecam-pci-host.patch",
@@ -2138,6 +2138,12 @@
       "file": "351-resume-watch-errors.patch",
       "source": [
         "c4969e2eaa353c4b3d5e557c6bc7526bc300d527"
+      ]
+    },
+    {
+      "file": "352-mmc-resume-recheck.patch",
+      "source": [
+        "151feb11084d0d890bba1792b83d4fd5f5f3fab3"
       ]
     }
   ]
