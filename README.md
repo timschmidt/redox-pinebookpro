@@ -246,7 +246,9 @@ The physical board still needs the [attended checks](docs/board-checks.md).
 With the `--irq-copy` image, `--park-test --inhibit-test` first checks
 [driver holds](docs/light-sleep.md#driver-suspend-inhibitors). The same
 diagnostic image accepts [`--input-test`](docs/verification/README.md#input-device-removal)
-to check modifier and button releases when a driver exits.
+to check modifier and button releases when a driver exits. Use
+[`--fork-test`](docs/verification/README.md#fork-grant-enumeration) on
+that copy to exercise the address space used when starting USB drivers.
 
 For a bounded light-sleep test, see [timer and GPIO wake](docs/light-sleep.md).
 Use the new `freeze` files only. The older installed kernel can interpret

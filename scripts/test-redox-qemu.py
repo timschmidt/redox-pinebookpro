@@ -504,6 +504,8 @@ def main():
                        help="verify the installed transmitter firmware and the missing-board guard")
     probe.add_argument("--compiler-test", action="store_true",
                        help="build and run C, C++ and offline Rust/C programs on the full system")
+    probe.add_argument("--fork-test", action="store_true",
+                       help="check the fork grant snapshot across parent mapping changes on --qemu-copy")
     probe.add_argument("--input-test", action="store_true",
                        help="check producer removal using the --qemu-copy input probe")
     probe.add_argument("--irq-test", action="store_true",
@@ -810,6 +812,8 @@ def boot(args, *, change=None, usb_image=None):
                                 prefix = (write + b" || printf '%s_%s\\n' PBP CANCELLED && " + prefix)
                             if args.inhibit_test:
                                 prefix = b"port-check-inhibit --qemu && " + prefix
+                        if args.fork_test:
+                            prefix = b"port-check-fork --qemu && "
                         if args.input_test:
                             prefix = b"port-check-input --qemu && "
                         if args.package_test:
@@ -869,6 +873,8 @@ def boot(args, *, change=None, usb_image=None):
                     send(b"\x1b[24;1R")
                 queries = total_queries
                 clean = ansi.sub(b"", data).replace(b"\r", b"")
+                if args.fork_test and (b"panicked at " in clean or b"NAME /usr/bin/port-check-fork" in clean):
+                    break
                 if args.input_test and (b"panicked at " in clean or b"NAME /usr/bin/port-check-input" in clean):
                     break
                 if args.compiler_test and b"\nPBP_TOOLS_FAILED\n" in clean:
@@ -939,6 +945,8 @@ def boot(args, *, change=None, usb_image=None):
             limitations.append("Missing ACPI PCI interrupt route for the disk.")
     elif b"using devicetree backend" not in clean:
         limitations.append("Missing device-tree hardware discovery.")
+    if args.fork_test and clean.count(b"\nPBP_FORK_OK\n") != 1:
+        limitations.append("Missing fork snapshot and live mapping checks.")
     if args.input_test and not input_verified(clean):
         limitations.append("Missing ordered input producer close and shared keyboard checks.")
     if args.inhibit_test and (clean.count(b"\nPBP_INHIBIT_OK\n") != 1
@@ -1009,6 +1017,7 @@ def boot(args, *, change=None, usb_image=None):
         "ap_sgi_timer_self_tests": ap_self_tests,
         "status": "passed" if success else "failed",
         "test": ("static userspace yield/register probe" if args.yield_probe else
+                 "fork grant enumeration during concurrent mapping changes" if args.fork_test else
                  "input scheme key and button release on last producer close" if args.input_test else
                  "shared high interrupt delivery and mask checks" if args.irq_test else
                  "USB keyboard and mouse, graphical login and Orbital Terminal" if desktop else
@@ -1043,6 +1052,7 @@ def boot(args, *, change=None, usb_image=None):
         "nvme_access_verified": success and args.nvme_access,
         "nvme_limits_verified": success and args.nvme_limits,
         "installed_packages": packages,
+        "fork_verified": success and args.fork_test,
         "input_verified": success and args.input_test,
         "desktop_verified": success and args.desktop_test,
         "desktop_hotplug_verified": success and args.desktop_hotplug,

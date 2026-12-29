@@ -123,6 +123,7 @@ Base `8f0e965e99856fc6215294663fa1a9d1018a7eb2`. [Replay manifest](series.json).
 | [116](116-wait-for-idle.patch) | Let short driver activity settle before AArch64 suspend (Codex) | dbe53b8cd |
 | [117](117-freeze-deadline.patch) | Avoid periodic timer wakes during deadline-only light sleep (Codex) | a3b845fea |
 | [118](118-freeze-irq.patch) | Wake directly on a selected local SPI during light sleep (Codex) | 4295970a2 |
+| [119](119-fork-grant-snapshot.patch) | Keep the fork grant list stable while sibling threads remap buffers (Codex) | 265d4d527 |
 
 ### Review note for 100
 
@@ -341,3 +342,7 @@ With a one-second timeout, QEMU virt used to enter WFI 49 to 50 times. The new t
 ### Review note for 118
 
 With DAIF masked, a level-triggered wake source can end WFI without kernel acknowledgement. The guest test claims two high SPIs, leaves the first pending, wakes on the second and completes each exactly once. On QEMU GICv3 the host also reads both priorities back. One wait replaced 30 for a 600 ms wake. ACPI and device-tree trials pass with both GIC versions. Physical GPIO0 wake remains unverified.
+
+### Review note for 119
+
+Please review snapshot lifetime on the source addrspace handle and the EAGAIN case after last close. Six-core AArch64 QEMU reproduced duplicate executable pages during USB enumeration. The deterministic 48-mapping probe failed on the old kernel and passed with this change.

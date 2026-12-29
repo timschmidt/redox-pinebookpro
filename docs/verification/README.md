@@ -190,6 +190,30 @@ passed the command and ownership checks. This tests the shared xHCI
 code on QEMU PCI. The Rockchip DWC3, OHCI and built-in keyboard paths
 still require separate hardware checks.
 
+## Fork grant enumeration
+
+Use `scripts/check-image.py --profile minimal --qemu-copy /tmp/pbp-fork.img`
+on a built tree, then run
+`scripts/test-redox-qemu.py --image /tmp/pbp-fork.img --cpus 6 --fork-test`.
+Keep the probe image disposable. It adds test executables to the filesystem.
+
+The xHCI enumerator starts subdrivers while other threads map and unmap
+buffers. During a failed keyboard launch the parent reported its 564-page
+text mapping at 0x400000 twice, first at index 15 of the batch beginning
+at 64, then at index 0 of the next batch. The second fixed mapping failed
+with EEXIST. Retrying process creation would leave the reverse case, a
+skipped mapping, undetected.
+
+The [probe](../../tests/aarch64-fork-probe.rs) maps 48 separate pages,
+duplicates the address space with `exclusive`, removes the first page and
+adds a new one during enumeration. The original handle must still resolve
+the first file and enumerate exactly the original list. An independent
+handle must see the changes. The previous kernel returned EINVAL for the
+removed address. The corrected kernel printed `PBP_FORK_OK` and passed the
+shell and sleep check. This covers metadata and file identity while the
+source file remains open. A file that loses its last reference before the
+lookup can still abort the fork with EAGAIN.
+
 ## Input device removal
 
 The `inputd` scheme tracks held scancodes and pointer buttons for each

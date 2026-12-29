@@ -1,0 +1,261 @@
+diff --git a/src/context/memory.rs b/src/context/memory.rs
+index a3ded9d0760f6dd633bca63157e19462823f14f4..8706a0679cd6f16e8d4486c0ebc7995668853a6e 100644
+--- a/src/context/memory.rs
++++ b/src/context/memory.rs
+@@ -170,7 +170,11 @@ pub struct AddrSpace {
+ }
+ impl AddrSpaceWrapper {
+     /// Attempt to clone an existing address space so that all mappings are copied (CoW).
+-    pub fn try_clone(&self, token: &mut CleanLockToken) -> Result<Arc<AddrSpaceWrapper>> {
++    pub fn try_clone<T>(
++        &self,
++        token: &mut CleanLockToken,
++        snapshot: impl FnOnce(&UserGrants) -> T,
++    ) -> Result<(Arc<AddrSpaceWrapper>, T)> {
+         let mut token = token.token();
+         let mut guard = self.acquire_write(token.downgrade());
+         let guard = &mut *guard;
+@@ -320,7 +324,8 @@ impl AddrSpaceWrapper {
+ 
+             new.inner.get_mut().grants.insert(new_grant);
+         }
+-        Ok(new_arc)
++        // The remapping pass must see the same grants as the copy above.
++        Ok((new_arc, snapshot(&guard.grants)))
+     }
+     pub fn mprotect(
+         &self,
+diff --git a/src/scheme/proc.rs b/src/scheme/proc.rs
+index eeadbe9ec5d29e21ff070fb7387a053e2abdf0f5..52611f64ebf4a48a7f27f8b483cdef4437bb8db5 100644
+--- a/src/scheme/proc.rs
++++ b/src/scheme/proc.rs
+@@ -2,8 +2,11 @@ use crate::{
+     context::{
+         self,
+         context::{HardBlockedReason, LockedFdTbl, SignalState},
+-        file::InternalFlags,
+-        memory::{handle_notify_files, AddrSpace, AddrSpaceWrapper, Grant, PageSpan, UnmapVec},
++        file::{InternalFlags, LockedFileDescription},
++        memory::{
++            handle_notify_files, AddrSpace, AddrSpaceWrapper, Grant, GrantInfo, PageSpan, UnmapVec,
++            UserGrants,
++        },
+         unblock_context, wakeup_context, Context, ContextLock, Status,
+     },
+     memory::{Page, VirtualAddress, PAGE_SIZE},
+@@ -103,6 +106,37 @@ enum RegsKind {
+     Int,
+     Env,
+ }
++// redox-rt duplicates the parent's addrspace as "exclusive", then reads
++// the parent handle in batches to remap shared files in the child. A live
++// ordinal cursor can repeat or skip text mappings as other threads mmap.
++// Only that handle gets a snapshot. Weak references identify the original
++// file without delaying close or substituting a new file at the same VA.
++struct ForkGrant {
++    desc: GrantDesc,
++    file: Option<Weak<LockedFileDescription>>,
++}
++
++fn describe(base: Page, info: &GrantInfo) -> GrantDesc {
++    GrantDesc {
++        base: base.start_address().data(),
++        size: info.page_count() * PAGE_SIZE,
++        flags: info.grant_flags(),
++        offset: info.file_ref().map_or(!0, |f| f.base_offset as u64),
++    }
++}
++
++impl ForkGrant {
++    fn snapshot(grants: &UserGrants) -> Arc<[Self]> {
++        grants
++            .iter()
++            .map(|(base, info)| Self {
++                desc: describe(base, info),
++                file: info.file_ref().map(|f| Arc::downgrade(&f.description)),
++            })
++            .collect()
++    }
++}
++
+ #[derive(Clone)]
+ enum ContextHandle {
+     // Opened by the process manager, after which it is locked. This capability is used to open
+@@ -131,6 +165,7 @@ enum ContextHandle {
+         data: Box<[u8]>,
+     },
+     AddrSpace {
++        fork: Option<Arc<[ForkGrant]>>,
+         addrspace: Arc<AddrSpaceWrapper>,
+     },
+     CurrentAddrSpace,
+@@ -221,6 +256,7 @@ impl ProcScheme {
+         Ok(Some(match path {
+             "addrspace" => (
+                 ContextHandle::AddrSpace {
++                    fork: None,
+                     addrspace: Arc::clone(
+                         context
+                             .read(token.token())
+@@ -514,7 +550,8 @@ impl KernelScheme for ProcScheme {
+                 }
+             }
+             Handle {
+-                kind: ContextHandle::AddrSpace { addrspace } | ContextHandle::MmapMinAddr(addrspace),
++                kind:
++                    ContextHandle::AddrSpace { addrspace, .. } | ContextHandle::MmapMinAddr(addrspace),
+                 ..
+             } => {
+                 if let Some(addrspace) = Arc::into_inner(addrspace) {
+@@ -581,13 +618,16 @@ impl KernelScheme for ProcScheme {
+                     return Err(Error::new(EINVAL));
+                 }
+                 let addrspace = Arc::clone(context.read(token.token()).addr_space()?);
+-                ContextHandle::AddrSpace { addrspace }
++                ContextHandle::AddrSpace {
++                    addrspace,
++                    fork: None,
++                }
+             }
+             other => other,
+         };
+ 
+         match kind {
+-            ContextHandle::AddrSpace { ref addrspace } => {
++            ContextHandle::AddrSpace { ref addrspace, .. } => {
+                 if Arc::ptr_eq(addrspace, dst_addr_space) {
+                     return Err(Error::new(EBUSY));
+                 }
+@@ -944,7 +984,11 @@ impl KernelScheme for ProcScheme {
+                     handle(new_handle, true)
+                 }
+                 Handle {
+-                    kind: ContextHandle::AddrSpace { ref addrspace },
++                    kind:
++                        ContextHandle::AddrSpace {
++                            ref addrspace,
++                            fork,
++                        },
+                     context,
+                 } => {
+                     const GRANT_FD_PREFIX: &[u8] = b"grant-fd-";
+@@ -954,10 +998,22 @@ impl KernelScheme for ProcScheme {
+                         // in that case, what scheme?
+                         b"empty" => ContextHandle::AddrSpace {
+                             addrspace: AddrSpaceWrapper::new()?,
++                            fork: None,
+                         },
+-                        b"exclusive" => ContextHandle::AddrSpace {
+-                            addrspace: addrspace.try_clone(token)?,
+-                        },
++                        b"exclusive" => {
++                            let (child, snapshot) =
++                                addrspace.try_clone(token, ForkGrant::snapshot)?;
++                            let mut handles = HANDLES.write(token.token());
++                            let parent = handles.get_mut(&old_id).ok_or(Error::new(EBADF))?;
++                            let ContextHandle::AddrSpace { fork, .. } = &mut parent.kind else {
++                                return Err(Error::new(EBADF));
++                            };
++                            *fork = Some(snapshot);
++                            ContextHandle::AddrSpace {
++                                addrspace: child,
++                                fork: None,
++                            }
++                        }
+                         b"mmap-min-addr" => ContextHandle::MmapMinAddr(Arc::clone(addrspace)),
+ 
+                         _ if buf.starts_with(GRANT_FD_PREFIX) => {
+@@ -970,6 +1026,18 @@ impl KernelScheme for ProcScheme {
+                                 return Err(Error::new(EINVAL));
+                             }
+ 
++                            if let Some(grants) = fork {
++                                let pos = grants.partition_point(|g| g.desc.base <= page_addr);
++                                let grant = grants
++                                    .get(pos.wrapping_sub(1))
++                                    .filter(|g| page_addr - g.desc.base < g.desc.size)
++                                    .ok_or(Error::new(EINVAL))?;
++                                let file = grant.file.as_ref().ok_or(Error::new(EBADF))?;
++                                return Ok(OpenResult::External(
++                                    file.upgrade().ok_or(Error::new(EAGAIN))?,
++                                ));
++                            }
++
+                             let page = Page::containing_address(VirtualAddress::new(page_addr));
+ 
+                             let mut token = token.token();
+@@ -1102,7 +1170,7 @@ impl ContextHandle {
+                 session.tracee.notify(token);
+                 Ok(size_of::<u64>())
+             }
+-            Self::AddrSpace { addrspace } => {
++            Self::AddrSpace { addrspace, .. } => {
+                 let mut chunks = buf.usizes();
+                 let mut words_read = 0;
+                 let mut next = || {
+@@ -1343,7 +1411,7 @@ impl ContextHandle {
+ 
+                 let mut handles = HANDLES.write(token.token());
+                 let &Handle {
+-                    kind: ContextHandle::AddrSpace { ref addrspace },
++                    kind: ContextHandle::AddrSpace { ref addrspace, .. },
+                     ..
+                 } = handles.get(&number).ok_or(Error::new(EBADF))?
+                 else {
+@@ -1686,7 +1754,7 @@ impl ContextHandle {
+ 
+                 buf.copy_common_bytes_from_slice(src_buf)
+             }
+-            ContextHandle::AddrSpace { addrspace } => {
++            ContextHandle::AddrSpace { addrspace, fork } => {
+                 let Ok(offset) = usize::try_from(offset) else {
+                     return Ok(0);
+                 };
+@@ -1698,23 +1766,22 @@ impl ContextHandle {
+ 
+                 let mut dst = [GrantDesc::default(); 16];
+ 
+-                let mut token = token.token();
+-                let addr_space = addrspace.acquire_read(token.downgrade());
+-                for (dst, (grant_base, grant_info)) in dst
+-                    .iter_mut()
+-                    .zip(addr_space.grants.iter().skip(grants_to_skip))
+-                {
+-                    *dst = GrantDesc {
+-                        base: grant_base.start_address().data(),
+-                        size: grant_info.page_count() * PAGE_SIZE,
+-                        flags: grant_info.grant_flags(),
+-                        // The !0 is not a sentinel value; the availability of `offset` is
+-                        // indicated by the GRANT_SCHEME flag.
+-                        offset: grant_info.file_ref().map_or(!0, |f| f.base_offset as u64),
+-                    };
+-                    grants_read += 1;
++                if let Some(grants) = fork {
++                    for (slot, grant) in dst.iter_mut().zip(grants.iter().skip(grants_to_skip)) {
++                        *slot = grant.desc;
++                        grants_read += 1;
++                    }
++                } else {
++                    let mut token = token.token();
++                    let addr_space = addrspace.acquire_read(token.downgrade());
++                    for (slot, (base, info)) in dst
++                        .iter_mut()
++                        .zip(addr_space.grants.iter().skip(grants_to_skip))
++                    {
++                        *slot = describe(base, info);
++                        grants_read += 1;
++                    }
+                 }
+-                drop(addr_space);
+                 for (src, chunk) in dst
+                     .iter()
+                     .take(grants_read)
+@@ -1977,7 +2044,7 @@ impl ContextHandle {
+                     _ => Err(Error::new(EOPNOTSUPP)),
+                 }
+             }
+-            ContextHandle::AddrSpace { addrspace } => {
++            ContextHandle::AddrSpace { addrspace, .. } => {
+                 let op = syscall::flag::NumaVerb::try_from_raw(
+                     *metadata.first().ok_or(Error::new(EINVAL))?,
+                 )

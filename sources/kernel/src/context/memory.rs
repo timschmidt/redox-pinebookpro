@@ -170,7 +170,11 @@ pub struct AddrSpace {
 }
 impl AddrSpaceWrapper {
     /// Attempt to clone an existing address space so that all mappings are copied (CoW).
-    pub fn try_clone(&self, token: &mut CleanLockToken) -> Result<Arc<AddrSpaceWrapper>> {
+    pub fn try_clone<T>(
+        &self,
+        token: &mut CleanLockToken,
+        snapshot: impl FnOnce(&UserGrants) -> T,
+    ) -> Result<(Arc<AddrSpaceWrapper>, T)> {
         let mut token = token.token();
         let mut guard = self.acquire_write(token.downgrade());
         let guard = &mut *guard;
@@ -320,7 +324,8 @@ impl AddrSpaceWrapper {
 
             new.inner.get_mut().grants.insert(new_grant);
         }
-        Ok(new_arc)
+        // The remapping pass must see the same grants as the copy above.
+        Ok((new_arc, snapshot(&guard.grants)))
     }
     pub fn mprotect(
         &self,
