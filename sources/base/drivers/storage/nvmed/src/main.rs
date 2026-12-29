@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use common::MemoryType;
 use driver_block::{Disk, PhysAddr, RingDiskScheme};
-use pcid_interface::{irq_helpers, PciFunctionHandle};
+use pcid_interface::{irq_helpers, PciBar, PciFunctionHandle};
 
 use self::nvme::Nvme;
 use crate::nvme::NvmeNamespace;
@@ -87,10 +87,7 @@ fn main() {
     pcid_interface::pci_daemon(daemon);
 }
 
-// Do not probe partitions or free queues and buffers that a late DMA
-// completion can still target. Let the spawner continue with other
-// devices and keep the executor available to acknowledge interrupts.
-async fn offline(daemon: daemon::Daemon, name: &str, marker: Option<&str>, why: &str) -> ! {
+fn failed(daemon: daemon::Daemon, name: &str, marker: Option<&str>, why: &str) {
     if let Some(path) = marker {
         if let Err(err) = write_marker(path, "failed") {
             log::warn!("nvmed: cannot update {path}: {err}");
@@ -98,6 +95,13 @@ async fn offline(daemon: daemon::Daemon, name: &str, marker: Option<&str>, why: 
     }
     log::error!("nvmed: {name} offline: {why}");
     daemon.ready();
+}
+
+// Do not probe partitions or free queues and buffers that a late DMA
+// completion can still target. Let the spawner continue with other
+// devices and keep the executor available to acknowledge interrupts.
+async fn offline(daemon: daemon::Daemon, name: &str, marker: Option<&str>, why: &str) -> ! {
+    failed(daemon, name, marker, why);
     loop {
         futures::future::pending::<()>().await;
     }
@@ -148,7 +152,8 @@ fn daemon(daemon: daemon::Daemon, mut pcid_handle: PciFunctionHandle) -> ! {
     }
     let marker = fs::create_dir_all("/var/lib/pcid")
         .and_then(|()| write_marker(&guard, "probing"))
-        .ok().map(|_| guard.as_str());
+        .ok()
+        .map(|_| guard.as_str());
     if marker.is_some() {
         // A panic is a clean failure, not a stall: the next boot may try.
         let path = guard.clone();
@@ -159,21 +164,40 @@ fn daemon(daemon: daemon::Daemon, mut pcid_handle: PciFunctionHandle) -> ! {
         }));
     }
 
-    let address = unsafe { pcid_handle.map_bar(0, MemoryType::Uncacheable).ptr };
+    // A missing BAR can result from incomplete enumeration. No DMA
+    // allocations have been exposed until init() programs the admin queues.
+    let valid = match pci_config.func.bars[0] {
+        PciBar::Memory32 { addr, size } => addr != 0 && size >= 0x1010,
+        PciBar::Memory64 { addr, size } => addr != 0 && size >= 0x1010,
+        _ => false,
+    };
+    if !valid {
+        failed(daemon, &scheme_name, marker, "invalid register BAR");
+        std::process::exit(0);
+    }
+    let bar = unsafe { pcid_handle.map_bar(0, MemoryType::Uncacheable) };
+    let (address, size) = (bar.ptr.as_ptr() as usize, bar.bar_size);
 
     let interrupt_vector = irq_helpers::pci_allocate_interrupt_vector(&mut pcid_handle, "nvmed");
     let iv = interrupt_vector.vector();
     let intx = interrupt_vector.is_intx();
     let irq_handle = interrupt_vector.irq_handle().try_clone().unwrap();
 
-    let mut nvme = Nvme::new(address.as_ptr() as usize, interrupt_vector, pcid_handle)
-        .expect("nvmed: failed to allocate driver data");
+    let mut nvme = match Nvme::new(address, size, interrupt_vector, pcid_handle) {
+        Ok(nvme) => nvme,
+        Err(err) => {
+            failed(daemon, &scheme_name, marker, &format!("controller setup failed: {err}"));
+            std::process::exit(0);
+        }
+    };
 
-    unsafe { nvme.init().expect("nvmed: failed to init") }
-    log::debug!("Finished base initialization");
+    let initialized = unsafe { nvme.init() };
     let nvme = Arc::new(nvme);
-
     let executor = nvme::executor::init(Arc::clone(&nvme), iv, intx, irq_handle);
+    if initialized.is_err() {
+        executor.block_on(offline(daemon, &scheme_name, marker, "initialization failed"));
+    }
+    log::debug!("Finished base initialization");
 
     let mut time_handle = File::open(&format!("/scheme/time/{}", libredox::flag::CLOCK_MONOTONIC))
         .expect("failed to open time handle");

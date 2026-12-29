@@ -323,6 +323,7 @@ Base `9aa20b1a39cdbc55b7db23a798ef16e97ea1a198`. [Replay manifest](series.json).
 | [316](316-powerd-partial-resume.patch) | Restore display and time after an incomplete CPU restart (Codex) | 1d904ffed |
 | [317](317-powerd-light-sleep.patch) | Use the power key bank for short, timed light sleep (Codex) | d2cd8a296 |
 | [318](318-nvme-probe-failure.patch) | Isolate NVMe namespace probe failures (Codex) | 2d3de4f45 |
+| [319](319-nvme-ready.patch) | Check NVMe status and mapped doorbells (Codex) | ffa474af2 |
 
 ### Review note for 298
 
@@ -608,3 +609,15 @@ complete. Controller reset and recovery during regular I/O remain open.
 Tested a four-second backing device delay, one bad namespace alongside a
 readable sibling and a failing controller on either side of the root
 controller in PCI enumeration order.
+
+### Review note for 319
+
+The old one-second wait could give up early on a slow drive or treat
+an all-ones CSTS read as ready. Use the CAP timeout on reset and enable.
+Limit this change to the driver's 4 KiB pages and two queue pairs.
+A fatal flag may persist while disabling, so only reject it on enable.
+
+Run the Rust tests in nvme/controller.rs with the storage harness.
+QEMU AArch64 booted with MQES 127 and MDTS 5 under both ACPI and DT.
+The observed queues had 64 and 128 entries. No CRTO extension or
+recovery from an unreturned MMIO load is assumed.

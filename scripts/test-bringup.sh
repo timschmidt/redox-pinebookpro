@@ -8,3 +8,5 @@ rustc --edition=2024 --test tests/aarch64_suspend.rs -o .build/aarch64-suspend-t
 .build/aarch64-suspend-test "$@"
 rustc --edition=2024 --test tests/slots.rs -o .build/slot-tests
 .build/slot-tests "$@"
+rustc --edition=2024 --test tests/storage.rs -o .build/storage-tests
+.build/storage-tests "$@"

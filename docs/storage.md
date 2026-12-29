@@ -12,6 +12,24 @@ namespace geometry and a successful first read, in that order. An
 earlier boot with a visible disk does not establish that the next one
 will complete. Avoid writing to the drive while diagnosing it.
 
+## Register checks
+
+The driver needs 4 KiB pages and four doorbells, two for the admin
+queue pair and two for I/O. It checks the advertised stride against
+the size of BAR0 before using any of them. Controller disable and enable
+each have a deadline taken from CAP.TO in 500 ms units, with a minimum
+of one second. The driver rejects all-ones reads of CSTS and checks for
+fatal status before accepting the ready bit during enable. It allows
+reset to clear an existing fatal error. See the
+[NVM Express Base Specification, CAP and CSTS](https://nvmexpress.org/wp-content/uploads/NVM-Express-Base-Specification-Revision-2.3-2025.08.01-Ratified.pdf#page=80).
+Extended CRTO deadlines beyond 127.5 seconds are unsupported.
+
+Run `scripts/test-bringup.sh` for simulated register sequences. Add
+`--nvme-limits` to the [boot test](../README.md#boot-test-an-image-without-the-board)
+to give the root disk the test M10's limits. QEMU advertises MQES 127
+and MDTS 5. The guest must report a 64-entry submission queue, a
+128-entry completion queue and 128 KiB commands.
+
 ## What a failed probe does
 
 * The driver allows five seconds for namespace and I/O queue setup,

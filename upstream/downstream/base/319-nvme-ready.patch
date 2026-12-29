@@ -1,0 +1,468 @@
+diff --git a/drivers/storage/nvmed/src/main.rs b/drivers/storage/nvmed/src/main.rs
+index f98d00955e1b1ed4c9265a1f3808dea1bae49d3b..f4c32bd562d72c7eb99a421e39890106561be120 100644
+--- a/drivers/storage/nvmed/src/main.rs
++++ b/drivers/storage/nvmed/src/main.rs
+@@ -7,7 +7,7 @@ use std::sync::Arc;
+ 
+ use common::MemoryType;
+ use driver_block::{Disk, PhysAddr, RingDiskScheme};
+-use pcid_interface::{irq_helpers, PciFunctionHandle};
++use pcid_interface::{irq_helpers, PciBar, PciFunctionHandle};
+ 
+ use self::nvme::Nvme;
+ use crate::nvme::NvmeNamespace;
+@@ -87,10 +87,7 @@ fn main() {
+     pcid_interface::pci_daemon(daemon);
+ }
+ 
+-// Do not probe partitions or free queues and buffers that a late DMA
+-// completion can still target. Let the spawner continue with other
+-// devices and keep the executor available to acknowledge interrupts.
+-async fn offline(daemon: daemon::Daemon, name: &str, marker: Option<&str>, why: &str) -> ! {
++fn failed(daemon: daemon::Daemon, name: &str, marker: Option<&str>, why: &str) {
+     if let Some(path) = marker {
+         if let Err(err) = write_marker(path, "failed") {
+             log::warn!("nvmed: cannot update {path}: {err}");
+@@ -98,6 +95,13 @@ async fn offline(daemon: daemon::Daemon, name: &str, marker: Option<&str>, why:
+     }
+     log::error!("nvmed: {name} offline: {why}");
+     daemon.ready();
++}
++
++// Do not probe partitions or free queues and buffers that a late DMA
++// completion can still target. Let the spawner continue with other
++// devices and keep the executor available to acknowledge interrupts.
++async fn offline(daemon: daemon::Daemon, name: &str, marker: Option<&str>, why: &str) -> ! {
++    failed(daemon, name, marker, why);
+     loop {
+         futures::future::pending::<()>().await;
+     }
+@@ -148,7 +152,8 @@ fn daemon(daemon: daemon::Daemon, mut pcid_handle: PciFunctionHandle) -> ! {
+     }
+     let marker = fs::create_dir_all("/var/lib/pcid")
+         .and_then(|()| write_marker(&guard, "probing"))
+-        .ok().map(|_| guard.as_str());
++        .ok()
++        .map(|_| guard.as_str());
+     if marker.is_some() {
+         // A panic is a clean failure, not a stall: the next boot may try.
+         let path = guard.clone();
+@@ -159,21 +164,40 @@ fn daemon(daemon: daemon::Daemon, mut pcid_handle: PciFunctionHandle) -> ! {
+         }));
+     }
+ 
+-    let address = unsafe { pcid_handle.map_bar(0, MemoryType::Uncacheable).ptr };
++    // A missing BAR can result from incomplete enumeration. No DMA
++    // allocations have been exposed until init() programs the admin queues.
++    let valid = match pci_config.func.bars[0] {
++        PciBar::Memory32 { addr, size } => addr != 0 && size >= 0x1010,
++        PciBar::Memory64 { addr, size } => addr != 0 && size >= 0x1010,
++        _ => false,
++    };
++    if !valid {
++        failed(daemon, &scheme_name, marker, "invalid register BAR");
++        std::process::exit(0);
++    }
++    let bar = unsafe { pcid_handle.map_bar(0, MemoryType::Uncacheable) };
++    let (address, size) = (bar.ptr.as_ptr() as usize, bar.bar_size);
+ 
+     let interrupt_vector = irq_helpers::pci_allocate_interrupt_vector(&mut pcid_handle, "nvmed");
+     let iv = interrupt_vector.vector();
+     let intx = interrupt_vector.is_intx();
+     let irq_handle = interrupt_vector.irq_handle().try_clone().unwrap();
+ 
+-    let mut nvme = Nvme::new(address.as_ptr() as usize, interrupt_vector, pcid_handle)
+-        .expect("nvmed: failed to allocate driver data");
++    let mut nvme = match Nvme::new(address, size, interrupt_vector, pcid_handle) {
++        Ok(nvme) => nvme,
++        Err(err) => {
++            failed(daemon, &scheme_name, marker, &format!("controller setup failed: {err}"));
++            std::process::exit(0);
++        }
++    };
+ 
+-    unsafe { nvme.init().expect("nvmed: failed to init") }
+-    log::debug!("Finished base initialization");
++    let initialized = unsafe { nvme.init() };
+     let nvme = Arc::new(nvme);
+-
+     let executor = nvme::executor::init(Arc::clone(&nvme), iv, intx, irq_handle);
++    if initialized.is_err() {
++        executor.block_on(offline(daemon, &scheme_name, marker, "initialization failed"));
++    }
++    log::debug!("Finished base initialization");
+ 
+     let mut time_handle = File::open(&format!("/scheme/time/{}", libredox::flag::CLOCK_MONOTONIC))
+         .expect("failed to open time handle");
+diff --git a/drivers/storage/nvmed/src/nvme/controller.rs b/drivers/storage/nvmed/src/nvme/controller.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..f33616415571f8ac85025ced825905b42bfdf2bb
+--- /dev/null
++++ b/drivers/storage/nvmed/src/nvme/controller.rs
+@@ -0,0 +1,140 @@
++//! Register layout checks and the two CC.EN transitions, independent of MMIO.
++use std::time::Duration;
++
++#[derive(Clone, Copy, Debug)]
++pub(super) struct Caps(u64);
++
++impl Caps {
++    // Doorbells for the admin and one I/O queue pair.
++    pub(super) const DOORBELLS: usize = 4;
++
++    pub(super) fn decode(low: u32, high: u32, bar_size: usize) -> Result<Self, &'static str> {
++        if low == u32::MAX || high == u32::MAX {
++            return Err("unreadable capabilities");
++        }
++        let caps = Self(u64::from(low) | (u64::from(high) << 32));
++        if caps.max_queue_entries() < 2 {
++            return Err("I/O queue cannot hold a command");
++        }
++        if caps.min_page_size() != 4096 {
++            return Err("controller requires a page larger than 4 KiB");
++        }
++        if caps.doorbell(Self::DOORBELLS - 1) + 4 > bar_size {
++            return Err("doorbells outside BAR0");
++        }
++        Ok(caps)
++    }
++
++    pub(super) fn doorbell(self, index: usize) -> usize {
++        assert!(index < Self::DOORBELLS);
++        let dstrd = (self.0 >> 32) & 0xf;
++        0x1000 + index * (4 << dstrd)
++    }
++
++    /// Maximum entries of an I/O queue (MQES + 1).
++    fn max_queue_entries(self) -> usize {
++        (self.0 & 0xffff) as usize + 1
++    }
++
++    /// Largest supported power of two up to `wanted`.
++    pub(super) fn io_queue_len(self, wanted: usize) -> usize {
++        let max = self.max_queue_entries().min(wanted);
++        1 << (usize::BITS - 1 - max.leading_zeros())
++    }
++
++    /// Smallest page size (CAP.MPSMIN), in bytes, also the unit of MDTS.
++    pub(super) fn min_page_size(self) -> usize {
++        4096 << ((self.0 >> 48) & 0xf)
++    }
++
++    /// CAP.TO is in 500 ms units for both transitions. Preserve the
++    /// previous one-second allowance for short or zero timeouts.
++    pub(super) fn timeout(self) -> Duration {
++        Duration::from_millis(500 * ((self.0 >> 24) & 0xff).max(2))
++    }
++}
++
++pub(super) fn wait_ready(
++    enable: bool,
++    mut status: impl FnMut() -> u32,
++    mut retry: impl FnMut() -> bool,
++) -> Result<(), &'static str> {
++    const RDY: u32 = 1;
++    const CFS: u32 = 2;
++    loop {
++        let csts = status();
++        if csts == u32::MAX {
++            return Err("controller disappeared");
++        }
++        // A reset may be needed precisely because CFS was set.
++        if enable && csts & CFS != 0 {
++            return Err("controller fatal status");
++        }
++        if (csts & RDY != 0) == enable {
++            return Ok(());
++        }
++        if !retry() {
++            return Err("controller ready timeout");
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn queue_limits_and_doorbell_stride() {
++        let caps = Caps::decode(127, 0, 0x1010).unwrap();
++        assert_eq!(caps.io_queue_len(256), 128);
++        assert_eq!(caps.io_queue_len(64), 64);
++        assert_eq!(caps.doorbell(3), 0x100c);
++        assert_eq!(Caps::decode(98, 1, 0x101c).unwrap().io_queue_len(256), 64);
++        assert!(Caps::decode(127, 1, 0x101b).is_err());
++        assert!(Caps::decode(127, 15, 0x4000).is_err());
++    }
++
++    #[test]
++    fn unusable_controller() {
++        for (low, high) in [(0, 0), (u32::MAX, 0), (7, u32::MAX), (7, 1 << 16)] {
++            assert!(Caps::decode(low, high, 0x4000).is_err());
++        }
++    }
++
++    #[test]
++    fn half_second_units_with_one_second_floor() {
++        for (to, ms) in [(0, 1000), (1, 1000), (3, 1500), (30, 15000), (255, 127500)] {
++            let caps = Caps::decode((to << 24) | 0xff, 0, 8192).unwrap();
++            assert_eq!(caps.timeout(), Duration::from_millis(ms));
++        }
++    }
++
++    #[test]
++    fn reset_can_clear_fatal_status_but_enable_must_fail() {
++        let mut reset = [3, 2].into_iter();
++        assert!(wait_ready(false, || reset.next().unwrap(), || true).is_ok());
++        let mut enable = [0, 0, 1].into_iter();
++        assert!(wait_ready(true, || enable.next().unwrap(), || true).is_ok());
++        for status in [2, 3, u32::MAX] {
++            assert!(wait_ready(true, || status, || panic!("unexpected retry")).is_err());
++        }
++        assert!(wait_ready(false, || u32::MAX, || panic!("unexpected retry")).is_err());
++    }
++
++    #[test]
++    fn bounded_in_both_directions() {
++        for enable in [false, true] {
++            let mut polls = 0;
++            let err = wait_ready(
++                enable,
++                || u32::from(!enable),
++                || {
++                    polls += 1;
++                    polls < 3
++                },
++            );
++            assert!(err.is_err());
++            assert_eq!(polls, 3);
++        }
++    }
++}
+diff --git a/drivers/storage/nvmed/src/nvme/mod.rs b/drivers/storage/nvmed/src/nvme/mod.rs
+index 054c03b3c2e76b0b386b8c9ecc17232ef0bd46af..5c420b9c44163105affce312175f47398bfc0868 100644
+--- a/drivers/storage/nvmed/src/nvme/mod.rs
++++ b/drivers/storage/nvmed/src/nvme/mod.rs
+@@ -4,20 +4,22 @@ use std::convert::TryFrom;
+ use std::iter;
+ use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
+ use std::sync::Arc;
++use std::time::{Duration, Instant};
+ 
+ use common::dma::Dma;
+ use common::io::{Io, Mmio};
+-use common::timeout::Timeout;
+ use parking_lot::{Mutex, ReentrantMutex, RwLock};
+ use pcid_interface::irq_helpers::InterruptVector;
+ use pcid_interface::PciFunctionHandle;
+ use syscall::error::{Error, Result, EIO};
+ 
+ pub mod cmd;
++mod controller;
+ pub mod executor;
+ pub mod identify;
+ pub mod queues;
+ 
++use self::controller::Caps;
+ use self::executor::NvmeExecutor;
+ pub use self::queues::{NvmeCmd, NvmeCmdQueue, NvmeComp, NvmeCompQueue};
+ 
+@@ -69,29 +71,6 @@ pub type AtomicSqId = AtomicU16;
+ pub type AtomicCmdId = AtomicU16;
+ pub type Iv = u16;
+ 
+-struct Caps(u64);
+-
+-impl Caps {
+-    fn dstrd(&self) -> u8 {
+-        ((self.0 >> 32) & 0b1111) as u8
+-    }
+-    /// Maximum entries of an I/O queue (MQES + 1).
+-    fn max_queue_entries(&self) -> usize {
+-        (self.0 & 0xffff) as usize + 1
+-    }
+-    /// The largest power of two up to `wanted` that the controller allows
+-    /// for an I/O queue (some, like the Optane M10, allow only 128).
+-    fn io_queue_len(&self, wanted: usize) -> usize {
+-        let max = self.max_queue_entries().min(wanted);
+-        1 << (usize::BITS - 1 - max.leading_zeros())
+-    }
+-    /// Smallest memory page size the controller supports (CAP.MPSMIN), in
+-    /// bytes: the unit of MDTS.
+-    fn min_page_size(&self) -> usize {
+-        4096 << ((self.0 >> 48) & 0b1111)
+-    }
+-}
+-
+ /// Bytes one I/O command may move: the 2 MiB bounce buffer, which is also
+ /// what one page of PRP entries describes.
+ const MAX_TRANSFER_CAP: usize = 512 * 4096;
+@@ -176,22 +155,24 @@ pub enum FullSqHandling {
+ impl Nvme {
+     pub fn new(
+         address: usize,
++        bar_size: usize,
+         interrupt_vector: InterruptVector,
+         pcid_interface: PciFunctionHandle,
+     ) -> Result<Self> {
++        if bar_size < core::mem::size_of::<NvmeRegs>() {
++            return Err(Error::new(EIO));
++        }
+         let regs = unsafe { &mut *(address as *mut NvmeRegs) };
+-        log::debug!("CAP_LOW: {:X}", regs.cap_low.read());
+-        log::debug!("CAP_HIGH: {:X}", regs.cap_high.read());
+-        log::debug!("VS: {:X}", regs.vs.read());
+-        log::debug!("CC: {:X}", regs.cc.read());
+-        log::debug!("CSTS: {:X}", regs.csts.read());
+-
+-        let cap_low = u64::from(regs.cap_low.read());
+-        let cap_high = u64::from(regs.cap_high.read());
+-        let caps = Caps(cap_low | cap_high << 32);
++        let low = regs.cap_low.read();
++        let high = regs.cap_high.read();
++        log::debug!("nvmed: CAP={high:08x}{low:08x}");
++        let caps = Caps::decode(low, high, bar_size).map_err(|why| {
++            log::error!("nvmed: {why} (CAP={high:08x}{low:08x}, BAR0={bar_size:#x})");
++            Error::new(EIO)
++        })?;
+ 
+         Ok(Nvme {
+-            regs: RwLock::new(unsafe { &mut *(address as *mut NvmeRegs) }),
++            regs: RwLock::new(regs),
+             thread_ctxts: RwLock::new(
+                 iter::once((
+                     0_u16,
+@@ -228,7 +209,7 @@ impl Nvme {
+         let mut regs_guard = self.regs.write();
+         let regs: &mut NvmeRegs = regs_guard.deref_mut();
+ 
+-        let addr = (regs as *mut NvmeRegs as usize) + 0x1000 + index * (4 << self.caps.dstrd());
++        let addr = (regs as *mut NvmeRegs as usize) + self.caps.doorbell(index);
+         &mut *(addr as *mut Mmio<u32>)
+     }
+     fn cur_thread_ctxt(&self) -> Arc<ReentrantMutex<ThreadCtxt>> {
+@@ -236,32 +217,41 @@ impl Nvme {
+         Arc::clone(self.thread_ctxts.read().get(&0).unwrap())
+     }
+ 
++    fn wait_ready(&mut self, enable: bool) -> Result<()> {
++        let timeout = self.caps.timeout();
++        let start = Instant::now();
++        let regs = self.regs.get_mut();
++        controller::wait_ready(
++            enable,
++            || regs.csts.read(),
++            || {
++                if start.elapsed() >= timeout {
++                    return false;
++                }
++                std::thread::sleep(Duration::from_millis(1));
++                true
++            },
++        )
++        .map_err(|why| {
++            log::error!("nvmed: {why} (CC.EN={}, waited {:?})", u8::from(enable), start.elapsed());
++            Error::new(EIO)
++        })
++    }
++
+     pub unsafe fn init(&mut self) -> Result<()> {
+         // first (zero) offset of io_cq_id / io_sq_id
+         let asq_doorbell = self.get_doorbell(0);
+         let acq_doorbell = self.get_doorbell(1);
+ 
+-        let thread_ctxts = self.thread_ctxts.get_mut();
+-
+         log::debug!("Disabling controller.");
+-        self.regs.get_mut().cc.writef(1, false);
+-
+-        {
+-            log::trace!("Waiting for not ready.");
+-            let timeout = Timeout::from_secs(1);
+-            loop {
+-                let csts = self.regs.get_mut().csts.read();
+-                log::trace!("CSTS: {:X}", csts);
+-                if csts & 1 == 1 {
+-                    timeout.run().map_err(|()| {
+-                        log::error!("failed to wait for not ready");
+-                        Error::new(EIO)
+-                    })?;
+-                } else {
+-                    break;
+-                }
+-            }
++        let regs = self.regs.get_mut();
++        let cc = regs.cc.read();
++        if cc == u32::MAX {
++            log::error!("nvmed: unreadable controller configuration");
++            return Err(Error::new(EIO));
+         }
++        regs.cc.write(cc & !1);
++        self.wait_ready(false)?;
+ 
+         if !self.interrupt_vector.get_mut().set_masked_if_fast(false) {
+             self.regs.get_mut().intms.write(0xFFFF_FFFF);
+@@ -269,7 +259,7 @@ impl Nvme {
+         }
+ 
+         {
+-            let main_ctxt = thread_ctxts.get(&0).unwrap().lock();
++            let main_ctxt = self.thread_ctxts.get_mut().get(&0).unwrap().lock();
+ 
+             for (i, prp) in main_ctxt.buffer_prp.borrow_mut().iter_mut().enumerate() {
+                 *prp = (main_ctxt.buffer.borrow_mut().physical() + i * 4096) as u64;
+@@ -290,36 +280,14 @@ impl Nvme {
+             regs.acq_high
+                 .write((acq.data.physical() as u64 >> 32) as u32);
+ 
+-            // Set IOCQES, IOSQES, AMS, MPS, and CSS
+-            let mut cc = regs.cc.read();
+-            cc &= 0xFF00000F;
+-            cc |= (4 << 20) | (6 << 16);
+-            regs.cc.write(cc);
+-
+             queues.insert(0, (asq, acq));
+         }
+ 
++        // 16-byte completions, 64-byte submissions, NVM command set,
++        // 4 KiB pages, round-robin arbitration and CC.EN.
+         log::debug!("Enabling controller.");
+-        self.regs.get_mut().cc.writef(1, true);
+-
+-        {
+-            log::debug!("Waiting for ready");
+-            let timeout = Timeout::from_secs(1);
+-            loop {
+-                let csts = self.regs.get_mut().csts.read();
+-                log::debug!("CSTS: {:X}", csts);
+-                if csts & 1 == 0 {
+-                    timeout.run().map_err(|()| {
+-                        log::error!("failed to wait for ready");
+-                        Error::new(EIO)
+-                    })?;
+-                } else {
+-                    break;
+-                }
+-            }
+-        }
+-
+-        Ok(())
++        self.regs.get_mut().cc.write((4 << 20) | (6 << 16) | 1);
++        self.wait_ready(true)
+     }
+ 
+     pub fn set_vector_masked(&self, vector: u16, masked: bool) {
+@@ -487,7 +455,11 @@ impl Nvme {
+         let cq = self.create_io_completion_queue(1, Some(0)).await;
+         log::trace!("created compq");
+         let sq = self.create_io_submission_queue(1, 1).await;
+-        log::trace!("created subq");
++        log::info!(
++            "nvmed: I/O queue entries SQ={} CQ={}",
++            sq.data.len(),
++            cq.data.len()
++        );
+         self.thread_ctxts
+             .read()
+             .get(&0)

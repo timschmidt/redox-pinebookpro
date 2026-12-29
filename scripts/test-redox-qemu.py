@@ -282,6 +282,8 @@ def main():
                        help="park and restart all secondary CPUs twice without suspending the system")
     probe.add_argument("--freeze-test", action="store_true",
                        help="exercise timer and SPI wake from bounded light sleep")
+    parser.add_argument("--nvme-limits", action="store_true",
+                        help="limit the boot drive to 128 I/O queue entries and 128 KiB commands")
     probe.add_argument("--nvme-probe", choices=("error", "timeout", "mixed"),
                        help="check how a second NVMe controller handles a failed first read")
     park_fault = parser.add_mutually_exclusive_group()
@@ -329,8 +331,8 @@ def main():
         parser.error("Multi-boot checks run unattended and cannot use a debugger")
     if (args.slot_test or args.migration_test or args.install_test) and args.disk != "nvme":
         parser.error("Slot checks require NVMe")
-    if args.nvme_probe and args.disk != "nvme":
-        parser.error("--nvme-probe requires NVMe")
+    if (args.nvme_probe or args.nvme_limits) and args.disk != "nvme":
+        parser.error("--nvme-probe and --nvme-limits require NVMe")
     if args.gdb_port is not None and not 1 <= args.gdb_port <= 65535:
         parser.error("GDB port must be in 1..65535")
     if args.gdb_wait and args.gdb_port is None and not args.gdb_pipe:
@@ -352,6 +354,8 @@ def boot(args, *, change=None):
         drive += ",snapshot=on"
     disk = "nvme,drive=redox,serial=PBP0001" if args.disk == "nvme" else "virtio-blk-pci,drive=redox"
     disk += f",addr=0x{args.pci_slot:x}"
+    if args.nvme_limits:
+        disk += ",mqes=127,mdts=5"
     if args.peer_image or args.install_test or args.nvme_probe:
         disk += ",bootindex=1"
     command = [args.qemu, "-machine", f"virt,gic-version={args.gic_version},virtualization=on,acpi={args.acpi}",
@@ -577,6 +581,9 @@ def boot(args, *, change=None):
         limitations.append("Incomplete CPU parking or an unexpected system suspend.")
     if args.nvme_probe and not nvme_error_verified(clean, good_disk, bad_disk, args.nvme_probe):
         limitations.append("Missing NVMe read failure or unexpected disk publication.")
+    if args.nvme_limits and (b"Max transfer per command: 128 KiB (MDTS 5)" not in clean
+                             or b"nvmed: I/O queue entries SQ=64 CQ=128" not in clean):
+        limitations.append("Missing NVMe transfer or queue limits.")
     if irq is not None and not irq.verified(clean):
         limitations.append(irq_error or f"IRQ probe stopped after {irq.index} of {len(irq.steps)} steps.")
     packages = package_inventory(clean) if args.package_test else None
@@ -636,6 +643,7 @@ def boot(args, *, change=None):
         "shared_irqs_verified": list(irq.IDS) if success and args.irq_test else [],
         "freeze_wake_verified": ["timer", "SPI 287", "timer"] if success and args.freeze_test else [],
         "nvme_probe_verified": args.nvme_probe if success else None,
+        "nvme_limits_verified": success and args.nvme_limits,
         "installed_packages": packages,
         "verified_slots": slot_result,
         "cpu_park_cycles_verified": PARK_CYCLES if success and args.park_test else 0,
