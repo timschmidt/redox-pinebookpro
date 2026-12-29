@@ -1,6 +1,6 @@
 {
   "base": "9aa20b1a39cdbc55b7db23a798ef16e97ea1a198",
-  "tree": "0043e4c1de54233a7c6dbb43b86c83f26ef84ad6",
+  "tree": "18b232449ae13cf237da1c2ac775d465520616c5",
   "patches": [
     {
       "file": "001-hwd-only-start-pcid-when-the-device-tree-has-an-ecam-pci-host.patch",
@@ -1922,6 +1922,12 @@
       "file": "315-slot-keep-failures.patch",
       "source": [
         "6669569cf704d6508ea83a0aeb344fa47a93a113"
+      ]
+    },
+    {
+      "file": "316-powerd-partial-resume.patch",
+      "source": [
+        "1d904ffedb6a439e7bae5be474bddf661a8f7f0b"
       ]
     }
   ]

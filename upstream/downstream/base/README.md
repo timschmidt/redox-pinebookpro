@@ -320,6 +320,7 @@ Base `9aa20b1a39cdbc55b7db23a798ef16e97ea1a198`. [Replay manifest](series.json).
 | [313](313-slot-migration-bounds.patch) | Validate A/B migration layout before overwriting a partition (Codex) | 66bed299f |
 | [314](314-slot-verify-clone.patch) | Verify the inactive RedoxFS before scheduling it (Codex) | 5d6c68be3 |
 | [315](315-slot-keep-failures.patch) | Preserve user directory modes and stop on copy errors (Codex) | 6669569cf |
+| [316](316-powerd-partial-resume.patch) | Restore display and time after an incomplete CPU restart (Codex) | 1d904ffed |
 
 ### Review note for 298
 
@@ -563,3 +564,15 @@ a lookup failure and a conflict with a nonempty directory. All eleven
 host tests passed. A six-CPU AArch64 update kept its marker and booted
 the new slot. Special files remain excluded. A running tree can still
 change while being read, so this is not a consistent snapshot.
+
+### Review note for 316
+
+Please review powerd together with kernel patch 109. The live resume
+count can advance even when a subsequent CPU restart fails. Use the
+existing ResumeWatch to catch that case and keep the kernel error
+visible to the caller. A refused request without a power cycle should
+still leave panel link and clock alone.
+
+The AArch64 image rebuilt and all 31 power driver host tests passed.
+Those exercise the hardware helpers. They do not simulate a real
+panel restore or an incomplete firmware resume.

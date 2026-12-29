@@ -1,0 +1,97 @@
+diff --git a/drivers/power/rk3399-powerd/src/scheme.rs b/drivers/power/rk3399-powerd/src/scheme.rs
+index e4b8fb1f9b0d9dfc4e6776ebd79959bed881a148..9d155a94377c9f11e0916fdf6a39fabc2d1071f4 100644
+--- a/drivers/power/rk3399-powerd/src/scheme.rs
++++ b/drivers/power/rk3399-powerd/src/scheme.rs
+@@ -82,6 +82,7 @@ pub struct Hw {
+     pub typec: Option<crate::typec::TypeC>,
+     display: Option<crate::display::Display>,
+     wake: Option<crate::wake::Wake>,
++    resume: Option<common::resume::ResumeWatch>,
+     /// Lid switch state (`None` without a lid switch) and the brightness
+     /// to restore when the lid opens.
+     lid_closed: Option<bool>,
+@@ -111,6 +112,7 @@ impl Hw {
+             typec: None,
+             display: None,
+             wake: None,
++            resume: None,
+             lid_closed: None,
+             saved_brightness: None,
+             overheat_count: 0,
+@@ -277,6 +279,10 @@ impl Hw {
+             b.set(0);
+             level
+         });
++        // Discard any earlier suspend requested directly through sys.
++        if let Some(watch) = self.resume.as_mut() {
++            watch.resumed();
++        }
+         let result = if armed.released() {
+             info!("suspending");
+             crate::kernel_suspend(request.kernel)
+@@ -287,7 +293,12 @@ impl Hw {
+         if let Some(typec) = self.typec.as_mut() {
+             typec.resume();
+         }
+-        if result.is_ok() {
++        // The kernel can return EIO after a real power cycle, for
++        // example if a secondary CPU did not restart. Still restore
++        // the display and clock, and propagate the original error.
++        let changed = self.resume.as_mut().is_some_and(|watch| watch.resumed() != 0);
++        let resumed = result.is_ok() || changed;
++        if resumed {
+             crate::note_resume();
+             if let Some(display) = self.display.as_ref() {
+                 display.restore();
+@@ -296,20 +307,21 @@ impl Hw {
+         if let (Some(b), Some(level)) = (self.backlight.as_ref(), brightness) {
+             b.set(level);
+         }
++        if resumed {
++            match pmic.chip.read_time(&pmic.i2c) {
++                Ok((dt, epoch)) => {
++                    info!("resumed; RTC {dt}");
++                    crate::set_system_time(epoch);
++                }
++                Err(err) => warn!("resumed; cannot read the RTC: {err}"),
++            }
++            self.rtc.invalidate();
++            self.battery.invalidate();
++        }
+         result.map_err(|err| {
+             error!("suspend failed: {err}");
+             Error::new(err.raw_os_error().unwrap_or(EIO))
+-        })?;
+-        match pmic.chip.read_time(&pmic.i2c) {
+-            Ok((dt, epoch)) => {
+-                info!("resumed; RTC {dt}");
+-                crate::set_system_time(epoch);
+-            }
+-            Err(err) => warn!("resumed; cannot read the RTC: {err}"),
+-        }
+-        self.rtc.invalidate();
+-        self.battery.invalidate();
+-        Ok(())
++        })
+     }
+ 
+     fn power_off(&mut self) -> Result<()> {
+@@ -485,7 +497,6 @@ impl PowerScheme {
+         }
+     }
+ 
+-    /// Initial lid state (no backlight change).
+     /// Display restore and wake-up setup for system suspend (Pinebook Pro).
+     pub fn init_suspend(
+         &mut self,
+@@ -494,8 +505,10 @@ impl PowerScheme {
+     ) {
+         self.hw.display = display;
+         self.hw.wake = wake;
++        self.hw.resume = common::resume::ResumeWatch::open().ok();
+     }
+ 
++    /// Initial lid state (no backlight change).
+     pub fn init_lid(&mut self, closed: Option<bool>) {
+         self.hw.lid_closed = closed;
+     }
