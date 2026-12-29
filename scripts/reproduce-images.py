@@ -24,7 +24,7 @@ def snapshot(root):
     """Identify input bytes, executable bits and symlink destinations in Git exports too."""
     paths = [root / "scripts" / name for name in (
         "setup-pinebookpro.py", "host-bin/wget", "build-host-tools.sh",
-        "build-autoconf-2.69.sh", "image_inputs.py",
+        "build-autoconf-2.69.sh", "host-archive.sh", "image_inputs.py",
     )]
     for subdir in ("sources", "inputs/redox", "inputs/gnu-config"):
         paths.extend((root / subdir).rglob("*"))

@@ -10,6 +10,17 @@ It recognizes `aarch64-redox` as `aarch64-unknown-redox`. See the
 Cookbook checks the same SHA-256 for a local copy and a direct download.
 Run `python3 tests/test_recipe_inputs.py` to exercise the local path.
 
+## Host build tools
+
+The full profile needs Autoconf 2.69 and four X.Org macro sets.
+`scripts/build-host-tools.sh` installs them under the build directory's
+`.build/`. The [archive helper](../scripts/host-archive.sh) checks
+SHA-256 before publishing a download and again on reuse. It tries
+alternate HTTPS mirrors on a failed or corrupt transfer. To reuse
+the archives in another build, copy just the five `.tar.xz` files into
+its `.build/` after setup. A damaged cache entry stops the build. Move
+the named file aside before resuming to fetch a new copy.
+
 ## Go bootstrap
 
 The full image builds a host compiler for lazygit and an AArch64 Redox

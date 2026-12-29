@@ -1,4 +1,5 @@
 """Run the Cookbook fetch helpers on local inputs in disposable trees."""
+import hashlib
 import os
 from pathlib import Path
 import subprocess
@@ -12,6 +13,42 @@ CONFIG = ROOT / "inputs/gnu-config/config.sub"
 
 
 class ExtraDownloads(unittest.TestCase):
+    def test_host_tool_mirrors_verify_before_publication(self):
+        shell = """
+            source "$1"
+            curl() {
+                case "$*" in
+                    *offline*) printf partial > "${!#}"; return 35 ;;
+                    *damaged*) printf corrupt > "${!#}" ;;
+                    *mirror*) printf original > "${!#}" ;;
+                    *) return 22 ;;
+                esac
+            }
+            shift
+            fetch_host_archive "$@"
+        """
+        digest = hashlib.sha256(b"original").hexdigest()
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            archive = work / "tool.tar"
+
+            def fetch(*urls):
+                return subprocess.run(
+                    ["bash", "-ec", shell, "test", ROOT / "scripts/host-archive.sh",
+                     "https://offline/tool.tar", digest, *urls], cwd=tmp, capture_output=True)
+
+            corrupt = "https://damaged/tool.tar"
+            good = "https://mirror/tool.tar"
+            self.assertNotEqual(fetch(corrupt).returncode, 0)
+            self.assertEqual(list(work.iterdir()), [])
+            self.assertEqual(fetch(corrupt, good).returncode, 0)
+            self.assertEqual(list(work.iterdir()), [archive])
+            self.assertEqual(archive.read_bytes(), b"original")
+            self.assertEqual(fetch().returncode, 0)
+            archive.write_bytes(b"modified")
+            self.assertNotEqual(fetch(good).returncode, 0)
+            self.assertEqual(archive.read_bytes(), b"modified")
+
     def test_recipe_cargo_locks_are_installed_before_fetch(self):
         names = {"cosmic-text", "glutin", "orbclient", "lci", "perg", "ferris-says",
                  "rust-cairo-demo", "rusty-rain", "simdjson-rs", "spinners", "taffy",

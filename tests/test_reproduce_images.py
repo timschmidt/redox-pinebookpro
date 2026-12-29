@@ -45,7 +45,7 @@ class ImageBuild(unittest.TestCase):
 
     def test_snapshot_uses_symlink_destinations_modes_and_contents(self):
         for name in ("setup-pinebookpro.py", "host-bin/wget", "build-host-tools.sh",
-                     "build-autoconf-2.69.sh", "image_inputs.py"):
+                     "build-autoconf-2.69.sh", "host-archive.sh", "image_inputs.py"):
             path = self.root / "scripts" / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.touch()
