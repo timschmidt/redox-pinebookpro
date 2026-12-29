@@ -99,11 +99,8 @@ fn daemon(
     // > packets, and outgoing packets are enqueued into another
     // > for transmission in that order.
     //
-    let rx_irq = device.alloc_irq();
-    let tx_irq = device.alloc_irq();
-
-    let rx_queue = device.transport.setup_queue(&rx_irq).unwrap();
-    let tx_queue = device.transport.setup_queue(&tx_irq).unwrap();
+    let (rx_queue, mut rx_irq) = device.setup_queue_with_notify()?;
+    let (tx_queue, mut tx_irq) = device.setup_queue_with_notify()?;
 
     device.transport.run_device();
 
@@ -140,7 +137,7 @@ fn daemon(
 
     event_queue
         .subscribe(
-            rx_irq.irq_handle().as_raw_fd() as usize,
+            rx_irq.as_raw_fd() as usize,
             EventSource::Rx,
             EventFlags::READ,
         )
@@ -148,7 +145,7 @@ fn daemon(
 
     event_queue
         .subscribe(
-            tx_irq.irq_handle().as_raw_fd() as usize,
+            tx_irq.as_raw_fd() as usize,
             EventSource::Tx,
             EventFlags::READ,
         )
@@ -162,12 +159,14 @@ fn daemon(
         let event = event.unwrap();
         match event.user_data {
             EventSource::Scheme => scheme.tick()?,
-            // These are MSI-X interrupts so unmasking them by writing to the IRQ scheme is not
-            // required.
             EventSource::Rx => {
+                rx_irq.consume()?;
                 scheme.notify_readers().unwrap();
             }
-            EventSource::Tx => while let Some(_) = tx_queue.pop_completed() {},
+            EventSource::Tx => {
+                tx_irq.consume()?;
+                while tx_queue.pop_completed().is_some() {}
+            }
         }
     }
 

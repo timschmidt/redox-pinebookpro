@@ -15,6 +15,10 @@ use crate::utils::align;
 
 #[derive(thiserror::Error, Debug)]
 pub enum Error {
+    #[error("PCI interrupt line unavailable")]
+    MissingIrq,
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
     #[error("syscall failed")]
     SyscallError(#[from] libredox::error::Error),
     #[error("the device is incapable of {0:?}")]
@@ -176,7 +180,7 @@ pub struct Queue {
     used: Used,
     descriptor: Dma<[Descriptor]>,
     available: Available,
-    vector: u16,
+    vector: Option<u16>,
 
     consumed_index: AtomicU16,
     completions: Mutex<HashMap<u32, InFlight>>,
@@ -198,7 +202,7 @@ impl Queue {
 
         notification_bell: N,
         queue_index: u16,
-        vector: u16,
+        vector: Option<u16>,
     ) -> Arc<Self>
     where
         N: NotifyBell + 'static,
@@ -624,10 +628,8 @@ pub trait Transport: Sync + Send {
         self.insert_status(DeviceStatusFlags::DRIVER_OK);
     }
 
-    /// Ask the device to fire `vector` on configuration changes.
-    ///
-    /// Writes `config_msix_vector` only; no IRQ thread. Take `vector` from
-    /// [`crate::Device::alloc_irq`] and wait on that file yourself.
+    /// Program the MSI-X configuration vector. Drivers should use
+    /// [`crate::Device::setup_config_notify`] to also support INTx.
     fn setup_config_notify(&self, irq_vec: &InterruptVector);
 
     /// Each time the device configuration changes this number will be updated.
@@ -636,11 +638,8 @@ pub trait Transport: Sync + Send {
     /// Returns the maximum number of virtqueues the device supports.
     fn num_queues(&self) -> u16;
 
-    /// Creates a virtqueue on `irq`'s vector.
-    ///
-    /// Prefer [`crate::Device::setup_queue`], which allocates `irq` from this device's
-    /// [`pcid_interface::irq_helpers::Msix`] table and installs the default IRQ handler for it.
-    /// `InterruptVector` is what keeps the table index and IRQ file paired.
+    /// Prefer [`crate::Device::setup_queue`] or [`crate::Device::setup_queue_with_notify`]
+    /// to arrange for interrupt delivery on this queue.
     fn setup_queue(&self, irq: &InterruptVector) -> Result<Arc<Queue>, Error>;
 
     /// Start the default IRQ handler thread for `irq` on `queue`. On an interrupt, it drains the
@@ -693,7 +692,7 @@ impl<'a> StandardTransport<'a> {
 impl Transport for StandardTransport<'_> {
     fn setup_default_irq_handler(&self, irq: InterruptVector, queue: Arc<Queue>) {
         let group = {
-            let vector = queue.vector;
+            let vector = queue.vector.expect("MSI-X vector");
             let mut groups = self.irq_groups.lock().unwrap();
 
             if let Some(group) = groups.get(&vector) {
@@ -841,10 +840,11 @@ impl Transport for StandardTransport<'_> {
         common.queue_driver.set(avail.phys_addr() as u64);
         common.queue_device.set(used.phys_addr() as u64);
 
-        // Set the MSI-X vector.
-        let vector = irq.vector();
-        common.queue_msix_vector.set(vector);
-        assert!(common.queue_msix_vector.get() == vector);
+        let vector = (!irq.is_intx()).then(|| irq.vector());
+        if let Some(vector) = vector {
+            common.queue_msix_vector.set(vector);
+            assert!(common.queue_msix_vector.get() == vector);
+        }
 
         // Enable the queue.
         common.queue_enable.set(1);
@@ -855,7 +855,7 @@ impl Transport for StandardTransport<'_> {
         };
 
         log::debug!(
-            "virtio-core: enabled queue #{queue_index} (size={queue_size} vector={vector})"
+            "virtio-core: enabled queue #{queue_index} (size={queue_size} vector={vector:?})"
         );
 
         let queue = Queue::new(
@@ -889,9 +889,10 @@ impl Transport for StandardTransport<'_> {
         common.queue_driver.set(queue.available.phys_addr() as u64);
         common.queue_device.set(queue.used.phys_addr() as u64);
 
-        // Set the MSI-X vector.
-        common.queue_msix_vector.set(queue.vector);
-        assert!(common.queue_msix_vector.get() == queue.vector);
+        if let Some(vector) = queue.vector {
+            common.queue_msix_vector.set(vector);
+            assert!(common.queue_msix_vector.get() == vector);
+        }
 
         // Enable the queue.
         common.queue_enable.set(1);

@@ -132,9 +132,14 @@ timer self-tests, serial login, `uname` and a timed sleep. See
 The test also rejects crash dumps, failed units, missing daemon readiness
 notifications and unexpected interrupts. Use `--gic-version 2` for the
 older interrupt controller. The Pinebook Pro itself uses GICv3.
-Emulated NVMe uses INTx. The optional `--disk virtio` reproduces an
-AArch64 MSI-X driver abort with persistent images. QEMU does not
-exercise RK3399 peripherals or verify graphical login.
+Both the default NVMe disk and `--disk virtio` use PCI INTx on AArch64.
+Add `--disk virtio --virtio-gpu --virtio-net` to test all three virtio
+drivers on the same boot. This checks the IRQ setup at each PCI address,
+disk capacity, an active display and DHCP through QEMU's restricted
+user network. The last two options need the virtio GPU and user networking
+modules on split QEMU installations. The test passed on GICv3 with
+device-tree discovery, and on GICv2 with `--acpi on --pci-slot 7`.
+QEMU does not exercise RK3399 peripherals or verify graphical login.
 
 Add `--park-test` to run two CPU parking cycles on a fresh guest.
 The test calls PSCI CPU_OFF on each secondary CPU, restarts it with

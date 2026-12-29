@@ -528,8 +528,7 @@ fn daemon(daemon: daemon::Daemon, mut pcid_handle: PciFunctionHandle) -> anyhow:
     // Queue for sending cursor updates.
     let cursor_queue = device.setup_queue()?;
 
-    let config_irq = device.alloc_irq();
-    device.transport.setup_config_notify(&config_irq);
+    let mut config_irq = device.setup_config_notify()?;
 
     device.transport.run_device();
 
@@ -565,7 +564,7 @@ fn daemon(daemon: daemon::Daemon, mut pcid_handle: PciFunctionHandle) -> anyhow:
         .unwrap();
     event_queue
         .subscribe(
-            config_irq.irq_handle().as_raw_fd() as usize,
+            config_irq.as_raw_fd() as usize,
             Source::Interrupt,
             event::EventFlags::READ,
         )
@@ -584,6 +583,7 @@ fn daemon(daemon: daemon::Daemon, mut pcid_handle: PciFunctionHandle) -> anyhow:
                 futures::executor::block_on(scheme.adapter().unref_all_delayed());
             }
             Source::Interrupt => loop {
+                config_irq.consume()?;
                 let before_gen = device.transport.config_generation();
 
                 let events = scheme.adapter().config.events_read.get();

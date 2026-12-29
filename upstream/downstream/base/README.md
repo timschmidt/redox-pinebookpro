@@ -310,6 +310,7 @@ Base `9aa20b1a39cdbc55b7db23a798ef16e97ea1a198`. [Replay manifest](series.json).
 | [303](303-typec-resume.patch) | Revalidate USB-C after returning from suspend (Codex) | dccb4f46f |
 | [304](304-acpi-pci-route.patch) | Expose ACPI PCI root bus interrupt routing (Codex) | f6bb2ac15 |
 | [305](305-acpi-arm-pci-intx.patch) | Use ACPI interrupt routes for AArch64 PCI clients (Codex) | a3eda4eb8 |
+| [306](306-virtio-pci-intx.patch) | Use PCI INTx for virtio devices without MSI-X (Codex) | e281e4448 |
 
 ### Review note for 298
 
@@ -405,3 +406,20 @@ namespace initialization. Both GICv2 and GICv3 now boot a persistent
 disk, pass two CPU park cycles and reach a timed shell command. Slot 1
 uses GSI 36 and slot 7 uses 38. Device tree boot passed with slot 7.
 This covers root-bus devices with an available interrupt line.
+
+### Review note for 306
+
+The PCI probe reached an unimplemented MSI-X allocator on AArch64.
+With MSI-X disabled, VIRTIO 1.2 sections 4.1.4.5 and 4.1.5.4 describe
+one read-to-clear ISR for all queues and configuration changes.
+Read it before acknowledging the IRQ scheme. A manual queue's
+listener needs a wake on any queue completion, so both net queues
+check for work. Keep the existing MSI-X path on x86.
+
+Built virtio-blkd, virtio-netd, virtio-gpud and virtio-fsd for AArch64.
+On QEMU virt the first three ran together, booted RedoxFS, obtained
+a restricted DHCP lease and reported a 1280 by 800 display. Six CPUs
+passed with DT/GICv3 and ACPI/GICv2. The latter used disk slot 7.
+This run used distinct interrupt lines. Sharing one line between
+PCI functions also needs IRQ scheme support. No x86 runtime or fsd
+mount test is included in this result.

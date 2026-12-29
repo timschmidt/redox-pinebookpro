@@ -38,6 +38,22 @@ def acpi_disk_gsi(serial, slot):
     return None
 
 
+def virtio_failures(serial, slots):
+    """Check every requested function independently, even if /sys/log was replayed."""
+    errors = []
+    for device, slot in slots.items():
+        if f"virtio: PCI 0000:00:{slot:02x}.0 using INTx".encode() not in serial:
+            errors.append(f"Missing INTx setup for virtio-{device} in slot {slot}.")
+    if "blk" in slots and b"virtio-blk: disk size:" not in serial:
+        errors.append("Missing virtio block device capacity.")
+    if "gpu" in slots and not re.search(rb"virtio-gpu: display 0 \([1-9]\d*x[1-9]\d*px\)", serial):
+        errors.append("Missing active virtio display.")
+    if "net" in slots and (b"virtio-net: device MAC is " not in serial
+                           or b"dhcpd: eth0 configured" not in serial):
+        errors.append("Missing virtio network adapter or DHCP lease.")
+    return errors
+
+
 def boot_failures(serial, yield_probe=False):
     """A successful login can coexist with panics, aborts and failed units."""
     errors = []
@@ -66,7 +82,11 @@ def main():
     parser.add_argument("--pci-slot", type=int, default=1,
                         help="root PCI slot for the disk (1 through 31)")
     parser.add_argument("--disk", choices=("nvme", "virtio"), default="nvme",
-                        help="NVMe supports INTx on AArch64. virtio-blk currently needs MSI-X.")
+                        help="emulate NVMe or virtio-blk PCI storage with INTx")
+    parser.add_argument("--virtio-net", action="store_true",
+                        help="require DHCP on a restricted user-mode virtio NIC")
+    parser.add_argument("--virtio-gpu", action="store_true",
+                        help="require the virtio GPU driver to report an active display")
     parser.add_argument("--cpus", type=int, default=1, help="requested and required online CPU count")
     debugger = parser.add_mutually_exclusive_group()
     debugger.add_argument("--gdb-port", type=int, help="optional GDB server on 127.0.0.1")
@@ -100,6 +120,15 @@ def main():
                "-drive", f"if=none,id=redox,file={args.image},format=raw,snapshot=on",
                "-device", disk, "-device", "ramfb", "-display", "none",
                "-serial", "stdio", "-monitor", "none", "-nic", "none", "-no-reboot"]
+    slots = {"blk": args.pci_slot} if args.disk == "virtio" else {}
+    free = (slot for slot in range(1, 32) if slot != args.pci_slot)
+    if args.virtio_gpu:
+        slots["gpu"] = next(free)
+        command += ["-device", f"virtio-gpu-pci,addr=0x{slots['gpu']:x}"]
+    if args.virtio_net:
+        slots["net"] = next(free)
+        command += ["-netdev", "user,id=net0,restrict=on,ipv6=off",
+                    "-device", f"virtio-net-pci,netdev=net0,romfile=,addr=0x{slots['net']:x}"]
     if args.gdb_port is not None:
         command += ["-gdb", f"tcp:127.0.0.1:{args.gdb_port}"]
     if args.gdb_pipe:
@@ -204,6 +233,7 @@ def main():
                 process.wait()
             selector.close()
     limitations = boot_failures(data, args.yield_probe)
+    limitations.extend(virtio_failures(clean, slots))
     disk_gsi = acpi_disk_gsi(clean, args.pci_slot)
     if args.acpi == "on":
         if b"using ACPI backend" not in clean or disk_gsi is None:
@@ -235,6 +265,7 @@ def main():
         "platform": f"QEMU virt, GICv{args.gic_version}, ACPI {args.acpi}, Cortex-A72, {args.cpus} CPUs, UEFI EL2 to EL1",
         "disk": args.disk,
         "pci_slot": args.pci_slot,
+        "virtio_slots": slots,
         "acpi_disk_gsi": disk_gsi,
         "requested_cpus": args.cpus,
         "online_cpus": online_cpus,

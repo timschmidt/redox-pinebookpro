@@ -13,6 +13,22 @@ selected_packages = recorder["selected_packages"]
 
 
 class BootReports(unittest.TestCase):
+    def test_virtio_requires_each_interrupt_and_live_devices(self):
+        verify = runner["virtio_failures"]
+        slots = dict(blk=7, net=2, gpu=1)
+        records = [f"virtio: PCI 0000:00:{slot:02x}.0 using INTx".encode()
+                   for slot in slots.values()] + [
+            b"virtio-blk: disk size: 1048576 sectors and block size of 512 bytes",
+            b"virtio-net: device MAC is 52:54:00:12:34:56", b"dhcpd: eth0 configured",
+            b"virtio-gpu: display 0 (1280x800px)"]
+        serial = b"\n".join(records)
+        self.assertFalse(verify(serial, slots))
+        self.assertFalse(verify(b"", {}))
+        for record in records:
+            with self.subTest(record=record):
+                self.assertTrue(verify(serial.replace(record, b"") * 2, slots))
+        self.assertTrue(verify(serial.replace(b"1280x800", b"0x800"), slots))
+
     def test_acpi_route_is_for_the_disk(self):
         lookup = runner["acpi_disk_gsi"]
         other = b"ACPI: PCI 0000:00:01.0 pin 1 uses GSI 36\n"

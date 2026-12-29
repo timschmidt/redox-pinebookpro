@@ -2,16 +2,22 @@ use std::sync::{Arc, Mutex};
 
 use common::MemoryType;
 use pcid_interface::irq_helpers::{InterruptVector, Msix};
-use pcid_interface::PciFunctionHandle;
+use pcid_interface::{PciBar, PciFunctionHandle};
 use plain::Plain;
 
+use crate::intx::{self, Intx, Notification};
 use crate::spec::*;
 use crate::transport::{Error, Queue, StandardTransport, Transport};
 
 pub struct Device {
     pub transport: Arc<dyn Transport>,
     pub device_space: *const u8,
-    msix: Mutex<Msix>,
+    interrupts: Interrupts,
+}
+
+enum Interrupts {
+    Msix(Mutex<Msix>),
+    Intx(Intx),
 }
 
 // FIXME(andypython): `device_space` should not be `Send` nor `Sync`. Take
@@ -20,21 +26,46 @@ unsafe impl Send for Device {}
 unsafe impl Sync for Device {}
 
 impl Device {
-    /// Next MSI-X vector and a virtqueue on it.
-    /// Later allocs reuse vector 0 if the MSI-X table is exhausted.
+    /// Set up a queue whose completions are harvested by the IRQ worker.
     pub fn setup_queue(&self) -> Result<Arc<Queue>, Error> {
-        let irq = self.alloc_irq();
-        let queue = self.transport.setup_queue(&irq)?;
-        self.transport.setup_default_irq_handler(irq, queue.clone());
-        Ok(queue)
+        match &self.interrupts {
+            Interrupts::Msix(msix) => {
+                let irq = msix.lock().unwrap().alloc();
+                let queue = self.transport.setup_queue(&irq)?;
+                self.transport.setup_default_irq_handler(irq, queue.clone());
+                Ok(queue)
+            }
+            Interrupts::Intx(line) => {
+                let queue = self.transport.setup_queue(&line.irq)?;
+                line.register(queue.clone());
+                Ok(queue)
+            }
+        }
     }
 
-    /// Next MSI-X vector without a virtqueue.
-    ///
-    /// For device-config interrupts (`setup_config_notify`).
-    /// This does not spawn an IRQ thread. (see virtio-gpud).
-    pub fn alloc_irq(&self) -> InterruptVector {
-        self.msix.lock().unwrap().alloc()
+    /// Give the caller responsibility for harvesting completions.
+    pub fn setup_queue_with_notify(&self) -> Result<(Arc<Queue>, Notification), Error> {
+        match &self.interrupts {
+            Interrupts::Msix(msix) => {
+                let irq = msix.lock().unwrap().alloc();
+                Ok((self.transport.setup_queue(&irq)?, Notification::Msix(irq)))
+            }
+            Interrupts::Intx(line) => {
+                let notify = line.subscribe(intx::QUEUE)?;
+                Ok((self.transport.setup_queue(&line.irq)?, notify))
+            }
+        }
+    }
+
+    pub fn setup_config_notify(&self) -> Result<Notification, Error> {
+        match &self.interrupts {
+            Interrupts::Msix(msix) => {
+                let irq = msix.lock().unwrap().alloc();
+                self.transport.setup_config_notify(&irq);
+                Ok(Notification::Msix(irq))
+            }
+            Interrupts::Intx(line) => line.subscribe(intx::CONFIG),
+        }
     }
 }
 
@@ -61,6 +92,9 @@ pub fn probe_device(pcid_handle: &mut PciFunctionHandle) -> Result<Device, Error
     let mut common_addr = None;
     let mut notify_addr = None;
     let mut device_addr = None;
+    let mut isr_addr = None;
+    let use_msix = cfg!(any(target_arch = "x86", target_arch = "x86_64"))
+        && pcid_handle.fetch_all_features().iter().any(|f| f.is_msix());
 
     for raw_capability in pcid_handle.get_vendor_capabilities() {
         let cap = VirtioPciCap::from_bytes(&raw_capability.data).expect(
@@ -72,20 +106,35 @@ pub fn probe_device(pcid_handle: &mut PciFunctionHandle) -> Result<Device, Error
             continue;
         };
 
+        match cfg_type {
+            CfgType::Common | CfgType::Notify | CfgType::Device => {}
+            CfgType::Isr if !use_msix && isr_addr.is_none() => {}
+            _ => continue,
+        }
         if !matches!(
-            cfg_type,
-            CfgType::Common | CfgType::Notify | CfgType::Device
+            pci_config.func.bars.get(cap.bar as usize),
+            Some(PciBar::Memory32 { .. } | PciBar::Memory64 { .. })
         ) {
+            // A device can expose a separate I/O-port capability.
             continue;
         }
-
         let mapped_bar = unsafe { pcid_handle.map_bar(cap.bar, MemoryType::Uncacheable) };
+        if cap.offset as usize >= mapped_bar.bar_size {
+            return Err(Error::InCapable(cfg_type));
+        }
         let address = mapped_bar.ptr.expose_provenance().get() + cap.offset as usize;
 
         match cfg_type {
             CfgType::Common => {
                 debug_assert!(common_addr.is_none());
                 common_addr = Some(address);
+            }
+
+            CfgType::Isr => {
+                if cap.length == 0 {
+                    return Err(Error::InCapable(CfgType::Isr));
+                }
+                isr_addr.get_or_insert(address);
             }
 
             CfgType::Notify => {
@@ -123,20 +172,36 @@ pub fn probe_device(pcid_handle: &mut PciFunctionHandle) -> Result<Device, Error
         device_space,
     );
 
-    // Setup interrupts.
-    let all_pci_features = pcid_handle.fetch_all_features();
-    let has_msix = all_pci_features.iter().any(|feature| feature.is_msix());
-
-    // According to the virtio specification, the device REQUIRED to support MSI-X.
-    assert!(has_msix, "virtio: device does not support MSI-X");
-    let msix = Msix::enable(pcid_handle, "virtio");
+    let interrupts = if use_msix {
+        Interrupts::Msix(Mutex::new(Msix::enable(pcid_handle, "virtio")))
+    } else {
+        let isr = isr_addr.ok_or(Error::InCapable(CfgType::Isr))?;
+        let line = pci_config
+            .func
+            .legacy_interrupt_line
+            .ok_or(Error::MissingIrq)?;
+        let irq = InterruptVector::from_line(line.irq_handle("virtio"));
+        // Like common and notify, this BAR stays mapped while the driver runs.
+        let intx = unsafe { Intx::new(irq, isr)? };
+        // Firmware may leave INTx disabled. Touch the command register
+        // only after subscribing. Write zero to the W1C status bits.
+        const INTX_DISABLE: u32 = 1 << 10;
+        unsafe {
+            let command = pcid_handle.read_config(4) & 0xffff;
+            if command & INTX_DISABLE != 0 {
+                pcid_handle.write_config(4, command & !INTX_DISABLE);
+            }
+        }
+        log::info!("virtio: PCI {} using INTx", pci_config.func.addr);
+        Interrupts::Intx(intx)
+    };
 
     log::debug!("virtio: using standard PCI transport");
 
     let device = Device {
         transport,
         device_space,
-        msix: Mutex::new(msix),
+        interrupts,
     };
 
     device.transport.reset();
