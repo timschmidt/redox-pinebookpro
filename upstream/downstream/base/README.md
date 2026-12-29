@@ -366,6 +366,7 @@ Base `9aa20b1a39cdbc55b7db23a798ef16e97ea1a198`. [Replay manifest](series.json).
 | [359](359-mmc-block-range.patch) | Check the full byte or sector range before sending MMC commands (Codex) | 0e04a1848 |
 | [360](360-partition-device-size.patch) | Check GPT and MBR partitions against the current disk length (Codex) | f632522a0 |
 | [361](361-device-power-guard.patch) | Share a driver suspend hold across overlapping requests (Codex) | 0ebedc839 |
+| [362](362-pcid-channel-claims.patch) | Keep PCI channel ownership independent of metadata handles (Codex) | 2b4c407d4 |
 
 ### Review note for 298
 
@@ -974,3 +975,7 @@ The change applies to all partitionlib users and requires SeekFrom::End(0). The 
 ### Review note for 361
 
 This optional wrapper is for queue-based drivers. It leaves the single-request API unchanged. cargo test --locked -p common --lib resume:: passed all six tests, including eight concurrent users. Also cross-built the NVMe driver. The release path is serialized with the next acquisition so the same file can never receive overlapping holds.
+
+### Review note for 362
+
+This affects the generic PCI scheme. Channel ownership needs to describe live drivers before restoring device state. A stat descriptor is never a claim. cargo test --locked -p pcid --bin pcid passed seven tests and the driver cross-built for AArch64 Redox.

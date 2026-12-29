@@ -1,6 +1,6 @@
 {
   "base": "9aa20b1a39cdbc55b7db23a798ef16e97ea1a198",
-  "tree": "ce1826187260006eb78bed6091b8c678189aa4a4",
+  "tree": "453c38939b078c14eca11001b5c9a9509cb11dd7",
   "patches": [
     {
       "file": "001-hwd-only-start-pcid-when-the-device-tree-has-an-ecam-pci-host.patch",
@@ -2198,6 +2198,12 @@
       "file": "361-device-power-guard.patch",
       "source": [
         "0ebedc839a924bd39fd9660d721578c3ca6f21c4"
+      ]
+    },
+    {
+      "file": "362-pcid-channel-claims.patch",
+      "source": [
+        "2b4c407d412fc536b236a6d9ffda2712325cbd60"
       ]
     }
   ]

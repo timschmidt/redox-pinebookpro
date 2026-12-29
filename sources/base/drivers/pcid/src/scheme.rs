@@ -55,6 +55,14 @@ impl Handle {
     fn requires_root(&self) -> bool {
         matches!(self, Self::Access | Self::Channel { .. })
     }
+    // Only a live channel owns a device. An O_STAT handle may coexist
+    // with the driver and must never release its claim.
+    fn claim(&self, stat: bool) -> Option<PciAddress> {
+        match self {
+            Self::Channel { addr, .. } if !stat => Some(*addr),
+            _ => None,
+        }
+    }
     fn is_scheme_root(&self) -> bool {
         matches!(self, Self::SchemeRoot)
     }
@@ -141,6 +149,19 @@ impl SchemeSync for PciScheme {
         }
         if ctx.uid != 0 && handle.requires_root() && !stat {
             return Err(Error::new(EACCES));
+        }
+
+        if let Some(addr) = handle.claim(stat) {
+            let func = self.tree.get_mut(&addr).ok_or(Error::new(ENOENT))?;
+            if func.enabled {
+                return Err(Error::new(ENOLCK));
+            }
+            func.inner.legacy_interrupt_line = crate::enable_function(
+                &self.pcie,
+                &mut func.endpoint_header,
+                &mut func.capabilities,
+            );
+            func.enabled = true;
         }
 
         let id = self.handles.insert(HandleWrapper {
@@ -391,17 +412,11 @@ impl SchemeSync for PciScheme {
     }
 
     fn on_close(&mut self, id: usize) {
-        match self.handles.remove(id) {
-            Some(HandleWrapper {
-                inner: Handle::Channel { addr, .. },
-                ..
-            }) => {
-                log::trace!("TODO: Support disabling device (called on {})", addr);
-                if let Some(func) = self.tree.get_mut(&addr) {
-                    func.enabled = false;
-                }
+        if let Some(addr) = self.handles.remove(id).and_then(|h| h.inner.claim(h.stat)) {
+            log::trace!("TODO: Support disabling device (called on {})", addr);
+            if let Some(func) = self.tree.get_mut(&addr) {
+                func.enabled = false;
             }
-            _ => {}
         }
     }
 }
@@ -414,11 +429,11 @@ impl PciScheme {
             tree: BTreeMap::new(),
         }
     }
-    fn parse_after_pci_addr(&mut self, addr: PciAddress, after: &str) -> Result<Handle> {
+    fn parse_after_pci_addr(&self, addr: PciAddress, after: &str) -> Result<Handle> {
         if after.chars().next().is_some_and(|c| c != '/') {
             return Err(Error::new(ENOENT));
         }
-        let func = self.tree.get_mut(&addr).ok_or(Error::new(ENOENT))?;
+        self.tree.get(&addr).ok_or(Error::new(ENOENT))?;
 
         Ok(if after.is_empty() {
             Handle::Device
@@ -426,21 +441,10 @@ impl PciScheme {
             let path = &after[1..];
 
             match path {
-                "channel" => {
-                    if func.enabled {
-                        return Err(Error::new(ENOLCK));
-                    }
-                    func.inner.legacy_interrupt_line = crate::enable_function(
-                        &self.pcie,
-                        &mut func.endpoint_header,
-                        &mut func.capabilities,
-                    );
-                    func.enabled = true;
-                    Handle::Channel {
-                        addr,
-                        st: ChannelState::AwaitingData,
-                    }
-                }
+                "channel" => Handle::Channel {
+                    addr,
+                    st: ChannelState::AwaitingData,
+                },
                 _ => return Err(Error::new(ENOENT)),
             }
         })
@@ -524,6 +528,16 @@ fn serialize_response<T: serde::Serialize>(response: &T) -> Result<VecDeque<u8>>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn metadata_handles_do_not_claim_or_release_channels() {
+        let addr = PciAddress::new(0, 1, 2, 3);
+        let channel = Handle::Channel { addr, st: ChannelState::AwaitingData };
+        assert_eq!(channel.claim(true), None);
+        assert_eq!(channel.claim(false), Some(addr));
+        assert_eq!(Handle::Config { addr, len: 64 }.claim(false), None);
+        assert_eq!(Handle::Device.claim(false), None);
+    }
 
     #[test]
     fn test_serialize_response() {
