@@ -256,9 +256,11 @@ pub unsafe extern "C" fn relibc_start_v1(
 
     let argc = sp.argc();
     let envp = sp.envp_with_last_null();
-    // For getauxval(): the program gets the same initial stack whether ld.so
-    // ran first or not.
-    unsafe { crate::header::sys_auxv::init(sp.auxv().cast()) };
+    // On Redox platform::init_inner installs the vector before constructors.
+    #[cfg(not(target_os = "redox"))]
+    unsafe {
+        crate::header::sys_auxv::init(sp.auxv().cast())
+    };
     if !is_dynamically_linked {
         unsafe { init_argv_and_environ(sp) };
         let auxvs = unsafe { get_auxvs(sp.auxv().cast()) };

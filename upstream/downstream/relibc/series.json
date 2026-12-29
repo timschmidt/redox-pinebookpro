@@ -1,6 +1,6 @@
 {
   "base": "ab341ba4b18c0836ae41d56fe4b4697725901b15",
-  "tree": "1d4db6545dbb85b097d858fa746657c1d7185792",
+  "tree": "a0e7affce06f1a63e575839a7ad2f3d9dc056f0b",
   "patches": [
     {
       "file": "001-aarch64-fix-sigentry-x1-x2-order-and-static-tlsdesc-offset-reentra.patch",
@@ -1546,6 +1546,12 @@
       "file": "255-static-phdrs.patch",
       "source": [
         "5be7699f090aeb4f776c6dd6e51bd66a9efdd8d8"
+      ]
+    },
+    {
+      "file": "256-initial-ids.patch",
+      "source": [
+        "1c405921d27b351725dc15b29e578d4a02d6d419"
       ]
     }
   ]

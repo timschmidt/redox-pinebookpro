@@ -78,6 +78,29 @@ compares the installed library to this recipe, then tests exception
 propagation and destructor cleanup in the guest. Both rebuilt minimal
 and desktop printed `PBP_UNWIND_OK`, `PBP_CXX_OK` and `PBP_SHELL_OK`.
 
+## Auxiliary vector at startup
+
+On the clean full build, `gdk-pixbuf-query-loaders --update-cache`
+triggered a GLib error during boot. `getauxval(AT_SECURE)` returned zero
+with `errno=ENOENT`. The shell still came up and `pkg list` printed 404
+entries. Two separate six-CPU QEMU boots reproduced the crash.
+
+The fixed relibc records the IDs from Redox's process manager before
+library constructors run. A successful zero is distinct from a missing
+entry, as specified by [getauxval(3)](https://man7.org/linux/man-pages/man3/getauxval.3.html).
+Replacing only `/usr/lib/libc.so` on a disposable copy let startup
+complete without a crash. The GTK loader cache regenerated successfully.
+
+To exercise this independently, copy
+[`getauxval.c`](../../sources/relibc/tests/sys_auxv/getauxval.c)
+to the full system and run `cc getauxval.c -o check-auxv && ./check-auxv`.
+The check runs in a constructor. For a static test cross-link the
+same file with `aarch64-unknown-redox-gcc -static`, adding
+`-I "$stage/usr/include" -B "$stage/usr/lib/" -L "$stage/usr/lib"`
+where `stage` is the unstripped relibc installation directory or an
+extracted relibc package. Both modes passed in QEMU. The tests also
+require an unknown entry to set ENOENT.
+
 ## Use a local binary repository
 
 Cookbook accepts `COOKBOOK_BINARY_REPO=/absolute/path/to/pkg`. The

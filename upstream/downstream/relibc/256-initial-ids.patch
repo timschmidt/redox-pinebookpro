@@ -1,0 +1,161 @@
+diff --git a/src/header/sys_auxv/mod.rs b/src/header/sys_auxv/mod.rs
+index 4b10052f1caedacf7343fa6fb8fb23dd4e252bb7..bdd0b1c9a02d7f2f0d443c210ba0f644e5046eaf 100644
+--- a/src/header/sys_auxv/mod.rs
++++ b/src/header/sys_auxv/mod.rs
+@@ -23,18 +23,48 @@ static AUXV: Once<Box<[[usize; 2]]>> = Once::new();
+ /// # Safety
+ /// `auxv` must point to the process's initial auxiliary vector, ended by
+ /// `AT_NULL`.
++#[cfg(not(target_os = "redox"))]
+ pub(crate) unsafe fn init(auxv: *const usize) {
+     AUXV.call_once(|| unsafe { platform::get_auxvs(auxv) });
+ }
+ 
++/// Redox obtains the new process's IDs from the process manager, not
++/// from the parent that assembled the initial stack. Snapshot them once
++/// before constructors run, including for executables built by older
++/// toolchains. Later changes to the process IDs must not change AT_SECURE.
++#[cfg(target_os = "redox")]
++pub(crate) fn init_redox(auxv: Box<[[usize; 2]]>) {
++    AUXV.call_once(|| {
++        let ids = redox_rt::sys::posix_getresugid();
++        let secure = ids.ruid != ids.euid
++            || ids.rgid != ids.egid
++            || auxv
++                .iter()
++                .any(|&[key, value]| key == AT_SECURE && value != 0);
++        let mut entries = auxv.into_vec();
++        entries.retain(|&[key, _]| !matches!(key, AT_UID | AT_EUID | AT_GID | AT_EGID | AT_SECURE));
++        entries.extend([
++            [AT_UID, ids.ruid as usize],
++            [AT_EUID, ids.euid as usize],
++            [AT_GID, ids.rgid as usize],
++            [AT_EGID, ids.egid as usize],
++            [AT_SECURE, usize::from(secure)],
++        ]);
++        entries.sort_unstable_by_key(|[key, _]| *key);
++        entries.into_boxed_slice()
++    });
++}
++
+ /// See <https://www.man7.org/linux/man-pages/man3/getauxval.3.html>.
+ ///
+ /// Returns 0 and sets `errno` to `ENOENT` if the vector has no entry of type
+ /// `t`.
+ #[unsafe(no_mangle)]
+ pub extern "C" fn getauxval(t: c_ulong) -> c_ulong {
+-    let auxv = AUXV.call_once(|| Box::new([]));
+-    let value = platform::get_auxv(auxv, t as usize);
++    // An early lookup must not install an empty vector permanently.
++    let value = AUXV
++        .get()
++        .and_then(|auxv| platform::get_auxv(auxv, t as usize));
+     #[cfg(all(target_os = "redox", target_arch = "aarch64"))]
+     let value = value.or_else(|| (t as usize == AT_HWCAP).then(kernel_hwcap).flatten());
+     match value {
+diff --git a/src/platform/auxv_defs.rs b/src/platform/auxv_defs.rs
+index face5b17d436077c566c35ccfda7bb6282e6623a..a0881dd9cfe28a72957174ff4a66a2d814fc2fd0 100644
+--- a/src/platform/auxv_defs.rs
++++ b/src/platform/auxv_defs.rs
+@@ -21,6 +21,7 @@ pub const AT_DCACHEBSIZE: usize = 19; /* Data cache block size.  */
+ pub const AT_ICACHEBSIZE: usize = 20; /* Instruction cache block size.  */
+ pub const AT_UCACHEBSIZE: usize = 21; /* Unified cache block size.  */
+ pub const AT_IGNOREPPC: usize = 22; /* Entry should be ignored.  */
++pub const AT_SECURE: usize = 23; /* Secure execution mode at program start. */
+ pub const AT_BASE_PLATFORM: usize = 24; /* String identifying real platforms.*/
+ pub const AT_RANDOM: usize = 25; /* Address of 16 random bytes.  */
+ pub const AT_HWCAP2: usize = 26; /* More machine-dependent hints about*/
+diff --git a/src/platform/mod.rs b/src/platform/mod.rs
+index 386b971a78901f9bbeeb420b2790c548535491ff..d7cee2df1abcb5e012636a916e74772ccf92cd3c 100644
+--- a/src/platform/mod.rs
++++ b/src/platform/mod.rs
+@@ -281,9 +281,6 @@ impl<T: Write> Write for CountingWriter<T> {
+     }
+ }
+ 
+-// TODO: Set a global variable once get_auxvs is called, and then implement getauxval based on
+-// get_auxv.
+-
+ #[cold]
+ pub unsafe fn auxv_iter<'a>(ptr: *const usize) -> impl Iterator<Item = [usize; 2]> + 'a {
+     struct St(*const usize);
+@@ -411,6 +408,9 @@ pub unsafe fn init_inner(auxvs: Box<[[usize; 2]]>) {
+         let _ =
+             redox_rt::sys::swap_umask((umask as u32) & u32::from(MODE_PERM) & !(S_ISVTX as u32));
+     }
++    // Shared by static startup and ld.so, after redox_rt::initialize
++    // has obtained this process's credentials and before library init.
++    crate::header::sys_auxv::init_redox(auxvs);
+ }
+ #[expect(clippy::boxed_local)]
+ #[cfg(not(target_os = "redox"))]
+diff --git a/src/start.rs b/src/start.rs
+index 9935f7dfb988a1b53846b01db3ba885c6a12db8b..1c07b5e3aef641d6a1e301a21c801a7f9c7373e9 100644
+--- a/src/start.rs
++++ b/src/start.rs
+@@ -256,9 +256,11 @@ pub unsafe extern "C" fn relibc_start_v1(
+ 
+     let argc = sp.argc();
+     let envp = sp.envp_with_last_null();
+-    // For getauxval(): the program gets the same initial stack whether ld.so
+-    // ran first or not.
+-    unsafe { crate::header::sys_auxv::init(sp.auxv().cast()) };
++    // On Redox platform::init_inner installs the vector before constructors.
++    #[cfg(not(target_os = "redox"))]
++    unsafe {
++        crate::header::sys_auxv::init(sp.auxv().cast())
++    };
+     if !is_dynamically_linked {
+         unsafe { init_argv_and_environ(sp) };
+         let auxvs = unsafe { get_auxvs(sp.auxv().cast()) };
+diff --git a/src/sync/once.rs b/src/sync/once.rs
+index 547428486b7b568be0453a9987f9d2bde90d9fe0..5b0ef3655ceed76a9a7d4acb298cc7e1406d7846 100644
+--- a/src/sync/once.rs
++++ b/src/sync/once.rs
+@@ -40,6 +40,16 @@ impl<T> Once<T> {
+             data: UnsafeCell::new(MaybeUninit::uninit()),
+         }
+     }
++    /// Read an already published value without starting or waiting for initialization.
++    pub fn get(&self) -> Option<&T> {
++        if self.status.load(Ordering::Acquire) != INITIALIZED {
++            return None;
++        }
++        // SAFETY: call_once publishes the complete value with Release and
++        // never modifies it again while shared references can exist.
++        Some(unsafe { (*self.data.get()).assume_init_ref() })
++    }
++
+     pub fn call_once(&self, constructor: impl FnOnce() -> T) -> &T {
+         match self.status.compare_exchange(
+             UNINITIALIZED,
+diff --git a/tests/sys_auxv/getauxval.c b/tests/sys_auxv/getauxval.c
+index cdc70d55e397f29b46ee74408991e66792ce66b1..677546c9c532a01ec1198520a6d94ba9d6797208 100644
+--- a/tests/sys_auxv/getauxval.c
++++ b/tests/sys_auxv/getauxval.c
+@@ -4,7 +4,25 @@
+ #include <sys/auxv.h>
+ #include <unistd.h>
+ 
++// GLib checks AT_SECURE and errno during startup. A zero value is a
++// successful lookup for an ordinary process, even when running as root.
++static int checked;
++__attribute__((constructor)) static void check_initial_ids(void) {
++    const unsigned long ruid = getuid(), euid = geteuid();
++    const unsigned long rgid = getgid(), egid = getegid();
++    errno = 0;
++    checked = getauxval(AT_SECURE) == (ruid != euid || rgid != egid)
++        && getauxval(AT_UID) == ruid && getauxval(AT_EUID) == euid
++        && getauxval(AT_GID) == rgid && getauxval(AT_EGID) == egid
++        && errno == 0;
++}
++
+ int main(void) {
++    if (!checked) {
++        fprintf(stderr, "missing or inconsistent initial IDs or AT_SECURE\n");
++        exit(EXIT_FAILURE);
++    }
++
+     // <sys/auxv.h> provides the AT_* types (through <elf.h>, as on Linux).
+     unsigned long pagesz = getauxval(AT_PAGESZ);
+     long sc_pagesz = sysconf(_SC_PAGESIZE);

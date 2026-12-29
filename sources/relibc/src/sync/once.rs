@@ -40,6 +40,16 @@ impl<T> Once<T> {
             data: UnsafeCell::new(MaybeUninit::uninit()),
         }
     }
+    /// Read an already published value without starting or waiting for initialization.
+    pub fn get(&self) -> Option<&T> {
+        if self.status.load(Ordering::Acquire) != INITIALIZED {
+            return None;
+        }
+        // SAFETY: call_once publishes the complete value with Release and
+        // never modifies it again while shared references can exist.
+        Some(unsafe { (*self.data.get()).assume_init_ref() })
+    }
+
     pub fn call_once(&self, constructor: impl FnOnce() -> T) -> &T {
         match self.status.compare_exchange(
             UNINITIALIZED,

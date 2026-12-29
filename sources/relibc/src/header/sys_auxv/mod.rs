@@ -23,8 +23,36 @@ static AUXV: Once<Box<[[usize; 2]]>> = Once::new();
 /// # Safety
 /// `auxv` must point to the process's initial auxiliary vector, ended by
 /// `AT_NULL`.
+#[cfg(not(target_os = "redox"))]
 pub(crate) unsafe fn init(auxv: *const usize) {
     AUXV.call_once(|| unsafe { platform::get_auxvs(auxv) });
+}
+
+/// Redox obtains the new process's IDs from the process manager, not
+/// from the parent that assembled the initial stack. Snapshot them once
+/// before constructors run, including for executables built by older
+/// toolchains. Later changes to the process IDs must not change AT_SECURE.
+#[cfg(target_os = "redox")]
+pub(crate) fn init_redox(auxv: Box<[[usize; 2]]>) {
+    AUXV.call_once(|| {
+        let ids = redox_rt::sys::posix_getresugid();
+        let secure = ids.ruid != ids.euid
+            || ids.rgid != ids.egid
+            || auxv
+                .iter()
+                .any(|&[key, value]| key == AT_SECURE && value != 0);
+        let mut entries = auxv.into_vec();
+        entries.retain(|&[key, _]| !matches!(key, AT_UID | AT_EUID | AT_GID | AT_EGID | AT_SECURE));
+        entries.extend([
+            [AT_UID, ids.ruid as usize],
+            [AT_EUID, ids.euid as usize],
+            [AT_GID, ids.rgid as usize],
+            [AT_EGID, ids.egid as usize],
+            [AT_SECURE, usize::from(secure)],
+        ]);
+        entries.sort_unstable_by_key(|[key, _]| *key);
+        entries.into_boxed_slice()
+    });
 }
 
 /// See <https://www.man7.org/linux/man-pages/man3/getauxval.3.html>.
@@ -33,8 +61,10 @@ pub(crate) unsafe fn init(auxv: *const usize) {
 /// `t`.
 #[unsafe(no_mangle)]
 pub extern "C" fn getauxval(t: c_ulong) -> c_ulong {
-    let auxv = AUXV.call_once(|| Box::new([]));
-    let value = platform::get_auxv(auxv, t as usize);
+    // An early lookup must not install an empty vector permanently.
+    let value = AUXV
+        .get()
+        .and_then(|auxv| platform::get_auxv(auxv, t as usize));
     #[cfg(all(target_os = "redox", target_arch = "aarch64"))]
     let value = value.or_else(|| (t as usize == AT_HWCAP).then(kernel_hwcap).flatten());
     match value {

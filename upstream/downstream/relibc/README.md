@@ -260,6 +260,7 @@ Base `ab341ba4b18c0836ae41d56fe4b4697725901b15`. [Replay manifest](series.json).
 | [253](253-posix-fallocate-no-lock.patch) | posix_fallocate: no lock | ae9781e0a |
 | [254](254-fcntl-f-getlk-sends-the-request-range-and-reports-the-lock-s-start.patch) | fcntl: F_GETLK sends the request range and reports the lock's start | 49e53b55d |
 | [255](255-static-phdrs.patch) | Return program headers for static executables (Codex) | 5be7699f0 |
+| [256](256-initial-ids.patch) | Provide AT_SECURE and process IDs before running constructors (Codex) | 1c405921d |
 
 ### Review note for 255
 
@@ -272,3 +273,16 @@ same placeholders as the dynamic loader. The updated C test failed
 statically and passed dynamically before this change. Both passed after
 it in a six-CPU AArch64 guest. Rust backtrace capture and caught panics
 worked on the main thread and a spawned thread with the patched libc.
+
+### Review note for 256
+
+Please review the point at which relibc publishes its auxiliary vector.
+Dynamic libraries need it during initialization. On AArch64 Redox a
+missing AT_SECURE causes gdk-pixbuf-query-loaders to abort in GLib.
+
+This change takes the post-exec IDs from redox-rt once, so later ID
+changes cannot alter the answer. It preserves any explicit secure flag
+and works with existing exec callers. The getauxval regression passed
+with both static and dynamic linking. A full QEMU boot passed after
+changing only libc.so on a copy of the failing image. The unequal-ID
+branches still need a dedicated process-manager integration test.
