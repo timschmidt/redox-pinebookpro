@@ -16,10 +16,18 @@ import time
 ROOT = Path(__file__).resolve().parent.parent
 
 
-def boot_panics(serial):
-    """A working login shell can coexist with failed init services."""
-    return [line.decode("utf-8", errors="replace") for line in serial.splitlines()
-            if b"panicked at " in line or b"KERNEL PANIC" in line]
+def boot_failures(serial, yield_probe=False):
+    """A successful login can coexist with panics, aborts and failed units."""
+    errors = []
+    for line in serial.splitlines():
+        crash = b"[ProcMgr] CRASH DUMP:" in line
+        if crash and yield_probe and b"(/usr/bin/port-yield-probe)" in line:
+            continue  # the probe's deliberate BRK is checked separately
+        unit_failed = b"init: " in line and b" failed with exit status:" in line
+        if (crash or unit_failed or b"panicked at " in line or b"KERNEL PANIC" in line
+                or b"unexpected irq num " in line):
+            errors.append(line.decode("utf-8", errors="replace"))
+    return list(dict.fromkeys(errors))
 
 
 def main():
@@ -148,7 +156,7 @@ def main():
                 process.kill()
                 process.wait()
             selector.close()
-    limitations = boot_panics(data)
+    limitations = boot_failures(data, args.yield_probe)
     if limitations:
         success = False
     if b"MSI-X is not implemented on this architecture" in data:
