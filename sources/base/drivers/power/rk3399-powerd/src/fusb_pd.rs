@@ -118,18 +118,17 @@ impl TypeC {
         if !self.pd_power_valid()? {
             return Err("VBUS lost before PD transmission".into());
         }
-        // Register, SOP1 x 3, SOP2, PACKSYM, header, optional object,
+        // Register, SOP1 x 3, SOP2, PACKSYM, header, zero to two objects,
         // JAM_CRC, EOP, TXOFF, TXON. Write the complete packet atomically.
-        let mut buf = [0u8; 16];
+        let mut buf = [0u8; 20];
         buf[..6].copy_from_slice(&[FIFO, 0x12, 0x12, 0x12, 0x13, 0x82]);
         buf[6..8].copy_from_slice(&packet.header.to_le_bytes());
-        let end = if let Some(object) = packet.object {
+        let mut end = 8;
+        for word in packet.objects() {
             buf[5] += 4;
-            buf[8..12].copy_from_slice(&object.to_le_bytes());
-            12
-        } else {
-            8
-        };
+            buf[end..end + 4].copy_from_slice(&word.to_le_bytes());
+            end += 4;
+        }
         buf[end..end + 4].copy_from_slice(&[0xff, 0x14, 0xfe, 0xa1]);
         self.i2c
             .write(FUSB302_ADDR, &buf[..end + 4])

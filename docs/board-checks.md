@@ -323,7 +323,10 @@ elapsed time has been established on the board.
    detach and return to dual-role mode. If a protected PD test sink
    and an unmarked cable are also available, check the
    [one-shot source](usb-c.md#experimental-5-v-source) on the bench,
-   including shutdown and both orientations. Check headphone
+   including shutdown and both orientations. With a DP-capable test
+   sink, also check [discovery](usb-c.md#displayport-discovery) and
+   [two-lane negotiation](usb-c.md#two-lane-mode-negotiation).
+   Check headphone
    routing with UART mode disabled, pairing and reconnect, playback,
    media keys and microphone capture. Restore UART mode for debugging.
 5. Leave sleep tests until last, with saved work, a recovery path
@@ -378,7 +381,7 @@ the daemon checks the controller again before it can supply VBUS.
 ## Remaining development
 
 Power-key wake from deep suspend remains unresolved. The 5 V USB PD
-sink and source are experimental. [DisplayPort discovery](usb-c.md#displayport-discovery) has host tests only. Video output remains open. Test USB-C
+sink and source are experimental. [DisplayPort negotiation](usb-c.md#two-lane-mode-negotiation) has host tests only. Video output remains open. Test USB-C
 separately from the I²C regression. Physical NVMe reliability also needs
 repeat cold boots on a known-good drive. QEMU uses a different controller
 and cannot settle those questions.

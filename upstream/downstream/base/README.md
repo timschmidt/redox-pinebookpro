@@ -342,6 +342,7 @@ Base `9aa20b1a39cdbc55b7db23a798ef16e97ea1a198`. [Replay manifest](series.json).
 | [335](335-pd-source-switch.patch) | Gate one-shot source negotiation and cut VBUS before I²C cleanup (Codex) | 910ccb562 |
 | [336](336-xhci-publish.patch) | Publish xHCI commands and transfers after registration (Codex) | 662fc853d |
 | [337](337-dp-discover.patch) | Query DisplayPort capabilities on a 5 V PD source contract (Codex) | 65e868765 |
+| [338](338-dp-mode.patch) | Negotiate DP assignment D and track Attention (Codex) | d773594a8 |
 
 ### Review note for 298
 
@@ -848,3 +849,13 @@ the plug versus receptacle pin selection and invalidation on a new
 contract. The daemon cross-built for AArch64. All 29 USB-C tests passed
 on the host, including controller traces in both orientations. Physical
 USB PD and display tests with a protocol analyzer are still needed.
+
+### Review note for 338
+
+Please review the two-object packet writer, mode-specific deadlines,
+HPD processing and explicit exit handling. The port can only request
+pin D so that the USB 3 lanes remain available. A configured state
+indicates an acknowledged VDM exchange and says nothing about training.
+This is root-only and opt-in after a valid source contract. The driver
+cross-compiled and all 34 host tests passed, including both orientations
+and rollover of the three-bit message ID. Analyzer validation is open.

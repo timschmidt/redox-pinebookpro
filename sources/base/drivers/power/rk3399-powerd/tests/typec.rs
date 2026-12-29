@@ -10,6 +10,7 @@ macro_rules! warn { ($($arg:tt)*) => { eprintln!($($arg)*) } }
 #[allow(unused_imports)]
 #[path = "../src/typec.rs"]
 mod typec;
+use typec::DisplayRequest;
 
 mod mmio {
     use std::cell::Cell;
@@ -643,7 +644,7 @@ fn pd_source_faults_drop_the_switch_and_cannot_auto_restart() {
 
 fn source_contract(cc2: bool) -> (TypeC, I2c, Instant) {
     let (mut p, bus, time) = attached_source(cc2);
-    assert_eq!(p.discover_display(), Err(typec::ModeError::Busy));
+    assert_eq!(p.display_request(DisplayRequest::Discover), Err(typec::ModeError::Busy));
     p.tick_at(time + ms(100));
     bus.packet(0x41, &[], 0xa8bb6cbb);
     bus.packet(0x1042, &[0x1301908c], 0x548b5caa);
@@ -658,55 +659,60 @@ fn source_contract(cc2: bool) -> (TypeC, I2c, Instant) {
     (p, bus, time + ms(148))
 }
 
+fn discovered_display(cc2: bool) -> (TypeC, I2c, Instant) {
+    let (mut p, bus, t) = source_contract(cc2);
+    let sent = |index: usize, header: u16, object: u32| {
+        let tx = bus.tx.borrow();
+        let packet = &tx[index];
+        assert_eq!(&packet[..6], &[0x43, 0x12, 0x12, 0x12, 0x13, 0x86]);
+        assert_eq!(packet[6..8], header.to_le_bytes());
+        assert_eq!(packet[8..12], object.to_le_bytes());
+        assert_eq!(&packet[12..], &[0xff, 0x14, 0xfe, 0xa1]);
+    };
+    p.display_request(DisplayRequest::Discover).unwrap();
+    assert_eq!(p.display_request(DisplayRequest::Discover), Err(typec::ModeError::Busy));
+    assert_eq!(bus.tx.borrow().len(), 3);
+    p.tick_at(t + ms(4));
+    sent(3, 0x176f, 0xff008001);
+    bus.packet(0x641, &[], 0x41d8c98e);
+    bus.packet(0x424f, &[0xff008041, 0x54001234, 0, 0x56780001], 0x42b5f551);
+    p.tick_at(t + ms(8));
+    assert!(p.text().contains("partner_vid=1234\npartner_pid=5678"));
+    sent(4, 0x196f, 0xff008002);
+    bus.packet(0x841, &[], 0xa660e489);
+    bus.packet(0x244f, &[0xff008042, 0x1234ff01], 0x345bde2d);
+    p.tick_at(t + ms(12));
+    sent(5, 0x1b6f, 0xff018003);
+    bus.packet(0xa41, &[], 0x486e85a5);
+    bus.packet(0x364f, &[0xff018043, 0x000c0046, 0x000c0045], 0x6fd4d3ca);
+    p.tick_at(t + ms(16));
+    assert!(p.text().contains("dp_state=available"));
+    assert!(p.text().contains("dp_mode=2\ndp_sink_pins=CD"), "{}", p.text());
+    p.tick_at(t + ms(60));
+    assert_eq!(bus.tx.borrow().len(), 6); // no Enter Mode
+    assert!(p.text().contains("pd_contract_ma=1000"));
+    (p, bus, t + ms(60))
+}
+
 #[test]
 fn discover_display_uses_existing_dfp_contract_and_message_ids() {
     for cc2 in [false, true] {
-        let (mut p, bus, t) = source_contract(cc2);
-        let sent = |index: usize, header: u16, object: u32| {
-            let tx = bus.tx.borrow();
-            let packet = &tx[index];
-            assert_eq!(&packet[..6], &[0x43, 0x12, 0x12, 0x12, 0x13, 0x86]);
-            assert_eq!(packet[6..8], header.to_le_bytes());
-            assert_eq!(packet[8..12], object.to_le_bytes());
-            assert_eq!(&packet[12..], &[0xff, 0x14, 0xfe, 0xa1]);
-        };
-        p.discover_display().unwrap();
-        assert_eq!(p.discover_display(), Err(typec::ModeError::Busy));
-        assert_eq!(bus.tx.borrow().len(), 3);
-        p.tick_at(t + ms(4));
-        sent(3, 0x176f, 0xff008001);
-        bus.packet(0x641, &[], 0x41d8c98e);
-        bus.packet(0x424f, &[0xff008041, 0x54001234, 0, 0x56780001], 0x42b5f551);
-        p.tick_at(t + ms(8));
-        assert!(p.text().contains("partner_vid=1234\npartner_pid=5678"));
-        sent(4, 0x196f, 0xff008002);
-        bus.packet(0x841, &[], 0xa660e489);
-        bus.packet(0x244f, &[0xff008042, 0x1234ff01], 0x345bde2d);
-        p.tick_at(t + ms(12));
-        sent(5, 0x1b6f, 0xff018003);
-        bus.packet(0xa41, &[], 0x486e85a5);
-        bus.packet(0x364f, &[0xff018043, 0x000c0046, 0x000c0045], 0x6fd4d3ca);
-        p.tick_at(t + ms(16));
-        assert!(p.text().contains("dp_state=available"));
-        assert!(p.text().contains("dp_mode=2\ndp_sink_pins=CD"), "{}", p.text());
-        p.tick_at(t + ms(60));
-        assert_eq!(bus.tx.borrow().len(), 6); // no Enter Mode
-        assert!(p.text().contains("pd_contract_ma=1000"));
+        let (mut p, bus, t) = discovered_display(cc2);
         bus.cc.set(63);
-        p.tick_at(t + ms(64));
+        p.tick_at(t + ms(4));
         assert!(!p.text().contains("dp_state="));
-        assert_eq!(p.discover_display(), Err(typec::ModeError::Busy));
+        assert_eq!(p.display_request(DisplayRequest::Discover), Err(typec::ModeError::Busy));
     }
 }
 
 #[test]
 fn discovery_does_not_energize_the_port_or_survive_a_change_of_partner() {
     let (mut sink, bus) = pd_attached(1);
-    assert_eq!(sink.discover_display(), Err(typec::ModeError::Busy));
+    assert_eq!(sink.display_request(DisplayRequest::Discover), Err(typec::ModeError::Busy));
     assert!(bus.tx.borrow().is_empty());
     for fault in ["detach", "soft_reset", "timeout", "no_ack"] {
         let (mut p, bus, t) = source_contract(false);
-        p.discover_display().unwrap();
+        p.display_request(DisplayRequest::Discover).unwrap();
         if fault == "detach" {
             bus.cc.set(63);
         }
@@ -736,5 +742,86 @@ fn discovery_does_not_energize_the_port_or_survive_a_change_of_partner() {
             assert!(p.text().contains("pd_state=no_goodcrc"));
             assert!(p.text().contains("vbus_out=0"));
         }
+    }
+}
+
+#[test]
+fn two_lane_configuration_attention_and_exit_share_the_pd_fifo() {
+    for cc2 in [false, true] {
+        let (mut p, bus, t) = discovered_display(cc2);
+        p.display_request(DisplayRequest::Enter).unwrap();
+        assert_eq!(p.display_request(DisplayRequest::Discover), Err(typec::ModeError::Busy));
+        p.tick_at(t + ms(4));
+        // The discovered mode was at position 2. Acknowledge IDs 6,
+        // 7 and 0 in order to cross the three-bit MessageID wrap.
+        assert_eq!(&bus.tx.borrow()[6][5..12], &[0x86, 0x6f, 0x1d, 4, 0x82, 1, 0xff]);
+        bus.packet(0xc41, &[], 0xa10d2090);
+        bus.packet(0x184f, &[0xff018244], 0xdd821b11);
+        p.tick_at(t + ms(8));
+        assert_eq!(&bus.tx.borrow()[7][5..],
+            &[0x8a, 0x6f, 0x2f, 0x10, 0x82, 1, 0xff, 1, 0, 0, 0, 0xff, 0x14, 0xfe, 0xa1]);
+        bus.packet(0xe41, &[], 0x4f0341bc);
+        bus.packet(0x2a4f, &[0xff018250, 0x82], 0x97235ee2);
+        p.tick_at(t + ms(12));
+        assert_eq!(&bus.tx.borrow()[8][5..16],
+            &[0x8a, 0x6f, 0x21, 0x11, 0x82, 1, 0xff, 6, 8, 0, 0]);
+        assert!(!p.text().contains("dp_pin="));
+        bus.packet(0x41, &[], 0xa8bb6cbb);
+        bus.packet(0x1c4f, &[0xff018251], 0x4fc51a7c);
+        p.tick_at(t + ms(16));
+        assert!(p.text().contains("dp_state=configured\ndp_pin=D\ndp_hpd=1\ndp_irq_count=0"));
+        for dt in [20, 24] {
+            bus.packet(0x2e4f, &[0xff018206, 0x182], 0x58449f98);
+            p.tick_at(t + ms(dt));
+            assert!(p.text().contains("dp_hpd=1\ndp_irq_count=1"));
+        }
+        bus.packet(0x204f, &[0xff018206, 2], 0x7c1d9806);
+        p.tick_at(t + ms(28));
+        assert!(p.text().contains("dp_hpd=0\ndp_irq_count=1"));
+        assert_eq!(bus.tx.borrow().len(), 9);
+        p.display_request(DisplayRequest::Exit).unwrap();
+        assert!(!p.text().contains("dp_pin="));
+        p.tick_at(t + ms(32));
+        assert_eq!(&bus.tx.borrow()[9][5..16],
+            &[0x8a, 0x6f, 0x23, 0x11, 0x82, 1, 0xff, 0, 0, 0, 0]);
+        bus.packet(0x241, &[], 0x46b50d97);
+        bus.packet(0x124f, &[0xff018251], 0xf0f5a41d);
+        p.tick_at(t + ms(36));
+        assert_eq!(&bus.tx.borrow()[10][5..12], &[0x86, 0x6f, 0x15, 5, 0x82, 1, 0xff]);
+        bus.packet(0x441, &[], 0xafd6a8a2);
+        bus.packet(0x144f, &[0xff018245], 0xa0ce9175);
+        p.tick_at(t + ms(40));
+        assert!(p.text().contains("dp_state=exited"));
+        assert!(p.text().contains("pd_contract_ma=1000"));
+        assert!(p.display_request(DisplayRequest::Enter).is_ok());
+    }
+}
+
+#[test]
+fn ambiguous_partner_mode_disarms_the_one_shot_supply() {
+    for reset in [false, true] {
+        let (mut p, bus, t) = discovered_display(false);
+        p.display_request(DisplayRequest::Enter).unwrap();
+        p.tick_at(t + ms(4));
+        bus.packet(0xc41, &[], 0xa10d2090);
+        p.tick_at(t + ms(8));
+        if reset {
+            bus.packet(0x84d, &[], 0x0ad5ab85);
+            p.tick_at(t + ms(12));
+            assert!(p.text().contains("pd_state=dp_reset"));
+        } else {
+            p.tick_at(t + ms(107));
+            assert_eq!(bus.tx.borrow().len(), 7);
+            p.tick_at(t + ms(108));
+            p.tick_at(t + ms(112));
+            assert_eq!(&bus.tx.borrow()[7][8..12], &[5, 0x82, 1, 0xff]);
+            bus.packet(0xe41, &[], 0x4f0341bc);
+            bus.packet(0x184f, &[0xff018285], 0x13739272);
+            p.tick_at(t + ms(116));
+            assert!(p.text().contains("pd_state=dp_exit_failed"));
+        }
+        assert!(p.text().contains("vbus_out=0"));
+        assert!(!p.text().contains("dp_pin="));
+        assert_eq!(bus.bmc.get(), 0);
     }
 }

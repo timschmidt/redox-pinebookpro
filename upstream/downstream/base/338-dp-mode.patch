@@ -1,0 +1,873 @@
+diff --git a/drivers/power/rk3399-powerd/src/dp_vdm.rs b/drivers/power/rk3399-powerd/src/dp_vdm.rs
+index 2f2465595e077aa4c754318dc021a9f8588b648f..69a825570a6171c65fb10007c309bfdd851dd740 100644
+--- a/drivers/power/rk3399-powerd/src/dp_vdm.rs
++++ b/drivers/power/rk3399-powerd/src/dp_vdm.rs
+@@ -1,4 +1,4 @@
+-//! Structured VDM 1.0 discovery for a PD 2.0 DFP. The power contract,
++//! Structured VDM 1.0 discovery and two-lane DisplayPort for a PD 2.0 DFP. The power contract,
+ //! GoodCRC and MessageID counters belong to the parent PD session.
+ use std::fmt::Write;
+ 
+@@ -13,12 +13,26 @@ const D: u8 = 1 << 3;
+ const E: u8 = 1 << 4;
+ const REPLY_MS: u64 = 30;
+ const BUSY_MS: u64 = 100;
++const MODE_REPLY_MS: u64 = 100;
++const CONNECTED_AS_SINK: u32 = 1 << 1;
++const POWER_LOW: u32 = 1 << 2;
++const USB_REQUEST: u32 = 1 << 5;
++const EXIT_REQUEST: u32 = 1 << 6;
++const HPD: u32 = 1 << 7;
++const IRQ: u32 = 1 << 8;
++// Configure the partner as UFP_D using DP signalling and assignment D.
++const TWO_LANES: u32 = ((D as u32) << 8) | DP_SIGNAL | 2;
+ 
+ #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+ enum Command {
+     Identity,
+     Svids,
+     Modes,
++    Enter(u8),
++    Status(u8),
++    Configure(u8),
++    Usb(u8),
++    Exit(u8),
+ }
+ 
+ impl Command {
+@@ -27,16 +41,36 @@ impl Command {
+             Self::Identity => PD | 1,
+             Self::Svids => PD | 2,
+             Self::Modes => DP | 3,
++            Self::Enter(pos) => addressed(pos, 4),
++            Self::Status(pos) => addressed(pos, 16),
++            Self::Configure(pos) | Self::Usb(pos) => addressed(pos, 17),
++            Self::Exit(pos) => addressed(pos, 5),
++        }
++    }
++
++    fn payload(self) -> Option<u32> {
++        match self {
++            Self::Status(_) => Some(1), // connected as the DP source
++            Self::Configure(_) => Some(TWO_LANES),
++            Self::Usb(_) => Some(0),
++            _ => None,
+         }
+     }
+ }
+ 
++fn addressed(position: u8, command: u32) -> u32 {
++    DP | (u32::from(position) << 8) | command
++}
++
+ #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+ enum State {
+     Idle,
+     Queued(u64),
+     Sent,
+     Waiting(u64),
++    WaitingForSink,
++    Configured,
++    ResetNeeded,
+     Finished(&'static str),
+ }
+ 
+@@ -69,6 +103,9 @@ pub(super) struct DisplayPort {
+     pages: u8,
+     partner: Option<(u16, u16)>,
+     mode: Option<Mode>,
++    status: u32,
++    irqs: u32,
++    exit_result: &'static str,
+ }
+ 
+ impl Default for DisplayPort {
+@@ -80,6 +117,9 @@ impl Default for DisplayPort {
+             pages: 0,
+             partner: None,
+             mode: None,
++            status: 0,
++            irqs: 0,
++            exit_result: "exited",
+         }
+     }
+ }
+@@ -94,20 +134,71 @@ impl DisplayPort {
+         true
+     }
+ 
++    pub(super) fn active(&self) -> bool {
++        !matches!(self.state, State::Idle | State::Finished(_))
++            && !matches!(
++                self.command,
++                Command::Identity | Command::Svids | Command::Modes
++            )
++    }
++
++    pub(super) fn exit_failed(&self) -> bool {
++        self.state == State::ResetNeeded
++    }
++
++    pub(super) fn enter(&mut self) -> bool {
++        let Some(mode) = self.mode else { return false };
++        if !matches!(self.state, State::Finished("available" | "exited")) || mode.pins & D == 0 {
++            return false;
++        }
++        self.status = 0;
++        self.irqs = 0;
++        self.exit_result = "exited";
++        self.queue(Command::Enter(mode.position));
++        true
++    }
++
++    pub(super) fn exit(&mut self) -> bool {
++        let Some(mode) = self.mode else { return false };
++        match self.state {
++            State::Configured => self.queue(Command::Usb(mode.position)),
++            State::WaitingForSink => self.queue(Command::Exit(mode.position)),
++            _ => return false,
++        }
++        true
++    }
++
++    // Once an Enter has possibly succeeded, never report the port as
++    // back in USB mode without an Exit acknowledgement or a fresh attach.
++    fn abort(&mut self, reason: &'static str) {
++        match self.command {
++            Command::Exit(_) => self.state = State::ResetNeeded,
++            Command::Enter(pos) if reason == "no_response" || reason == "invalid_reply" => {
++                self.exit_result = reason;
++                self.queue(Command::Exit(pos));
++            }
++            Command::Status(pos) | Command::Configure(pos) | Command::Usb(pos) => {
++                self.exit_result = reason;
++                self.queue(Command::Exit(pos));
++            }
++            _ => self.state = State::Finished(reason),
++        }
++    }
++
+     fn queue(&mut self, command: Command) {
+         self.command = command;
+         self.retries = 0;
+         self.state = State::Queued(0);
+     }
+ 
+-    pub(super) fn poll(&mut self, now: u64) -> Option<u32> {
++    pub(super) fn poll(&mut self, now: u64) -> Option<(u32, Option<u32>)> {
+         match self.state {
+             State::Queued(at) if now >= at => {
+                 self.state = State::Sent;
+-                return Some(self.command.header());
++                return Some((self.command.header(), self.command.payload()));
+             }
+             State::Waiting(deadline) if now >= deadline => {
+-                self.state = State::Finished("no_response");
++                self.abort("no_response");
+             }
+             _ => {}
+         }
+@@ -116,7 +207,11 @@ impl DisplayPort {
+ 
+     pub(super) fn good_crc(&mut self, now: u64) {
+         if self.state == State::Sent {
+-            self.state = State::Waiting(now + REPLY_MS);
++            let wait = match self.command {
++                Command::Enter(_) | Command::Exit(_) => MODE_REPLY_MS,
++                _ => REPLY_MS,
++            };
++            self.state = State::Waiting(now + wait);
+         }
+     }
+ 
+@@ -124,6 +219,12 @@ impl DisplayPort {
+         let Some((&header, body)) = data.split_first() else {
+             return;
+         };
++        if let (Some(mode), [status]) = (self.mode, body) {
++            if header == addressed(mode.position, 6) {
++                self.attention(mode.position, *status);
++                return;
++            }
++        }
+         // Match SVID, structured version, object position and command.
+         // Never treat an unsolicited request or Attention as the reply.
+         if !matches!(self.state, State::Waiting(_)) || header & !(3 << 6) != self.command.header() {
+@@ -132,12 +233,47 @@ impl DisplayPort {
+         match (header >> 6) & 3 {
+             0 => return,
+             1 => self.accept(body),
+-            2 => self.state = State::Finished("nak"),
++            2 => self.abort("nak"),
+             _ if body.is_empty() && self.retries < 2 => {
+                 self.retries += 1;
+                 self.state = State::Queued(now + BUSY_MS);
+             }
+-            _ => self.state = State::Finished("busy"),
++            _ => self.abort("busy"),
++        }
++    }
++
++    fn attention(&mut self, position: u8, status: u32) {
++        // Attention has no VDM reply. A status change can overtake the
++        // Configure response. Save it, but wait for the response before
++        // advertising the new lane assignment or sending another command.
++        if !matches!(self.state, State::Configured | State::WaitingForSink)
++            && !(matches!(self.command, Command::Configure(_)) && self.active())
++        {
++            return;
++        }
++        self.update_status(status);
++        if matches!(self.state, State::Configured | State::WaitingForSink) {
++            self.apply_status(position);
++        }
++    }
++
++    fn update_status(&mut self, status: u32) {
++        self.status = status;
++        if status & (IRQ | HPD) == IRQ | HPD {
++            self.irqs = self.irqs.wrapping_add(1);
++        }
++    }
++
++    fn apply_status(&mut self, position: u8) {
++        let configured = self.state == State::Configured;
++        if self.status & (EXIT_REQUEST | USB_REQUEST | POWER_LOW) != 0 {
++            self.exit();
++        } else if self.status & CONNECTED_AS_SINK != 0 {
++            if !configured {
++                self.queue(Command::Configure(position));
++            }
++        } else if configured || self.status & 3 != 0 {
++            self.exit();
+         }
+     }
+ 
+@@ -199,6 +335,19 @@ impl DisplayPort {
+                     "no_compatible_mode"
+                 });
+             }
++            Command::Enter(pos) if body.is_empty() => self.queue(Command::Status(pos)),
++            Command::Status(pos) if body.len() == 1 => {
++                self.update_status(body[0]);
++                self.state = State::WaitingForSink;
++                self.apply_status(pos);
++            }
++            Command::Configure(pos) if body.is_empty() => {
++                self.state = State::Configured;
++                self.apply_status(pos);
++            }
++            Command::Usb(pos) if body.is_empty() => self.queue(Command::Exit(pos)),
++            Command::Exit(_) if body.is_empty() => self.state = State::Finished(self.exit_result),
++            _ => self.abort("invalid_reply"),
+         }
+     }
+ 
+@@ -206,13 +355,29 @@ impl DisplayPort {
+         let status = match self.state {
+             State::Idle => return,
+             State::Finished(status) => status,
++            State::WaitingForSink => "waiting_for_sink",
++            State::ResetNeeded => "exit_failed",
++            State::Configured => "configured",
+             _ => match self.command {
+                 Command::Identity => "discover_identity",
+                 Command::Svids => "discover_svids",
+                 Command::Modes => "discover_modes",
++                Command::Enter(_) => "entering",
++                Command::Status(_) => "reading_status",
++                Command::Configure(_) => "configuring",
++                Command::Usb(_) => "returning_to_usb",
++                Command::Exit(_) => "exiting",
+             },
+         };
+         let _ = writeln!(text, "dp_state={status}");
++        if self.state == State::Configured {
++            let _ = writeln!(
++                text,
++                "dp_pin=D\ndp_hpd={}\ndp_irq_count={}",
++                u8::from(self.status & HPD != 0),
++                self.irqs
++            );
++        }
+         if let Some((vid, pid)) = self.partner {
+             let _ = writeln!(text, "partner_vid={vid:04x}\npartner_pid={pid:04x}");
+         }
+@@ -236,7 +401,7 @@ mod tests {
+     fn waiting(command: Command) -> DisplayPort {
+         let mut d = DisplayPort::default();
+         d.queue(command);
+-        assert_eq!(d.poll(0), Some(command.header()));
++        assert_eq!(d.poll(0), Some((command.header(), command.payload())));
+         d.good_crc(2);
+         d
+     }
+@@ -247,7 +412,7 @@ mod tests {
+         assert!(d.discover());
+         let ack = [PD | 0x41, MODAL | 1, 0, 0];
+         d.receive(0, &ack);
+-        assert_eq!(d.poll(1), Some(PD | 1));
++        assert_eq!(d.poll(1), Some((PD | 1, None)));
+         d.receive(2, &ack);
+         assert_eq!(d.state, State::Sent);
+         d.good_crc(3);
+@@ -263,7 +428,7 @@ mod tests {
+             assert_eq!(d.state, State::Waiting(33));
+         }
+         d.receive(5, &ack);
+-        assert_eq!(d.poll(5), Some(PD | 2));
++        assert_eq!(d.poll(5), Some((PD | 2, None)));
+     }
+ 
+     #[test]
+@@ -272,7 +437,7 @@ mod tests {
+         for now in [5, 110] {
+             d.receive(now, &[PD | 0xc1]);
+             assert_eq!(d.poll(now + 99), None);
+-            assert_eq!(d.poll(now + 100), Some(PD | 1));
++            assert_eq!(d.poll(now + 100), Some((PD | 1, None)));
+             d.good_crc(now + 102);
+         }
+         d.receive(215, &[PD | 0xc1]);
+@@ -282,7 +447,7 @@ mod tests {
+         let mut d = waiting(Command::Svids);
+         for now in 3..6 {
+             d.receive(now, &page);
+-            assert_eq!(d.poll(now), Some(PD | 2));
++            assert_eq!(d.poll(now), Some((PD | 2, None)));
+             d.good_crc(now);
+         }
+         d.receive(6, &page);
+@@ -318,4 +483,79 @@ mod tests {
+         assert!(d.discover());
+         assert!(d.mode.is_none());
+     }
++
++    fn discovered(pins: u8) -> DisplayPort {
++        let mut d = waiting(Command::Modes);
++        d.receive(3, &[DP | 0x43, 0x45 | (u32::from(pins) << 16)]);
++        d
++    }
++
++    fn entering() -> DisplayPort {
++        let mut d = discovered(D);
++        assert!(d.enter());
++        assert_eq!(d.poll(10), Some((0xff018104, None)));
++        d.good_crc(11);
++        d.receive(12, &[0xff018144]);
++        assert_eq!(d.poll(13), Some((0xff018110, Some(1))));
++        d.good_crc(14);
++        d
++    }
++
++    #[test]
++    fn require_discovery_and_two_spare_lanes() {
++        assert!(!DisplayPort::default().enter());
++        assert!(!discovered(C | E).enter());
++        let mut d = discovered(D);
++        assert!(!d.exit());
++        assert!(d.enter());
++        assert!(!d.enter());
++        assert!(!d.discover());
++        d.poll(10);
++        d.good_crc(11);
++        d.receive(12, &[0xff018184]);
++        assert_eq!(d.state, State::Finished("nak"));
++        assert!(!d.active());
++        assert!(d.discover());
++    }
++
++    #[test]
++    fn attention_is_bound_to_the_entered_mode_and_may_precede_configure_ack() {
++        let mut d = entering();
++        d.receive(15, &[0xff018150, 0]);
++        assert_eq!(d.state, State::WaitingForSink);
++        d.receive(16, &[0xff018206, 0x82]);
++        assert_eq!(d.poll(17), None);
++        d.receive(18, &[0xff018106, 0x82]);
++        assert_eq!(d.poll(19), Some((0xff018111, Some(0x806))));
++        d.good_crc(20);
++        d.receive(21, &[0xff018106, 0x182]);
++        let mut text = String::new();
++        d.report(&mut text);
++        assert!(!text.contains("dp_hpd="));
++        d.receive(22, &[0xff018151]);
++        assert_eq!(d.state, State::Configured);
++        assert_eq!(d.irqs, 1);
++        d.receive(23, &[0xff018106, 0x102]);
++        assert_eq!(d.irqs, 1);
++        d.receive(24, &[0xff018106, 0x22]);
++        assert_eq!(d.poll(24), Some((0xff018111, Some(0))));
++        d.good_crc(25);
++        d.receive(26, &[0xff018151]);
++        assert_eq!(d.poll(26), Some((0xff018105, None)));
++    }
++
++    #[test]
++    fn never_configure_on_wrong_role_power_low_or_bad_status() {
++        for reply in [
++            vec![0xff018150],
++            vec![0xff018150, 1],
++            vec![0xff018150, 0x86],
++            vec![0xff018150, 0x42],
++            vec![0xff018190],
++        ] {
++            let mut d = entering();
++            d.receive(15, &reply);
++            assert_eq!(d.poll(16), Some((0xff018105, None)));
++        }
++    }
+ }
+diff --git a/drivers/power/rk3399-powerd/src/fusb_pd.rs b/drivers/power/rk3399-powerd/src/fusb_pd.rs
+index 6e9db7f18968c39b4f92e2e0513836a9f8c12886..9da6587adf9af7391e7c624e774dc6926da838ab 100644
+--- a/drivers/power/rk3399-powerd/src/fusb_pd.rs
++++ b/drivers/power/rk3399-powerd/src/fusb_pd.rs
+@@ -118,18 +118,17 @@ impl TypeC {
+         if !self.pd_power_valid()? {
+             return Err("VBUS lost before PD transmission".into());
+         }
+-        // Register, SOP1 x 3, SOP2, PACKSYM, header, optional object,
++        // Register, SOP1 x 3, SOP2, PACKSYM, header, zero to two objects,
+         // JAM_CRC, EOP, TXOFF, TXON. Write the complete packet atomically.
+-        let mut buf = [0u8; 16];
++        let mut buf = [0u8; 20];
+         buf[..6].copy_from_slice(&[FIFO, 0x12, 0x12, 0x12, 0x13, 0x82]);
+         buf[6..8].copy_from_slice(&packet.header.to_le_bytes());
+-        let end = if let Some(object) = packet.object {
++        let mut end = 8;
++        for word in packet.objects() {
+             buf[5] += 4;
+-            buf[8..12].copy_from_slice(&object.to_le_bytes());
+-            12
+-        } else {
+-            8
+-        };
++            buf[end..end + 4].copy_from_slice(&word.to_le_bytes());
++            end += 4;
++        }
+         buf[end..end + 4].copy_from_slice(&[0xff, 0x14, 0xfe, 0xa1]);
+         self.i2c
+             .write(FUSB302_ADDR, &buf[..end + 4])
+diff --git a/drivers/power/rk3399-powerd/src/pd.rs b/drivers/power/rk3399-powerd/src/pd.rs
+index 7a71e32d960c1cd67816fc92282025ef2695dd58..6c0cb3faa33f5310a82cd6f3f99a96fee4c2461d 100644
+--- a/drivers/power/rk3399-powerd/src/pd.rs
++++ b/drivers/power/rk3399-powerd/src/pd.rs
+@@ -122,7 +122,13 @@ impl Sink {
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub(super) struct Tx {
+     pub(super) header: u16,
+-    pub(super) object: Option<u32>,
++    words: [u32; 2],
++}
++
++impl Tx {
++    pub(super) fn objects(&self) -> &[u32] {
++        &self.words[..usize::from(self.header >> 12)]
++    }
+ }
+ 
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+@@ -212,11 +218,18 @@ impl Session {
+         (self.phase == Phase::Ready).then_some(self.requested_ma)
+     }
+ 
+-    pub(super) fn discover_display(&mut self) -> bool {
+-        matches!(self.role, Role::Source(_))
+-            && self.phase == Phase::Ready
+-            && self.ack_deadline.is_none()
+-            && self.display.discover()
++    pub(super) fn display_request(&mut self, request: super::DisplayRequest) -> bool {
++        if !matches!(self.role, Role::Source(_))
++            || self.phase != Phase::Ready
++            || self.ack_deadline.is_some()
++        {
++            return false;
++        }
++        match request {
++            super::DisplayRequest::Discover => self.display.discover(),
++            super::DisplayRequest::Enter => self.display.enter(),
++            super::DisplayRequest::Exit => self.display.exit(),
++        }
+     }
+ 
+     pub(super) fn report_display(&self, text: &mut String) {
+@@ -235,12 +248,18 @@ impl Session {
+     }
+ 
+     fn send(&mut self, now: u64, kind: u16, object: Option<u32>) -> Option<Tx> {
++        self.send_objects(now, kind, object.as_slice())
++    }
++
++    fn send_objects(&mut self, now: u64, kind: u16, objects: &[u32]) -> Option<Tx> {
+         debug_assert!(self.ack_deadline.is_none());
+         self.ack_deadline = Some(now + ACK_MS);
+-        let count = u16::from(object.is_some());
++        let count = objects.len() as u16;
++        let mut words = [0; 2];
++        words[..objects.len()].copy_from_slice(objects);
+         Some(Tx {
+             header: kind | REV20 | self.roles() | (self.tx_id << 9) | (count << 12),
+-            object,
++            words,
+         })
+     }
+ 
+@@ -285,6 +304,12 @@ impl Session {
+             return None;
+         }
+         if data.is_empty() && kind == SOFT_RESET {
++            // A soft reset need not return the partner's mux to USB.
++            // Disarm this one-shot source if the mode is ambiguous.
++            if self.display.active() {
++                self.fail("dp_reset");
++                return None;
++            }
+             *self = Self::start(self.role);
+             self.deadline = now;
+             return self.send(now, ACCEPT, None);
+@@ -336,6 +361,9 @@ impl Session {
+         }
+         match (kind, data) {
+             (REQUEST, [rdo, ..]) => {
++                if self.display.active() {
++                    return self.send(now, REJECT, None);
++                }
+                 if let (1, Some(ma)) = (data.len(), source.requested_ma(*rdo)) {
+                     self.display = dp_vdm::DisplayPort::default();
+                     self.requested_ma = ma;
+@@ -387,8 +415,14 @@ impl Session {
+             }
+         }
+         if self.phase == Phase::Ready && self.ack_deadline.is_none() {
+-            if let Some(header) = self.display.poll(now) {
+-                return self.send(now, VENDOR_DEFINED, Some(header));
++            if let Some((header, payload)) = self.display.poll(now) {
++                return match payload {
++                    Some(vdo) => self.send_objects(now, VENDOR_DEFINED, &[header, vdo]),
++                    None => self.send(now, VENDOR_DEFINED, Some(header)),
++                };
++            }
++            if self.display.exit_failed() {
++                self.fail("dp_exit_failed");
+             }
+         }
+         None
+@@ -409,7 +443,7 @@ mod tests {
+             pd.poll(100),
+             Some(Tx {
+                 header: 0x1161,
+-                object: Some(OUT)
++                words: [OUT, 0]
+             })
+         );
+         // No Request before the offer has been acknowledged.
+@@ -474,7 +508,7 @@ mod tests {
+         assert_eq!(pd.receive(143, 0x1242, &[RDO + 1]).unwrap().header, 0x764);
+         pd.receive(144, 0x641, &[]);
+         assert_eq!(pd.contract_ma(), Some(1000));
+-        assert_eq!(pd.receive(145, 0x447, &[]).unwrap().object, Some(OUT));
++        assert_eq!(pd.receive(145, 0x447, &[]).unwrap().objects(), &[OUT]);
+         pd.receive(146, 0x841, &[]);
+         for (n, kind) in [GET_SINK_CAP, DR_SWAP, PR_SWAP, VCONN_SWAP]
+             .into_iter()
+@@ -533,7 +567,7 @@ mod tests {
+                 .receive(0, hdr, &[FIXED_5V | units, (180 << 10) | 300, 0xc0000000])
+                 .unwrap();
+             assert_eq!(tx.header, 0x1042); // one RDO, PD 2.0, sink, UFP, ID 0
+-            assert_eq!(tx.object, Some(flags << 24 | (ma / 10) << 10 | (ma / 10)));
++            assert_eq!(tx.objects(), &[flags << 24 | (ma / 10) << 10 | (ma / 10)]);
+             assert_eq!(pd.contract_ma(), None);
+             pd.receive(1, control(0, GOOD_CRC), &[]);
+             pd.receive(2, control(1, ACCEPT), &[]);
+@@ -628,7 +662,7 @@ mod tests {
+             }
+             let retry = pd.poll(now).unwrap();
+             assert_eq!(retry.header, first.header + ((id + 1) << 9));
+-            assert_eq!(retry.object, first.object);
++            assert_eq!(retry.objects(), first.objects());
+         }
+         assert_eq!(pd.receive(now, offer(4), &[BOARD]).unwrap().header, 0x1642);
+         pd.receive(now, control(3, GOOD_CRC), &[]);
+@@ -650,7 +684,7 @@ mod tests {
+                 (0x0044, None)
+             };
+             assert_eq!(reply.header, hdr | id << 9);
+-            assert_eq!(reply.object, obj);
++            assert_eq!(reply.objects(), obj.as_slice());
+             pd.receive(1, control(id, GOOD_CRC), &[]);
+         }
+         let reset = pd.receive(2, control(0, SOFT_RESET), &[]).unwrap();
+@@ -658,7 +692,7 @@ mod tests {
+             reset,
+             Tx {
+                 header: 0x43,
+-                object: None
++                words: [0; 2]
+             }
+         );
+         pd.receive(3, control(0, GOOD_CRC), &[]);
+diff --git a/drivers/power/rk3399-powerd/src/scheme.rs b/drivers/power/rk3399-powerd/src/scheme.rs
+index 31d8ff04fe81953ed6e91aad896175c7f0a4b975..330f575750ef8f508df8ff7dfd01ca236259da53 100644
+--- a/drivers/power/rk3399-powerd/src/scheme.rs
++++ b/drivers/power/rk3399-powerd/src/scheme.rs
+@@ -7,7 +7,7 @@
+ //!   the system clock (kept when it is already in that second)
+ //! - `/scheme/power/thermal`  `cpu_milli_c=N`, `critical_milli_c=N`, `guard_checks=N`
+ //! - `/scheme/power/backlight` `brightness=0..100`; root may write a percentage
+-//! - `/scheme/power/typec`    root controls port detection, PD roles and DP discovery
++//! - `/scheme/power/typec`    root controls port detection, PD roles and DP mode requests
+ //! - `/scheme/power/freeze` write `timeout=N` for 1–10 seconds of light sleep (root only)
+ //! - `/scheme/power/poweroff` write `1` (root only) to power the board off
+ //!
+@@ -711,12 +711,14 @@ impl SchemeSync for PowerScheme {
+             return Ok(buf.len());
+         }
+         if h.kind == Kind::Typec {
+-            use crate::typec::{ModeError, PdMode};
++            use crate::typec::{DisplayRequest, ModeError, PdMode};
+             let typec = self.hw.typec.as_mut().ok_or(Error::new(ENODEV))?;
+             match buf.trim_ascii() {
+                 b"pd-sink" => typec.set_pd(PdMode::Sink),
+                 b"pd-source" => typec.set_pd(PdMode::Source),
+-                b"dp-discover" => typec.discover_display(),
++                b"dp-discover" => typec.display_request(DisplayRequest::Discover),
++                b"dp-enter" => typec.display_request(DisplayRequest::Enter),
++                b"dp-exit" => typec.display_request(DisplayRequest::Exit),
+                 b"pd-stop" => typec.stop_source(),
+                 b"pd-off" => typec.set_pd(PdMode::Off),
+                 b"replug" if typec.pd_enabled() => Err(ModeError::Busy),
+diff --git a/drivers/power/rk3399-powerd/src/typec.rs b/drivers/power/rk3399-powerd/src/typec.rs
+index dd18ecc5641f9a29b61756d882cdd9c0a219be5f..fe484aa5b75bff43d15d6b0719f8920109dcd634 100644
+--- a/drivers/power/rk3399-powerd/src/typec.rs
++++ b/drivers/power/rk3399-powerd/src/typec.rs
+@@ -39,6 +39,13 @@ pub enum PdMode {
+     Source,
+ }
+ 
++#[derive(Clone, Copy)]
++pub enum DisplayRequest {
++    Discover,
++    Enter,
++    Exit,
++}
++
+ #[derive(Debug, PartialEq, Eq)]
+ pub enum ModeError {
+     Busy,
+@@ -267,11 +274,11 @@ impl TypeC {
+         self.mode != PdMode::Off
+     }
+ 
+-    /// Queue discovery on the active DFP contract. The regular service
++    /// Queue a DisplayPort request on the active DFP contract. The regular service
+     /// tick rechecks CC and VBUS before any packet reaches the FIFO.
+-    pub fn discover_display(&mut self) -> Result<(), ModeError> {
++    pub fn display_request(&mut self, request: DisplayRequest) -> Result<(), ModeError> {
+         if self.mode == PdMode::Source && matches!(self.state, State::Source { .. })
+-            && self.link.as_mut().is_some_and(|l| l.session.discover_display())
++            && self.link.as_mut().is_some_and(|l| l.session.display_request(request))
+         {
+             Ok(())
+         } else {
+diff --git a/drivers/power/rk3399-powerd/tests/typec.rs b/drivers/power/rk3399-powerd/tests/typec.rs
+index 28c9ecb4b89055ac4b5f7094409abdf94ae3e0e5..acc6ff8d57b8fa58207210e29594c55af1f2837d 100644
+--- a/drivers/power/rk3399-powerd/tests/typec.rs
++++ b/drivers/power/rk3399-powerd/tests/typec.rs
+@@ -10,6 +10,7 @@ macro_rules! warn { ($($arg:tt)*) => { eprintln!($($arg)*) } }
+ #[allow(unused_imports)]
+ #[path = "../src/typec.rs"]
+ mod typec;
++use typec::DisplayRequest;
+ 
+ mod mmio {
+     use std::cell::Cell;
+@@ -643,7 +644,7 @@ fn pd_source_faults_drop_the_switch_and_cannot_auto_restart() {
+ 
+ fn source_contract(cc2: bool) -> (TypeC, I2c, Instant) {
+     let (mut p, bus, time) = attached_source(cc2);
+-    assert_eq!(p.discover_display(), Err(typec::ModeError::Busy));
++    assert_eq!(p.display_request(DisplayRequest::Discover), Err(typec::ModeError::Busy));
+     p.tick_at(time + ms(100));
+     bus.packet(0x41, &[], 0xa8bb6cbb);
+     bus.packet(0x1042, &[0x1301908c], 0x548b5caa);
+@@ -658,55 +659,60 @@ fn source_contract(cc2: bool) -> (TypeC, I2c, Instant) {
+     (p, bus, time + ms(148))
+ }
+ 
++fn discovered_display(cc2: bool) -> (TypeC, I2c, Instant) {
++    let (mut p, bus, t) = source_contract(cc2);
++    let sent = |index: usize, header: u16, object: u32| {
++        let tx = bus.tx.borrow();
++        let packet = &tx[index];
++        assert_eq!(&packet[..6], &[0x43, 0x12, 0x12, 0x12, 0x13, 0x86]);
++        assert_eq!(packet[6..8], header.to_le_bytes());
++        assert_eq!(packet[8..12], object.to_le_bytes());
++        assert_eq!(&packet[12..], &[0xff, 0x14, 0xfe, 0xa1]);
++    };
++    p.display_request(DisplayRequest::Discover).unwrap();
++    assert_eq!(p.display_request(DisplayRequest::Discover), Err(typec::ModeError::Busy));
++    assert_eq!(bus.tx.borrow().len(), 3);
++    p.tick_at(t + ms(4));
++    sent(3, 0x176f, 0xff008001);
++    bus.packet(0x641, &[], 0x41d8c98e);
++    bus.packet(0x424f, &[0xff008041, 0x54001234, 0, 0x56780001], 0x42b5f551);
++    p.tick_at(t + ms(8));
++    assert!(p.text().contains("partner_vid=1234\npartner_pid=5678"));
++    sent(4, 0x196f, 0xff008002);
++    bus.packet(0x841, &[], 0xa660e489);
++    bus.packet(0x244f, &[0xff008042, 0x1234ff01], 0x345bde2d);
++    p.tick_at(t + ms(12));
++    sent(5, 0x1b6f, 0xff018003);
++    bus.packet(0xa41, &[], 0x486e85a5);
++    bus.packet(0x364f, &[0xff018043, 0x000c0046, 0x000c0045], 0x6fd4d3ca);
++    p.tick_at(t + ms(16));
++    assert!(p.text().contains("dp_state=available"));
++    assert!(p.text().contains("dp_mode=2\ndp_sink_pins=CD"), "{}", p.text());
++    p.tick_at(t + ms(60));
++    assert_eq!(bus.tx.borrow().len(), 6); // no Enter Mode
++    assert!(p.text().contains("pd_contract_ma=1000"));
++    (p, bus, t + ms(60))
++}
++
+ #[test]
+ fn discover_display_uses_existing_dfp_contract_and_message_ids() {
+     for cc2 in [false, true] {
+-        let (mut p, bus, t) = source_contract(cc2);
+-        let sent = |index: usize, header: u16, object: u32| {
+-            let tx = bus.tx.borrow();
+-            let packet = &tx[index];
+-            assert_eq!(&packet[..6], &[0x43, 0x12, 0x12, 0x12, 0x13, 0x86]);
+-            assert_eq!(packet[6..8], header.to_le_bytes());
+-            assert_eq!(packet[8..12], object.to_le_bytes());
+-            assert_eq!(&packet[12..], &[0xff, 0x14, 0xfe, 0xa1]);
+-        };
+-        p.discover_display().unwrap();
+-        assert_eq!(p.discover_display(), Err(typec::ModeError::Busy));
+-        assert_eq!(bus.tx.borrow().len(), 3);
+-        p.tick_at(t + ms(4));
+-        sent(3, 0x176f, 0xff008001);
+-        bus.packet(0x641, &[], 0x41d8c98e);
+-        bus.packet(0x424f, &[0xff008041, 0x54001234, 0, 0x56780001], 0x42b5f551);
+-        p.tick_at(t + ms(8));
+-        assert!(p.text().contains("partner_vid=1234\npartner_pid=5678"));
+-        sent(4, 0x196f, 0xff008002);
+-        bus.packet(0x841, &[], 0xa660e489);
+-        bus.packet(0x244f, &[0xff008042, 0x1234ff01], 0x345bde2d);
+-        p.tick_at(t + ms(12));
+-        sent(5, 0x1b6f, 0xff018003);
+-        bus.packet(0xa41, &[], 0x486e85a5);
+-        bus.packet(0x364f, &[0xff018043, 0x000c0046, 0x000c0045], 0x6fd4d3ca);
+-        p.tick_at(t + ms(16));
+-        assert!(p.text().contains("dp_state=available"));
+-        assert!(p.text().contains("dp_mode=2\ndp_sink_pins=CD"), "{}", p.text());
+-        p.tick_at(t + ms(60));
+-        assert_eq!(bus.tx.borrow().len(), 6); // no Enter Mode
+-        assert!(p.text().contains("pd_contract_ma=1000"));
++        let (mut p, bus, t) = discovered_display(cc2);
+         bus.cc.set(63);
+-        p.tick_at(t + ms(64));
++        p.tick_at(t + ms(4));
+         assert!(!p.text().contains("dp_state="));
+-        assert_eq!(p.discover_display(), Err(typec::ModeError::Busy));
++        assert_eq!(p.display_request(DisplayRequest::Discover), Err(typec::ModeError::Busy));
+     }
+ }
+ 
+ #[test]
+ fn discovery_does_not_energize_the_port_or_survive_a_change_of_partner() {
+     let (mut sink, bus) = pd_attached(1);
+-    assert_eq!(sink.discover_display(), Err(typec::ModeError::Busy));
++    assert_eq!(sink.display_request(DisplayRequest::Discover), Err(typec::ModeError::Busy));
+     assert!(bus.tx.borrow().is_empty());
+     for fault in ["detach", "soft_reset", "timeout", "no_ack"] {
+         let (mut p, bus, t) = source_contract(false);
+-        p.discover_display().unwrap();
++        p.display_request(DisplayRequest::Discover).unwrap();
+         if fault == "detach" {
+             bus.cc.set(63);
+         }
+@@ -738,3 +744,84 @@ fn discovery_does_not_energize_the_port_or_survive_a_change_of_partner() {
+         }
+     }
+ }
++
++#[test]
++fn two_lane_configuration_attention_and_exit_share_the_pd_fifo() {
++    for cc2 in [false, true] {
++        let (mut p, bus, t) = discovered_display(cc2);
++        p.display_request(DisplayRequest::Enter).unwrap();
++        assert_eq!(p.display_request(DisplayRequest::Discover), Err(typec::ModeError::Busy));
++        p.tick_at(t + ms(4));
++        // The discovered mode was at position 2. Acknowledge IDs 6,
++        // 7 and 0 in order to cross the three-bit MessageID wrap.
++        assert_eq!(&bus.tx.borrow()[6][5..12], &[0x86, 0x6f, 0x1d, 4, 0x82, 1, 0xff]);
++        bus.packet(0xc41, &[], 0xa10d2090);
++        bus.packet(0x184f, &[0xff018244], 0xdd821b11);
++        p.tick_at(t + ms(8));
++        assert_eq!(&bus.tx.borrow()[7][5..],
++            &[0x8a, 0x6f, 0x2f, 0x10, 0x82, 1, 0xff, 1, 0, 0, 0, 0xff, 0x14, 0xfe, 0xa1]);
++        bus.packet(0xe41, &[], 0x4f0341bc);
++        bus.packet(0x2a4f, &[0xff018250, 0x82], 0x97235ee2);
++        p.tick_at(t + ms(12));
++        assert_eq!(&bus.tx.borrow()[8][5..16],
++            &[0x8a, 0x6f, 0x21, 0x11, 0x82, 1, 0xff, 6, 8, 0, 0]);
++        assert!(!p.text().contains("dp_pin="));
++        bus.packet(0x41, &[], 0xa8bb6cbb);
++        bus.packet(0x1c4f, &[0xff018251], 0x4fc51a7c);
++        p.tick_at(t + ms(16));
++        assert!(p.text().contains("dp_state=configured\ndp_pin=D\ndp_hpd=1\ndp_irq_count=0"));
++        for dt in [20, 24] {
++            bus.packet(0x2e4f, &[0xff018206, 0x182], 0x58449f98);
++            p.tick_at(t + ms(dt));
++            assert!(p.text().contains("dp_hpd=1\ndp_irq_count=1"));
++        }
++        bus.packet(0x204f, &[0xff018206, 2], 0x7c1d9806);
++        p.tick_at(t + ms(28));
++        assert!(p.text().contains("dp_hpd=0\ndp_irq_count=1"));
++        assert_eq!(bus.tx.borrow().len(), 9);
++        p.display_request(DisplayRequest::Exit).unwrap();
++        assert!(!p.text().contains("dp_pin="));
++        p.tick_at(t + ms(32));
++        assert_eq!(&bus.tx.borrow()[9][5..16],
++            &[0x8a, 0x6f, 0x23, 0x11, 0x82, 1, 0xff, 0, 0, 0, 0]);
++        bus.packet(0x241, &[], 0x46b50d97);
++        bus.packet(0x124f, &[0xff018251], 0xf0f5a41d);
++        p.tick_at(t + ms(36));
++        assert_eq!(&bus.tx.borrow()[10][5..12], &[0x86, 0x6f, 0x15, 5, 0x82, 1, 0xff]);
++        bus.packet(0x441, &[], 0xafd6a8a2);
++        bus.packet(0x144f, &[0xff018245], 0xa0ce9175);
++        p.tick_at(t + ms(40));
++        assert!(p.text().contains("dp_state=exited"));
++        assert!(p.text().contains("pd_contract_ma=1000"));
++        assert!(p.display_request(DisplayRequest::Enter).is_ok());
++    }
++}
++
++#[test]
++fn ambiguous_partner_mode_disarms_the_one_shot_supply() {
++    for reset in [false, true] {
++        let (mut p, bus, t) = discovered_display(false);
++        p.display_request(DisplayRequest::Enter).unwrap();
++        p.tick_at(t + ms(4));
++        bus.packet(0xc41, &[], 0xa10d2090);
++        p.tick_at(t + ms(8));
++        if reset {
++            bus.packet(0x84d, &[], 0x0ad5ab85);
++            p.tick_at(t + ms(12));
++            assert!(p.text().contains("pd_state=dp_reset"));
++        } else {
++            p.tick_at(t + ms(107));
++            assert_eq!(bus.tx.borrow().len(), 7);
++            p.tick_at(t + ms(108));
++            p.tick_at(t + ms(112));
++            assert_eq!(&bus.tx.borrow()[7][8..12], &[5, 0x82, 1, 0xff]);
++            bus.packet(0xe41, &[], 0x4f0341bc);
++            bus.packet(0x184f, &[0xff018285], 0x13739272);
++            p.tick_at(t + ms(116));
++            assert!(p.text().contains("pd_state=dp_exit_failed"));
++        }
++        assert!(p.text().contains("vbus_out=0"));
++        assert!(!p.text().contains("dp_pin="));
++        assert_eq!(bus.bmc.get(), 0);
++    }
++}

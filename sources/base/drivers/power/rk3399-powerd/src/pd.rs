@@ -122,7 +122,13 @@ impl Sink {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Tx {
     pub(super) header: u16,
-    pub(super) object: Option<u32>,
+    words: [u32; 2],
+}
+
+impl Tx {
+    pub(super) fn objects(&self) -> &[u32] {
+        &self.words[..usize::from(self.header >> 12)]
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -212,11 +218,18 @@ impl Session {
         (self.phase == Phase::Ready).then_some(self.requested_ma)
     }
 
-    pub(super) fn discover_display(&mut self) -> bool {
-        matches!(self.role, Role::Source(_))
-            && self.phase == Phase::Ready
-            && self.ack_deadline.is_none()
-            && self.display.discover()
+    pub(super) fn display_request(&mut self, request: super::DisplayRequest) -> bool {
+        if !matches!(self.role, Role::Source(_))
+            || self.phase != Phase::Ready
+            || self.ack_deadline.is_some()
+        {
+            return false;
+        }
+        match request {
+            super::DisplayRequest::Discover => self.display.discover(),
+            super::DisplayRequest::Enter => self.display.enter(),
+            super::DisplayRequest::Exit => self.display.exit(),
+        }
     }
 
     pub(super) fn report_display(&self, text: &mut String) {
@@ -235,12 +248,18 @@ impl Session {
     }
 
     fn send(&mut self, now: u64, kind: u16, object: Option<u32>) -> Option<Tx> {
+        self.send_objects(now, kind, object.as_slice())
+    }
+
+    fn send_objects(&mut self, now: u64, kind: u16, objects: &[u32]) -> Option<Tx> {
         debug_assert!(self.ack_deadline.is_none());
         self.ack_deadline = Some(now + ACK_MS);
-        let count = u16::from(object.is_some());
+        let count = objects.len() as u16;
+        let mut words = [0; 2];
+        words[..objects.len()].copy_from_slice(objects);
         Some(Tx {
             header: kind | REV20 | self.roles() | (self.tx_id << 9) | (count << 12),
-            object,
+            words,
         })
     }
 
@@ -285,6 +304,12 @@ impl Session {
             return None;
         }
         if data.is_empty() && kind == SOFT_RESET {
+            // A soft reset need not return the partner's mux to USB.
+            // Disarm this one-shot source if the mode is ambiguous.
+            if self.display.active() {
+                self.fail("dp_reset");
+                return None;
+            }
             *self = Self::start(self.role);
             self.deadline = now;
             return self.send(now, ACCEPT, None);
@@ -336,6 +361,9 @@ impl Session {
         }
         match (kind, data) {
             (REQUEST, [rdo, ..]) => {
+                if self.display.active() {
+                    return self.send(now, REJECT, None);
+                }
                 if let (1, Some(ma)) = (data.len(), source.requested_ma(*rdo)) {
                     self.display = dp_vdm::DisplayPort::default();
                     self.requested_ma = ma;
@@ -387,8 +415,14 @@ impl Session {
             }
         }
         if self.phase == Phase::Ready && self.ack_deadline.is_none() {
-            if let Some(header) = self.display.poll(now) {
-                return self.send(now, VENDOR_DEFINED, Some(header));
+            if let Some((header, payload)) = self.display.poll(now) {
+                return match payload {
+                    Some(vdo) => self.send_objects(now, VENDOR_DEFINED, &[header, vdo]),
+                    None => self.send(now, VENDOR_DEFINED, Some(header)),
+                };
+            }
+            if self.display.exit_failed() {
+                self.fail("dp_exit_failed");
             }
         }
         None
@@ -409,7 +443,7 @@ mod tests {
             pd.poll(100),
             Some(Tx {
                 header: 0x1161,
-                object: Some(OUT)
+                words: [OUT, 0]
             })
         );
         // No Request before the offer has been acknowledged.
@@ -474,7 +508,7 @@ mod tests {
         assert_eq!(pd.receive(143, 0x1242, &[RDO + 1]).unwrap().header, 0x764);
         pd.receive(144, 0x641, &[]);
         assert_eq!(pd.contract_ma(), Some(1000));
-        assert_eq!(pd.receive(145, 0x447, &[]).unwrap().object, Some(OUT));
+        assert_eq!(pd.receive(145, 0x447, &[]).unwrap().objects(), &[OUT]);
         pd.receive(146, 0x841, &[]);
         for (n, kind) in [GET_SINK_CAP, DR_SWAP, PR_SWAP, VCONN_SWAP]
             .into_iter()
@@ -533,7 +567,7 @@ mod tests {
                 .receive(0, hdr, &[FIXED_5V | units, (180 << 10) | 300, 0xc0000000])
                 .unwrap();
             assert_eq!(tx.header, 0x1042); // one RDO, PD 2.0, sink, UFP, ID 0
-            assert_eq!(tx.object, Some(flags << 24 | (ma / 10) << 10 | (ma / 10)));
+            assert_eq!(tx.objects(), &[flags << 24 | (ma / 10) << 10 | (ma / 10)]);
             assert_eq!(pd.contract_ma(), None);
             pd.receive(1, control(0, GOOD_CRC), &[]);
             pd.receive(2, control(1, ACCEPT), &[]);
@@ -628,7 +662,7 @@ mod tests {
             }
             let retry = pd.poll(now).unwrap();
             assert_eq!(retry.header, first.header + ((id + 1) << 9));
-            assert_eq!(retry.object, first.object);
+            assert_eq!(retry.objects(), first.objects());
         }
         assert_eq!(pd.receive(now, offer(4), &[BOARD]).unwrap().header, 0x1642);
         pd.receive(now, control(3, GOOD_CRC), &[]);
@@ -650,7 +684,7 @@ mod tests {
                 (0x0044, None)
             };
             assert_eq!(reply.header, hdr | id << 9);
-            assert_eq!(reply.object, obj);
+            assert_eq!(reply.objects(), obj.as_slice());
             pd.receive(1, control(id, GOOD_CRC), &[]);
         }
         let reset = pd.receive(2, control(0, SOFT_RESET), &[]).unwrap();
@@ -658,7 +692,7 @@ mod tests {
             reset,
             Tx {
                 header: 0x43,
-                object: None
+                words: [0; 2]
             }
         );
         pd.receive(3, control(0, GOOD_CRC), &[]);

@@ -166,6 +166,37 @@ reset and renegotiation invalidate the result. The driver rejects
 discovery on the default DRP port, a sink, or a pending exchange.
 This path has only been tested with a simulated FUSB302.
 
+## Two-lane mode negotiation
+
+Keep the analyzer and protected test sink connected. This experimental
+path needs a receiver that supports assignment D. A C/E-only receiver,
+a charger supplying the laptop or a cable that needs VCONN is outside
+the supported set. After discovery reports `dp_state=available` and
+`dp_sink_pins` contains D, root can request negotiation.
+
+```sh
+printf dp-enter > /scheme/power/typec
+cat /scheme/power/typec
+```
+
+Check Enter Mode at the advertised position, Status Update (DFP_D)
+and Configure (UFP_D, DisplayPort signalling, assignment D, VDO
+`0x00000806`). A sink with no active connection can remain at
+`dp_state=waiting_for_sink` until an Attention arrives. Only an
+acknowledged configuration exposes `dp_state=configured`, `dp_pin=D`,
+`dp_hpd` and `dp_irq_count`. Toggle HPD on the emulator and check
+both fields. The counter tracks IRQ requests while HPD is high.
+The negotiation alone does not train a link or establish video output.
+
+Use `printf dp-exit > /scheme/power/typec` while configured. Look for
+Configure with a zero VDO, then Exit Mode and `dp_state=exited`.
+A partner request to return to USB also initiates this sequence.
+The driver allows 100 ms for Enter/Exit replies and 30 ms for other
+VDMs after GoodCRC. If it cannot confirm an exit, or receives a soft
+reset during the mode, it disarms the source. Follow the one-shot
+source procedure above before reconnecting. All results to date are
+from a simulated partner.
+
 ## Tests
 
 Run from the checkout root with dtc, a host Rust toolchain and Cargo.

@@ -39,6 +39,13 @@ pub enum PdMode {
     Source,
 }
 
+#[derive(Clone, Copy)]
+pub enum DisplayRequest {
+    Discover,
+    Enter,
+    Exit,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum ModeError {
     Busy,
@@ -267,11 +274,11 @@ impl TypeC {
         self.mode != PdMode::Off
     }
 
-    /// Queue discovery on the active DFP contract. The regular service
+    /// Queue a DisplayPort request on the active DFP contract. The regular service
     /// tick rechecks CC and VBUS before any packet reaches the FIFO.
-    pub fn discover_display(&mut self) -> Result<(), ModeError> {
+    pub fn display_request(&mut self, request: DisplayRequest) -> Result<(), ModeError> {
         if self.mode == PdMode::Source && matches!(self.state, State::Source { .. })
-            && self.link.as_mut().is_some_and(|l| l.session.discover_display())
+            && self.link.as_mut().is_some_and(|l| l.session.display_request(request))
         {
             Ok(())
         } else {
