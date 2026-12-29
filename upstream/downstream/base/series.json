@@ -1,6 +1,6 @@
 {
   "base": "9aa20b1a39cdbc55b7db23a798ef16e97ea1a198",
-  "tree": "defca77ce8df95f9b65610b98743b61976407489",
+  "tree": "d116bf748a11881a81882378989f91888c546cbb",
   "patches": [
     {
       "file": "001-hwd-only-start-pcid-when-the-device-tree-has-an-ecam-pci-host.patch",
@@ -1820,6 +1820,12 @@
       "file": "298-rk3399-i2c-progress.patch",
       "source": [
         "7edff0660be2f7ad0fecb39980ff5eb30b9628d6"
+      ]
+    },
+    {
+      "file": "299-standalone-target-flags.patch",
+      "source": [
+        "4c50296408554c2aa12fbc7c9c6dc598926f42f2"
       ]
     }
   ]

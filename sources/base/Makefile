@@ -5,6 +5,8 @@ BUILD_TYPE ?= release
 BUILD_FLAGS ?= --release
 CARGO ?= redoxer
 CARGO_HOST ?= env -u CARGO -u RUSTFLAGS cargo
+# Setting RUSTFLAGS would override Cargo's per-target flags inside redoxer.
+STANDALONE_FLAGS_KEY := $(or $(REDOXER_RUSTFLAGS_KEY),RUSTFLAGS)
 
 SRC_DIR ?= $(CURDIR)
 BUILD_DIR ?= $(shell pwd)/target/$(TARGET)/build
@@ -147,7 +149,7 @@ base:
 		$(INITFS_CARGO_ARGS) $(INITFS_DRIVERS_CARGO_ARGS)
 # Build crates outside the workspace
 	@for bin in $(STANDALONE_BINS); do \
-		RUSTFLAGS="$${RUSTFLAGS:-} --cfg getrandom_backend=\"custom\"" \
+		$(STANDALONE_FLAGS_KEY)="$${$(STANDALONE_FLAGS_KEY):-} --cfg getrandom_backend=\"custom\"" \
 		CARGO_PROFILE_RELEASE_OPT_LEVEL=s CARGO_PROFILE_RELEASE_PANIC=abort \
 		$(CARGO) build $(BUILD_FLAGS) \
 		--manifest-path "$(SRC_DIR)/$$bin/Cargo.toml" || exit 1; \

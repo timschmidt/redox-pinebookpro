@@ -18,7 +18,7 @@ outside this inventory.
 | Location | Material | Validation |
 | --- | --- | --- |
 | [External](external/README.md) | 44 mail patches in nine series, including one legacy backport | All nine applied with `git am` in clean checkouts and matched their recorded trees. Eight passed AArch64 Redox type checking. |
-| [Downstream](downstream/README.md) | 875 technical diffs in 19 series, including the build system | All 19 replayed against the recorded bases or empty trees. Review related diffs together. |
+| [Downstream](downstream/README.md) | 876 technical diffs in 19 series, including the build system | All 19 replayed against the recorded bases or empty trees. Review related diffs together. |
 | [Excluded](inventory.json) | uutils-awk and the Rust libc ABI change | Kept out of both sets. |
 
 These checks cover complete series. They do not certify every intermediate
@@ -28,7 +28,8 @@ the original snapshots independently of this staging area.
 ## Eligibility
 
 * **Downstream only.** Original non-merge commits in the Redox component
-  ranges credit Claude. Base 298 and redox 119–120 were developed with Codex. The [Redox contribution rules](https://doc.redox-os.org/book/contributing.html#ai-policy)
+  ranges credit Claude. Each index marks later changes developed with
+  Codex. The [Redox contribution rules](https://doc.redox-os.org/book/contributing.html#ai-policy)
   exclude LLM-generated contributions. Keep these changes here for
   technical review. Rebasing, rewriting messages or removing attribution
   cannot establish eligibility. Any future Redox contribution needs

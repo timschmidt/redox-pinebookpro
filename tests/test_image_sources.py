@@ -17,6 +17,36 @@ def git(path, *args):
 
 
 class ImageSources(unittest.TestCase):
+    def test_standalone_cargo_flags(self):
+        # Exercise the actual make rule. Cargo ignores target flags whenever
+        # RUSTFLAGS is set, including when the latter is an empty string.
+        key = "CARGO_TARGET_AARCH64_UNKNOWN_REDOX_RUSTFLAGS"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "bootstrap").mkdir()
+            cargo = root / "cargo"
+            cargo.write_text("""#!/bin/sh
+case "$*" in
+    */redox-slot/Cargo.toml) env > "$REPORT" ;;
+esac
+""")
+            cargo.chmod(0o755)
+            report = root / "flags"
+            for target in (True, False):
+                env = dict(PATH=os.environ["PATH"], REPORT=str(report))
+                if target:
+                    env["REDOXER_RUSTFLAGS_KEY"] = key
+                active = key if target else "RUSTFLAGS"
+                env[active] = "-Clink-arg=-lgcc"
+                subprocess.run(["make", "-s", "-C", ROOT / "sources/base", "base",
+                                f"CARGO={cargo}", "LINKER=ld", f"BUILD_DIR={root}",
+                                f"SRC_DIR={root}"], env=env, check=True)
+                flags = dict(line.split("=", 1) for line in report.read_text().splitlines())
+                self.assertEqual(flags[active], '-Clink-arg=-lgcc --cfg getrandom_backend="custom"')
+                if target:
+                    self.assertNotIn("RUSTFLAGS", flags)
+                report.unlink()
+
     def test_alternate_initfs(self):
         with tempfile.TemporaryDirectory() as directory:
             core = Path(directory) / "recipes/core"
