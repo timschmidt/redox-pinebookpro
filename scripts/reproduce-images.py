@@ -155,11 +155,19 @@ def build(args, qemu):
     if args.resume:
         state = json.loads(state_file.read_text())
         profiles = state["profiles"]
-        if (state["identity"] != identity or (selection and selection != profiles)
+        if (state["identity"] != identity
                 or profiles != [p for p in PROFILES if p in profiles]
                 or not profiles or origins(work) != state["origins"]):
             raise ValueError("Changed build inputs, profiles or generated origins. Use a new directory.")
         verify_progress(work, profiles, state)
+        if selection and selection != profiles:
+            if state["pending"] or state["complete"] != profiles:
+                raise ValueError("Finish the current selection before adding profiles.")
+            if selection[:len(profiles)] != profiles:
+                raise ValueError("Resume can only append profiles in minimal, desktop, full order.")
+            profiles = selection
+            state["profiles"] = profiles
+            save(state_file, state)
     else:
         profiles = selection or ["minimal"]
         evidence.mkdir(mode=0o700)
@@ -222,7 +230,7 @@ def main():
     group.add_argument("--profile", choices=PROFILES, action="append",
                        help="profile to build, repeatable (default minimal)")
     group.add_argument("--all", action="store_true", help="minimal, desktop and full in order")
-    parser.add_argument("--resume", action="store_true", help="continue an interrupted build")
+    parser.add_argument("--resume", action="store_true", help="continue a build or append profiles to a completed selection")
     parser.add_argument("--cache", type=Path, default=ROOT / ".build/image-inputs")
     parser.add_argument("--offline-inputs", action="store_true",
                         help="use saved compiler and Redox package files. Sources still need network")

@@ -86,6 +86,7 @@ class ImageBuild(unittest.TestCase):
     def test_resume_only_reuses_verified_stages(self):
         calls = []
         stop = True
+        self.args.all = False
 
         def run(log, cmd, cwd, env):
             nonlocal stop
@@ -109,7 +110,7 @@ class ImageBuild(unittest.TestCase):
                 builder.save(log.parent / profile / "inputs.json", result)
             if log.stem == "inputs":
                 self.assertIn("--offline", cmd)
-                self.assertEqual(cmd.count("--profile"), 3)
+                self.assertEqual(cmd.count("--profile"), 3 if self.args.all else 1)
 
         with (patch.object(builder, "origins", return_value={"redox": "origin"}) as origins,
               patch.object(builder, "run", side_effect=run),
@@ -121,6 +122,10 @@ class ImageBuild(unittest.TestCase):
             self.assertEqual(state["pending"], "minimal")
             self.assertEqual(state["complete"], [])
             self.args.resume = True
+            self.args.all = True
+            with self.assertRaisesRegex(ValueError, "Finish the current selection"):
+                builder.build(self.args, "qemu")
+            self.args.all = False
             origins.return_value = {"redox": "modified"}
             with self.assertRaisesRegex(ValueError, "Changed build inputs"):
                 builder.build(self.args, "qemu")
@@ -131,6 +136,22 @@ class ImageBuild(unittest.TestCase):
                 builder.build(self.args, "qemu")
             disk.write_text("minimal")
             builder.build(self.args, "qemu")
+            self.args.profile = ["desktop"]
+            with self.assertRaisesRegex(ValueError, "only append"):
+                builder.build(self.args, "qemu")
+            self.args.profile = None
+            self.args.all = True
+            checkpoint = self.work / builder.STATE
+            before = checkpoint.read_bytes()
+            disk.write_text("tampered")
+            with self.assertRaisesRegex(ValueError, "mismatched"):
+                builder.build(self.args, "qemu")
+            self.assertEqual(checkpoint.read_bytes(), before)
+            disk.write_text("minimal")
+            builder.build(self.args, "qemu")
+            self.assertEqual(json.loads(checkpoint.read_text())["profiles"], list(builder.PROFILES))
+            self.assertEqual(calls.count("setup"), 1)
+            self.assertEqual(calls.count("host-tools"), 1)
             phases = [name for name in calls if name in builder.PROFILES or
                       name.startswith(("boot-", "capture-"))]
             self.assertEqual(phases, ["minimal", "boot-minimal", "boot-minimal", "capture-minimal",

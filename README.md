@@ -119,8 +119,12 @@ If a step fails after setup, repeat the command with `--resume`. Check
 the named log first. A boot timeout can be increased with `--seconds`.
 The checkpoint records input fingerprints, generated source revisions,
 completed disks and pending boot tests. Resume requires the same checkout
-inputs, work path, profiles and firmware. Use a new directory for changed
-sources. Keep that directory private, including local signing keys and
+inputs, work path and firmware. Once all requested images are verified,
+you can extend the selection in build order. For example, add
+`--resume --all` to the original minimal build command to build desktop
+and full in the same workspace. Replace any previous `--profile` options.
+The builder verifies the original disks and reports before extending the
+checkpoint. Use a new directory for changed sources. Keep that directory private, including local signing keys and
 build logs. `--cache` selects a shared [binary input cache](inputs/README.md).
 `--offline-inputs` requires a populated cache and still allows recipe and
 Cargo source downloads.
