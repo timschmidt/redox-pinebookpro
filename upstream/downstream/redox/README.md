@@ -153,6 +153,7 @@ Base `f71658dfca2b978bee55a4c19d95ab926a948c21`. [Replay manifest](series.json).
 | [146](146-llvm-once.patch) | Avoid nested pass registration deadlocks on no-TLS libstdc++ (Codex) | 0eb522e2b |
 | [147](147-full-llvm-source.patch) | Select the patched LLVM stack for native builds on Pinebook Pro (Codex) | 139c72429 |
 | [148](148-winit-examples-lock.patch) | Lock the Winit examples before fetching dependencies (Codex) | dcea750ca |
+| [149](149-rk3399-dptx-firmware.patch) | Package the RK3399 DisplayPort transmitter firmware (Codex) | c4fcd3122 |
 
 ### Review note for 119
 
@@ -479,3 +480,7 @@ from the winit member still uses the workspace root. The cross Cargo
 tree command succeeded from that member with --locked --offline, and
 the source script rejected a damaged copy before it wrote Cargo.lock.
 The lock targets the Redox Winit tree at 7b64401dd16c.
+
+### Review note for 149
+
+Please review the new firmware package for the Cadence transmitter. Both the original firmware and its license are fetched from a pinned linux-firmware release and individually checked. I ran the recipe in a clean staging directory and compared the installed files byte for byte against the release. There is no boot service or automatic firmware loading in this patch.

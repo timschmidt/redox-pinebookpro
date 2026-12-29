@@ -1,6 +1,6 @@
 {
   "base": "f71658dfca2b978bee55a4c19d95ab926a948c21",
-  "tree": "797116dc1595d1e0e00c048ae2e0604c42d47e00",
+  "tree": "ff63e6039a5a012eeea0f0b95954f3d7a1512de3",
   "patches": [
     {
       "file": "001-src-cook-script-rs.patch",
@@ -1047,6 +1047,12 @@
       "file": "148-winit-examples-lock.patch",
       "source": [
         "dcea750ca102ad399e7b9ca988b3bc9f02994139"
+      ]
+    },
+    {
+      "file": "149-rk3399-dptx-firmware.patch",
+      "source": [
+        "c4fcd31222ff90f0346368ab45407b7b14123cef"
       ]
     }
   ]

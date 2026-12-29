@@ -1,0 +1,24 @@
+diff --git a/recipes/firmware/rk3399-dptx-firmware/recipe.toml b/recipes/firmware/rk3399-dptx-firmware/recipe.toml
+new file mode 100644
+index 0000000000000000000000000000000000000000..2c8c86a6dbe5df13f21697eb65e88196f329ea56
+--- /dev/null
++++ b/recipes/firmware/rk3399-dptx-firmware/recipe.toml
+@@ -0,0 +1,18 @@
++[package]
++description = "Rockchip RK3399 DisplayPort transmitter firmware 3.1 and redistribution notice"
++
++# linux-firmware WHENCE names the rk3399-dptx image and LICENCE.rockchip.
++# Install the original binary and notice together, checking both downloads.
++[build]
++template = "custom"
++script = """
++set -e
++release=https://gitlab.com/kernel-firmware/linux-firmware/-/raw/20250410
++image="${COOKBOOK_STAGE}/usr/lib/firmware/rockchip/dptx.bin"
++notice="${COOKBOOK_STAGE}/usr/share/licenses/rk3399-dptx-firmware/LICENCE.rockchip"
++mkdir -p "$(dirname "$image")" "$(dirname "$notice")"
++curl --proto '=https' -fsSL --retry 3 --connect-timeout 20 --max-time 120 -o "$notice" "$release/LICENCE.rockchip"
++echo "7fb58459645a17bc8bbcf39f3e112fad7404f804027279b6c3a7f13401e5f380  $notice" | sha256sum -c -
++curl --proto '=https' -fsSL --retry 3 --connect-timeout 20 --max-time 120 -o "$image" "$release/rockchip/dptx.bin"
++echo "203c5f061fb5075e4ca5398f8becc74e7cc450b494af857da5400788a7eae20b  $image" | sha256sum -c -
++"""
