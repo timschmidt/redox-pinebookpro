@@ -1,0 +1,201 @@
+diff --git a/src/arch/aarch64/suspend.rs b/src/arch/aarch64/suspend.rs
+index 0fecd45587c5a3e6c7f3fa2f88b38ecb23f69669..21e80284645a1959a12c5f0aca95bd183ad66f28 100644
+--- a/src/arch/aarch64/suspend.rs
++++ b/src/arch/aarch64/suspend.rs
+@@ -296,14 +296,11 @@ static LOCAL_FAILED: AtomicBool = AtomicBool::new(false);
+ 
+ /// Per-CPU progress, for diagnosing a CPU that does not come back:
+ /// 1 park IPI taken, 2 powering off, 3 back in Rust, 4 local state restored.
+-static STAGE: [AtomicUsize; 16] = [const { AtomicUsize::new(0) }; 16];
+-/// Last CPU_ON result per CPU (0 ok, 1 not attempted, else -code).
+-static CPU_ON_RESULT: [AtomicUsize; 16] = [const { AtomicUsize::new(0) }; 16];
++static STAGE: [AtomicUsize; MAX_CPU_COUNT as usize] =
++    [const { AtomicUsize::new(0) }; MAX_CPU_COUNT as usize];
+ 
+ fn stage(n: usize) {
+-    if let Some(s) = STAGE.get(PercpuBlock::current().cpu_id.get() as usize) {
+-        s.store(n, Ordering::Release);
+-    }
++    STAGE[PercpuBlock::current().cpu_id.get() as usize].store(n, Ordering::Release);
+ }
+ 
+ /// Park IPI: power this CPU off until the initiator turns it back on.
+@@ -346,33 +343,44 @@ fn wait_until(timeout_ms: u64, mut done: impl FnMut() -> bool) -> bool {
+     true
+ }
+ 
+-/// Turns parked CPUs back on; returns how many came back.
+-fn unpark(cpus: &[(LogicalCpuId, u64)]) -> usize {
+-    // AFFINITY_INFO says OFF once firmware has committed to the power-down,
+-    // which can still be in progress (on RK3399 a CPU_ON that races the big
+-    // cluster's power-down leaves the core ON_PENDING for good). Give it time.
+-    wait_until(20, || false);
+-    let mut started = 0;
+-    for &(cpu, mpidr) in cpus {
+-        let slot = &CPU_ON_RESULT[(cpu.get() as usize).min(15)];
+-        slot.store(1, Ordering::Relaxed);
+-        if !matches!(psci::affinity_info(mpidr), Ok(1)) {
+-            continue; // never went off
+-        }
+-        let Some((entry, ctx_id)) = boot::resume_target(cpu) else {
+-            continue;
+-        };
+-        match psci::cpu_on(mpidr, entry, ctx_id) {
+-            Ok(()) => {
+-                slot.store(0, Ordering::Relaxed);
+-                started += 1;
++struct Secondary {
++    cpu: LogicalCpuId,
++    mpidr: u64,
++    target: (usize, usize),
++    off_since: Option<u64>,
++    start: Option<core::result::Result<(), psci::CpuOnError>>,
++}
++
++/// Wait for late CPU_OFF transitions as well as CPUs already off. The
++/// caller preallocates all state before parking, when it can take locks.
++fn unpark(cpus: &mut [Secondary]) -> usize {
++    // On RK3399, AFFINITY_INFO can report OFF before the big cluster
++    // finishes powering down. A racing CPU_ON leaves it ON_PENDING.
++    // Measure the settling interval from each CPU's first OFF observation.
++    let settle = u64::from(unsafe { control_regs::cntfrq_el0() }).div_ceil(50);
++    wait_until(2000, || {
++        let now = ticks();
++        let mut done = true;
++        for ap in cpus.iter_mut() {
++            if park(ap.cpu).idle() {
++                continue;
++            }
++            done = false;
++            if ap.start.is_some() {
++                continue;
++            }
++            if ap.off_since.is_none() && matches!(psci::affinity_info(ap.mpidr), Ok(1)) {
++                ap.off_since = Some(ticks());
++                continue;
++            }
++            if ap.off_since.is_some_and(|off| now.wrapping_sub(off) >= settle) {
++                // CPU_ON is asynchronous. Never reissue it for this target.
++                ap.start = Some(psci::cpu_on(ap.mpidr, ap.target.0, ap.target.1));
+             }
+-            Err(psci::CpuOnError::Firmware(code)) => slot.store(code.unsigned_abs() as usize, Ordering::Relaxed),
+-            Err(_) => slot.store(999, Ordering::Relaxed),
+         }
+-    }
+-    wait_until(2000, || cpus.iter().all(|&(cpu, _)| park(cpu).idle()));
+-    started
++        done
++    });
++    cpus.iter().filter(|ap| matches!(ap.start, Some(Ok(())))).count()
+ }
+ 
+ /// Suspends the system to RAM until a wake-up source fires (root writes to
+@@ -425,15 +433,15 @@ fn suspend_on_bsp(park_test: bool, token: &mut CleanLockToken) -> Result<usize>
+     // preflight all resume contexts while allocation can still take locks.
+     // PSCI addresses are the ones used at boot, independent of the GIC.
+     boot::resume_target(me).ok_or(Error::new(EOPNOTSUPP))?;
+-    let others: Vec<(LogicalCpuId, u64)> = (1..crate::cpu_count())
++    let mut others: Vec<Secondary> = (1..crate::cpu_count())
+         .map(|id| {
+             let cpu = LogicalCpuId::new(id);
+             let mpidr = boot::secondary_mpidr(cpu).ok_or(Error::new(EOPNOTSUPP))?;
+-            boot::resume_target(cpu).ok_or(Error::new(EOPNOTSUPP))?;
+-            Ok((cpu, mpidr))
++            let target = boot::resume_target(cpu).ok_or(Error::new(EOPNOTSUPP))?;
++            Ok(Secondary { cpu, mpidr, target, off_since: None, start: None })
+         })
+         .collect::<Result<_>>()?;
+-    if !others.iter().all(|&(cpu, _)| park(cpu).idle()) {
++    if !others.iter().all(|ap| park(ap.cpu).idle()) {
+         return Err(Error::new(EBUSY));
+     }
+     info!("suspend: on CPU {}, parking {} CPUs", me, others.len());
+@@ -444,32 +452,32 @@ fn suspend_on_bsp(park_test: bool, token: &mut CleanLockToken) -> Result<usize>
+     RESUMED.store(0, Ordering::Release);
+     PARK_FAILED.store(0, Ordering::Release);
+     LOCAL_FAILED.store(false, Ordering::Release);
+-    for &(cpu, _) in &others {
+-        park(cpu).request();
++    for ap in &others {
++        park(ap.cpu).request();
+     }
+     crate::ipi::ipi(crate::ipi::IpiKind::Park, crate::ipi::IpiTarget::Other);
+ 
+     // A missed IPI must abort the whole round before *any* CPU powers
+     // down. Otherwise a late handler can pass the request flag and turn
+     // itself off after the BSP already decided it was still running.
+-    if !wait_until(1000, || others.iter().all(|&(cpu, _)| park(cpu).ready())) {
+-        for &(cpu, _) in &others {
+-            park(cpu).cancel();
++    if !wait_until(1000, || others.iter().all(|ap| park(ap.cpu).ready())) {
++        for ap in &others {
++            park(ap.cpu).cancel();
+         }
+-        wait_until(1000, || others.iter().all(|&(cpu, _)| park(cpu).idle()));
++        wait_until(1000, || others.iter().all(|ap| park(ap.cpu).idle()));
+         unsafe { asm!("msr daif, {}", in(reg) daif, options(nomem, nostack)) };
+         warn!("suspend: park IPI timeout, cancelled before CPU_OFF");
+         return Err(Error::new(EBUSY));
+     }
+-    for &(cpu, _) in &others {
+-        park(cpu).commit();
++    for ap in &others {
++        park(ap.cpu).commit();
+     }
+ 
+     let all_off = wait_until(1000, || {
+         PARKED.load(Ordering::Acquire) == others.len()
+             && others
+                 .iter()
+-                .all(|&(_, mpidr)| matches!(psci::affinity_info(mpidr), Ok(1)))
++                .all(|ap| matches!(psci::affinity_info(ap.mpidr), Ok(1)))
+     });
+     let mut outcome = Err(Error::new(EBUSY));
+     let mut asleep_ticks = 0;
+@@ -496,19 +504,19 @@ fn suspend_on_bsp(park_test: bool, token: &mut CleanLockToken) -> Result<usize>
+             outcome = Err(Error::new(EIO));
+         }
+     }
+-    let restarted = unpark(&others);
++    let restarted = unpark(&mut others);
+     unsafe { asm!("msr daif, {}", in(reg) daif, options(nomem, nostack)) };
+ 
+-    for &(cpu, mpidr) in &others {
+-        let i = (cpu.get() as usize).min(15);
++    for ap in &others {
++        let i = ap.cpu.get() as usize;
+         let st = STAGE[i].load(Ordering::Acquire);
+         if st != 4 {
+             warn!(
+-                "suspend: CPU {} stuck at stage {}: CPU_ON result {}, affinity {:?}",
+-                cpu,
++                "suspend: CPU {} stuck at stage {}: CPU_ON result {:?}, affinity {:?}",
++                ap.cpu,
+                 st,
+-                CPU_ON_RESULT[i].load(Ordering::Relaxed),
+-                psci::affinity_info(mpidr)
++                ap.start,
++                psci::affinity_info(ap.mpidr)
+             );
+         }
+         STAGE[i].store(0, Ordering::Release);
+@@ -520,7 +528,9 @@ fn suspend_on_bsp(park_test: bool, token: &mut CleanLockToken) -> Result<usize>
+     // devices, even when we subsequently fail to restart another CPU.
+     // Keep RESUME_COUNT and the result of the write independent.
+     let local_failed = LOCAL_FAILED.load(Ordering::Acquire);
+-    if local_failed || (all_off && (resumed != others.len() || restarted != others.len() || failed != 0)) {
++    if local_failed || resumed != others.len() || restarted + failed != resumed
++        || (all_off && failed != 0)
++    {
+         warn!(
+             "suspend: incomplete restart: {} started, {} of {} returned, {} refused, local failure {}",
+             restarted, resumed, others.len(), failed, local_failed
+@@ -542,7 +552,7 @@ fn suspend_on_bsp(park_test: bool, token: &mut CleanLockToken) -> Result<usize>
+         }
+         Err(_) if !all_off => {
+             warn!(
+-            "suspend: only {} of {} CPUs parked ({} refused); {} restarted",
++            "suspend: CPU_OFF timeout, {} of {} attempted, {} refused, {} restarted",
+             PARKED.load(Ordering::Acquire),
+             others.len(),
+             failed,

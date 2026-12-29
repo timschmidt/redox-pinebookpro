@@ -244,6 +244,14 @@ scripts/test-redox-qemu.py --cpus 6 --firmware "$efi" --park-test --missed-ipi \
     --output "$miss/check"
 ```
 
+To check a CPU that completes shutdown late, repeat the block with
+the [delayed shutdown patch](tests/delayed-cpu-off.patch) in place of
+`missed-park-ipi.patch` and `--delayed-off` in place of `--missed-ipi`.
+Use a fresh directory for each test. The patch delays CPU 1 for 1.3 s
+after it has accepted the request. When the one-second deadline expires,
+the kernel must restart all five CPUs before reporting the timeout.
+The old implementation restarted only four and rejected another attempt.
+
 Use `--acpi on` to test an ACPI-described guest. The runner recovers
 early kernel messages from `/scheme/sys/log` since the ACPI console
 starts after interrupt setup. It checks the active hardware backend

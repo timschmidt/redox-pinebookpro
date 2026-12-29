@@ -121,6 +121,12 @@ class BootReports(unittest.TestCase):
         self.assertFalse(verify(timeout + marker + cycle * 2 + count, 6))
         for invalid in (timeout, b"\n" + marker, b"\n" + marker + timeout, timeout * 2 + marker):
             self.assertFalse(verify(invalid + cycle * 2 + count, 6, True))
+        late = b"suspend: CPU_OFF timeout, 5 of 5 attempted, 0 refused, 5 restarted\n"
+        log = late + marker + cycle * 2 + count
+        self.assertTrue(verify(log, 6, delayed_off=True))
+        self.assertFalse(verify(log.replace(b"5 restarted", b"4 restarted"), 6, delayed_off=True))
+        self.assertFalse(verify(log, 6, missed_ipi=True))
+        self.assertFalse(verify(log, 6))
 
     def test_shell_success_does_not_erase_daemon_failure(self):
         panic = b"thread 'main' (1) panicked at src/bin/profiled.rs:131:39:"

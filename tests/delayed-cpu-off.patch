@@ -1,0 +1,15 @@
+diff --git a/src/arch/aarch64/suspend.rs b/src/arch/aarch64/suspend.rs
+--- a/src/arch/aarch64/suspend.rs
++++ b/src/arch/aarch64/suspend.rs
+@@ -319,6 +319,11 @@ pub(crate) fn park_this_cpu(token: &mut CleanLockToken) {
+     let result = unsafe {
+         power_down(psci::PSCI_CPU_OFF, |_, _| {
+             PARKED.fetch_add(1, Ordering::AcqRel);
++            // Test image only. Delay one CPU_OFF past the 1 s deadline.
++            static FIRST: AtomicBool = AtomicBool::new(true);
++            if PercpuBlock::current().cpu_id.get() == 1 && FIRST.swap(false, Ordering::AcqRel) {
++                wait_until(1300, || false);
++            }
+             [0, 0, 0]
+         })
+     };

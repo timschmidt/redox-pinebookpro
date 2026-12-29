@@ -109,15 +109,21 @@ def package_inventory(serial):
     return sorted(names)
 
 
-def park_verified(serial, cpus, missed_ipi=False):
+def park_verified(serial, cpus, missed_ipi=False, delayed_off=False):
     """Each PSCI round trip must restore every AP and leave the system awake."""
     counts = re.findall(rb"suspend: park-test: (\d+) of (\d+) CPUs restarted", serial)
     aps = str(cpus - 1).encode()
-    timeout = b"suspend: park IPI timeout, cancelled before CPU_OFF"
+    cancelled = b"suspend: park IPI timeout, cancelled before CPU_OFF"
+    late = b"suspend: CPU_OFF timeout, %s of %s attempted, 0 refused, %s restarted" % (aps, aps, aps)
     marker = b"\nPBP_CANCELLED\n"
-    if serial.count(timeout) != int(missed_ipi) or serial.count(marker) != int(missed_ipi):
+    fault = missed_ipi or delayed_off
+    if (serial.count(cancelled) != int(missed_ipi)
+            or serial.count(b"suspend: CPU_OFF timeout") != int(delayed_off)
+            or serial.count(late) != int(delayed_off)
+            or serial.count(marker) != int(fault)):
         return False
-    if missed_ipi and not serial.index(timeout) < serial.index(marker) < serial.find(b"suspend: park-test:"):
+    timeout = cancelled if missed_ipi else late
+    if fault and not serial.index(timeout) < serial.index(marker) < serial.find(b"suspend: park-test:"):
         return False
     return (cpus >= 2 and counts == [(aps, aps)] * PARK_CYCLES
             and b"\nPBP_RESUMES\n0\n" in serial
@@ -205,8 +211,11 @@ def main():
                        help="also check the C and Rust probes installed by check-image.py --runtime-copy")
     probe.add_argument("--park-test", action="store_true",
                        help="park and restart all secondary CPUs twice without suspending the system")
-    parser.add_argument("--missed-ipi", action="store_true",
-                        help="first expect a cancelled round on a test-only missed-park-ipi kernel")
+    park_fault = parser.add_mutually_exclusive_group()
+    park_fault.add_argument("--missed-ipi", action="store_true",
+                            help="first expect a cancelled round on a test-only missed-park-ipi kernel")
+    park_fault.add_argument("--delayed-off", action="store_true",
+                            help="first expect recovery on a test-only delayed-cpu-off kernel")
     probe.add_argument("--package-test", action="store_true",
                        help="read the installed package inventory using the guest's pkg command")
     probe.add_argument("--irq-test", action="store_true",
@@ -237,8 +246,8 @@ def main():
         parser.error("--require-shared-intx needs --acpi on and a virtio GPU or NIC")
     if args.park_test and args.cpus < 2:
         parser.error("--park-test needs at least two CPUs")
-    if args.missed_ipi and not args.park_test:
-        parser.error("--missed-ipi requires --park-test")
+    if (args.missed_ipi or args.delayed_off) and not args.park_test:
+        parser.error("CPU parking fault checks require --park-test")
     if (args.peer_image or args.slot_switch or args.slot_rollback or args.slot_readonly) and not args.slot_test:
         parser.error("slot options need --slot-test")
     if args.interrupt_copy and not args.migration_test:
@@ -373,7 +382,7 @@ def boot(args, *, change=None):
                             write = b"printf park-test | cat > /scheme/sys/suspend"
                             prefix = ((write + b" && ") * PARK_CYCLES
                                       + b"printf '%s_%s\\n' PBP RESUMES && cat /scheme/sys/resume_count && ")
-                            if args.missed_ipi:
+                            if args.missed_ipi or args.delayed_off:
                                 prefix = (write + b" || printf '%s_%s\\n' PBP CANCELLED && " + prefix)
                         if args.package_test:
                             prefix = (b"printf '%s_%s\\n' PBP PACKAGES && pkg --yes list && "
@@ -457,7 +466,7 @@ def boot(args, *, change=None):
             limitations.append("Missing ACPI PCI interrupt route for the disk.")
     elif b"using devicetree backend" not in clean:
         limitations.append("Missing device-tree hardware discovery.")
-    if args.park_test and not park_verified(clean, args.cpus, args.missed_ipi):
+    if args.park_test and not park_verified(clean, args.cpus, args.missed_ipi, args.delayed_off):
         limitations.append("Incomplete CPU parking or an unexpected system suspend.")
     if irq is not None and not irq.verified(clean):
         limitations.append(irq_error or f"IRQ probe stopped after {irq.index} of {len(irq.steps)} steps.")
@@ -518,6 +527,7 @@ def boot(args, *, change=None):
         "verified_slots": slot_result,
         "cpu_park_cycles_verified": PARK_CYCLES if success and args.park_test else 0,
         "missed_park_ipi_verified": success and args.missed_ipi,
+        "late_cpu_off_verified": success and args.delayed_off,
         "gicv3_initialized": gic_initialized,
         "virtual_timer_initialized": timer_initialized,
         "limitations": limitations,

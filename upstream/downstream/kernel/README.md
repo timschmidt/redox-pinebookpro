@@ -115,6 +115,7 @@ Base `8f0e965e99856fc6215294663fa1a9d1018a7eb2`. [Replay manifest](series.json).
 | [108](108-irq-controller-dirs.patch) | Open listed IRQ controller directories by full phandle (Codex) | 468b75cc5 |
 | [109](109-suspend-partial-return.patch) | Report CPU and local interrupt restore failures (Codex) | 80b252c00 |
 | [110](110-park-ipi-admission.patch) | Close admission on a missed CPU park request (Codex) | 1200bccb7 |
+| [111](111-late-cpu-off.patch) | Restart CPUs that finish powering down during error recovery (Codex) | 2c58ec48a |
 
 ### Review note for 100
 
@@ -263,3 +264,17 @@ QEMU guests passed normal cycles and a separate kernel that withheld
 CPU 1's first response. The latter returned EBUSY before CPU_OFF,
 then completed two cycles. This covers a late interrupt. A firmware
 call that stalls after the grant needs separate recovery handling.
+
+### Review note for 111
+
+Please review recovery after a committed park. The previous single
+pass could skip a CPU that was still running and then went OFF during
+the wait. Preallocate the resume context and result per secondary.
+During the bounded recovery window, allow 20 ms from each OFF report
+before CPU_ON. This also removes the 16-CPU limit on diagnostics.
+
+Delaying CPU 1 by 1.3 s in a test kernel left it offline before this
+patch. With the change, both QEMU GICv2 and GICv3 recovered all five
+secondaries after the timeout and completed two subsequent cycles.
+A permanently stalled firmware call can still exceed the two-second
+recovery window. Further suspend is refused while a CPU is missing.

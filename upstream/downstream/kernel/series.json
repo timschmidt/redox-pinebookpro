@@ -1,6 +1,6 @@
 {
   "base": "8f0e965e99856fc6215294663fa1a9d1018a7eb2",
-  "tree": "78d88fb4f106d5b941f44cecf9b9f12ecd60ad8b",
+  "tree": "64bcd0438c45474a3561529f4007cecebaa8c1db",
   "patches": [
     {
       "file": "001-cpu-discovery-boot-interrupts-and-time.patch",
@@ -661,6 +661,12 @@
       "file": "110-park-ipi-admission.patch",
       "source": [
         "1200bccb775052f410b6d3ef5ab3003c0c18f624"
+      ]
+    },
+    {
+      "file": "111-late-cpu-off.patch",
+      "source": [
+        "2c58ec48a185b0a0ce3ceba425181f07ae96bfb2"
       ]
     }
   ]
