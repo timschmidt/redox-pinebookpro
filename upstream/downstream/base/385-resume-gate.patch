@@ -1,0 +1,149 @@
+diff --git a/drivers/common/src/resume.rs b/drivers/common/src/resume.rs
+index ca74624e80b2a5643fcb42e30833532ce0ab6906..729e9e6176fd81b8c6ec25e6f260d36bc31e59f8 100644
+--- a/drivers/common/src/resume.rs
++++ b/drivers/common/src/resume.rs
+@@ -10,6 +10,7 @@ use std::fs::File;
+ use std::io::{self, Write};
+ use std::os::unix::fs::FileExt;
+ use std::sync::{Arc, Mutex};
++use std::time::{Duration, Instant};
+ 
+ pub struct ResumeWatch {
+     file: File,
+@@ -208,6 +209,61 @@ impl Drop for DeviceAccess {
+     }
+ }
+ 
++/// Recovery for a serialized event loop. Every entry point (including a
++/// control request or an interrupt that beats the timer) takes access
++/// before touching the device. The recovery callback runs with suspend
++/// inhibited. On failure the device stays offline until a retry succeeds.
++pub struct ResumeGate {
++    device: DevicePower,
++    ready: u64,
++    failed: Option<(u64, Instant)>,
++}
++
++impl ResumeGate {
++    /// Keep the returned access through initial hardware setup. Drivers
++    /// must leave the event loop if initial setup fails.
++    pub fn open() -> io::Result<(Self, DeviceAccess)> {
++        Self::start(DevicePower::open()?)
++    }
++
++    fn start(device: DevicePower) -> io::Result<(Self, DeviceAccess)> {
++        let access = device.acquire()?;
++        let ready = access.generation();
++        Ok((
++            Self {
++                device,
++                ready,
++                failed: None,
++            },
++            access,
++        ))
++    }
++
++    /// Suppress repeated resets for one second after a failure in this
++    /// generation. A later suspend starts a fresh attempt immediately.
++    pub fn acquire(
++        &mut self,
++        restore: impl FnOnce(u64) -> io::Result<()>,
++    ) -> io::Result<DeviceAccess> {
++        let access = self.device.acquire()?;
++        let generation = access.generation();
++        if generation != self.ready {
++            if self.failed.is_some_and(|(last, when)| {
++                generation == last && when.elapsed() < Duration::from_secs(1)
++            }) {
++                return Err(io::ErrorKind::WouldBlock.into());
++            }
++            if let Err(err) = restore(generation) {
++                self.failed = Some((generation, Instant::now()));
++                return Err(err);
++            }
++            self.ready = generation;
++            self.failed = None;
++        }
++        Ok(access)
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+@@ -236,6 +292,74 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn first_event_restores_under_hold_and_retry_keeps_the_generation() {
++        let commands = Arc::new(scratch("gate-commands"));
++        let count = scratch("gate-count");
++        count.write_all_at(b"4\n", 0).unwrap();
++        let device = watched(SuspendLock(Some(commands.clone())), &count);
++        let (mut gate, initial) = ResumeGate::start(device).unwrap();
++        let len = || commands.metadata().unwrap().len();
++        assert_eq!(len(), 4);
++        assert_eq!(initial.generation(), 4);
++        drop(initial);
++        drop(gate.acquire(|_| panic!("no suspend")).unwrap());
++        assert_eq!(len(), 22);
++
++        count.write_all_at(b"6\n", 0).unwrap();
++        let result = gate.acquire(|generation| {
++            assert_eq!(len(), 26);
++            assert_eq!(generation, 6);
++            Err(io::ErrorKind::InvalidData.into())
++        });
++        assert_eq!(result.err().unwrap().kind(), io::ErrorKind::InvalidData);
++        assert_eq!(len(), 33);
++        assert_eq!(gate.ready, 4);
++        let result = gate.acquire(|_| panic!("tight retry"));
++        assert_eq!(result.err().unwrap().kind(), io::ErrorKind::WouldBlock);
++        assert_eq!(len(), 44);
++
++        gate.failed.as_mut().unwrap().1 -= Duration::from_secs(2);
++        let mut restored = false;
++        let access = gate
++            .acquire(|generation| {
++                assert_eq!(generation, 6);
++                assert_eq!(len(), 48);
++                restored = true;
++                Ok(())
++            })
++            .unwrap();
++        assert!(restored);
++        assert_eq!(len(), 48);
++        drop(access);
++        drop(gate.acquire(|_| panic!("already restored")).unwrap());
++        assert_eq!(len(), 66);
++    }
++
++    #[test]
++    fn new_generation_bypasses_backoff_but_unreadable_count_never_grants_access() {
++        let count = scratch("gate-new");
++        let device = watched(SuspendLock(None), &count);
++        count.write_all_at(b"1\n", 0).unwrap();
++        let (mut gate, initial) = ResumeGate::start(device).unwrap();
++        drop(initial);
++        count.write_all_at(b"2\n", 0).unwrap();
++        assert!(gate.acquire(|_| Err(io::Error::other("reset"))).is_err());
++        count.set_len(0).unwrap();
++        assert!(gate.acquire(|_| panic!("unknown generation")).is_err());
++        assert_eq!(gate.ready, 1);
++        count.write_all_at(b"3\n", 0).unwrap();
++        let access = gate
++            .acquire(|generation| {
++                assert_eq!(generation, 3);
++                Ok(())
++            })
++            .unwrap();
++        assert_eq!(access.generation(), 3);
++        assert_eq!(gate.ready, 3);
++        assert!(gate.failed.is_none());
++    }
++
+     #[test]
+     fn overlapping_requests_hold_once_and_release_after_the_last_user() {
+         let commands = Arc::new(scratch("commands"));

@@ -389,6 +389,7 @@ Base `9aa20b1a39cdbc55b7db23a798ef16e97ea1a198`. [Replay manifest](series.json).
 | [382](382-input-last-close.patch) | Release held keys and mouse buttons on producer close (Codex) | 065d33e40 |
 | [383](383-input-caps-snapshot.patch) | Keep Caps Lock LEDs consistent with inputd after reconnect (Codex) | c17203125 |
 | [384](384-hid-detach.patch) | Handle device removal while reading HID reports (Codex) | 09b344a47 |
+| [385](385-resume-gate.patch) | Protect a serialized driver event loop across suspend (Codex) | 28c6ea64d |
 
 ### Review note for 298
 
@@ -1125,3 +1126,7 @@ Would a one-byte snapshot on the producer descriptor suit inputd? It needs no ne
 ### Review note for 384
 
 A host reset can disconnect the device while usbhidd is waiting on its interrupt endpoint. Treat ENODEV as an orderly end of input. A unit test distinguishes it from EBADF, EIO and unrelated errors. In a six-core AArch64 QEMU guest, both xHCI resets ended the old stream and the new driver accepted input after each wake.
+
+### Review note for 385
+
+A scheme call or interrupt can arrive before the first timer tick after wake. ResumeGate wraps DevicePower for drivers that serialize their requests, with a guard for setup and a callback for each new generation. It retries failed resets and propagates unreadable counts. Tests use file-backed controls and cover skipped generations, exact hold and release order, rate limiting, and failures.
