@@ -220,6 +220,11 @@ class BootReports(unittest.TestCase):
                     b"PBP_GENERATION\n%d\n512 bytes copied\nPBP_AWAKE\n" % (ms, n))
         log += b"PBP_ACCESS\n"
         self.assertEqual(times(log, 6), [0, 3])
+        marker = b"PBP_GENERATION\n"
+        record = b"2026-12-29T15-39-42.847Z [@ohcid:497 INFO] restored\n"
+        self.assertEqual(times(log.replace(marker, marker + record * 3), 6), [0, 3])
+        for noise in (b"10\n", b"1\n", b"error\n", record + b"0\nwrong\n"):
+            self.assertIsNone(times(log.replace(marker + b"2", marker + noise + b"2"), 6))
         self.assertIsNone(times(log, 4))
         for before, after in [(b"BL31", b"BL33"), (b"smc", b"hvc"),
                               (b"entry=0x1a0", b"entry=0x0"), (b"Ok(())", b"Err(-1)"),

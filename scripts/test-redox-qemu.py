@@ -270,7 +270,11 @@ def suspend_times(serial, cpus):
         return None
     elapsed = []
     for index, log in enumerate(parts[1:]):
-        if not log.startswith(f"{index}\n".encode()):
+        # A controller can log its restart between printf and cat. Skip
+        # only timestamped driver log records before the expected value.
+        count = re.match(rb"(?:\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d\.\d+Z "
+                         rb"\[@[^\]\n]+\] [^\n]*\n)*(\d+)\n", log)
+        if not count or count[1] != str(index).encode():
             return None
         if index:
             transfer, done, log = log.partition(b"\nPBP_AWAKE\n")
