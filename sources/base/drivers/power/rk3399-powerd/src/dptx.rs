@@ -71,10 +71,14 @@ pub struct Transmitter {
     hpd: Option<u32>,
     panel: Option<panel::Panel>,
     pub session: u64,
+    // Keep direct sys suspend requests out until Drop has restored
+    // the panel, hot-plug signal and all shared clocks.
+    _hold: common::resume::SuspendGuard,
 }
 
 impl Transmitter {
-    pub fn open(session: u64) -> Result<Self, String> {
+    pub fn open(session: u64, lock: &common::resume::SuspendLock) -> Result<Self, String> {
+        let hold = lock.hold().map_err(|e| format!("suspend inhibition: {e}"))?;
         let pmu = Mmio::map(PMU, 0x100, false)?;
         if !domain_ready(&pmu) {
             return Err("HDCP domain is powered down or its bus is idle".into());
@@ -88,6 +92,7 @@ impl Transmitter {
         masked(&cru, GATE11, 0x1508, 0);
         masked(&cru, GATE29, 0x10b8, 0);
         let mut tx = Self {
+            _hold: hold,
             hpd: None,
             panel: None,
             session,

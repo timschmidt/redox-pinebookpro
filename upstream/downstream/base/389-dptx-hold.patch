@@ -1,0 +1,246 @@
+diff --git a/drivers/power/rk3399-powerd/src/dptx.rs b/drivers/power/rk3399-powerd/src/dptx.rs
+index 4de20e8044782199047db51d5cca13f61eed2a11..953e1bbd63f44d3c42c7ff4d94c9dff5cefa2a53 100644
+--- a/drivers/power/rk3399-powerd/src/dptx.rs
++++ b/drivers/power/rk3399-powerd/src/dptx.rs
+@@ -71,10 +71,14 @@ pub struct Transmitter {
+     hpd: Option<u32>,
+     panel: Option<panel::Panel>,
+     pub session: u64,
++    // Keep direct sys suspend requests out until Drop has restored
++    // the panel, hot-plug signal and all shared clocks.
++    _hold: common::resume::SuspendGuard,
+ }
+ 
+ impl Transmitter {
+-    pub fn open(session: u64) -> Result<Self, String> {
++    pub fn open(session: u64, lock: &common::resume::SuspendLock) -> Result<Self, String> {
++        let hold = lock.hold().map_err(|e| format!("suspend inhibition: {e}"))?;
+         let pmu = Mmio::map(PMU, 0x100, false)?;
+         if !domain_ready(&pmu) {
+             return Err("HDCP domain is powered down or its bus is idle".into());
+@@ -88,6 +92,7 @@ impl Transmitter {
+         masked(&cru, GATE11, 0x1508, 0);
+         masked(&cru, GATE29, 0x10b8, 0);
+         let mut tx = Self {
++            _hold: hold,
+             hpd: None,
+             panel: None,
+             session,
+diff --git a/drivers/power/rk3399-powerd/src/scheme.rs b/drivers/power/rk3399-powerd/src/scheme.rs
+index 7fb6e3f39085935ec58c9256aa7f99c4782717ab..381566784ff2359644a97f8c3af3e78447a8a642 100644
+--- a/drivers/power/rk3399-powerd/src/scheme.rs
++++ b/drivers/power/rk3399-powerd/src/scheme.rs
+@@ -460,7 +460,7 @@ pub struct PowerScheme {
+     hw: Hw,
+     handles: HandleMap<Handle>,
+     root_id: Option<usize>,
+-    dptx_available: bool,
++    dptx_lock: Option<common::resume::SuspendLock>,
+     vopl_available: bool,
+     dptx: Option<crate::dptx::Transmitter>,
+ }
+@@ -471,7 +471,7 @@ impl PowerScheme {
+             hw,
+             handles: HandleMap::new(),
+             root_id: None,
+-            dptx_available: false,
++            dptx_lock: None,
+             vopl_available: false,
+             dptx: None,
+         }
+@@ -520,7 +520,13 @@ impl PowerScheme {
+     }
+ 
+     pub fn set_dptx_available(&mut self, available: bool, vopl: bool) {
+-        self.dptx_available = available;
++        self.dptx_lock = if available {
++            common::resume::SuspendLock::open()
++                .inspect_err(|e| warn!("cannot protect the DisplayPort clock lease: {e}"))
++                .ok()
++        } else {
++            None
++        };
+         self.vopl_available = vopl;
+     }
+ 
+@@ -671,7 +677,7 @@ impl SchemeSync for PowerScheme {
+                 .ok_or(Error::new(ENOENT))?
+         };
+         let is_dir = kind == Kind::Root;
+-        if kind == Kind::DisplayPort && !self.dptx_available {
++        if kind == Kind::DisplayPort && self.dptx_lock.is_none() {
+             return Err(Error::new(ENOENT));
+         }
+         if !stat {
+@@ -691,7 +697,8 @@ impl SchemeSync for PowerScheme {
+                         return Err(Error::new(EBUSY));
+                     }
+                     let session = self.connected_session().ok_or(Error::new(ENODEV))?;
+-                    self.dptx = Some(crate::dptx::Transmitter::open(session).map_err(|err| {
++                    let lock = self.dptx_lock.as_ref().ok_or(Error::new(ENODEV))?;
++                    self.dptx = Some(crate::dptx::Transmitter::open(session, lock).map_err(|err| {
+                         warn!("DisplayPort: {err}");
+                         Error::new(EIO)
+                     })?);
+@@ -890,7 +897,7 @@ impl SchemeSync for PowerScheme {
+             return Err(Error::new(ENOTDIR));
+         }
+         for (idx, (name, kind)) in FILES.iter().enumerate().skip(opaque_offset as usize) {
+-            if *kind == Kind::DisplayPort && !self.dptx_available {
++            if *kind == Kind::DisplayPort && self.dptx_lock.is_none() {
+                 continue;
+             }
+             buf.entry(DirEntry {
+diff --git a/drivers/power/rk3399-powerd/tests/dptx.rs b/drivers/power/rk3399-powerd/tests/dptx.rs
+index 207a7e98269d12e20fad034b28e9481e0b4e3710..b912d81e5ad99f49f55b270c751fba85c1eefe8e 100644
+--- a/drivers/power/rk3399-powerd/tests/dptx.rs
++++ b/drivers/power/rk3399-powerd/tests/dptx.rs
+@@ -2,6 +2,32 @@
+ #[path = "../src/dptx.rs"]
+ mod dptx;
+ 
++extern crate self as common;
++mod resume {
++    use super::BUS;
++    pub struct SuspendLock;
++    pub struct SuspendGuard;
++    impl SuspendLock {
++        pub fn hold(&self) -> std::io::Result<SuspendGuard> {
++            BUS.with_borrow_mut(|b| {
++                if b.busy {
++                    return Err(std::io::ErrorKind::ResourceBusy.into());
++                }
++                assert!(!b.held);
++                b.held = true;
++                Ok(SuspendGuard)
++            })
++        }
++    }
++    impl Drop for SuspendGuard {
++        fn drop(&mut self) {
++            BUS.with_borrow_mut(|b| {
++                assert!(b.held);
++                b.held = false;
++            });
++        }
++    }
++}
+ use dptx::Transmitter;
+ use std::cell::RefCell;
+ use std::collections::BTreeMap;
+@@ -13,6 +39,8 @@ const VOP: usize = 0xff8f_0000;
+ 
+ #[derive(Default)]
+ struct Bus {
++    busy: bool,
++    held: bool,
+     regs: BTreeMap<usize, u32>,
+     writes: Vec<(usize, u32)>,
+     stuck: Option<(usize, u32)>,
+@@ -29,17 +57,20 @@ mod mmio {
+ 
+     impl Mmio {
+         pub fn map(base: usize, len: usize, writable: bool) -> Result<Self, String> {
++            BUS.with_borrow(|b| assert!(b.held));
+             assert!(matches!(base, PMU | CRU | GRF | VOP));
+             assert_eq!(writable, base != PMU);
+             Ok(Self(base, len, writable))
+         }
+ 
+         pub fn r32(&self, offset: usize) -> u32 {
++            BUS.with_borrow(|b| assert!(b.held));
+             assert!(offset < self.1 && offset % 4 == 0);
+             read(self.0 + offset)
+         }
+ 
+         pub fn w32(&self, offset: usize, value: u32) {
++            BUS.with_borrow(|b| assert!(b.held));
+             assert!(self.2);
+             let addr = self.0 + offset;
+             if self.0 == VOP {
+@@ -96,7 +127,7 @@ fn core_clock_reset_hpd_and_close_preserve_all_unowned_fields() {
+     for (pll, fb, expected) in [(0x80, 100, 0x87), (0x60, 125, 0x49), (0xa0, 75, 5)] {
+         prepare(pll, fb);
+         let before = BUS.with_borrow(|b| b.regs.clone());
+-        let mut tx = Transmitter::open(8).unwrap();
++        let mut tx = Transmitter::open(8, &resume::SuspendLock).unwrap();
+         assert_eq!(read(CRU + 0x1b8) & 0xdf, expected);
+         assert_eq!(read(CRU + 0x32c), 0xeaf7);
+         assert_eq!(read(CRU + 0x374), 0xaf47);
+@@ -133,7 +164,7 @@ fn powered_down_idle_or_transitioning_domains_block_register_writes() {
+     for (reg, bit) in [(0x14, 24), (0x18, 24), (0x60, 11), (0x64, 11), (0x68, 11)] {
+         prepare(0x80, 100);
+         BUS.with_borrow_mut(|b| b.regs.insert(PMU + reg, 1 << bit));
+-        assert!(Transmitter::open(1).is_err());
++        assert!(Transmitter::open(1, &resume::SuspendLock).is_err());
+         BUS.with_borrow(|b| assert!(b.writes.is_empty()));
+     }
+ }
+@@ -143,7 +174,7 @@ fn reject_unlocked_fractional_and_inexact_sources() {
+     for (reg, value) in [(0, 74), (4, 0), (8, 0), (12, 8), (12, 0x100), (12, 0x109)] {
+         prepare(0x80, 100);
+         BUS.with_borrow_mut(|b| b.regs.insert(CRU + 0x80 + reg, value));
+-        assert!(Transmitter::open(1).is_err());
++        assert!(Transmitter::open(1, &resume::SuspendLock).is_err());
+         BUS.with_borrow(|b| assert!(b.writes.is_empty()));
+     }
+ }
+@@ -153,7 +184,7 @@ fn failed_clock_readback_rolls_back() {
+     prepare(0x80, 100);
+     let before = BUS.with_borrow(|b| b.regs.clone());
+     BUS.with_borrow_mut(|b| b.stuck = Some((CRU + 0x374, 1 << 7)));
+-    assert!(Transmitter::open(1).is_err());
++    assert!(Transmitter::open(1, &resume::SuspendLock).is_err());
+     BUS.with_borrow(|b| {
+         assert_eq!(b.regs, before);
+         assert!(b.writes.iter().all(|(addr, _)| *addr < GRF));
+@@ -187,7 +218,7 @@ fn mirror_latches_only_dp_output_and_restores_it_on_drop_or_disconnect() {
+     for detach in [false, true] {
+         panel();
+         let before = BUS.with_borrow(|b| b.regs.clone());
+-        let mut tx = Transmitter::open(2).unwrap();
++        let mut tx = Transmitter::open(2, &resume::SuspendLock).unwrap();
+         assert!(!tx.describe().contains("htotal="));
+         tx.inspect_panel().unwrap();
+         assert!(tx
+@@ -221,7 +252,7 @@ fn fractional_panel_clock_and_unrelated_changes_survive_teardown() {
+         b.regs
+             .extend([(CRU + 0x1c8, 0x800), (CRU + 0x2ac, (1 << 16) | 4)])
+     });
+-    let mut tx = Transmitter::open(1).unwrap();
++    let mut tx = Transmitter::open(1, &resume::SuspendLock).unwrap();
+     tx.inspect_panel().unwrap();
+     assert!(tx.describe().contains("pixel_khz=148500"));
+     tx.hpd(true);
+@@ -257,14 +288,29 @@ fn inactive_unsafe_or_changed_panel_never_enables_the_display_route() {
+         (CRU + 0xc0, 4095),
+     ] {
+         panel();
+-        let mut tx = Transmitter::open(1).unwrap();
++        let mut tx = Transmitter::open(1, &resume::SuspendLock).unwrap();
+         tx.hpd(true);
+         tx.inspect_panel().unwrap();
+         BUS.with_borrow_mut(|b| b.regs.insert(addr, value));
+         assert!(tx.mirror(1).is_err());
+         drop(tx);
+-        let mut tx = Transmitter::open(2).unwrap();
++        let mut tx = Transmitter::open(2, &resume::SuspendLock).unwrap();
+         assert!(tx.inspect_panel().is_err());
+         BUS.with_borrow(|b| assert!(b.writes.iter().all(|w| w.0 < VOP && w.0 != GRF + 0x6224)));
+     }
+ }
++
++#[test]
++fn lease_requires_power_hold_through_the_last_register_write() {
++    prepare(0x80, 100);
++    BUS.with_borrow_mut(|b| b.busy = true);
++    assert!(Transmitter::open(1, &resume::SuspendLock).is_err());
++    BUS.with_borrow_mut(|b| {
++        assert!(!b.held && b.writes.is_empty());
++        b.busy = false;
++    });
++    let tx = Transmitter::open(1, &resume::SuspendLock).unwrap();
++    BUS.with_borrow(|b| assert!(b.held));
++    drop(tx);
++    BUS.with_borrow(|b| assert!(!b.held));
++}

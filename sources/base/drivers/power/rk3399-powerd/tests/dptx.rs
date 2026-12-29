@@ -2,6 +2,32 @@
 #[path = "../src/dptx.rs"]
 mod dptx;
 
+extern crate self as common;
+mod resume {
+    use super::BUS;
+    pub struct SuspendLock;
+    pub struct SuspendGuard;
+    impl SuspendLock {
+        pub fn hold(&self) -> std::io::Result<SuspendGuard> {
+            BUS.with_borrow_mut(|b| {
+                if b.busy {
+                    return Err(std::io::ErrorKind::ResourceBusy.into());
+                }
+                assert!(!b.held);
+                b.held = true;
+                Ok(SuspendGuard)
+            })
+        }
+    }
+    impl Drop for SuspendGuard {
+        fn drop(&mut self) {
+            BUS.with_borrow_mut(|b| {
+                assert!(b.held);
+                b.held = false;
+            });
+        }
+    }
+}
 use dptx::Transmitter;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -13,6 +39,8 @@ const VOP: usize = 0xff8f_0000;
 
 #[derive(Default)]
 struct Bus {
+    busy: bool,
+    held: bool,
     regs: BTreeMap<usize, u32>,
     writes: Vec<(usize, u32)>,
     stuck: Option<(usize, u32)>,
@@ -29,17 +57,20 @@ mod mmio {
 
     impl Mmio {
         pub fn map(base: usize, len: usize, writable: bool) -> Result<Self, String> {
+            BUS.with_borrow(|b| assert!(b.held));
             assert!(matches!(base, PMU | CRU | GRF | VOP));
             assert_eq!(writable, base != PMU);
             Ok(Self(base, len, writable))
         }
 
         pub fn r32(&self, offset: usize) -> u32 {
+            BUS.with_borrow(|b| assert!(b.held));
             assert!(offset < self.1 && offset % 4 == 0);
             read(self.0 + offset)
         }
 
         pub fn w32(&self, offset: usize, value: u32) {
+            BUS.with_borrow(|b| assert!(b.held));
             assert!(self.2);
             let addr = self.0 + offset;
             if self.0 == VOP {
@@ -96,7 +127,7 @@ fn core_clock_reset_hpd_and_close_preserve_all_unowned_fields() {
     for (pll, fb, expected) in [(0x80, 100, 0x87), (0x60, 125, 0x49), (0xa0, 75, 5)] {
         prepare(pll, fb);
         let before = BUS.with_borrow(|b| b.regs.clone());
-        let mut tx = Transmitter::open(8).unwrap();
+        let mut tx = Transmitter::open(8, &resume::SuspendLock).unwrap();
         assert_eq!(read(CRU + 0x1b8) & 0xdf, expected);
         assert_eq!(read(CRU + 0x32c), 0xeaf7);
         assert_eq!(read(CRU + 0x374), 0xaf47);
@@ -133,7 +164,7 @@ fn powered_down_idle_or_transitioning_domains_block_register_writes() {
     for (reg, bit) in [(0x14, 24), (0x18, 24), (0x60, 11), (0x64, 11), (0x68, 11)] {
         prepare(0x80, 100);
         BUS.with_borrow_mut(|b| b.regs.insert(PMU + reg, 1 << bit));
-        assert!(Transmitter::open(1).is_err());
+        assert!(Transmitter::open(1, &resume::SuspendLock).is_err());
         BUS.with_borrow(|b| assert!(b.writes.is_empty()));
     }
 }
@@ -143,7 +174,7 @@ fn reject_unlocked_fractional_and_inexact_sources() {
     for (reg, value) in [(0, 74), (4, 0), (8, 0), (12, 8), (12, 0x100), (12, 0x109)] {
         prepare(0x80, 100);
         BUS.with_borrow_mut(|b| b.regs.insert(CRU + 0x80 + reg, value));
-        assert!(Transmitter::open(1).is_err());
+        assert!(Transmitter::open(1, &resume::SuspendLock).is_err());
         BUS.with_borrow(|b| assert!(b.writes.is_empty()));
     }
 }
@@ -153,7 +184,7 @@ fn failed_clock_readback_rolls_back() {
     prepare(0x80, 100);
     let before = BUS.with_borrow(|b| b.regs.clone());
     BUS.with_borrow_mut(|b| b.stuck = Some((CRU + 0x374, 1 << 7)));
-    assert!(Transmitter::open(1).is_err());
+    assert!(Transmitter::open(1, &resume::SuspendLock).is_err());
     BUS.with_borrow(|b| {
         assert_eq!(b.regs, before);
         assert!(b.writes.iter().all(|(addr, _)| *addr < GRF));
@@ -187,7 +218,7 @@ fn mirror_latches_only_dp_output_and_restores_it_on_drop_or_disconnect() {
     for detach in [false, true] {
         panel();
         let before = BUS.with_borrow(|b| b.regs.clone());
-        let mut tx = Transmitter::open(2).unwrap();
+        let mut tx = Transmitter::open(2, &resume::SuspendLock).unwrap();
         assert!(!tx.describe().contains("htotal="));
         tx.inspect_panel().unwrap();
         assert!(tx
@@ -221,7 +252,7 @@ fn fractional_panel_clock_and_unrelated_changes_survive_teardown() {
         b.regs
             .extend([(CRU + 0x1c8, 0x800), (CRU + 0x2ac, (1 << 16) | 4)])
     });
-    let mut tx = Transmitter::open(1).unwrap();
+    let mut tx = Transmitter::open(1, &resume::SuspendLock).unwrap();
     tx.inspect_panel().unwrap();
     assert!(tx.describe().contains("pixel_khz=148500"));
     tx.hpd(true);
@@ -257,14 +288,29 @@ fn inactive_unsafe_or_changed_panel_never_enables_the_display_route() {
         (CRU + 0xc0, 4095),
     ] {
         panel();
-        let mut tx = Transmitter::open(1).unwrap();
+        let mut tx = Transmitter::open(1, &resume::SuspendLock).unwrap();
         tx.hpd(true);
         tx.inspect_panel().unwrap();
         BUS.with_borrow_mut(|b| b.regs.insert(addr, value));
         assert!(tx.mirror(1).is_err());
         drop(tx);
-        let mut tx = Transmitter::open(2).unwrap();
+        let mut tx = Transmitter::open(2, &resume::SuspendLock).unwrap();
         assert!(tx.inspect_panel().is_err());
         BUS.with_borrow(|b| assert!(b.writes.iter().all(|w| w.0 < VOP && w.0 != GRF + 0x6224)));
     }
+}
+
+#[test]
+fn lease_requires_power_hold_through_the_last_register_write() {
+    prepare(0x80, 100);
+    BUS.with_borrow_mut(|b| b.busy = true);
+    assert!(Transmitter::open(1, &resume::SuspendLock).is_err());
+    BUS.with_borrow_mut(|b| {
+        assert!(!b.held && b.writes.is_empty());
+        b.busy = false;
+    });
+    let tx = Transmitter::open(1, &resume::SuspendLock).unwrap();
+    BUS.with_borrow(|b| assert!(b.held));
+    drop(tx);
+    BUS.with_borrow(|b| assert!(!b.held));
 }

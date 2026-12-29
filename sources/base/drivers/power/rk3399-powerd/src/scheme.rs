@@ -460,7 +460,7 @@ pub struct PowerScheme {
     hw: Hw,
     handles: HandleMap<Handle>,
     root_id: Option<usize>,
-    dptx_available: bool,
+    dptx_lock: Option<common::resume::SuspendLock>,
     vopl_available: bool,
     dptx: Option<crate::dptx::Transmitter>,
 }
@@ -471,7 +471,7 @@ impl PowerScheme {
             hw,
             handles: HandleMap::new(),
             root_id: None,
-            dptx_available: false,
+            dptx_lock: None,
             vopl_available: false,
             dptx: None,
         }
@@ -520,7 +520,13 @@ impl PowerScheme {
     }
 
     pub fn set_dptx_available(&mut self, available: bool, vopl: bool) {
-        self.dptx_available = available;
+        self.dptx_lock = if available {
+            common::resume::SuspendLock::open()
+                .inspect_err(|e| warn!("cannot protect the DisplayPort clock lease: {e}"))
+                .ok()
+        } else {
+            None
+        };
         self.vopl_available = vopl;
     }
 
@@ -671,7 +677,7 @@ impl SchemeSync for PowerScheme {
                 .ok_or(Error::new(ENOENT))?
         };
         let is_dir = kind == Kind::Root;
-        if kind == Kind::DisplayPort && !self.dptx_available {
+        if kind == Kind::DisplayPort && self.dptx_lock.is_none() {
             return Err(Error::new(ENOENT));
         }
         if !stat {
@@ -691,7 +697,8 @@ impl SchemeSync for PowerScheme {
                         return Err(Error::new(EBUSY));
                     }
                     let session = self.connected_session().ok_or(Error::new(ENODEV))?;
-                    self.dptx = Some(crate::dptx::Transmitter::open(session).map_err(|err| {
+                    let lock = self.dptx_lock.as_ref().ok_or(Error::new(ENODEV))?;
+                    self.dptx = Some(crate::dptx::Transmitter::open(session, lock).map_err(|err| {
                         warn!("DisplayPort: {err}");
                         Error::new(EIO)
                     })?);
@@ -890,7 +897,7 @@ impl SchemeSync for PowerScheme {
             return Err(Error::new(ENOTDIR));
         }
         for (idx, (name, kind)) in FILES.iter().enumerate().skip(opaque_offset as usize) {
-            if *kind == Kind::DisplayPort && !self.dptx_available {
+            if *kind == Kind::DisplayPort && self.dptx_lock.is_none() {
                 continue;
             }
             buf.entry(DirEntry {

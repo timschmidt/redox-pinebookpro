@@ -59,6 +59,11 @@ The driver forwards HPD through GRF_SOC_CON26 only after the client
 writes `hpd` with the PHY lease held. A low HPD or a new session revokes
 the handle. Clocks stay on until last close to allow outstanding APB
 transactions to finish. The power service blocks sleep until then.
+The transmitter also holds `/scheme/sys/suspend_inhibit` throughout
+its lifetime on kernels with that interface. A direct kernel suspend
+therefore cannot turn off the domain while the client has its APB
+window mapped. The hold ends after the final clock restore, including
+when the client exits unexpectedly.
 The client writes `off` before releasing the PHY, then closes the
 power handle to restore the original clock, reset and HPD fields.
 

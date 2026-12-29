@@ -393,6 +393,7 @@ Base `9aa20b1a39cdbc55b7db23a798ef16e97ea1a198`. [Replay manifest](series.json).
 | [386](386-wifi-resume.patch) | Recover the Wi-Fi card before requests, interrupts and polls (Codex) | e4d6a2afe |
 | [387](387-audio-resume.patch) | Restart audio without dropping a live DMA buffer (Codex) | a58dc4369 |
 | [388](388-bluetooth-resume.patch) | Serialize Bluetooth restore and retire the voice UART reader (Codex) | ee8f9a77a |
+| [389](389-dptx-hold.patch) | Keep the display domain awake while the transmitter is leased (Codex) | a5d0a6a87 |
 
 ### Review note for 298
 
@@ -1145,3 +1146,7 @@ Ignoring a PL330 stop failure could release the capture ring while it was still 
 ### Review note for 388
 
 The background voice thread can outlive the controller while it owns an RX reference. Stop stale FIFO reads on both power-off and resume. Exercise both races with a paused reader and verify that a failed firmware restart can retry or be cancelled by an explicit power-off. All five host simulations and 15 driver tests pass. Headset and HID reconnection after actual suspend need hardware verification.
+
+### Review note for 389
+
+A DisplayPort client owns a mapped APB window while the power daemon owns its clocks. A direct system suspend can bypass the daemon's check. Tie a kernel hold to the clock lease. Eight fake-register tests check the hold on every access, including setup failures, rollback, a rejected hold and teardown. The Redox AArch64 build passes.
