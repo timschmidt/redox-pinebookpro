@@ -1,0 +1,239 @@
+diff --git a/drivers/acpid/src/acpi.rs b/drivers/acpid/src/acpi.rs
+index 774c8c88a27eafe4bc3e1d82199d6202874a3b95..4cbbd47f186d6555e2691a45de6d061b0304812d 100644
+--- a/drivers/acpid/src/acpi.rs
++++ b/drivers/acpid/src/acpi.rs
+@@ -22,6 +22,7 @@ use thiserror::Error;
+ 
+ #[cfg(target_arch = "x86_64")]
+ pub mod dmar;
++mod pci_irq;
+ use crate::aml_physmem::{AmlPageCache, AmlPhysMemHandler};
+ 
+ /// The raw SDT header struct, as defined by the ACPI specification.
+diff --git a/drivers/acpid/src/acpi/pci_irq.rs b/drivers/acpid/src/acpi/pci_irq.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..c791a0aecb9e1a341c273ff1a6eb9adf1150e537
+--- /dev/null
++++ b/drivers/acpid/src/acpi/pci_irq.rs
+@@ -0,0 +1,87 @@
++//! ACPI 6.5 section 6.2.13, PCI interrupt routing for root-bus endpoints.
++//! The PCI client makes this call after pcid starts serving requests, so
++//! AML methods can use PCI configuration operation regions.
++
++use std::str::FromStr;
++
++use acpi::aml::namespace::AmlName;
++use acpi::aml::object::Object;
++use acpi::aml::pci_routing::{PciRoutingTable, Pin};
++use acpi::aml::{AmlError, Interpreter};
++use common::pci_irq::PciIrq;
++
++use super::{AcpiContext, AmlEvalError, AmlPhysMemHandler};
++
++type Aml = Interpreter<AmlPhysMemHandler>;
++
++fn child(scope: &AmlName, name: &str) -> Result<AmlName, AmlError> {
++    AmlName::from_str(name)?.resolve(scope)
++}
++
++fn root_number(aml: &Aml, scope: &AmlName, name: &str) -> Result<u64, AmlError> {
++    match aml
++        .evaluate_if_present(child(scope, name)?, vec![])?
++        .as_deref()
++    {
++        None => Ok(0),
++        Some(Object::Integer(n)) => Ok(*n),
++        _ => Err(AmlError::PrtInvalidAddress),
++    }
++}
++
++fn root_matches(aml: &Aml, scope: &AmlName, q: PciIrq) -> Result<bool, AmlError> {
++    let hid = aml.evaluate(child(scope, "_HID")?, vec![])?;
++    // PNP0A03 (PCI) or PNP0A08 (PCI Express), string or EISA ID.
++    let pci = match &*hid {
++        Object::Integer(0x030a_d041 | 0x080a_d041) => true,
++        Object::String(s) => s == "PNP0A03" || s == "PNP0A08",
++        _ => false,
++    };
++    Ok(pci
++        && root_number(aml, scope, "_SEG")? == u64::from(q.segment)
++        && root_number(aml, scope, "_BBN")? == u64::from(q.bus))
++}
++
++fn lookup(aml: &Aml, q: PciIrq) -> Result<u32, AmlError> {
++    let pin = match q.pin {
++        1 => Pin::IntA,
++        2 => Pin::IntB,
++        3 => Pin::IntC,
++        4 => Pin::IntD,
++        _ => return Err(AmlError::PrtInvalidPin),
++    };
++    let mut candidates = Vec::new();
++    // Drop the namespace lock before evaluating any AML.
++    aml.namespace.lock().traverse(|name, level| {
++        if level.values.keys().any(|seg| seg.as_str() == "_PRT") {
++            candidates.push(name.clone());
++        }
++        Ok(true)
++    })?;
++    let mut roots = candidates
++        .iter()
++        .filter(|scope| root_matches(aml, scope, q).unwrap_or(false));
++    let root = roots.next().ok_or(AmlError::PrtNoEntry)?;
++    if roots.next().is_some() {
++        return Err(AmlError::PrtInvalidAddress);
++    }
++    let table = PciRoutingTable::from_prt_path(child(root, "_PRT")?, aml)?;
++    Ok(table
++        .route(q.device.into(), q.function.into(), pin, aml)?
++        .irq)
++}
++
++impl AcpiContext {
++    pub(crate) fn pci_irq(
++        &self,
++        pci_fd: Option<&libredox::Fd>,
++        q: PciIrq,
++    ) -> Result<u32, AmlEvalError> {
++        let symbols = self.aml_symbols.read();
++        let aml = symbols.aml_context(pci_fd)?;
++        aml.acquire_global_lock(16)?;
++        let result = lookup(aml, q);
++        aml.release_global_lock()?;
++        Ok(result?)
++    }
++}
+diff --git a/drivers/acpid/src/scheme.rs b/drivers/acpid/src/scheme.rs
+index e9a4e63718810497b966fe2d92ef938a5899f41b..cfb3fe2bef4fa1270e14fc52b16d40f56b910b1c 100644
+--- a/drivers/acpid/src/scheme.rs
++++ b/drivers/acpid/src/scheme.rs
+@@ -40,6 +40,7 @@ enum HandleKind<'a> {
+     Symbol { name: String, description: String },
+     SchemeRoot,
+     RegisterPci,
++    PciIrq,
+ }
+ 
+ impl HandleKind<'_> {
+@@ -51,7 +52,7 @@ impl HandleKind<'_> {
+             Self::Symbols(_) => true,
+             Self::Symbol { .. } => false,
+             Self::SchemeRoot => false,
+-            Self::RegisterPci => false,
++            Self::RegisterPci | Self::PciIrq => false,
+         }
+     }
+     fn len(&self, acpi_ctx: &AcpiContext) -> Result<usize> {
+@@ -64,7 +65,7 @@ impl HandleKind<'_> {
+             Self::Symbol { description, .. } => description.len(),
+             // Directories
+             Self::TopLevel | Self::Symbols(_) | Self::Tables => 0,
+-            Self::SchemeRoot | Self::RegisterPci => return Err(Error::new(EBADF)),
++            Self::SchemeRoot | Self::RegisterPci | Self::PciIrq => return Err(Error::new(EBADF)),
+         })
+     }
+ }
+@@ -193,6 +194,7 @@ impl SchemeSync for AcpiScheme<'_, '_> {
+                 match &*components {
+                     [""] => HandleKind::TopLevel,
+                     ["register_pci"] => HandleKind::RegisterPci,
++                    ["pci-irq"] => HandleKind::PciIrq,
+                     ["tables"] => HandleKind::Tables,
+ 
+                     ["tables", table] => {
+@@ -406,6 +408,16 @@ impl SchemeSync for AcpiScheme<'_, '_> {
+             return Err(Error::new(EPERM));
+         }
+ 
++        if matches!(handle.kind, HandleKind::PciIrq) {
++            let q = common::pci_irq::PciIrq::decode(payload).ok_or(Error::new(EINVAL))?;
++            let gsi = self.ctx.pci_irq(self.pci_fd.as_ref(), q).map_err(|err| {
++                log::warn!("ACPI: cannot route {q:?}: {err:?}");
++                Error::new(ENOENT)
++            })?;
++            payload[..4].copy_from_slice(&gsi.to_le_bytes());
++            return Ok(4);
++        }
++
+         let Ok(args): Result<Vec<AmlSerdeValue>, SpannedError> = ron::de::from_bytes(payload)
+         else {
+             return Err(Error::new(EINVAL));
+diff --git a/drivers/common/src/lib.rs b/drivers/common/src/lib.rs
+index 948020b9b80f26921dd1d610b2532514e4d67c6d..0df62e29dd8ffd5398e7be5ee90d76a66c8f0a39 100644
+--- a/drivers/common/src/lib.rs
++++ b/drivers/common/src/lib.rs
+@@ -17,6 +17,7 @@ pub mod dma;
+ /// MMIO utilities
+ pub mod io;
+ mod logger;
++pub mod pci_irq;
+ /// The Scatter Gather List (SGL) API for drivers.
+ pub mod resume;
+ pub mod sgl;
+diff --git a/drivers/common/src/pci_irq.rs b/drivers/common/src/pci_irq.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..fac95db7fdec5a53490720b7c8f973a122a94e7d
+--- /dev/null
++++ b/drivers/common/src/pci_irq.rs
+@@ -0,0 +1,61 @@
++//! Query the ACPI PCI routing table for a root-bus INTx pin.
++//! A read/write call takes six bytes and returns a little-endian u32 GSI.
++
++pub const PATH: &str = "/scheme/acpi/pci-irq";
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct PciIrq {
++    pub segment: u16,
++    pub bus: u8,
++    pub device: u8,
++    pub function: u8,
++    /// PCI configuration space numbering, INTA=1 through INTD=4.
++    pub pin: u8,
++}
++
++impl PciIrq {
++    pub fn encode(self) -> [u8; 6] {
++        let [lo, hi] = self.segment.to_le_bytes();
++        [lo, hi, self.bus, self.device, self.function, self.pin]
++    }
++
++    pub fn decode(bytes: &[u8]) -> Option<Self> {
++        let [lo, hi, bus, device @ 0..=31, function @ 0..=7, pin @ 1..=4] = *bytes else {
++            return None;
++        };
++        Some(Self {
++            segment: u16::from_le_bytes([lo, hi]),
++            bus,
++            device,
++            function,
++            pin,
++        })
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn wire_format() {
++        let q = PciIrq {
++            segment: 0x1234,
++            bus: 0xff,
++            device: 31,
++            function: 7,
++            pin: 4,
++        };
++        assert_eq!(q.encode(), [0x34, 0x12, 255, 31, 7, 4]);
++        assert_eq!(PciIrq::decode(&q.encode()), Some(q));
++        assert!(PciIrq::decode(&q.encode()[..5]).is_none());
++        for bad in [
++            PciIrq { pin: 0, ..q },
++            PciIrq { pin: 5, ..q },
++            PciIrq { device: 32, ..q },
++            PciIrq { function: 8, ..q },
++        ] {
++            assert_eq!(PciIrq::decode(&bad.encode()), None);
++        }
++    }
++}

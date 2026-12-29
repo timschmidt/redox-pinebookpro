@@ -308,6 +308,7 @@ Base `9aa20b1a39cdbc55b7db23a798ef16e97ea1a198`. [Replay manifest](series.json).
 | [301](301-init-scheme-condition.patch) | Require a registered device before starting audiod (Codex) | eb1bc15eb |
 | [302](302-pmu-power-key-wake.patch) | Arm PMU wake on a low-going Pinebook Pro power key (Codex) | ae279e9a4 |
 | [303](303-typec-resume.patch) | Revalidate USB-C after returning from suspend (Codex) | dccb4f46f |
+| [304](304-acpi-pci-route.patch) | Expose ACPI PCI root bus interrupt routing (Codex) | f6bb2ac15 |
 
 ### Review note for 298
 
@@ -378,3 +379,15 @@ Built for aarch64-unknown-redox. Simulated FUSB302 tests cover both
 orientations, retained and lost state, accessory and charger substitution
 and a failed power register write. Please check an attached USB device
 and a charger through separate suspend cycles on hardware.
+
+### Review note for 304
+
+Please review the new root-only pci-irq operation, including its
+small wire format and host bridge matching. The ACPI interpreter
+already resolves both direct and link-object routes. The request uses
+PCI pin numbering, then maps it to the AML Pin type. Secondary bus
+swizzling is outside this change.
+
+The request codec has host tests. On AArch64 QEMU virt, acpid returned
+GSI 36 for INTA in slot 1 and GSI 38 for the same device in slot 7.
+The next patch consumes these routes without blocking pcid on AML.

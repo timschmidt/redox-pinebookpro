@@ -17,6 +17,7 @@ pub mod dma;
 /// MMIO utilities
 pub mod io;
 mod logger;
+pub mod pci_irq;
 /// The Scatter Gather List (SGL) API for drivers.
 pub mod resume;
 pub mod sgl;

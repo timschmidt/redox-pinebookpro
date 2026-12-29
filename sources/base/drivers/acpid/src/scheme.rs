@@ -40,6 +40,7 @@ enum HandleKind<'a> {
     Symbol { name: String, description: String },
     SchemeRoot,
     RegisterPci,
+    PciIrq,
 }
 
 impl HandleKind<'_> {
@@ -51,7 +52,7 @@ impl HandleKind<'_> {
             Self::Symbols(_) => true,
             Self::Symbol { .. } => false,
             Self::SchemeRoot => false,
-            Self::RegisterPci => false,
+            Self::RegisterPci | Self::PciIrq => false,
         }
     }
     fn len(&self, acpi_ctx: &AcpiContext) -> Result<usize> {
@@ -64,7 +65,7 @@ impl HandleKind<'_> {
             Self::Symbol { description, .. } => description.len(),
             // Directories
             Self::TopLevel | Self::Symbols(_) | Self::Tables => 0,
-            Self::SchemeRoot | Self::RegisterPci => return Err(Error::new(EBADF)),
+            Self::SchemeRoot | Self::RegisterPci | Self::PciIrq => return Err(Error::new(EBADF)),
         })
     }
 }
@@ -193,6 +194,7 @@ impl SchemeSync for AcpiScheme<'_, '_> {
                 match &*components {
                     [""] => HandleKind::TopLevel,
                     ["register_pci"] => HandleKind::RegisterPci,
+                    ["pci-irq"] => HandleKind::PciIrq,
                     ["tables"] => HandleKind::Tables,
 
                     ["tables", table] => {
@@ -404,6 +406,16 @@ impl SchemeSync for AcpiScheme<'_, '_> {
         let handle = self.handles.get_mut(id)?;
         if !handle.allowed_to_eval {
             return Err(Error::new(EPERM));
+        }
+
+        if matches!(handle.kind, HandleKind::PciIrq) {
+            let q = common::pci_irq::PciIrq::decode(payload).ok_or(Error::new(EINVAL))?;
+            let gsi = self.ctx.pci_irq(self.pci_fd.as_ref(), q).map_err(|err| {
+                log::warn!("ACPI: cannot route {q:?}: {err:?}");
+                Error::new(ENOENT)
+            })?;
+            payload[..4].copy_from_slice(&gsi.to_le_bytes());
+            return Ok(4);
         }
 
         let Ok(args): Result<Vec<AmlSerdeValue>, SpannedError> = ron::de::from_bytes(payload)

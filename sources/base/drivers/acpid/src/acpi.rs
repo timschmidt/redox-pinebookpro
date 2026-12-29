@@ -22,6 +22,7 @@ use thiserror::Error;
 
 #[cfg(target_arch = "x86_64")]
 pub mod dmar;
+mod pci_irq;
 use crate::aml_physmem::{AmlPageCache, AmlPhysMemHandler};
 
 /// The raw SDT header struct, as defined by the ACPI specification.
