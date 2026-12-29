@@ -1,64 +1,114 @@
 #!/usr/bin/env python3
-"""Persistent serial console logger for the Pinebook Pro.
+"""Append console output to a log and forward commands from a FIFO.
 
-Appends everything received to LOG and writes anything written to FIFO to the
-port. Writing a line "\x00BAUD <rate>\n" to the FIFO changes the baud rate.
-Use scripts/sercmd.py to send commands and wait for output.
+Write a line "\\x00BAUD <rate>\\n" to switch speeds. Use sercmd.py for
+interactive commands. A reconnected adapter starts with an empty FIFO.
 """
 import argparse
+import fcntl
 import os
+from pathlib import Path
 import select
-import serial
+import stat
 import time
 
-p = argparse.ArgumentParser()
-# The CH340 adapter's ttyUSB number changes when it re-enumerates (e.g. after
-# a replug); its by-id link does not.
-BY_ID = "/dev/serial/by-id/usb-1a86_USB_Serial-if00-port0"
-p.add_argument("--port", default=BY_ID if os.path.exists(BY_ID) else "/dev/ttyUSB0")
-p.add_argument("--baud", type=int, default=1500000)
-p.add_argument("--log", default=os.path.expanduser("~/.cache/pbp-serial/serial.log"))
-p.add_argument("--fifo", default=os.path.expanduser("~/.cache/pbp-serial/in.fifo"))
-a = p.parse_args()
-os.makedirs(os.path.dirname(a.log), exist_ok=True)
-if not os.path.exists(a.fifo):
-    os.mkfifo(a.fifo)
-with open(os.path.dirname(a.log) + "/daemon.pid", "w") as f:
-    f.write(str(os.getpid()))
-s = serial.Serial(a.port, a.baud, timeout=0)
-log = open(a.log, "ab", buffering=0)
-fd = os.open(a.fifo, os.O_RDWR | os.O_NONBLOCK)
-with open(os.path.dirname(a.log) + "/baud", "w") as f:
-    f.write(str(a.baud))
-pending = b""
-while True:
-    r, _, _ = select.select([s.fileno(), fd], [], [], 1.0)
-    if s.fileno() in r:
-        try:
-            d = s.read(65536)
-        except serial.SerialException:
-            time.sleep(1)
+import serial
+
+import board_serial
+
+
+def record(state, name, value):
+    path = state / name
+    temp = path.with_suffix(".tmp")
+    temp.write_text(str(value))
+    temp.replace(path)
+
+
+def transmit(s, pending, log, state):
+    baud = b"\x00BAUD "
+    while pending:
+        if pending.startswith(baud):
+            if b"\n" not in pending:
+                if len(pending) <= 16:
+                    return pending
+                raise ValueError("Unterminated baud control")
+            line, pending = pending.split(b"\n", 1)
+            s.baudrate = int(line[len(baud):])
+            record(state, "baud", s.baudrate)
+            log.write(b"\n[serial-daemon: baud %d]\n" % s.baudrate)
             continue
-        if d:
-            log.write(d)
-    if fd in r:
-        pending += os.read(fd, 65536)
-        while pending:
-            if pending.startswith(b"\x00BAUD "):
-                if b"\n" not in pending:
-                    break
-                line, pending = pending.split(b"\n", 1)
-                s.baudrate = int(line.split()[1])
-                with open(os.path.dirname(a.log) + "/baud", "w") as f:
-                    f.write(str(s.baudrate))
-                log.write(b"\n[serial-daemon: baud %d]\n" % s.baudrate)
+        if baud.startswith(pending):
+            return pending
+        # Pace writes for small DW UART FIFOs and slow boot consoles.
+        end = pending.find(b"\0", 1)
+        count = min(16, end if end != -1 else len(pending))
+        try:
+            s.write(pending[:count])
+            s.flush()
+        except OSError as exc:
+            raise serial.SerialException("UART write failed") from exc
+        pending = pending[count:]
+        time.sleep(0.004)
+    return b""
+
+
+def exchange(args, s, log):
+    state = args.log.parent
+    fd = os.open(args.fifo, os.O_RDWR | os.O_NONBLOCK)
+    try:
+        if not stat.S_ISFIFO(os.fstat(fd).st_mode):
+            raise ValueError("Expected the serial daemon FIFO")
+        record(state, "port", os.path.abspath(args.port))
+        record(state, "baud", s.baudrate)
+        record(state, "daemon.pid", os.getpid())
+        pending = b""
+        while True:
+            ready, _, _ = select.select([s.fileno(), fd], [], [])
+            if s.fileno() in ready:
+                block = s.read(65536)
+                if block:
+                    log.write(block)
+            if fd in ready:
+                pending = transmit(s, pending + os.read(fd, 65536), log, state)
+    finally:
+        os.close(fd)
+        args.baud = s.baudrate
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--port", default=board_serial.port())
+    p.add_argument("--baud", type=int, default=1500000)
+    p.add_argument("--log", type=Path, default=board_serial.STATE / "serial.log")
+    p.add_argument("--fifo", type=Path, default=board_serial.STATE / "in.fifo")
+    args = p.parse_args()
+    state = args.log.parent
+    state.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (state / "daemon.lock").open("a") as lock, args.log.open("ab", buffering=0) as log:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if not args.fifo.exists():
+            os.mkfifo(args.fifo, 0o600)
+        retry = False
+        while True:
+            try:
+                s = serial.Serial(args.port, args.baud, timeout=0, exclusive=True)
+            except serial.SerialException:
+                if not retry:
+                    raise
+                time.sleep(1)
                 continue
-            idx = pending.find(b"\x00")
-            chunk, pending = (pending, b"") if idx < 0 else (pending[:idx], pending[idx:])
-            if not chunk:
-                break
-            # Pace writes: the DW UART FIFO and slow consoles can drop input.
-            for i in range(0, len(chunk), 16):
-                s.write(chunk[i:i + 16])
-                s.flush()
-                time.sleep(0.004)
+            with s:
+                try:
+                    if retry:
+                        log.write(b"\n[serial-daemon: reconnected]\n")
+                    exchange(args, s, log)
+                except serial.SerialException:
+                    # Close the command FIFO while unplugged. Discard any
+                    # partial control or transfer rather than replaying it.
+                    log.write(b"\n[serial-daemon: disconnected]\n")
+                    retry = True
+            time.sleep(0.5)
+
+
+if __name__ == "__main__":
+    main()

@@ -89,6 +89,22 @@ after CRC errors at phase zero. Its initial log showed a signature of
 `0000` while a direct read returned `55 aa`. The updated MMC driver
 reads the sector again at the selected phase before reporting success.
 
+## Serial return path
+
+At 11:00 UTC on December 29 the host had the CH340 at 1,500,000 baud,
+8N1 with receive enabled and flow control off. Reopening the port and
+resetting only that USB device did not restore output. The host logger
+still drove the console and received answers via the Wi-Fi procedure.
+
+On the running desktop trial, `devmem 0xff77e028` returned `0x8150`.
+GPIO4_C3 and C4 were both function 1, matching the UART2C group in
+the Linux and U-Boot device trees. UART2 line control at `0xff1a000c`
+was `0x03`. While the console was printing, the transmit FIFO level
+at `0xff1a0080` was 1 and line status at `0xff1a0014` was 0. Two idle
+samples one second apart read FIFO level 0 and line status `0x60`.
+These observations cannot establish electrical continuity to the host.
+Do not use blind U-Boot commands or a serial upload in this state.
+
 ## CPU frequency scaling
 
 At 09:55:13 UTC the old driver logged `cpufreq: Big: read 0x0: timeout
@@ -245,8 +261,9 @@ elapsed time has been established on the board.
    requires the battery to be disconnected when the bypass is in use.
    Check the actual battery voltage and DC detection with qualified
    help before further charging or high-load testing. Save any open work.
-   Check the UART return path with a known-good
-   debug cable. Keep the USB Wi-Fi hotspot active. A working return
+   Check the [UART return path](#serial-return-path) with a known-good
+   Pinebook Pro debug cable. Confirm the plug seats fully and capture
+   both U-Boot and Redox output. Keep the USB Wi-Fi hotspot active. A working return
    path is particularly useful for early boot and suspend diagnostics.
 2. Have a spare bootable test SD card and a separate recovery card
    available. Identify which card may be overwritten. Start with the

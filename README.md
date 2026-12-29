@@ -487,6 +487,20 @@ owns the port and logs to `~/.cache/pbp-serial/serial.log`.
 `scripts/sercmd.py` sends a line and prints the reply.
 `scripts/lastboot.sh` prints the log of the latest boot.
 
+On Linux with Python 3.11 and PySerial, start or restart the logger with
+
+```sh
+scripts/serial-daemon-restart.sh 1500000 --port /dev/serial/by-id/usb-1a86_USB_Serial-if00-port0
+scripts/sercmd.py -t 2 ''
+```
+
+Check the adapter identity first. The logger and upload helpers remember
+the selected port and baud. When a device disappears the logger closes
+the command FIFO and retries the same path. After reconnecting, check
+the prompt before resending anything. Interrupted transfers do not
+resume automatically. The [December 29 console checks](docs/board-checks.md#serial-return-path)
+explain which operations need a working return wire.
+
 - `scripts/pbp-uboot.py` resets into U-Boot from any state (magic key).
 - `scripts/pbp-esp-install.py LOCAL:ESP_PATH … [--rm ESP_PATH] --boot`
   writes files to the eMMC's EFI partition from U-Boot and boots

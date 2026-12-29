@@ -11,15 +11,11 @@ import re
 import sys
 import time
 
+from board_serial import send
+
 D = os.path.expanduser("~/.cache/pbp-serial")
 LOG = D + "/serial.log"
 ANSI = re.compile(rb"\x1b\[[0-9;?]*[a-zA-Z]|\x1b\][^\x07]*\x07")
-
-
-def send(b):
-    fd = os.open(D + "/in.fifo", os.O_WRONLY)
-    os.write(fd, b)
-    os.close(fd)
 
 
 def wait(pattern, timeout, start=None):

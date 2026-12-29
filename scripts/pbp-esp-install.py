@@ -21,6 +21,8 @@ import tempfile
 import time
 import zlib
 
+from board_serial import send
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 D = os.path.expanduser("~/.cache/pbp-serial")
 LOG = D + "/serial.log"
@@ -31,9 +33,7 @@ RAM_ADDR = 0x10000000
 
 def cmd(text, until=rb"=> $", timeout=30):
     start = os.path.getsize(LOG)
-    fd = os.open(D + "/in.fifo", os.O_WRONLY)
-    os.write(fd, text.encode() + b"\r")
-    os.close(fd)
+    send(text.encode() + b"\r")
     end = time.time() + timeout
     rx = re.compile(until, re.M)
     while time.time() < end:
@@ -91,9 +91,7 @@ def main():
         local, esp = pair.split(":", 1)
         install(local, esp)
     if a.boot:
-        fd = os.open(D + "/in.fifo", os.O_WRONLY)
-        os.write(fd, b"boot\r")
-        os.close(fd)
+        send(b"boot\r")
         print("booting")
     return 0
 

@@ -9,7 +9,6 @@ Prints "OK <len>" on success. Exit status nonzero on failure.
 import argparse
 import os
 import re
-import signal
 import subprocess
 import sys
 import time
@@ -17,20 +16,13 @@ import zlib
 
 import serial
 
+import board_serial
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 STATE = os.path.expanduser("~/.cache/pbp-serial")
 RX_BIN = os.path.join(ROOT, "tools/uart-rx/uart-rx.bin")
 RX_ADDR = 0x00280000
-
-
-def daemon_pids():
-    try:
-        pid = int(open(STATE + "/daemon.pid").read())
-        os.kill(pid, 0)
-        return [pid]
-    except (OSError, ValueError):
-        return []
 
 
 class Port:
@@ -69,7 +61,7 @@ def ensure_receiver(p, dev, baud):
     if m.group(1).decode() == want:
         return
     p.s.close()
-    rc = subprocess.run([sys.executable, HERE + "/pbp-loady.py", RX_BIN, "--addr", hex(RX_ADDR)],
+    rc = subprocess.run([sys.executable, HERE + "/pbp-loady.py", RX_BIN, "--addr", hex(RX_ADDR), "--port", dev],
                         capture_output=True, env=dict(os.environ, PBP_NO_RESTART="1")).returncode
     p.s.open()
     if rc != 0:
@@ -84,18 +76,17 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("file")
     ap.add_argument("--dest", default="0x20000000")
-    ap.add_argument("--port", default="/dev/ttyUSB0")
+    ap.add_argument("--port", default=board_serial.port())
     ap.add_argument("--chunk", type=int, default=4096)
     a = ap.parse_args()
-    baud = int(open(STATE + "/baud").read()) if os.path.exists(STATE + "/baud") else 1500000
-    pids = daemon_pids()
-    for pid in pids:
-        os.kill(pid, signal.SIGTERM)
-    time.sleep(0.3)
-    log = open(STATE + "/serial.log", "ab", buffering=0)
-    data = open(a.file, "rb").read()
+    baud = int(board_serial.saved("baud", "1500000"))
+    with open(a.file, "rb") as src:
+        data = src.read()
     dest = int(a.dest, 16)
+    log = open(STATE + "/serial.log", "ab", buffering=0)
     ok = False
+    p = None
+    board_serial.stop()
     try:
         p = Port(a.port, baud, log)
         p.cmd("")
@@ -119,8 +110,12 @@ def main():
         ok = got == want
         print(("OK %d" if ok else "BAD %d") % len(data))
     finally:
+        if p is not None:
+            p.s.close()
+        log.close()
         if not os.environ.get("PBP_NO_RESTART"):
-            subprocess.run([HERE + "/serial-daemon-restart.sh", str(baud)], stdout=subprocess.DEVNULL)
+            subprocess.run([HERE + "/serial-daemon-restart.sh", str(baud), "--port", a.port],
+                           stdout=subprocess.DEVNULL, check=True)
     return 0 if ok else 1
 
 

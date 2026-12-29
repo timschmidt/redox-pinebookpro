@@ -11,6 +11,8 @@ import re
 import sys
 import time
 
+from board_serial import send
+
 d = os.path.expanduser("~/.cache/pbp-serial")
 p = argparse.ArgumentParser()
 p.add_argument("text", nargs="?")
@@ -26,13 +28,12 @@ if a.tail:
     with open(log, "rb") as f:
         f.seek(max(0, start - a.tail))
         sys.stdout.write(f.read().decode("latin1"))
-fd = os.open(d + "/in.fifo", os.O_WRONLY)
 if a.baud:
-    os.write(fd, b"\x00BAUD %d\n" % a.baud)
+    send(b"\x00BAUD %d\n" % a.baud)
     time.sleep(0.2)
 if a.text is not None:
     t = a.text.encode().decode("unicode_escape").encode("latin1")
-    os.write(fd, t if a.raw else t + b"\r")
+    send(t if a.raw else t + b"\r")
 end = time.time() + a.t
 pat = re.compile(a.until.encode()) if a.until else None
 pos = start
