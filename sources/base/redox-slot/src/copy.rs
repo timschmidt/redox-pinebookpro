@@ -8,7 +8,7 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use redoxfs::{Disk, FileSystem, Node, Transaction, TreePtr};
-use syscall::{EEXIST, ENOENT, Error};
+use syscall::{ENOENT, Error};
 
 fn now() -> (u64, u32) {
     let d = SystemTime::now()
@@ -82,13 +82,22 @@ where
             Err(err) => return Err(err),
         };
         let node_ptr = match existing {
-            Some(node) if kind == Node::MODE_DIR && node.data().is_dir() => node.ptr(),
+            Some(mut node) if kind == Node::MODE_DIR && node.data().is_dir() => {
+                // The image's skeleton may have a more permissive mode or
+                // a different owner than the user's existing directory.
+                node.data_mut().set_mode(mode);
+                node.data_mut().set_uid(meta.uid());
+                node.data_mut().set_gid(meta.gid());
+                let ptr = node.ptr();
+                tx.sync_tree(node).await?;
+                ptr
+            }
             other => {
                 if let Some(node) = other {
                     let old_type = node.data().mode() & Node::MODE_TYPE;
                     if let Err(err) = tx.remove_node(parent, name, old_type).await {
                         eprintln!("redox-slot: cannot replace {}: {err}", src.display());
-                        return Ok(());
+                        return Err(err);
                     }
                 }
                 let mut node = tx
@@ -126,13 +135,14 @@ where
         if kind == Node::MODE_DIR {
             let mut entries: Vec<_> = fs::read_dir(src)
                 .map_err(|e| io_err(src, e))?
-                .filter_map(|e| e.ok())
-                .collect();
+                .collect::<std::io::Result<_>>()
+                .map_err(|e| io_err(src, e))?;
             entries.sort_by_key(|e| e.file_name());
             for entry in entries {
                 let child = entry.file_name();
                 let Some(child_name) = child.to_str() else {
-                    continue;
+                    eprintln!("redox-slot: cannot represent filename {:?}", entry.path());
+                    return Err(Error::new(syscall::EILSEQ));
                 };
                 let path = entry.path();
                 copy_tree(tx, node_ptr, child_name, &path, skip, copied).await?;
@@ -149,26 +159,24 @@ where
 pub fn carry_over<D: Disk>(fs: &mut FileSystem<D>, root: &Path, paths: &[&str], skip: &[&Path]) -> syscall::Result<u64> {
     let skip: Vec<(u64, u64)> = skip
         .iter()
-        .filter_map(|p| fs::metadata(p).ok())
-        .map(|m| (m.dev(), m.ino()))
-        .collect();
+        .map(|p| fs::metadata(p).map(|m| (m.dev(), m.ino())).map_err(|e| io_err(p, e)))
+        .collect::<syscall::Result<_>>()?;
     let mut copied = 0;
     pollster::block_on(fs.tx(async |tx| {
         for path in paths {
             let src = &root.join(path.trim_start_matches('/'));
-            if fs::symlink_metadata(src).is_err() {
-                continue;
+            match fs::symlink_metadata(src) {
+                Ok(_) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(io_err(src, err)),
             }
             let components: Vec<&str> = path.split('/').filter(|c| !c.is_empty()).collect();
             let Some((name, dirs)) = components.split_last() else {
                 continue;
             };
             let parent = dir_at(tx, dirs).await?;
-            match copy_tree(tx, parent, name, src, &skip, &mut copied).await {
-                Ok(()) => say!("redox-slot: kept {path}"),
-                Err(err) if err.errno == EEXIST => {}
-                Err(err) => return Err(err),
-            }
+            copy_tree(tx, parent, name, src, &skip, &mut copied).await?;
+            say!("redox-slot: kept {path}");
         }
         Ok(())
     }))?;
@@ -188,4 +196,60 @@ pub fn put<D: Disk>(fs: &mut FileSystem<D>, src: &Path, dest: &str) -> syscall::
         copy_tree(tx, parent, name, src, &[], &mut copied).await
     }))?;
     Ok(copied)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::ffi::OsStrExt;
+
+    #[test]
+    fn user_files_must_be_kept_or_fail_the_install() {
+        std::thread::Builder::new()
+            .stack_size(16 << 20)
+            .spawn(|| {
+                let disk = redoxfs::DiskMemory::new(8 << 20);
+                let mut fs = pollster::block_on(FileSystem::create(disk, None, 1, 0)).unwrap();
+                let root = std::env::temp_dir().join(format!("slot-keep-{}-{}", std::process::id(), now().1));
+                fs::create_dir(&root).unwrap();
+                let home = root.join("home");
+                fs::create_dir(&home).unwrap();
+                fs::set_permissions(&home, fs::Permissions::from_mode(0o755)).unwrap();
+                let data = home.join("data");
+                let image = home.join("image");
+                fs::write(&data, b"hello").unwrap();
+                fs::write(&image, b"skip me").unwrap();
+                let paths = &["/missing", "/home"];
+                assert_eq!(carry_over(&mut fs, &root, paths, &[&image]).unwrap(), 5);
+
+                // Merging into an existing directory must preserve private modes.
+                fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+                assert_eq!(carry_over(&mut fs, &root, paths, &[&image]).unwrap(), 5);
+                pollster::block_on(fs.tx(async |tx| {
+                    let dir = tx.find_node(TreePtr::root(), "home").await?;
+                    assert_eq!(dir.data().mode(), Node::MODE_DIR | 0o700);
+                    assert!(tx.find_node(dir.ptr(), "image").await.is_err());
+                    Ok(())
+                })).unwrap();
+
+                // Errors other than ENOENT and unrepresentable names are fatal.
+                assert!(carry_over(&mut fs, &root, &["/home/data/error"], &[]).is_err());
+                let bad = home.join(std::ffi::OsStr::from_bytes(b"bad\xff"));
+                fs::write(&bad, b"data").unwrap();
+                assert!(carry_over(&mut fs, &root, paths, &[]).is_err());
+                fs::remove_file(&bad).unwrap();
+
+                // Never silently skip a file that collides with a nonempty tree.
+                fs::remove_file(&image).unwrap();
+                fs::remove_file(&data).unwrap();
+                fs::remove_dir(&home).unwrap();
+                fs::write(&home, b"collides").unwrap();
+                assert!(carry_over(&mut fs, &root, paths, &[]).is_err());
+                fs::remove_file(&home).unwrap();
+                fs::remove_dir(&root).unwrap();
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
 }

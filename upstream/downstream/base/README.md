@@ -319,6 +319,7 @@ Base `9aa20b1a39cdbc55b7db23a798ef16e97ea1a198`. [Replay manifest](series.json).
 | [312](312-slot-boot-disk.patch) | Match the A/B boot disk when two media are present (Codex) | d570a6c04 |
 | [313](313-slot-migration-bounds.patch) | Validate A/B migration layout before overwriting a partition (Codex) | 66bed299f |
 | [314](314-slot-verify-clone.patch) | Verify the inactive RedoxFS before scheduling it (Codex) | 5d6c68be3 |
+| [315](315-slot-keep-failures.patch) | Preserve user directory modes and stop on copy errors (Codex) | 6669569cf |
 
 ### Review note for 298
 
@@ -548,3 +549,17 @@ and do not check every data block or guarantee power-loss durability.
 All ten host tests passed. A six-CPU AArch64 guest replaced slot B
 and booted the verified clone. Another guest resumed an interrupted
 migration and booted its copy. No physical storage was modified.
+
+### Review note for 315
+
+Please review the merge of existing home directories and machine
+settings during installation. A private directory previously inherited
+the mode of the image's skeleton. Read errors and failed replacements
+could leave user files out of a trial without failing the install.
+
+The host regression reproduced mode 0755 instead of 0700. It now checks
+the mode, image exclusion, a missing optional path, invalid names,
+a lookup failure and a conflict with a nonempty directory. All eleven
+host tests passed. A six-CPU AArch64 update kept its marker and booted
+the new slot. Special files remain excluded. A running tree can still
+change while being read, so this is not a consistent snapshot.
