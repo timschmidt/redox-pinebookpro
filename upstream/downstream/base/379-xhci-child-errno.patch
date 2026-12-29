@@ -1,0 +1,34 @@
+diff --git a/drivers/usb/xhcid/src/xhci/device/drivers.rs b/drivers/usb/xhcid/src/xhci/device/drivers.rs
+index e407d146f1942672a603e83277b8703470455348..59f1a507538779319bbfc65ad04c8a6b2651f611 100644
+--- a/drivers/usb/xhcid/src/xhci/device/drivers.rs
++++ b/drivers/usb/xhcid/src/xhci/device/drivers.rs
+@@ -4,7 +4,7 @@ use std::process;
+ 
+ use log::{debug, info, trace};
+ use serde::Deserialize;
+-use syscall::error::{Error, Result, EBADF, EBADMSG, ENOENT};
++use syscall::error::{Error, Result, EBADF, EBADMSG, EIO};
+ 
+ use crate::xhci::{PortId, Xhci};
+ 
+@@ -119,7 +119,7 @@ impl<const N: usize> Xhci<N> {
+                 } else {
+                     "/usr/lib/drivers/".to_owned() + command
+                 };
+-                let process = process::Command::new(command)
++                let process = process::Command::new(&command)
+                     .args(
+                         args.into_iter()
+                             .map(|arg| {
+@@ -132,7 +132,10 @@ impl<const N: usize> Xhci<N> {
+                     )
+                     .stdin(process::Stdio::null())
+                     .spawn()
+-                    .or(Err(Error::new(ENOENT)))?;
++                    .map_err(|err| {
++                        log::error!("cannot start {command} on port {port}: {err}");
++                        Error::new(err.raw_os_error().unwrap_or(EIO))
++                    })?;
+                 self.drivers.alter(port, |children_opt| {
+                     let mut children = children_opt.unwrap_or_else(|| Vec::new());
+                     children.push(process);

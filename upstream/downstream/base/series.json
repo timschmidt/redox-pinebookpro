@@ -1,6 +1,6 @@
 {
   "base": "9aa20b1a39cdbc55b7db23a798ef16e97ea1a198",
-  "tree": "2db7bb2b9c68a674303e18450e276af66c9783a9",
+  "tree": "5ddee037c04c631383a820b1b1f2f4ebf2fe55bf",
   "patches": [
     {
       "file": "001-hwd-only-start-pcid-when-the-device-tree-has-an-ecam-pci-host.patch",
@@ -2300,6 +2300,12 @@
       "file": "378-xhci-reset-ready.patch",
       "source": [
         "a2af8d1882beaee3df22ce0df0540a8add9d8e89"
+      ]
+    },
+    {
+      "file": "379-xhci-child-errno.patch",
+      "source": [
+        "044221661072d1b7ddb8ab78ee854895a920caa6"
       ]
     }
   ]
