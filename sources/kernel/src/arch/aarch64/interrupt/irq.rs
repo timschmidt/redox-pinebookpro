@@ -3,7 +3,7 @@ use crate::{
         device::{generic_timer, irqchip},
         ipi,
     },
-    dtb::irqchip::IRQ_CHIP,
+    dtb::irqchip::{IRQ_CHIP, MAX_VIRQS},
     sync::CleanLockToken,
 };
 
@@ -18,10 +18,9 @@ unsafe fn dispatch() {
         return;
     }
     // Count it (/scheme/sys/stat "IRQs", the per-CPU irq field; vmstat's
-    // "in"), as x86 does: by the number drivers use (the virq) where it has
-    // one below 256, else the GIC ID (timer, IPIs).
-    let index = virq.filter(|v| *v < 256).unwrap_or(hwirq as usize);
-    if let Ok(index) = u8::try_from(index) {
+    // "in") by the number drivers use, or the GIC ID for unmapped IRQs.
+    let index = virq.unwrap_or(hwirq as usize);
+    if index < MAX_VIRQS {
         PercpuBlock::current().stats.add_irq(index);
     }
     if ipi::handle(hwirq, raw_iar) {
@@ -34,7 +33,7 @@ unsafe fn dispatch() {
     }
 
     if let Some(virq) = virq
-        && virq < 1024
+        && virq < MAX_VIRQS
     {
         unsafe { IRQ_CHIP.trigger_virq(virq as u32, &mut token) };
     } else {

@@ -111,6 +111,7 @@ Base `8f0e965e99856fc6215294663fa1a9d1018a7eb2`. [Replay manifest](series.json).
 | [104](104-soft-float-context.patch) | Keep the soft-float ABI while switching AArch64 FP state (Codex) | c97447bf6 |
 | [105](105-shared-phandle-irq.patch) | Share phandle IRQs and wait for each participating driver (Codex) | fc6d41e55 |
 | [106](106-dt-irq-index.patch) | Keep high virtual IRQs distinct through dispatch and shared ACKs (Codex) | aceaaa048 |
+| [107](107-aarch64-high-irq-stats.patch) | Include high GIC interrupts in kernel CPU and system totals (Codex) | 8b14c332d |
 
 ### Review note for 100
 
@@ -205,3 +206,15 @@ only subsequent counts. Invalid PPI and SPI values were rejected.
 Both GIC versions passed with device-tree and ACPI discovery. The
 GICv3 test also observed the active and enable bits independently.
 No high interrupt was injected on physical hardware.
+
+### Review note for 107
+
+The AArch64 entry path discarded IDs above 255 before the per-CPU
+statistics call. Size the device-tree counters to match the interrupt
+table and count by virtual ID when mapped. Kernel-only interrupts
+remain part of the total, independently of scheme notifications.
+
+On six emulated cores the guest read /scheme/sys/irq and /scheme/sys/stat
+before and after injecting IRQs 223, 224, 255, 256 and 287. The individual
+counters in both views rose by exactly three for each IRQ. Tested on
+GICv3 with a device tree and GICv2 with ACPI.

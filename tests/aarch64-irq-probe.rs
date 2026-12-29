@@ -55,6 +55,18 @@ fn wait_host() {
     assert_eq!(reply.trim(), "go");
 }
 
+fn counts(id: u32) -> (usize, usize) {
+    let line = fs::read_to_string("/scheme/sys/irq").unwrap();
+    let count = line
+        .lines()
+        .find_map(|s| s.strip_prefix(&format!("{id}: ")))
+        .unwrap();
+    let stats = fs::read_to_string("/scheme/sys/stat").unwrap();
+    let irqs = stats.lines().find_map(|s| s.strip_prefix("IRQs ")).unwrap();
+    let field = irqs.split_whitespace().nth(id as usize + 1).unwrap();
+    (count.parse().unwrap(), field.parse().unwrap())
+}
+
 fn main() {
     let pins = match std::env::args().nth(1).as_deref() {
         Some("--qemu-v2") => true,
@@ -78,11 +90,13 @@ fn main() {
     }
     let barrier = (!pins).then(|| shared(dir, 286));
     for id in [223, 224, 255, 256, 287] {
+        let (scheme, hardware) = counts(id);
         let first = shared(dir, id);
         let second = shared(dir, id);
         assert!(request(dir, &format!("0,{},4", id - 32)).is_err());
         println!("PBP_IRQ_ARM {id}");
         let count = pending(&first);
+        assert_eq!(count, scheme + 1);
         assert_eq!(pending(&second), count);
         ack(&first, count);
         // The GICv2 pin is still asserted. On GICv3 the host pends a
@@ -115,6 +129,7 @@ fn main() {
         ack(&first, count + 2);
         drop(first);
         drop(third);
+        assert_eq!(counts(id), (scheme + 3, hardware + 3));
         println!("PBP_IRQ_CLOSED {id}");
         if let Some(b) = &barrier {
             ack(b, pending(b));

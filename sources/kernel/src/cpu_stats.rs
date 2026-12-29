@@ -4,9 +4,13 @@ use core::{
     sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering},
 };
 
-/// Number of times each Interrupt happened.
-// TODO: isn't this already tracked by the irq scheme?
-static IRQ_COUNT: [AtomicUsize; 256] = [const { AtomicUsize::new(0) }; 256];
+#[cfg(dtb)]
+const IRQ_SLOTS: usize = crate::dtb::irqchip::MAX_VIRQS;
+#[cfg(not(dtb))]
+const IRQ_SLOTS: usize = 256;
+
+/// Interrupts received, including IPIs and those handled in the kernel.
+static IRQ_COUNT: [AtomicUsize; IRQ_SLOTS] = [const { AtomicUsize::new(0) }; IRQ_SLOTS];
 /// Number of contexts that were created.
 // TODO: isn't this also already tracked?
 static CONTEXTS_COUNT: AtomicUsize = AtomicUsize::new(0);
@@ -132,8 +136,8 @@ impl CpuStats {
     /// This should be called in all [`crate::arch::interrupt:irq::eoi`],
     /// for all architectures.
     #[inline]
-    pub fn add_irq(&self, irq: u8) {
-        IRQ_COUNT[irq as usize].fetch_add(1, Ordering::Relaxed);
+    pub fn add_irq(&self, irq: impl Into<usize>) {
+        IRQ_COUNT[irq.into()].fetch_add(1, Ordering::Relaxed);
         // Since this is percpu, but allowed to be accessed readonly from the outside, fetch_add is
         // not needed.
         self.irq

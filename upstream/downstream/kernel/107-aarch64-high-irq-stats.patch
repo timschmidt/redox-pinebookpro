@@ -1,0 +1,68 @@
+diff --git a/src/arch/aarch64/interrupt/irq.rs b/src/arch/aarch64/interrupt/irq.rs
+index 0d4cc941bfbaa150a1730884bd69ff26fa91d259..1777a9966da9ef1ef721016b411b869577dc34de 100644
+--- a/src/arch/aarch64/interrupt/irq.rs
++++ b/src/arch/aarch64/interrupt/irq.rs
+@@ -3,7 +3,7 @@ use crate::{
+         device::{generic_timer, irqchip},
+         ipi,
+     },
+-    dtb::irqchip::IRQ_CHIP,
++    dtb::irqchip::{IRQ_CHIP, MAX_VIRQS},
+     sync::CleanLockToken,
+ };
+ 
+@@ -18,10 +18,9 @@ unsafe fn dispatch() {
+         return;
+     }
+     // Count it (/scheme/sys/stat "IRQs", the per-CPU irq field; vmstat's
+-    // "in"), as x86 does: by the number drivers use (the virq) where it has
+-    // one below 256, else the GIC ID (timer, IPIs).
+-    let index = virq.filter(|v| *v < 256).unwrap_or(hwirq as usize);
+-    if let Ok(index) = u8::try_from(index) {
++    // "in") by the number drivers use, or the GIC ID for unmapped IRQs.
++    let index = virq.unwrap_or(hwirq as usize);
++    if index < MAX_VIRQS {
+         PercpuBlock::current().stats.add_irq(index);
+     }
+     if ipi::handle(hwirq, raw_iar) {
+@@ -34,7 +33,7 @@ unsafe fn dispatch() {
+     }
+ 
+     if let Some(virq) = virq
+-        && virq < 1024
++        && virq < MAX_VIRQS
+     {
+         unsafe { IRQ_CHIP.trigger_virq(virq as u32, &mut token) };
+     } else {
+diff --git a/src/cpu_stats.rs b/src/cpu_stats.rs
+index 6a9b9f5610513bd492b212f2800b5cc747abfe4f..35a71e76f5920d2ce0c317a9e1c6eb758db46e6c 100644
+--- a/src/cpu_stats.rs
++++ b/src/cpu_stats.rs
+@@ -4,9 +4,13 @@ use core::{
+     sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering},
+ };
+ 
+-/// Number of times each Interrupt happened.
+-// TODO: isn't this already tracked by the irq scheme?
+-static IRQ_COUNT: [AtomicUsize; 256] = [const { AtomicUsize::new(0) }; 256];
++#[cfg(dtb)]
++const IRQ_SLOTS: usize = crate::dtb::irqchip::MAX_VIRQS;
++#[cfg(not(dtb))]
++const IRQ_SLOTS: usize = 256;
++
++/// Interrupts received, including IPIs and those handled in the kernel.
++static IRQ_COUNT: [AtomicUsize; IRQ_SLOTS] = [const { AtomicUsize::new(0) }; IRQ_SLOTS];
+ /// Number of contexts that were created.
+ // TODO: isn't this also already tracked?
+ static CONTEXTS_COUNT: AtomicUsize = AtomicUsize::new(0);
+@@ -132,8 +136,8 @@ impl CpuStats {
+     /// This should be called in all [`crate::arch::interrupt:irq::eoi`],
+     /// for all architectures.
+     #[inline]
+-    pub fn add_irq(&self, irq: u8) {
+-        IRQ_COUNT[irq as usize].fetch_add(1, Ordering::Relaxed);
++    pub fn add_irq(&self, irq: impl Into<usize>) {
++        IRQ_COUNT[irq.into()].fetch_add(1, Ordering::Relaxed);
+         // Since this is percpu, but allowed to be accessed readonly from the outside, fetch_add is
+         // not needed.
+         self.irq
