@@ -349,7 +349,10 @@ fn daemon_main(daemon: daemon::Daemon) -> ! {
     }
     power.init_lid(keys.lid_closed());
     power.set_typec(typec);
-    power.set_dptx_available(dt::pinebook_dptx(&fdt));
+    power.set_dptx_available(
+        dt::pinebook_dptx(&fdt),
+        dt::find_reg_by_compatible(&fdt, "rockchip,rk3399-vop-lit") == Some(0xff8f_0000),
+    );
     power.log_summary();
 
     let socket = match Socket::nonblock() {

@@ -1,0 +1,490 @@
+diff --git a/drivers/power/rk3399-powerd/src/dptx.rs b/drivers/power/rk3399-powerd/src/dptx.rs
+index b6e4851150b386fb6f920d187b0d71d4e0fbd678..4de20e8044782199047db51d5cca13f61eed2a11 100644
+--- a/drivers/power/rk3399-powerd/src/dptx.rs
++++ b/drivers/power/rk3399-powerd/src/dptx.rs
+@@ -7,6 +7,9 @@
+ 
+ use crate::mmio::Mmio;
+ 
++#[path = "dptx/panel.rs"]
++mod panel;
++
+ const CRU: usize = 0xff76_0000;
+ const GRF: usize = 0xff77_0000;
+ const PMU: usize = 0xff31_0000;
+@@ -66,6 +69,7 @@ pub struct Transmitter {
+     grf: Mmio,
+     saved: [u32; CLOCKS.len()],
+     hpd: Option<u32>,
++    panel: Option<panel::Panel>,
+     pub session: u64,
+ }
+ 
+@@ -85,6 +89,7 @@ impl Transmitter {
+         masked(&cru, GATE29, 0x10b8, 0);
+         let mut tx = Self {
+             hpd: None,
++            panel: None,
+             session,
+             cru,
+             grf,
+@@ -110,6 +115,32 @@ impl Transmitter {
+         Ok(tx)
+     }
+ 
++    pub fn describe(&self) -> String {
++        let mut text = format!("dp_session={}\ncore_mhz=100\n", self.session);
++        if let Some(panel) = &self.panel {
++            text.push_str(&panel.describe());
++        }
++        text
++    }
++
++    pub fn inspect_panel(&mut self) -> Result<(), String> {
++        if self.panel.is_some() {
++            return Err("panel already inspected".into());
++        }
++        self.panel = Some(panel::Panel::inspect(&self.cru)?);
++        Ok(())
++    }
++
++    pub fn mirror(&mut self, positive: u8) -> Result<(), String> {
++        if self.grf.r32(SOC26) & HPD != HPD {
++            return Err("HPD is low".into());
++        }
++        self.panel
++            .as_mut()
++            .ok_or("inspect panel first")?
++            .mirror(&self.cru, &self.grf, positive)
++    }
++
+     pub fn observe(&mut self, session: Option<u64>) {
+         if self.session != 0 && session != Some(self.session) {
+             self.session = 0;
+@@ -119,7 +150,12 @@ impl Transmitter {
+ 
+     /// The USB-C connector carries HPD in Status/Attention VDMs.
+     /// Forward it only once the driver has acquired the two PHY lanes.
+-    pub fn hpd(&self, high: bool) {
++    pub fn hpd(&mut self, high: bool) {
++        if !high {
++            if let Some(mut panel) = self.panel.take() {
++                panel.restore(&self.grf);
++            }
++        }
+         masked(&self.grf, SOC26, HPD, if high { HPD } else { 2 << 12 });
+     }
+ }
+diff --git a/drivers/power/rk3399-powerd/src/dptx/panel.rs b/drivers/power/rk3399-powerd/src/dptx/panel.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..14b1a33c02705d34837138709183c1039f88268a
+--- /dev/null
++++ b/drivers/power/rk3399-powerd/src/dptx/panel.rs
+@@ -0,0 +1,158 @@
++//! Fan out the existing VOPL raster to the Cadence transmitter. Do not
++//! program a scanout address, timing register, PLL or eDP control bit.
++
++use super::{masked, Mmio, PMU};
++
++const VOPL: usize = 0xff8f_0000;
++const SYS_CTRL: usize = 8;
++const DSP_CTRL0: usize = 0x10;
++const DSP_CTRL1: usize = 0x14;
++const DP_ENABLE: u32 = 1 << 11;
++const EDP_ENABLE: u32 = 1 << 14;
++const DP_POLARITY: u32 = 15 << 16;
++const GRF_SOC_CON9: usize = 0x6224;
++const VOP_LIT: u32 = 1 << 12;
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++struct Raster {
++    horizontal: u32,
++    vertical: u32,
++    pixel_khz: u32,
++}
++
++pub(super) struct Panel {
++    vop: Mmio,
++    raster: Raster,
++    // Values to restore. Preserve unrelated changes on both enable and release.
++    route: Option<(u32, u32, u32)>,
++}
++
++fn running(cru: &Mmio) -> Result<(), String> {
++    let pmu = Mmio::map(PMU, 0x100, false)?;
++    if (pmu.r32(0x14) | pmu.r32(0x18)) & (1 << 20) != 0
++        || cru.r32(0x328) & 0x2c00 != 0
++        || cru.r32(0x370) & 0xf0 != 0
++    {
++        return Err("VOPL domain or clocks unavailable".into());
++    }
++    Ok(())
++}
++
++/// Decode the live integer or fractional PLL and optional VOP1 fractional
++/// divider as one rational number. Round only the final kHz result.
++fn pixel_clock(cru: &Mmio) -> Option<u32> {
++    let src = cru.r32(0x1c8);
++    let pll = match (src >> 8) & 3 {
++        0 => 0xc0, // VPLL
++        1 => 0x60, // CPLL
++        _ => 0x80, // GPLL
++    };
++    let mode = cru.r32(pll + 12);
++    let con2 = cru.r32(pll + 8);
++    if mode & 0x301 != 0x100 || con2 & (1 << 31) == 0 {
++        return None;
++    }
++    let scale = 1u128 << 24;
++    let frac = if mode & 8 == 0 { con2 & 0xffffff } else { 0 };
++    let fb = u128::from(cru.r32(pll) & 0xfff) * scale + u128::from(frac);
++    let con1 = cru.r32(pll + 4);
++    let div = (con1 & 63) * ((con1 >> 8) & 7) * ((con1 >> 12) & 7);
++    let mut num = 24_000 * fb;
++    let mut denom = scale * u128::from(div) * u128::from((src & 255) + 1);
++    if src & (1 << 11) != 0 {
++        let ratio = cru.r32(0x2ac);
++        num *= u128::from(ratio >> 16);
++        denom *= u128::from(ratio & 65535);
++    }
++    u32::try_from((num + denom / 2).checked_div(denom)?).ok()
++}
++
++fn axis(vop: &Mmio, reg: usize, size: u32) -> Option<u32> {
++    let timing = vop.r32(reg);
++    let total = (timing >> 16) & 8191;
++    let pulse = timing & 8191;
++    let active = vop.r32(reg + 4);
++    let start = (active >> 16) & 8191;
++    let end = active & 8191;
++    (pulse > 0 && pulse < start && end < total && end == start + size).then_some(total)
++}
++
++impl Raster {
++    fn read(vop: &Mmio, cru: &Mmio) -> Option<Self> {
++        let control = vop.r32(SYS_CTRL);
++        let output = vop.r32(DSP_CTRL0);
++        if vop.r32(4) == 0
++            || control & (EDP_ENABLE | (1 << 22)) != EDP_ENABLE
++            || output & ((1 << 10) | (1 << 5) | (1 << 4)) != 0
++            || !matches!(output & 15, 0 | 15)
++        {
++            return None;
++        }
++        let pixel_khz = pixel_clock(cru)?;
++        let horizontal = axis(vop, 0x188, 1920)?;
++        let vertical = axis(vop, 0x190, 1080)?;
++        let pixels = u64::from(horizontal) * u64::from(vertical);
++        // Only mirror the running 1080p60 panel (allow 59.94 and clock rounding).
++        if (u64::from(pixel_khz) * 1000).abs_diff(60 * pixels) > pixels / 2 {
++            return None;
++        }
++        Some(Self {
++            horizontal,
++            vertical,
++            pixel_khz,
++        })
++    }
++}
++
++impl Panel {
++    pub(super) fn inspect(cru: &Mmio) -> Result<Self, String> {
++        running(cru)?;
++        let vop = Mmio::map(VOPL, 0x400, true)?;
++        let raster = Raster::read(&vop, cru).ok_or("expected active 1920x1080p60 eDP scanout")?;
++        Ok(Self {
++            vop,
++            raster,
++            route: None,
++        })
++    }
++
++    pub(super) fn describe(&self) -> String {
++        format!(
++            "htotal={}\nvtotal={}\npixel_khz={}\n",
++            self.raster.horizontal, self.raster.vertical, self.raster.pixel_khz
++        )
++    }
++
++    fn update(&self, enable: u32, polarity: u32) {
++        self.vop.w32(
++            DSP_CTRL1,
++            (self.vop.r32(DSP_CTRL1) & !DP_POLARITY) | polarity,
++        );
++        self.vop
++            .w32(SYS_CTRL, (self.vop.r32(SYS_CTRL) & !DP_ENABLE) | enable);
++        self.vop.w32(0, 1); // latch the two shadow registers on the next frame
++    }
++
++    pub(super) fn mirror(&mut self, cru: &Mmio, grf: &Mmio, positive: u8) -> Result<(), String> {
++        running(cru)?;
++        if positive > 3 || self.route.is_some() || Raster::read(&self.vop, cru) != Some(self.raster)
++        {
++            return Err("invalid or changed panel mode".into());
++        }
++        self.route = Some((
++            self.vop.r32(SYS_CTRL) & DP_ENABLE,
++            self.vop.r32(DSP_CTRL1) & DP_POLARITY,
++            grf.r32(GRF_SOC_CON9) & VOP_LIT,
++        ));
++        masked(grf, GRF_SOC_CON9, VOP_LIT, VOP_LIT);
++        self.update(DP_ENABLE, u32::from(positive) << 16);
++        Ok(())
++    }
++
++    pub(super) fn restore(&mut self, grf: &Mmio) {
++        if let Some((enable, polarity, select)) = self.route.take() {
++            self.update(enable, polarity);
++            masked(grf, GRF_SOC_CON9, VOP_LIT, select);
++        }
++    }
++}
+diff --git a/drivers/power/rk3399-powerd/src/main.rs b/drivers/power/rk3399-powerd/src/main.rs
+index 6c8817517beb1484ac7558e46e886b4afc0bd7f1..473951e816cebeec8c10722b00ffd5ba6adc196d 100644
+--- a/drivers/power/rk3399-powerd/src/main.rs
++++ b/drivers/power/rk3399-powerd/src/main.rs
+@@ -349,7 +349,10 @@ fn daemon_main(daemon: daemon::Daemon) -> ! {
+     }
+     power.init_lid(keys.lid_closed());
+     power.set_typec(typec);
+-    power.set_dptx_available(dt::pinebook_dptx(&fdt));
++    power.set_dptx_available(
++        dt::pinebook_dptx(&fdt),
++        dt::find_reg_by_compatible(&fdt, "rockchip,rk3399-vop-lit") == Some(0xff8f_0000),
++    );
+     power.log_summary();
+ 
+     let socket = match Socket::nonblock() {
+diff --git a/drivers/power/rk3399-powerd/src/scheme.rs b/drivers/power/rk3399-powerd/src/scheme.rs
+index a2c62d053d1e69501d87489e265d4061b9649231..a78217bda8aeaa1dc08abf5d0979e51d77e8460f 100644
+--- a/drivers/power/rk3399-powerd/src/scheme.rs
++++ b/drivers/power/rk3399-powerd/src/scheme.rs
+@@ -447,6 +447,7 @@ pub struct PowerScheme {
+     handles: HandleMap<Handle>,
+     root_id: Option<usize>,
+     dptx_available: bool,
++    vopl_available: bool,
+     dptx: Option<crate::dptx::Transmitter>,
+ }
+ 
+@@ -457,6 +458,7 @@ impl PowerScheme {
+             handles: HandleMap::new(),
+             root_id: None,
+             dptx_available: false,
++            vopl_available: false,
+             dptx: None,
+         }
+     }
+@@ -469,10 +471,7 @@ impl PowerScheme {
+                 Some(t) => t.text(),
+                 None => return Err(Error::new(ENODEV)),
+             },
+-            Kind::DisplayPort => {
+-                let tx = self.display_port()?;
+-                format!("dp_session={}\ncore_mhz=100\n", tx.session)
+-            }
++            Kind::DisplayPort => self.display_port()?.describe(),
+             Kind::Rtc => self.hw.rtc_text()?,
+             Kind::Thermal => self.hw.thermal_text()?,
+             Kind::Backlight => match self.hw.backlight.as_ref() {
+@@ -500,17 +499,19 @@ impl PowerScheme {
+         self.hw.thermal_check();
+     }
+ 
+-    pub fn set_dptx_available(&mut self, available: bool) {
++    pub fn set_dptx_available(&mut self, available: bool, vopl: bool) {
+         self.dptx_available = available;
++        self.vopl_available = vopl;
+     }
+ 
+     fn connected_session(&self) -> Option<u64> {
+         self.hw.typec.as_ref()?.display_session()
+     }
+ 
+-    fn display_port(&self) -> Result<&crate::dptx::Transmitter> {
+-        self.dptx.as_ref()
+-            .filter(|tx| tx.session != 0 && Some(tx.session) == self.connected_session())
++    fn display_port(&mut self) -> Result<&mut crate::dptx::Transmitter> {
++        let session = self.connected_session();
++        self.dptx.as_mut()
++            .filter(|tx| tx.session != 0 && Some(tx.session) == session)
+             .ok_or(Error::new(ENODEV))
+     }
+ 
+@@ -753,12 +754,21 @@ impl SchemeSync for PowerScheme {
+             return Err(Error::new(EACCES));
+         }
+         if h.kind == Kind::DisplayPort {
++            let vopl = self.vopl_available;
+             let tx = self.display_port()?;
+-            match buf.trim_ascii() {
+-                b"hpd" => tx.hpd(true),
+-                b"off" => tx.hpd(false),
++            let result = match buf.trim_ascii() {
++                b"hpd" => Ok(tx.hpd(true)),
++                b"off" => Ok(tx.hpd(false)),
++                b"panel" if vopl => tx.inspect_panel(),
++                [b'm', b'i', b'r', b'r', b'o', b'r', b' ', p @ b'0'..=b'3'] if vopl => {
++                    tx.mirror(*p - b'0')
++                }
+                 _ => return Err(Error::new(EINVAL)),
+-            }
++            };
++            result.map_err(|err| {
++                warn!("DisplayPort: {err}");
++                Error::new(EIO)
++            })?;
+             return Ok(buf.len());
+         }
+         if matches!(h.kind, Kind::Suspend | Kind::Freeze) && self.dptx.is_some() {
+diff --git a/drivers/power/rk3399-powerd/tests/dptx.rs b/drivers/power/rk3399-powerd/tests/dptx.rs
+index 99a2c0ccdfa556de7b8468d54feef5ccb6d79334..207a7e98269d12e20fad034b28e9481e0b4e3710 100644
+--- a/drivers/power/rk3399-powerd/tests/dptx.rs
++++ b/drivers/power/rk3399-powerd/tests/dptx.rs
+@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
+ const PMU: usize = 0xff31_0000;
+ const CRU: usize = 0xff76_0000;
+ const GRF: usize = 0xff77_0000;
++const VOP: usize = 0xff8f_0000;
+ 
+ #[derive(Default)]
+ struct Bus {
+@@ -28,7 +29,7 @@ mod mmio {
+ 
+     impl Mmio {
+         pub fn map(base: usize, len: usize, writable: bool) -> Result<Self, String> {
+-            assert!(matches!(base, PMU | CRU | GRF));
++            assert!(matches!(base, PMU | CRU | GRF | VOP));
+             assert_eq!(writable, base != PMU);
+             Ok(Self(base, len, writable))
+         }
+@@ -41,6 +42,16 @@ mod mmio {
+         pub fn w32(&self, offset: usize, value: u32) {
+             assert!(self.2);
+             let addr = self.0 + offset;
++            if self.0 == VOP {
++                assert!(matches!(offset, 0 | 8 | 0x14));
++                BUS.with_borrow_mut(|bus| {
++                    bus.writes.push((addr, value));
++                    if offset != 0 {
++                        bus.regs.insert(addr, value);
++                    }
++                });
++                return;
++            }
+             let mut mask = value >> 16;
+             assert_ne!(mask, 0);
+             assert_eq!(value & 0xffff & !mask, 0);
+@@ -148,3 +159,112 @@ fn failed_clock_readback_rolls_back() {
+         assert!(b.writes.iter().all(|(addr, _)| *addr < GRF));
+     });
+ }
++
++fn panel() {
++    prepare(0x80, 100);
++    BUS.with_borrow_mut(|b| {
++        b.regs.extend([
++            (VOP + 4, 0x03080000),
++            (VOP + 8, 0x4002),
++            (VOP + 0x10, 0),
++            (VOP + 0x14, 0x0a8f0101),
++            (GRF + 0x6224, 0x0220),
++            (VOP + 0x188, (2200 << 16) | 32),
++            (VOP + 0x18c, (232 << 16) | 2152),
++            (VOP + 0x190, (1125 << 16) | 5),
++            (VOP + 0x194, (42 << 16) | 1122),
++            (CRU + 0xc0, 99),
++            (CRU + 0xc4, 0x1202),
++            (CRU + 0xc8, 0x80000000),
++            (CRU + 0xcc, 0x108),
++            (CRU + 0x1c8, 3),
++        ])
++    });
++}
++
++#[test]
++fn mirror_latches_only_dp_output_and_restores_it_on_drop_or_disconnect() {
++    for detach in [false, true] {
++        panel();
++        let before = BUS.with_borrow(|b| b.regs.clone());
++        let mut tx = Transmitter::open(2).unwrap();
++        assert!(!tx.describe().contains("htotal="));
++        tx.inspect_panel().unwrap();
++        assert!(tx
++            .describe()
++            .contains("htotal=2200\nvtotal=1125\npixel_khz=148500"));
++        assert!(tx.mirror(3).is_err());
++        tx.hpd(true);
++        assert!(tx.mirror(4).is_err());
++        tx.mirror(3).unwrap();
++        assert!(tx.mirror(0).is_err());
++        assert_eq!(read(VOP + 8), 0x4802);
++        assert_eq!(read(VOP + 0x14), 0x0a830101);
++        assert_eq!(read(GRF + 0x6224), 0x1220);
++        if detach {
++            tx.observe(None);
++            assert_eq!(read(VOP + 8), 0x4002);
++            assert_eq!(read(GRF + 0x6224), 0x220);
++        }
++        drop(tx);
++        BUS.with_borrow(|b| {
++            assert_eq!(b.regs, before);
++            assert_eq!(b.writes.iter().filter(|w| **w == (VOP, 1)).count(), 2);
++        });
++    }
++}
++
++#[test]
++fn fractional_panel_clock_and_unrelated_changes_survive_teardown() {
++    panel();
++    BUS.with_borrow_mut(|b| {
++        b.regs
++            .extend([(CRU + 0x1c8, 0x800), (CRU + 0x2ac, (1 << 16) | 4)])
++    });
++    let mut tx = Transmitter::open(1).unwrap();
++    tx.inspect_panel().unwrap();
++    assert!(tx.describe().contains("pixel_khz=148500"));
++    tx.hpd(true);
++    tx.mirror(0).unwrap();
++    BUS.with_borrow_mut(|b| {
++        b.regs.extend([
++            (VOP + 8, 0x4806),
++            (VOP + 0x14, 0x0a800102),
++            (GRF + 0x6224, 0x1222),
++        ])
++    });
++    tx.hpd(false);
++    assert_eq!(read(VOP + 8), 0x4006);
++    assert_eq!(read(VOP + 0x14), 0x0a8f0102);
++    assert_eq!(read(GRF + 0x6224), 0x222);
++}
++
++#[test]
++fn inactive_unsafe_or_changed_panel_never_enables_the_display_route() {
++    for (addr, value) in [
++        (PMU + 0x18, 1 << 20),
++        (CRU + 0x328, 1 << 13),
++        (CRU + 0x370, 1 << 6),
++        (VOP + 4, 0),
++        (VOP + 8, 0),
++        (VOP + 8, 0x404002),
++        (VOP + 0x10, 1 << 10),
++        (VOP + 0x10, 13),
++        (VOP + 0x18c, 123),
++        (CRU + 0xc4, 0),
++        (CRU + 0xc8, 0),
++        (CRU + 0x1c8, 0x800),
++        (CRU + 0xc0, 4095),
++    ] {
++        panel();
++        let mut tx = Transmitter::open(1).unwrap();
++        tx.hpd(true);
++        tx.inspect_panel().unwrap();
++        BUS.with_borrow_mut(|b| b.regs.insert(addr, value));
++        assert!(tx.mirror(1).is_err());
++        drop(tx);
++        let mut tx = Transmitter::open(2).unwrap();
++        assert!(tx.inspect_panel().is_err());
++        BUS.with_borrow(|b| assert!(b.writes.iter().all(|w| w.0 < VOP && w.0 != GRF + 0x6224)));
++    }
++}

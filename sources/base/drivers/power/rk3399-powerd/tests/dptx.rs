@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 const PMU: usize = 0xff31_0000;
 const CRU: usize = 0xff76_0000;
 const GRF: usize = 0xff77_0000;
+const VOP: usize = 0xff8f_0000;
 
 #[derive(Default)]
 struct Bus {
@@ -28,7 +29,7 @@ mod mmio {
 
     impl Mmio {
         pub fn map(base: usize, len: usize, writable: bool) -> Result<Self, String> {
-            assert!(matches!(base, PMU | CRU | GRF));
+            assert!(matches!(base, PMU | CRU | GRF | VOP));
             assert_eq!(writable, base != PMU);
             Ok(Self(base, len, writable))
         }
@@ -41,6 +42,16 @@ mod mmio {
         pub fn w32(&self, offset: usize, value: u32) {
             assert!(self.2);
             let addr = self.0 + offset;
+            if self.0 == VOP {
+                assert!(matches!(offset, 0 | 8 | 0x14));
+                BUS.with_borrow_mut(|bus| {
+                    bus.writes.push((addr, value));
+                    if offset != 0 {
+                        bus.regs.insert(addr, value);
+                    }
+                });
+                return;
+            }
             let mut mask = value >> 16;
             assert_ne!(mask, 0);
             assert_eq!(value & 0xffff & !mask, 0);
@@ -147,4 +158,113 @@ fn failed_clock_readback_rolls_back() {
         assert_eq!(b.regs, before);
         assert!(b.writes.iter().all(|(addr, _)| *addr < GRF));
     });
+}
+
+fn panel() {
+    prepare(0x80, 100);
+    BUS.with_borrow_mut(|b| {
+        b.regs.extend([
+            (VOP + 4, 0x03080000),
+            (VOP + 8, 0x4002),
+            (VOP + 0x10, 0),
+            (VOP + 0x14, 0x0a8f0101),
+            (GRF + 0x6224, 0x0220),
+            (VOP + 0x188, (2200 << 16) | 32),
+            (VOP + 0x18c, (232 << 16) | 2152),
+            (VOP + 0x190, (1125 << 16) | 5),
+            (VOP + 0x194, (42 << 16) | 1122),
+            (CRU + 0xc0, 99),
+            (CRU + 0xc4, 0x1202),
+            (CRU + 0xc8, 0x80000000),
+            (CRU + 0xcc, 0x108),
+            (CRU + 0x1c8, 3),
+        ])
+    });
+}
+
+#[test]
+fn mirror_latches_only_dp_output_and_restores_it_on_drop_or_disconnect() {
+    for detach in [false, true] {
+        panel();
+        let before = BUS.with_borrow(|b| b.regs.clone());
+        let mut tx = Transmitter::open(2).unwrap();
+        assert!(!tx.describe().contains("htotal="));
+        tx.inspect_panel().unwrap();
+        assert!(tx
+            .describe()
+            .contains("htotal=2200\nvtotal=1125\npixel_khz=148500"));
+        assert!(tx.mirror(3).is_err());
+        tx.hpd(true);
+        assert!(tx.mirror(4).is_err());
+        tx.mirror(3).unwrap();
+        assert!(tx.mirror(0).is_err());
+        assert_eq!(read(VOP + 8), 0x4802);
+        assert_eq!(read(VOP + 0x14), 0x0a830101);
+        assert_eq!(read(GRF + 0x6224), 0x1220);
+        if detach {
+            tx.observe(None);
+            assert_eq!(read(VOP + 8), 0x4002);
+            assert_eq!(read(GRF + 0x6224), 0x220);
+        }
+        drop(tx);
+        BUS.with_borrow(|b| {
+            assert_eq!(b.regs, before);
+            assert_eq!(b.writes.iter().filter(|w| **w == (VOP, 1)).count(), 2);
+        });
+    }
+}
+
+#[test]
+fn fractional_panel_clock_and_unrelated_changes_survive_teardown() {
+    panel();
+    BUS.with_borrow_mut(|b| {
+        b.regs
+            .extend([(CRU + 0x1c8, 0x800), (CRU + 0x2ac, (1 << 16) | 4)])
+    });
+    let mut tx = Transmitter::open(1).unwrap();
+    tx.inspect_panel().unwrap();
+    assert!(tx.describe().contains("pixel_khz=148500"));
+    tx.hpd(true);
+    tx.mirror(0).unwrap();
+    BUS.with_borrow_mut(|b| {
+        b.regs.extend([
+            (VOP + 8, 0x4806),
+            (VOP + 0x14, 0x0a800102),
+            (GRF + 0x6224, 0x1222),
+        ])
+    });
+    tx.hpd(false);
+    assert_eq!(read(VOP + 8), 0x4006);
+    assert_eq!(read(VOP + 0x14), 0x0a8f0102);
+    assert_eq!(read(GRF + 0x6224), 0x222);
+}
+
+#[test]
+fn inactive_unsafe_or_changed_panel_never_enables_the_display_route() {
+    for (addr, value) in [
+        (PMU + 0x18, 1 << 20),
+        (CRU + 0x328, 1 << 13),
+        (CRU + 0x370, 1 << 6),
+        (VOP + 4, 0),
+        (VOP + 8, 0),
+        (VOP + 8, 0x404002),
+        (VOP + 0x10, 1 << 10),
+        (VOP + 0x10, 13),
+        (VOP + 0x18c, 123),
+        (CRU + 0xc4, 0),
+        (CRU + 0xc8, 0),
+        (CRU + 0x1c8, 0x800),
+        (CRU + 0xc0, 4095),
+    ] {
+        panel();
+        let mut tx = Transmitter::open(1).unwrap();
+        tx.hpd(true);
+        tx.inspect_panel().unwrap();
+        BUS.with_borrow_mut(|b| b.regs.insert(addr, value));
+        assert!(tx.mirror(1).is_err());
+        drop(tx);
+        let mut tx = Transmitter::open(2).unwrap();
+        assert!(tx.inspect_panel().is_err());
+        BUS.with_borrow(|b| assert!(b.writes.iter().all(|w| w.0 < VOP && w.0 != GRF + 0x6224)));
+    }
 }

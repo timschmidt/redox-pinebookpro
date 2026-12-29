@@ -447,6 +447,7 @@ pub struct PowerScheme {
     handles: HandleMap<Handle>,
     root_id: Option<usize>,
     dptx_available: bool,
+    vopl_available: bool,
     dptx: Option<crate::dptx::Transmitter>,
 }
 
@@ -457,6 +458,7 @@ impl PowerScheme {
             handles: HandleMap::new(),
             root_id: None,
             dptx_available: false,
+            vopl_available: false,
             dptx: None,
         }
     }
@@ -469,10 +471,7 @@ impl PowerScheme {
                 Some(t) => t.text(),
                 None => return Err(Error::new(ENODEV)),
             },
-            Kind::DisplayPort => {
-                let tx = self.display_port()?;
-                format!("dp_session={}\ncore_mhz=100\n", tx.session)
-            }
+            Kind::DisplayPort => self.display_port()?.describe(),
             Kind::Rtc => self.hw.rtc_text()?,
             Kind::Thermal => self.hw.thermal_text()?,
             Kind::Backlight => match self.hw.backlight.as_ref() {
@@ -500,17 +499,19 @@ impl PowerScheme {
         self.hw.thermal_check();
     }
 
-    pub fn set_dptx_available(&mut self, available: bool) {
+    pub fn set_dptx_available(&mut self, available: bool, vopl: bool) {
         self.dptx_available = available;
+        self.vopl_available = vopl;
     }
 
     fn connected_session(&self) -> Option<u64> {
         self.hw.typec.as_ref()?.display_session()
     }
 
-    fn display_port(&self) -> Result<&crate::dptx::Transmitter> {
-        self.dptx.as_ref()
-            .filter(|tx| tx.session != 0 && Some(tx.session) == self.connected_session())
+    fn display_port(&mut self) -> Result<&mut crate::dptx::Transmitter> {
+        let session = self.connected_session();
+        self.dptx.as_mut()
+            .filter(|tx| tx.session != 0 && Some(tx.session) == session)
             .ok_or(Error::new(ENODEV))
     }
 
@@ -753,12 +754,21 @@ impl SchemeSync for PowerScheme {
             return Err(Error::new(EACCES));
         }
         if h.kind == Kind::DisplayPort {
+            let vopl = self.vopl_available;
             let tx = self.display_port()?;
-            match buf.trim_ascii() {
-                b"hpd" => tx.hpd(true),
-                b"off" => tx.hpd(false),
+            let result = match buf.trim_ascii() {
+                b"hpd" => Ok(tx.hpd(true)),
+                b"off" => Ok(tx.hpd(false)),
+                b"panel" if vopl => tx.inspect_panel(),
+                [b'm', b'i', b'r', b'r', b'o', b'r', b' ', p @ b'0'..=b'3'] if vopl => {
+                    tx.mirror(*p - b'0')
+                }
                 _ => return Err(Error::new(EINVAL)),
-            }
+            };
+            result.map_err(|err| {
+                warn!("DisplayPort: {err}");
+                Error::new(EIO)
+            })?;
             return Ok(buf.len());
         }
         if matches!(h.kind, Kind::Suspend | Kind::Freeze) && self.dptx.is_some() {

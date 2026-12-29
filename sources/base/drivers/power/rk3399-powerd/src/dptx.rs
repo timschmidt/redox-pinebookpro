@@ -7,6 +7,9 @@
 
 use crate::mmio::Mmio;
 
+#[path = "dptx/panel.rs"]
+mod panel;
+
 const CRU: usize = 0xff76_0000;
 const GRF: usize = 0xff77_0000;
 const PMU: usize = 0xff31_0000;
@@ -66,6 +69,7 @@ pub struct Transmitter {
     grf: Mmio,
     saved: [u32; CLOCKS.len()],
     hpd: Option<u32>,
+    panel: Option<panel::Panel>,
     pub session: u64,
 }
 
@@ -85,6 +89,7 @@ impl Transmitter {
         masked(&cru, GATE29, 0x10b8, 0);
         let mut tx = Self {
             hpd: None,
+            panel: None,
             session,
             cru,
             grf,
@@ -110,6 +115,32 @@ impl Transmitter {
         Ok(tx)
     }
 
+    pub fn describe(&self) -> String {
+        let mut text = format!("dp_session={}\ncore_mhz=100\n", self.session);
+        if let Some(panel) = &self.panel {
+            text.push_str(&panel.describe());
+        }
+        text
+    }
+
+    pub fn inspect_panel(&mut self) -> Result<(), String> {
+        if self.panel.is_some() {
+            return Err("panel already inspected".into());
+        }
+        self.panel = Some(panel::Panel::inspect(&self.cru)?);
+        Ok(())
+    }
+
+    pub fn mirror(&mut self, positive: u8) -> Result<(), String> {
+        if self.grf.r32(SOC26) & HPD != HPD {
+            return Err("HPD is low".into());
+        }
+        self.panel
+            .as_mut()
+            .ok_or("inspect panel first")?
+            .mirror(&self.cru, &self.grf, positive)
+    }
+
     pub fn observe(&mut self, session: Option<u64>) {
         if self.session != 0 && session != Some(self.session) {
             self.session = 0;
@@ -119,7 +150,12 @@ impl Transmitter {
 
     /// The USB-C connector carries HPD in Status/Attention VDMs.
     /// Forward it only once the driver has acquired the two PHY lanes.
-    pub fn hpd(&self, high: bool) {
+    pub fn hpd(&mut self, high: bool) {
+        if !high {
+            if let Some(mut panel) = self.panel.take() {
+                panel.restore(&self.grf);
+            }
+        }
         masked(&self.grf, SOC26, HPD, if high { HPD } else { 2 << 12 });
     }
 }

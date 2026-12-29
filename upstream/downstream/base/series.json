@@ -1,6 +1,6 @@
 {
   "base": "9aa20b1a39cdbc55b7db23a798ef16e97ea1a198",
-  "tree": "18a86d078968dd15034d5b33b3b539d7522dc808",
+  "tree": "0643258ffb4ac98545de50e35edfee76cc758e7a",
   "patches": [
     {
       "file": "001-hwd-only-start-pcid-when-the-device-tree-has-an-ecam-pci-host.patch",
@@ -2096,6 +2096,12 @@
       "file": "344-rk3399-display-probe.patch",
       "source": [
         "72309ee75e6ddf37fcfde23ecadaf99ab956465a"
+      ]
+    },
+    {
+      "file": "345-powerd-vopl-mirror.patch",
+      "source": [
+        "f329e29a3d6d9c176e6591cb0794d5db544e8e77"
       ]
     }
   ]

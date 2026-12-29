@@ -112,3 +112,26 @@ then requires `ENODEV` at the missing power service. A disposable copy
 of the clean minimal system with the driver and firmware passed. The
 host tests exercise the mailbox and lane logic using simulated replies.
 Neither test runs the firmware on an RK3399.
+
+## Sharing the internal display
+
+Only the power service changes the display routing. It already owns
+panel restore. On a connected transmitter handle, `panel` inspects the
+live VOPL window and adds `htotal`, `vtotal` and `pixel_khz` to its
+status. It requires a running 1920×1080 progressive RGB panel at
+59.5–60.5 Hz. The clock comes from the live VOP1 source, PLL parameters
+and integer or fractional divider. A stopped clock, sleeping domain,
+invalid timing or disabled VOPL device blocks the request.
+
+With HPD high, `mirror N` checks the raster again and gates the same
+pixel stream to DisplayPort. N is a two-bit positive sync mask with
+horizontal in bit 0 and vertical in bit 1. The driver updates only
+GRF_SOC_CON9 bit 12 (select VOPL), VOP_DSP_CTRL1 bits 19–16 (DP
+polarity), VOP_SYS_CTRL bit 11 (DP enable) and the frame latch.
+Framebuffer addresses, eDP timing, clocks and scanout ownership stay
+unchanged. An `off` command, HPD loss, invalid session or last close
+restores the original fields while preserving unrelated changes.
+See the [VOP Lite register definitions in the RK3399 TRM, part 3](https://rockchip.fr/Rockchip%20RK3399%20TRM%20V1.1%20Part3.pdf#page=179)
+and the [output masks](https://github.com/torvalds/linux/blob/666539eecdf4db623f5e3c3e55cf9f2dfad24aa4/drivers/gpu/drm/rockchip/rockchip_vop_reg.c#L907-L922).
+These are driver-to-driver writes on one file description. Separate
+shell redirections would close the lease between commands.

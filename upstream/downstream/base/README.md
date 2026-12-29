@@ -349,6 +349,7 @@ Base `9aa20b1a39cdbc55b7db23a798ef16e97ea1a198`. [Replay manifest](series.json).
 | [342](342-powerd-register-mappings.patch) | Bound the lifetime of RK3399 register windows (Codex) | 144764260 |
 | [343](343-powerd-dptx.patch) | Control Cadence DisplayPort clocks through the power scheme (Codex) | 1a681936c |
 | [344](344-rk3399-display-probe.patch) | Probe the RK3399 transmitter and train the USB-C display link (Codex) | 72309ee75 |
+| [345](345-powerd-vopl-mirror.patch) | Borrow VOP Lite scanout for a connected DP client (Codex) | f329e29a3 |
 
 ### Review note for 298
 
@@ -889,3 +890,7 @@ Please review power/displayport and its ownership of CRU and GRF fields. The tra
 ### Review note for 344
 
 Please review the firmware ABI checks and separation from USB-C power policy. The driver is installed on AArch64 and runs only on explicit request. It needs the two preceding scheme interfaces and the separate rk3399-dptx-firmware recipe. Host register tests pass. The AArch64 binary validated the packaged firmware and stopped at the absent power service on six-CPU QEMU virt. Real hardware EDID and link training remain unverified.
+
+### Review note for 345
+
+Please review the VOPL output masks and clock decoder. The service already owns panel restore. This extends the displayport lease with panel inspection and optional output routing. No framebuffer or timing register is written. Cross-built and exercised on simulated registers including interrupted teardown. Real output and panel continuity tests are outstanding.
