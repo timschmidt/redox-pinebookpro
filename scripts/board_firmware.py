@@ -104,13 +104,17 @@ def source_inputs(cache, offline):
         raise ValueError(f"Incomplete firmware input cache {cache}")
     with prefix.open("rb") as f:
         loader, factory = extract(f.read(PREFIX_SIZE + 1))
+    return loader, factory, *tfa_sources(cache, offline)
+
+
+def tfa_sources(cache, offline):
     source = repository(cache, "tf-a-v2.16.0", TFA, REVISION, offline)
     dtc = repository(cache, "dtc", DTC, DTC_REVISION, offline)
     gitlink = subprocess.check_output(
         ["git", "-C", source, "rev-parse", f"{REVISION}:contrib/dtc"], text=True)
     if gitlink.strip() != DTC_REVISION:
         raise ValueError("TF-A submodule differs from pinned dtc")
-    return loader, factory, source, dtc
+    return source, dtc
 
 
 def compile_bl31(tree, build_dir, env, *, trace=False):

@@ -166,3 +166,35 @@ matched both archived artifacts byte for byte on 2026-12-29. The SHA-256
 of the ELF includes non-loaded sections. The FIT check is decisive for
 the bytes that reach the board. If it fails, inspect the toolchain,
 build banner, program headers and DTB before proceeding.
+
+## QEMU virt EL3 firmware
+
+For the six-CPU suspend regression, build a separate QEMU boot ROM.
+**Never install this virtual-machine ROM on the laptop.** It runs TF-A
+at EL3 on QEMU virt with GICv3 and passes control to EDK2 at EL2.
+Ordinary QEMU boots in this repository use EDK2 alone.
+
+Use a prepared Redox cross compiler, host C compiler, make, dtc,
+OpenSSL development headers, libarchive's `bsdtar`, curl, tar and Git.
+
+```sh
+scripts/qemu_firmware.py --redox .build/reproduction/redox \
+    --output .build/qemu-el3
+sha256sum .build/qemu-el3/flash.bin
+```
+
+The builder shares the TF-A and dtc source pins with the board
+builder. It downloads the [Fedora 43 edk2-aarch64 RPM](https://dl.fedoraproject.org/pub/fedora/linux/updates/43/Everything/x86_64/Packages/e/edk2-aarch64-20260812-6.fc43.noarch.rpm),
+checks the archive and extracts only `QEMU_EFI.kernel.fd`. This
+kernel-mode variant is the BL33 payload in the
+[TF-A QEMU secure flash layout](https://trustedfirmware-a.readthedocs.io/en/latest/plat/qemu.html).
+The script places BL1 at zero and the firmware image package at
+0x40000, then checks the resulting ROM against SHA-256
+`f4a76c6ce5d50766f7408f405af06c1c5d2933d1b46066e6ac04b7628d991c68`.
+The output includes `firmware.json` with all source identifiers.
+An empty-cache build and an offline rebuild produced identical bytes.
+
+For another build use a new output directory and `--offline` with
+the same cache. Either the checked RPM or the exact extracted
+`QEMU_EFI.kernel.fd` may be placed in `.build/firmware-inputs` in
+advance. No board firmware files are needed for this test.
