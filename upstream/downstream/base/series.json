@@ -1,6 +1,6 @@
 {
   "base": "9aa20b1a39cdbc55b7db23a798ef16e97ea1a198",
-  "tree": "18b232449ae13cf237da1c2ac775d465520616c5",
+  "tree": "93d65570a9d7f4fa29845555c831c185f8365c65",
   "patches": [
     {
       "file": "001-hwd-only-start-pcid-when-the-device-tree-has-an-ecam-pci-host.patch",
@@ -1928,6 +1928,12 @@
       "file": "316-powerd-partial-resume.patch",
       "source": [
         "1d904ffedb6a439e7bae5be474bddf661a8f7f0b"
+      ]
+    },
+    {
+      "file": "317-powerd-light-sleep.patch",
+      "source": [
+        "d2cd8a296f835f6f699f0baca1e27fdc0a7b63a3"
       ]
     }
   ]

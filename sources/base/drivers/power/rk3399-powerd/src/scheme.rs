@@ -8,6 +8,7 @@
 //! - `/scheme/power/thermal`  `cpu_milli_c=N`, `critical_milli_c=N`, `guard_checks=N`
 //! - `/scheme/power/backlight` `brightness=0..100`; root may write a percentage
 //! - `/scheme/power/typec`    root may write `replug`, `pd-sink` or `pd-off`
+//! - `/scheme/power/freeze` write `timeout=N` for 1–10 seconds of light sleep (root only)
 //! - `/scheme/power/poweroff` write `1` (root only) to power the board off
 //!
 //! File contents are generated when a handle is opened and regenerated on
@@ -239,6 +240,35 @@ impl Hw {
         Ok(())
     }
 
+    /// Briefly idle with a dark backlight. GPIO and the generic timer
+    /// remain powered. Leave USB, panel registers and the RTC alone.
+    fn freeze(&mut self, request: crate::wake::Freeze) -> Result<()> {
+        let file = crate::FREEZE.get().ok_or(Error::new(ENODEV))?;
+        let wake = self.wake.as_mut().ok_or(Error::new(ENODEV))?;
+        let (armed, command) = wake.freeze(request).map_err(|err| {
+            warn!("cannot prepare light sleep: {err}");
+            Error::new(EIO)
+        })?;
+        let brightness = self.backlight.as_ref().map(|b| {
+            let level = b.get();
+            b.set(0);
+            level
+        });
+        let result = if armed.released() {
+            crate::kernel_suspend(file, command.as_bytes())
+        } else {
+            Err(std::io::Error::from_raw_os_error(EBUSY))
+        };
+        // A press while entering idle is a wake request, including if
+        // the kernel aborted the wait. Do not treat it as a shutdown.
+        crate::note_resume();
+        drop(armed);
+        if let (Some(b), Some(level)) = (self.backlight.as_ref(), brightness) {
+            b.set(level);
+        }
+        result.map_err(|err| Error::new(err.raw_os_error().unwrap_or(EIO)))
+    }
+
     /// Suspend to RAM (`mem`, optionally followed by `edge` or `debounce`
     /// for the power key interrupt, `timeout=1` through `timeout=31`
     /// for a PMU wake timer in seconds, `rails-off` (test aid, see
@@ -247,10 +277,8 @@ impl Hw {
     /// system clock from the RTC afterwards (the CPU counters stop while
     /// suspended).
     fn suspend(&mut self, arg: &[u8]) -> Result<()> {
+        let file = crate::SUSPEND.get().ok_or(Error::new(ENODEV))?;
         let request = crate::wake::Request::parse(arg).ok_or(Error::new(EINVAL))?;
-        if crate::SUSPEND.get().is_none() {
-            return Err(Error::new(ENODEV));
-        }
         let pmic = self.pmic.as_ref().ok_or(Error::new(ENODEV))?;
         let wake = self.wake.as_mut().ok_or(Error::new(ENODEV))?;
         let armed = wake.arm(request.mode, request.timeout).map_err(|err| {
@@ -285,7 +313,7 @@ impl Hw {
         }
         let result = if armed.released() {
             info!("suspending");
-            crate::kernel_suspend(request.kernel)
+            crate::kernel_suspend(file, request.kernel)
         } else {
             Err(std::io::Error::from_raw_os_error(EBUSY))
         };
@@ -380,6 +408,7 @@ enum Kind {
     Pmic,
     Poweroff,
     Suspend,
+    Freeze,
     Typec,
 }
 
@@ -392,6 +421,7 @@ const FILES: &[(&str, Kind)] = &[
     ("poweroff", Kind::Poweroff),
     ("rtc", Kind::Rtc),
     ("suspend", Kind::Suspend),
+    ("freeze", Kind::Freeze),
     ("thermal", Kind::Thermal),
     ("typec", Kind::Typec),
 ];
@@ -439,7 +469,7 @@ impl PowerScheme {
                 let pmic = self.hw.pmic.as_ref().ok_or(Error::new(ENODEV))?;
                 pmic.chip.dump(&pmic.i2c).map_err(|_| Error::new(EIO))?
             }
-            Kind::Root | Kind::Poweroff | Kind::Suspend => String::new(),
+            Kind::Root | Kind::Poweroff | Kind::Suspend | Kind::Freeze => String::new(),
         };
         Ok(text.into_bytes())
     }
@@ -592,7 +622,7 @@ impl SchemeSync for PowerScheme {
             }
             let accmode = flags & O_ACCMODE;
             match kind {
-                Kind::Poweroff | Kind::Suspend => {
+                Kind::Poweroff | Kind::Suspend | Kind::Freeze => {
                     if accmode != O_WRONLY || ctx.uid != 0 {
                         return Err(Error::new(EACCES));
                     }
@@ -638,7 +668,7 @@ impl SchemeSync for PowerScheme {
         }
         match kind {
             Kind::Root => return Err(Error::new(EISDIR)),
-            Kind::Poweroff => return Err(Error::new(EBADF)),
+            Kind::Poweroff | Kind::Suspend | Kind::Freeze => return Err(Error::new(EBADF)),
             _ => {}
         }
         if offset == 0 {
@@ -663,7 +693,7 @@ impl SchemeSync for PowerScheme {
         ctx: &CallerCtx,
     ) -> Result<usize> {
         let h = self.handles.get(id)?;
-        if h.stat || !matches!(h.kind, Kind::Poweroff | Kind::Rtc | Kind::Backlight | Kind::Suspend | Kind::Typec) {
+        if h.stat || !matches!(h.kind, Kind::Poweroff | Kind::Rtc | Kind::Backlight | Kind::Suspend | Kind::Freeze | Kind::Typec) {
             return Err(Error::new(EBADF));
         }
         if ctx.uid != 0 {
@@ -699,6 +729,11 @@ impl SchemeSync for PowerScheme {
             })?;
             return Ok(buf.len());
         }
+        if h.kind == Kind::Freeze {
+            let request = crate::wake::Freeze::parse(buf).ok_or(Error::new(EINVAL))?;
+            self.hw.freeze(request)?;
+            return Ok(buf.len());
+        }
         if h.kind == Kind::Suspend {
             self.hw.suspend(buf.trim_ascii())?;
             return Ok(buf.len());
@@ -725,7 +760,7 @@ impl SchemeSync for PowerScheme {
         let h = self.handles.get(id)?;
         match h.kind {
             Kind::Root => stat.st_mode = MODE_DIR | 0o555,
-            Kind::Poweroff | Kind::Suspend => stat.st_mode = MODE_FILE | 0o200,
+            Kind::Poweroff | Kind::Suspend | Kind::Freeze => stat.st_mode = MODE_FILE | 0o200,
             Kind::Rtc | Kind::Backlight | Kind::Typec => stat.st_mode = MODE_FILE | 0o644,
             _ => stat.st_mode = MODE_FILE | 0o444,
         }

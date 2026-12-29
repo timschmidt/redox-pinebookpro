@@ -59,6 +59,22 @@ pub struct Request {
     pub kernel: &'static [u8],
 }
 
+/// Light sleep keeps the PMU and the power rails in their running state.
+/// Only the driver supplies the interrupt, from the bank it already owns.
+pub struct Freeze(u8);
+
+impl Freeze {
+    pub fn parse(arg: &[u8]) -> Option<Self> {
+        let mut words = std::str::from_utf8(arg).ok()?.split_ascii_whitespace();
+        let value = words.next()?.strip_prefix("timeout=")?;
+        if words.next().is_some() || !value.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let seconds = value.parse().ok()?;
+        (1..=10).contains(&seconds).then_some(Self(seconds))
+    }
+}
+
 impl Request {
     /// Validate the whole write before changing any hardware. Only pass
     /// the kernel the arguments it consumes, including the board's LEDs.
@@ -232,6 +248,7 @@ pub struct Wake {
     pmu: Mmio,
     // Keep the existing GPIO bank interrupt route as well.
     irq: Option<File>,
+    spi: Option<u32>,
 }
 
 const KEY_REGS: [usize; 5] = [INTMASK, INTTYPE_LEVEL, INT_POLARITY, DEBOUNCE, INTEN];
@@ -239,17 +256,17 @@ const KEY_REGS: [usize; 5] = [INTMASK, INTTYPE_LEVEL, INT_POLARITY, DEBOUNCE, IN
 pub struct Armed<'a> {
     gpio0: &'a Mmio,
     irq: Option<&'a mut File>,
-    _edge: PmuEdge<'a>,
+    _edge: Option<PmuEdge<'a>>,
     _timeout: Option<ArmedTimeout<'a>>,
     saved: [u32; KEY_REGS.len()],
     led: u32,
 }
 
 impl Wake {
-    /// `irq_path` is GPIO0's interrupt (from the device tree); it must be
-    /// opened before powerd enters the null namespace.
-    pub fn new(irq_path: Option<String>) -> Result<Self, String> {
-        let irq = irq_path.and_then(|path| {
+    /// Open GPIO0's interrupt before entering the null namespace.
+    pub fn new(route: Option<(String, Option<u32>)>) -> Result<Self, String> {
+        let spi = route.as_ref().and_then(|r| r.1);
+        let irq = route.and_then(|(path, _)| {
             use std::os::unix::fs::OpenOptionsExt;
             std::fs::OpenOptions::new()
                 .read(true)
@@ -265,6 +282,7 @@ impl Wake {
             gpio0: Mmio::map(GPIO0_BASE, 0x100, true)?,
             pmu: Mmio::map(PMU_BASE, 0x100, true)?,
             irq,
+            spi,
         })
     }
 
@@ -273,11 +291,30 @@ impl Wake {
         mode: KeyMode,
         timeout: Option<Timeout>,
     ) -> Result<Armed<'_>, &'static str> {
+        self.arm_key(mode, true, timeout)
+    }
+
+    pub fn freeze(&mut self, request: Freeze) -> Result<(Armed<'_>, String), &'static str> {
+        let spi = self.spi.filter(|_| self.irq.is_some()).ok_or("GPIO0 SPI unavailable")?;
+        let command = format!("timeout={} wake-spi={spi}", request.0);
+        let armed = self.arm_key(KeyMode::Edge, false, None)?;
+        Ok((armed, command))
+    }
+
+    fn arm_key(
+        &mut self,
+        mode: KeyMode,
+        deep: bool,
+        timeout: Option<Timeout>,
+    ) -> Result<Armed<'_>, &'static str> {
         let g = &self.gpio0;
+        if !released(g) {
+            return Err("GPIO0_A5 must be a released active-low input");
+        }
         let mut armed = Armed {
             gpio0: g,
             irq: self.irq.as_mut(),
-            _edge: PmuEdge::arm(&self.pmu, g)?,
+            _edge: deep.then(|| PmuEdge::arm(&self.pmu, g)).transpose()?,
             _timeout: timeout.map(|t| t.arm(&self.pmu)).transpose()?,
             saved: KEY_REGS.map(|off| g.r32(off)),
             led: g.r32(SWPORTA_DR),
@@ -295,6 +332,12 @@ impl Wake {
         g.w32(PORTA_EOI, POWER_KEY);
         replace(g, INTMASK, POWER_KEY, 0);
         replace(g, INTEN, POWER_KEY, POWER_KEY);
+        if g.r32(INTEN) & POWER_KEY == 0 || g.r32(INTMASK) & POWER_KEY != 0
+            || g.r32(INTTYPE_LEVEL) & POWER_KEY != edge || g.r32(INT_POLARITY) & POWER_KEY != 0
+            || g.r32(DEBOUNCE) & POWER_KEY != debounce
+        {
+            return Err("GPIO0_A5 interrupt configuration did not latch");
+        }
         armed.ack_irq();
         replace(g, SWPORTA_DR, LED_GREEN, 0);
         Ok(armed)

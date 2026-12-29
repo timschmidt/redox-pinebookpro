@@ -340,7 +340,7 @@ fn daemon_main(daemon: daemon::Daemon) -> ! {
             display::Display::new()
                 .inspect_err(|err| warn!("display: {err}"))
                 .ok(),
-            wake::Wake::new(dt::gpio_bank_irq_path(&fdt, wake::GPIO0_BASE))
+            wake::Wake::new(dt::gpio_bank_irq(&fdt, wake::GPIO0_BASE))
                 .inspect_err(|err| warn!("wake: {err}"))
                 .ok(),
         );
@@ -374,11 +374,13 @@ fn daemon_main(daemon: daemon::Daemon) -> ! {
         }
         Err(err) => warn!("cannot open /scheme/sys/update_time_offset: {err}"),
     }
-    match std::fs::OpenOptions::new().write(true).open("/scheme/sys/suspend") {
-        Ok(file) => {
-            let _ = SUSPEND.set(file);
+    for (path, handle) in [("/scheme/sys/suspend", &SUSPEND), ("/scheme/sys/freeze", &FREEZE)] {
+        match std::fs::OpenOptions::new().write(true).open(path) {
+            Ok(file) => {
+                let _ = handle.set(file);
+            }
+            Err(err) => info!("cannot open {path}: {err}"),
         }
-        Err(err) => info!("no system suspend: {err}"),
     }
 
     // Power the board off when the kernel stops (`shutdown`): the firmware's
@@ -677,11 +679,11 @@ fn just_resumed() -> bool {
 /// `/scheme/sys/suspend`, opened before entering the null namespace.
 static SUSPEND: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
 
-pub(crate) fn kernel_suspend(arg: &[u8]) -> std::io::Result<()> {
+// Never send a freeze request through an older kernel's suspend file.
+static FREEZE: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
+
+pub(crate) fn kernel_suspend(mut file: &std::fs::File, arg: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
-    let mut file = SUSPEND
-        .get()
-        .ok_or_else(|| std::io::Error::from_raw_os_error(syscall::ENODEV))?;
     // One write: every write suspends, and kernels before 3affaa7 report
     // 0 bytes written, which write_all would answer with a second suspend.
     file.write(arg).map(|_| ())

@@ -1,0 +1,343 @@
+diff --git a/drivers/power/rk3399-powerd/src/dt.rs b/drivers/power/rk3399-powerd/src/dt.rs
+index ff182dbc6a4e481b24850859a3996bc5b377f5d8..39e69306e94eac0043746633261486e8fdab2b1b 100644
+--- a/drivers/power/rk3399-powerd/src/dt.rs
++++ b/drivers/power/rk3399-powerd/src/dt.rs
+@@ -333,22 +333,30 @@ pub fn find_reg_by_compatible(fdt: &Fdt<'_>, compatible: &str) -> Option<usize>
+         .find_map(|n| top_level_reg_addr(&n))
+ }
+ 
+-/// `/scheme/irq/phandle-<controller>/<cells>` for the interrupt of the GPIO
+-/// bank at `base` (a "rockchip,gpio-bank" node under the pin controller).
+-pub fn gpio_bank_irq_path(fdt: &Fdt<'_>, base: usize) -> Option<String> {
+-    let node = fdt.all_compatible(&["rockchip,gpio-bank"]).find(|n| {
++/// IRQ scheme path for a GPIO bank and, for a direct GIC connection,
++/// the shared interrupt ID the kernel can observe in light sleep.
++pub fn gpio_bank_irq(fdt: &Fdt<'_>, base: usize) -> Option<(String, Option<u32>)> {
++    let node = fdt.all_compatible(&["rockchip,gpio-bank"]).filter(is_okay).find(|n| {
+         let reg = prop_u32s(n, "reg");
+         reg.len() >= 2 && ((u64::from(reg[0]) << 32) | u64::from(reg[1])) == base as u64
+     })?;
+     let cells = prop_u32s(&node, "interrupts");
+     let parent = prop_u32(&node, "interrupt-parent")
+         .or_else(|| fdt.find_node("/").and_then(|r| prop_u32(&r, "interrupt-parent")))?;
+-    let ncells = prop_u32(&find_by_phandle(fdt, parent)?, "#interrupt-cells")? as usize;
+-    if ncells == 0 || cells.len() < ncells {
++    let controller = find_by_phandle(fdt, parent)?;
++    let ncells = prop_u32(&controller, "#interrupt-cells")? as usize;
++    if !is_okay(&controller) || ncells == 0 || cells.len() < ncells {
+         return None;
+     }
++    let spi = if has_compatible(&controller, &["arm,gic-v3", "arm,gic-400", "arm,cortex-a15-gic"])
++        && matches!(ncells, 3 | 4) && cells[0] == 0 && cells[1] < 988
++    {
++        Some(32 + cells[1])
++    } else {
++        None
++    };
+     let addr: Vec<String> = cells[..ncells].iter().map(u32::to_string).collect();
+-    Some(format!("/scheme/irq/phandle-{parent}/{}", addr.join(",")))
++    Some((format!("/scheme/irq/phandle-{parent}/{}", addr.join(",")), spi))
+ }
+ 
+ /// Does the root node carry one of the given compatibles?
+diff --git a/drivers/power/rk3399-powerd/src/main.rs b/drivers/power/rk3399-powerd/src/main.rs
+index f7a4acc49955ac960a713a567fd3a9866a4e51d5..89d8995a5818587e8db97d070ffd2f3f55a3dbba 100644
+--- a/drivers/power/rk3399-powerd/src/main.rs
++++ b/drivers/power/rk3399-powerd/src/main.rs
+@@ -340,7 +340,7 @@ fn daemon_main(daemon: daemon::Daemon) -> ! {
+             display::Display::new()
+                 .inspect_err(|err| warn!("display: {err}"))
+                 .ok(),
+-            wake::Wake::new(dt::gpio_bank_irq_path(&fdt, wake::GPIO0_BASE))
++            wake::Wake::new(dt::gpio_bank_irq(&fdt, wake::GPIO0_BASE))
+                 .inspect_err(|err| warn!("wake: {err}"))
+                 .ok(),
+         );
+@@ -374,11 +374,13 @@ fn daemon_main(daemon: daemon::Daemon) -> ! {
+         }
+         Err(err) => warn!("cannot open /scheme/sys/update_time_offset: {err}"),
+     }
+-    match std::fs::OpenOptions::new().write(true).open("/scheme/sys/suspend") {
+-        Ok(file) => {
+-            let _ = SUSPEND.set(file);
++    for (path, handle) in [("/scheme/sys/suspend", &SUSPEND), ("/scheme/sys/freeze", &FREEZE)] {
++        match std::fs::OpenOptions::new().write(true).open(path) {
++            Ok(file) => {
++                let _ = handle.set(file);
++            }
++            Err(err) => info!("cannot open {path}: {err}"),
+         }
+-        Err(err) => info!("no system suspend: {err}"),
+     }
+ 
+     // Power the board off when the kernel stops (`shutdown`): the firmware's
+@@ -677,11 +679,11 @@ fn just_resumed() -> bool {
+ /// `/scheme/sys/suspend`, opened before entering the null namespace.
+ static SUSPEND: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
+ 
+-pub(crate) fn kernel_suspend(arg: &[u8]) -> std::io::Result<()> {
++// Never send a freeze request through an older kernel's suspend file.
++static FREEZE: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
++
++pub(crate) fn kernel_suspend(mut file: &std::fs::File, arg: &[u8]) -> std::io::Result<()> {
+     use std::io::Write;
+-    let mut file = SUSPEND
+-        .get()
+-        .ok_or_else(|| std::io::Error::from_raw_os_error(syscall::ENODEV))?;
+     // One write: every write suspends, and kernels before 3affaa7 report
+     // 0 bytes written, which write_all would answer with a second suspend.
+     file.write(arg).map(|_| ())
+diff --git a/drivers/power/rk3399-powerd/src/scheme.rs b/drivers/power/rk3399-powerd/src/scheme.rs
+index 9d155a94377c9f11e0916fdf6a39fabc2d1071f4..05ad16d8c70f5c6a67023152a933c39e6d7cc50e 100644
+--- a/drivers/power/rk3399-powerd/src/scheme.rs
++++ b/drivers/power/rk3399-powerd/src/scheme.rs
+@@ -8,6 +8,7 @@
+ //! - `/scheme/power/thermal`  `cpu_milli_c=N`, `critical_milli_c=N`, `guard_checks=N`
+ //! - `/scheme/power/backlight` `brightness=0..100`; root may write a percentage
+ //! - `/scheme/power/typec`    root may write `replug`, `pd-sink` or `pd-off`
++//! - `/scheme/power/freeze` write `timeout=N` for 1–10 seconds of light sleep (root only)
+ //! - `/scheme/power/poweroff` write `1` (root only) to power the board off
+ //!
+ //! File contents are generated when a handle is opened and regenerated on
+@@ -239,6 +240,35 @@ impl Hw {
+         Ok(())
+     }
+ 
++    /// Briefly idle with a dark backlight. GPIO and the generic timer
++    /// remain powered. Leave USB, panel registers and the RTC alone.
++    fn freeze(&mut self, request: crate::wake::Freeze) -> Result<()> {
++        let file = crate::FREEZE.get().ok_or(Error::new(ENODEV))?;
++        let wake = self.wake.as_mut().ok_or(Error::new(ENODEV))?;
++        let (armed, command) = wake.freeze(request).map_err(|err| {
++            warn!("cannot prepare light sleep: {err}");
++            Error::new(EIO)
++        })?;
++        let brightness = self.backlight.as_ref().map(|b| {
++            let level = b.get();
++            b.set(0);
++            level
++        });
++        let result = if armed.released() {
++            crate::kernel_suspend(file, command.as_bytes())
++        } else {
++            Err(std::io::Error::from_raw_os_error(EBUSY))
++        };
++        // A press while entering idle is a wake request, including if
++        // the kernel aborted the wait. Do not treat it as a shutdown.
++        crate::note_resume();
++        drop(armed);
++        if let (Some(b), Some(level)) = (self.backlight.as_ref(), brightness) {
++            b.set(level);
++        }
++        result.map_err(|err| Error::new(err.raw_os_error().unwrap_or(EIO)))
++    }
++
+     /// Suspend to RAM (`mem`, optionally followed by `edge` or `debounce`
+     /// for the power key interrupt, `timeout=1` through `timeout=31`
+     /// for a PMU wake timer in seconds, `rails-off` (test aid, see
+@@ -247,10 +277,8 @@ impl Hw {
+     /// system clock from the RTC afterwards (the CPU counters stop while
+     /// suspended).
+     fn suspend(&mut self, arg: &[u8]) -> Result<()> {
++        let file = crate::SUSPEND.get().ok_or(Error::new(ENODEV))?;
+         let request = crate::wake::Request::parse(arg).ok_or(Error::new(EINVAL))?;
+-        if crate::SUSPEND.get().is_none() {
+-            return Err(Error::new(ENODEV));
+-        }
+         let pmic = self.pmic.as_ref().ok_or(Error::new(ENODEV))?;
+         let wake = self.wake.as_mut().ok_or(Error::new(ENODEV))?;
+         let armed = wake.arm(request.mode, request.timeout).map_err(|err| {
+@@ -285,7 +313,7 @@ impl Hw {
+         }
+         let result = if armed.released() {
+             info!("suspending");
+-            crate::kernel_suspend(request.kernel)
++            crate::kernel_suspend(file, request.kernel)
+         } else {
+             Err(std::io::Error::from_raw_os_error(EBUSY))
+         };
+@@ -380,6 +408,7 @@ enum Kind {
+     Pmic,
+     Poweroff,
+     Suspend,
++    Freeze,
+     Typec,
+ }
+ 
+@@ -392,6 +421,7 @@ const FILES: &[(&str, Kind)] = &[
+     ("poweroff", Kind::Poweroff),
+     ("rtc", Kind::Rtc),
+     ("suspend", Kind::Suspend),
++    ("freeze", Kind::Freeze),
+     ("thermal", Kind::Thermal),
+     ("typec", Kind::Typec),
+ ];
+@@ -439,7 +469,7 @@ impl PowerScheme {
+                 let pmic = self.hw.pmic.as_ref().ok_or(Error::new(ENODEV))?;
+                 pmic.chip.dump(&pmic.i2c).map_err(|_| Error::new(EIO))?
+             }
+-            Kind::Root | Kind::Poweroff | Kind::Suspend => String::new(),
++            Kind::Root | Kind::Poweroff | Kind::Suspend | Kind::Freeze => String::new(),
+         };
+         Ok(text.into_bytes())
+     }
+@@ -592,7 +622,7 @@ impl SchemeSync for PowerScheme {
+             }
+             let accmode = flags & O_ACCMODE;
+             match kind {
+-                Kind::Poweroff | Kind::Suspend => {
++                Kind::Poweroff | Kind::Suspend | Kind::Freeze => {
+                     if accmode != O_WRONLY || ctx.uid != 0 {
+                         return Err(Error::new(EACCES));
+                     }
+@@ -638,7 +668,7 @@ impl SchemeSync for PowerScheme {
+         }
+         match kind {
+             Kind::Root => return Err(Error::new(EISDIR)),
+-            Kind::Poweroff => return Err(Error::new(EBADF)),
++            Kind::Poweroff | Kind::Suspend | Kind::Freeze => return Err(Error::new(EBADF)),
+             _ => {}
+         }
+         if offset == 0 {
+@@ -663,7 +693,7 @@ impl SchemeSync for PowerScheme {
+         ctx: &CallerCtx,
+     ) -> Result<usize> {
+         let h = self.handles.get(id)?;
+-        if h.stat || !matches!(h.kind, Kind::Poweroff | Kind::Rtc | Kind::Backlight | Kind::Suspend | Kind::Typec) {
++        if h.stat || !matches!(h.kind, Kind::Poweroff | Kind::Rtc | Kind::Backlight | Kind::Suspend | Kind::Freeze | Kind::Typec) {
+             return Err(Error::new(EBADF));
+         }
+         if ctx.uid != 0 {
+@@ -699,6 +729,11 @@ impl SchemeSync for PowerScheme {
+             })?;
+             return Ok(buf.len());
+         }
++        if h.kind == Kind::Freeze {
++            let request = crate::wake::Freeze::parse(buf).ok_or(Error::new(EINVAL))?;
++            self.hw.freeze(request)?;
++            return Ok(buf.len());
++        }
+         if h.kind == Kind::Suspend {
+             self.hw.suspend(buf.trim_ascii())?;
+             return Ok(buf.len());
+@@ -725,7 +760,7 @@ impl SchemeSync for PowerScheme {
+         let h = self.handles.get(id)?;
+         match h.kind {
+             Kind::Root => stat.st_mode = MODE_DIR | 0o555,
+-            Kind::Poweroff | Kind::Suspend => stat.st_mode = MODE_FILE | 0o200,
++            Kind::Poweroff | Kind::Suspend | Kind::Freeze => stat.st_mode = MODE_FILE | 0o200,
+             Kind::Rtc | Kind::Backlight | Kind::Typec => stat.st_mode = MODE_FILE | 0o644,
+             _ => stat.st_mode = MODE_FILE | 0o444,
+         }
+diff --git a/drivers/power/rk3399-powerd/src/wake.rs b/drivers/power/rk3399-powerd/src/wake.rs
+index bda99e56db3a93c7c5ff56ca5c9ea68a776d28a4..2af803e17c5bb72bd892b31252a1bce1699f8d13 100644
+--- a/drivers/power/rk3399-powerd/src/wake.rs
++++ b/drivers/power/rk3399-powerd/src/wake.rs
+@@ -59,6 +59,22 @@ pub struct Request {
+     pub kernel: &'static [u8],
+ }
+ 
++/// Light sleep keeps the PMU and the power rails in their running state.
++/// Only the driver supplies the interrupt, from the bank it already owns.
++pub struct Freeze(u8);
++
++impl Freeze {
++    pub fn parse(arg: &[u8]) -> Option<Self> {
++        let mut words = std::str::from_utf8(arg).ok()?.split_ascii_whitespace();
++        let value = words.next()?.strip_prefix("timeout=")?;
++        if words.next().is_some() || !value.bytes().all(|b| b.is_ascii_digit()) {
++            return None;
++        }
++        let seconds = value.parse().ok()?;
++        (1..=10).contains(&seconds).then_some(Self(seconds))
++    }
++}
++
+ impl Request {
+     /// Validate the whole write before changing any hardware. Only pass
+     /// the kernel the arguments it consumes, including the board's LEDs.
+@@ -232,6 +248,7 @@ pub struct Wake {
+     pmu: Mmio,
+     // Keep the existing GPIO bank interrupt route as well.
+     irq: Option<File>,
++    spi: Option<u32>,
+ }
+ 
+ const KEY_REGS: [usize; 5] = [INTMASK, INTTYPE_LEVEL, INT_POLARITY, DEBOUNCE, INTEN];
+@@ -239,17 +256,17 @@ const KEY_REGS: [usize; 5] = [INTMASK, INTTYPE_LEVEL, INT_POLARITY, DEBOUNCE, IN
+ pub struct Armed<'a> {
+     gpio0: &'a Mmio,
+     irq: Option<&'a mut File>,
+-    _edge: PmuEdge<'a>,
++    _edge: Option<PmuEdge<'a>>,
+     _timeout: Option<ArmedTimeout<'a>>,
+     saved: [u32; KEY_REGS.len()],
+     led: u32,
+ }
+ 
+ impl Wake {
+-    /// `irq_path` is GPIO0's interrupt (from the device tree); it must be
+-    /// opened before powerd enters the null namespace.
+-    pub fn new(irq_path: Option<String>) -> Result<Self, String> {
+-        let irq = irq_path.and_then(|path| {
++    /// Open GPIO0's interrupt before entering the null namespace.
++    pub fn new(route: Option<(String, Option<u32>)>) -> Result<Self, String> {
++        let spi = route.as_ref().and_then(|r| r.1);
++        let irq = route.and_then(|(path, _)| {
+             use std::os::unix::fs::OpenOptionsExt;
+             std::fs::OpenOptions::new()
+                 .read(true)
+@@ -265,6 +282,7 @@ impl Wake {
+             gpio0: Mmio::map(GPIO0_BASE, 0x100, true)?,
+             pmu: Mmio::map(PMU_BASE, 0x100, true)?,
+             irq,
++            spi,
+         })
+     }
+ 
+@@ -272,12 +290,31 @@ impl Wake {
+         &mut self,
+         mode: KeyMode,
+         timeout: Option<Timeout>,
++    ) -> Result<Armed<'_>, &'static str> {
++        self.arm_key(mode, true, timeout)
++    }
++
++    pub fn freeze(&mut self, request: Freeze) -> Result<(Armed<'_>, String), &'static str> {
++        let spi = self.spi.filter(|_| self.irq.is_some()).ok_or("GPIO0 SPI unavailable")?;
++        let command = format!("timeout={} wake-spi={spi}", request.0);
++        let armed = self.arm_key(KeyMode::Edge, false, None)?;
++        Ok((armed, command))
++    }
++
++    fn arm_key(
++        &mut self,
++        mode: KeyMode,
++        deep: bool,
++        timeout: Option<Timeout>,
+     ) -> Result<Armed<'_>, &'static str> {
+         let g = &self.gpio0;
++        if !released(g) {
++            return Err("GPIO0_A5 must be a released active-low input");
++        }
+         let mut armed = Armed {
+             gpio0: g,
+             irq: self.irq.as_mut(),
+-            _edge: PmuEdge::arm(&self.pmu, g)?,
++            _edge: deep.then(|| PmuEdge::arm(&self.pmu, g)).transpose()?,
+             _timeout: timeout.map(|t| t.arm(&self.pmu)).transpose()?,
+             saved: KEY_REGS.map(|off| g.r32(off)),
+             led: g.r32(SWPORTA_DR),
+@@ -295,6 +332,12 @@ impl Wake {
+         g.w32(PORTA_EOI, POWER_KEY);
+         replace(g, INTMASK, POWER_KEY, 0);
+         replace(g, INTEN, POWER_KEY, POWER_KEY);
++        if g.r32(INTEN) & POWER_KEY == 0 || g.r32(INTMASK) & POWER_KEY != 0
++            || g.r32(INTTYPE_LEVEL) & POWER_KEY != edge || g.r32(INT_POLARITY) & POWER_KEY != 0
++            || g.r32(DEBOUNCE) & POWER_KEY != debounce
++        {
++            return Err("GPIO0_A5 interrupt configuration did not latch");
++        }
+         armed.ack_irq();
+         replace(g, SWPORTA_DR, LED_GREEN, 0);
+         Ok(armed)

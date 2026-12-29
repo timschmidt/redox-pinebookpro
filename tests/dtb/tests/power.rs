@@ -141,4 +141,43 @@ fn pinned_board_power_limits() {
         Some((0x040190fa, 1_000_000))
     );
     assert_eq!(dt::battery_max_design_uv(&fdt, BASE, 0x62), Some(4_350_000));
+    let (path, spi) = dt::gpio_bank_irq(&fdt, 0xff72_0000).unwrap();
+    assert!(path.ends_with("/0,14,4,0"));
+    assert_eq!(spi, Some(46));
+}
+
+#[test]
+fn gpio_wake_only_uses_a_direct_enabled_spi() {
+    let dts = r#"/dts-v1/;
+/ {
+    #address-cells = <2>;
+    #size-cells = <2>;
+    interrupt-parent = <&ic>;
+    ic: interrupt-controller {
+        compatible = "arm,gic-v3";
+        interrupt-controller;
+        #interrupt-cells = <3>;
+        #address-cells = <0>;
+    };
+    gpio@ff720000 {
+        compatible = "rockchip,gpio-bank";
+        reg = <0 0xff720000 0 0x100>;
+        interrupts = <0 14 4>;
+        status = "okay";
+    };
+};"#;
+    let route = |s: &str| {
+        let blob = compile_dtb(s);
+        let fdt = dt::Fdt::new_unaligned(&blob).unwrap();
+        dt::gpio_bank_irq(&fdt, 0xff72_0000)
+    };
+    assert_eq!(route(dts).unwrap().1, Some(46));
+    for changed in [
+        dts.replace("0 14 4", "1 14 4"),
+        dts.replace("0 14 4", "0 988 4"),
+        dts.replace("arm,gic-v3", "vendor,other"),
+    ] {
+        assert_eq!(route(&changed).unwrap().1, None);
+    }
+    assert!(route(&dts.replace("okay", "disabled")).is_none());
 }

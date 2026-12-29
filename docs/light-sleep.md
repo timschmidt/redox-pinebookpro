@@ -1,0 +1,105 @@
+# Light sleep and CPU restart
+
+The port has separate paths for testing CPU restart, timed light sleep
+and suspend to RAM. The first two are covered by emulation. A real
+power-button wake and reliable deep sleep still require
+[an attended board session](board-checks.md#one-attended-session).
+No automatic lid or idle policy requests either sleep state.
+
+| File | Write as root | Expected behavior |
+| --- | --- | --- |
+| `/scheme/sys/suspend` | `park-test` | Park and restart the secondary CPUs without sleeping |
+| `/scheme/sys/freeze` | `timeout=1` | Park the secondaries and wait on the boot CPU for one second |
+| `/scheme/power/freeze` | `timeout=5` | Darken the display and end light sleep on GPIO0 activity or after five seconds |
+| `/scheme/power/suspend` | `mem timeout=10` | Attempt deep suspend with a PMU timer. Can require a forced power-off |
+
+**Never send a light-sleep command to either suspend file.** The installed
+kernel db9e0ba treats unfamiliar writes to `sys/suspend` as requests for
+deep sleep. Both light-sleep files are new. A missing file indicates that
+the corresponding component needs an update. The driver never falls
+back to the old suspend file.
+
+## QEMU checks
+
+Start with a newly built [minimal image](../README.md#building-an-image)
+and a host QEMU with qtest support. Set the paths below to match the build.
+
+```sh
+set -eu
+work=.build/reproduction
+efi=/usr/share/edk2/aarch64/QEMU_EFI.silent.fd
+disk="$work/redox/build/aarch64/minimal/harddrive.img"
+for gic in 2 3; do
+    for acpi in off on; do
+        scripts/test-redox-qemu.py --image "$disk" --firmware "$efi" \
+            --cpus 6 --gic-version "$gic" --acpi "$acpi" --seconds 150 \
+            --freeze-test --output "$work/freeze-$gic-$acpi"
+    done
+done
+```
+
+The test requires two full one-second waits and a shorter interrupt
+wake between them. It asserts SPI 287 on the virtual 288-line GIC through
+a private QEMU socket during the five-second wait. It requires the kernel
+to report the wake reason, wait count and return of every CPU. It also
+checks that `resume_count` stayed at zero and runs `uname` and a timed
+sleep. Repeat with `--cpus 1` to exercise the path without an AP trampoline.
+See the [parking tests](../README.md#boot-test-an-image-without-the-board)
+for separate interrupt loss and late shutdown fixtures.
+
+## Power key and timing
+
+Use the new power driver on spare media after the
+[power checks](board-checks.md#battery-and-external-power). Save open work,
+stop transfers and leave the key released. From a root shell run
+
+```sh
+cat /scheme/sys/resume_count
+printf 'timeout=5' | cat > /scheme/power/freeze
+cat /scheme/sys/resume_count
+```
+
+First let the timer expire. Then repeat and briefly press the power key
+after the backlight goes dark. Use the unbuffered `cat` output path.
+A buffered `printf` redirected directly to a control file retried an
+unsuccessful write during exit in QEMU. The key that ended the wait
+must not initiate a shutdown. Check the kernel log for the reason
+and five restarted CPUs, the restored brightness and an unchanged
+resume count.
+
+The driver takes only a whole-second timeout from 1 through 10. It
+obtains the interrupt from the device tree and requires a successful
+IRQ claim. The pinned Pinebook Pro DTB specifies SPI index 14, giving
+GIC interrupt ID 46. The driver configures a falling edge on GPIO0_A5
+and checks the registers. It restores the previous GPIO settings,
+green LED and brightness on return, including failures. The whole GPIO
+bank shares this interrupt, so another source on the bank can also
+end the wait. The PMU wake configuration, PMIC rails, display link,
+USB-C state and RTC are left alone.
+
+## Kernel behavior and limits
+
+The [parking code](../sources/kernel/src/arch/aarch64/suspend.rs) waits
+for every secondary before granting permission to call PSCI CPU_OFF.
+A missed interrupt cancels the round. Once granted, shutdown can still
+be slow. The kernel watches for late OFF transitions during the two-second
+recovery interval and allows each CPU 20 ms to settle before CPU_ON.
+It rejects further attempts while a previous handler is outstanding.
+
+During light sleep the BSP uses the [architected timer](../sources/kernel/src/arch/aarch64/device/generic_timer.rs)
+and WFI with IRQs masked in DAIF. The [GIC code](../sources/kernel/src/arch/aarch64/device/irqchip/idle.rs)
+temporarily prioritizes the timer and sets the local priority mask
+so ordinary pending device interrupts cannot keep WFI returning
+immediately. It disables the timer interrupt while changing its
+priority, following the [Arm GIC specification](https://documentation-service.arm.com/static/67eaa4d098aa3c3b6eea7351#page=73).
+The kernel checks the optional `wake-spi=ID` for pending or active
+state at intervals of about 20 ms. Device drivers retain ownership
+of acknowledgement and completion. Normal timer delivery is rearmed
+immediately after the wait.
+
+This is a **bounded diagnostic**. User processes and normal IRQ service
+pause while devices and DMA can keep running. CPU shutdown and restart
+add time outside the requested interval. A firmware hang can still
+prevent return. There is no device quiesce protocol, measured battery
+saving or proof of GPIO wake on this board. The light-sleep path
+never invokes PSCI SYSTEM_SUSPEND or increments the system resume count.

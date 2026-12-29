@@ -74,11 +74,63 @@ mod mmio {
 }
 
 use mmio::{gpio, pmu};
-use wake::{KeyMode, Request, Wake};
+use wake::{Freeze, KeyMode, Request, Wake};
 
 const KEY: u32 = 1 << 5;
 const GREEN: u32 = 1 << 11;
 const PEER: u32 = 1 << 19;
+
+#[test]
+fn light_sleep_needs_a_bounded_timeout_and_a_claimed_irq() {
+    for cmd in ["freeze", "mem timeout=1", "timeout=0", "timeout=11",
+                "timeout=+1", "timeout=10 wake-spi=46", "timeout=1 edge",
+                "timeout=1 rails-off", "timeout=1 timeout=1"] {
+        assert!(Freeze::parse(cmd.as_bytes()).is_none(), "{cmd}");
+    }
+    let mut wake = Wake::new(None).unwrap();
+    gpio().set(0x50, KEY);
+    assert!(wake.freeze(Freeze::parse(b"timeout=1").unwrap()).is_err());
+    assert!(gpio().writes.borrow().is_empty());
+    assert!(pmu().writes.borrow().is_empty());
+}
+
+#[test]
+fn light_sleep_arms_only_the_gpio_falling_edge() {
+    let path = std::env::temp_dir().join(format!("pbp-wake-irq-{}", std::process::id()));
+    let file = std::fs::File::create_new(&path).unwrap();
+    let mut wake = Wake::new(Some((path.to_string_lossy().into_owned(), Some(46)))).unwrap();
+    std::fs::remove_file(path).unwrap();
+    drop(file);
+    let request = || Freeze::parse(b"timeout=10\n").unwrap();
+    assert!(wake.freeze(request()).is_err()); // key already pressed
+    assert!(gpio().writes.borrow().is_empty());
+    gpio().set(0x50, KEY);
+    gpio().set(0x00, GREEN | PEER);
+    gpio().set(0x30, PEER);
+    gpio().set(0x34, KEY);
+    {
+        let (armed, command) = wake.freeze(request()).unwrap();
+        assert_eq!(command, "timeout=10 wake-spi=46");
+        assert!(armed.released());
+        assert_eq!(gpio().get(0x00), PEER);
+        assert_eq!(gpio().get(0x30), PEER | KEY);
+        assert_eq!(gpio().get(0x34), 0);
+        assert_eq!(gpio().get(0x38), KEY);
+        assert_eq!(gpio().get(0x3c), 0);
+    }
+    assert_eq!(gpio().get(0x00), GREEN | PEER);
+    assert_eq!(gpio().get(0x30), PEER);
+    assert_eq!(gpio().get(0x34), KEY);
+    assert_eq!(gpio().get(0x38), 0);
+    assert!(pmu().writes.borrow().is_empty());
+
+    gpio().ignore.set(Some(0x38));
+    assert!(wake.freeze(request()).is_err());
+    assert_eq!(gpio().get(0x00), GREEN | PEER);
+    assert_eq!(gpio().get(0x30), PEER);
+    assert_eq!(gpio().get(0x34), KEY);
+    assert!(pmu().writes.borrow().is_empty());
+}
 
 #[test]
 fn foreground_check_touches_only_one_wake_bit() {

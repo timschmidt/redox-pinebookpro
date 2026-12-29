@@ -321,6 +321,7 @@ Base `9aa20b1a39cdbc55b7db23a798ef16e97ea1a198`. [Replay manifest](series.json).
 | [314](314-slot-verify-clone.patch) | Verify the inactive RedoxFS before scheduling it (Codex) | 5d6c68be3 |
 | [315](315-slot-keep-failures.patch) | Preserve user directory modes and stop on copy errors (Codex) | 6669569cf |
 | [316](316-powerd-partial-resume.patch) | Restore display and time after an incomplete CPU restart (Codex) | 1d904ffed |
+| [317](317-powerd-light-sleep.patch) | Use the power key bank for short, timed light sleep (Codex) | d2cd8a296 |
 
 ### Review note for 298
 
@@ -576,3 +577,18 @@ still leave panel link and clock alone.
 The AArch64 image rebuilt and all 31 power driver host tests passed.
 Those exercise the hardware helpers. They do not simulate a real
 panel restore or an incomplete firmware resume.
+
+### Review note for 317
+
+Please review the GPIO bank route and the separate freeze endpoint
+with kernel patch 112. An unavailable IRQ or missing kernel endpoint
+must fail closed. Use only the GIC ID derived from the controller in
+the device tree. No caller-supplied address or interrupt is accepted
+through the power scheme.
+
+The pinned board DTB gives SPI index 14 and GIC ID 46. A simulated
+GPIO bank confirmed edge programming, release checks and restoration
+on a failed register write. The PMU was unchanged. The AArch64 image
+rebuilt. Six-core QEMU covered the kernel timer and synthetic IRQ path.
+The GPIO bank may also signal other sources. Physical wake, backlight
+restore and energy use still require board testing.

@@ -223,6 +223,10 @@ versions passed on six CPUs using the device tree. This exercises the
 CPU portion of the suspend path without powering down the system.
 The physical board still needs the [attended checks](docs/board-checks.md).
 
+For a bounded light-sleep test, see [timer and GPIO wake](docs/light-sleep.md).
+Use the new `freeze` files only. The older installed kernel can interpret
+unknown writes to `sys/suspend` as a request for deep sleep.
+
 To test a missed interrupt, use a separate Git export and the
 [test-only patch](tests/missed-park-ipi.patch). It skips CPU 1's first
 park interrupt. Never install this diagnostic build. The first request

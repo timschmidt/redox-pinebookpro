@@ -149,14 +149,18 @@ elapsed time has been established on the board.
    detach and return to dual-role mode. Check headphone
    routing with UART mode disabled, pairing and reconnect, playback,
    media keys and microphone capture. Restore UART mode for debugging.
-5. Leave deep suspend until last, with saved work, a recovery path
+5. Leave sleep tests until last, with saved work, a recovery path
    and someone present to power the machine back on. See the
    [suspend limitations](../README.md#current-state-verified-on-hardware).
    On the new kernel, start with `printf park-test | cat > /scheme/sys/suspend`.
    Use the unbuffered writer for suspend requests. Direct redirection
    from this image's `printf` repeated a rejected request on exit.
    Look for five of five CPUs restarted, unchanged `resume_count` and
-   a responsive keyboard. For actual sleep use the power scheme so it
+   a responsive keyboard. Next test the new
+   [light-sleep file](light-sleep.md#power-key-and-timing) once with
+   the timer and once with the power key. **Never use a suspend file
+   as a fallback if the freeze file is missing.** For deep sleep use
+   the power scheme so it
    can prepare the wake source and restore the peripherals.
    Even `mem edge` can leave the board asleep. On the updated image
    try `printf 'mem timeout=10' | cat > /scheme/power/suspend` first and

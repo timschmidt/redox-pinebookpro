@@ -333,22 +333,30 @@ pub fn find_reg_by_compatible(fdt: &Fdt<'_>, compatible: &str) -> Option<usize> 
         .find_map(|n| top_level_reg_addr(&n))
 }
 
-/// `/scheme/irq/phandle-<controller>/<cells>` for the interrupt of the GPIO
-/// bank at `base` (a "rockchip,gpio-bank" node under the pin controller).
-pub fn gpio_bank_irq_path(fdt: &Fdt<'_>, base: usize) -> Option<String> {
-    let node = fdt.all_compatible(&["rockchip,gpio-bank"]).find(|n| {
+/// IRQ scheme path for a GPIO bank and, for a direct GIC connection,
+/// the shared interrupt ID the kernel can observe in light sleep.
+pub fn gpio_bank_irq(fdt: &Fdt<'_>, base: usize) -> Option<(String, Option<u32>)> {
+    let node = fdt.all_compatible(&["rockchip,gpio-bank"]).filter(is_okay).find(|n| {
         let reg = prop_u32s(n, "reg");
         reg.len() >= 2 && ((u64::from(reg[0]) << 32) | u64::from(reg[1])) == base as u64
     })?;
     let cells = prop_u32s(&node, "interrupts");
     let parent = prop_u32(&node, "interrupt-parent")
         .or_else(|| fdt.find_node("/").and_then(|r| prop_u32(&r, "interrupt-parent")))?;
-    let ncells = prop_u32(&find_by_phandle(fdt, parent)?, "#interrupt-cells")? as usize;
-    if ncells == 0 || cells.len() < ncells {
+    let controller = find_by_phandle(fdt, parent)?;
+    let ncells = prop_u32(&controller, "#interrupt-cells")? as usize;
+    if !is_okay(&controller) || ncells == 0 || cells.len() < ncells {
         return None;
     }
+    let spi = if has_compatible(&controller, &["arm,gic-v3", "arm,gic-400", "arm,cortex-a15-gic"])
+        && matches!(ncells, 3 | 4) && cells[0] == 0 && cells[1] < 988
+    {
+        Some(32 + cells[1])
+    } else {
+        None
+    };
     let addr: Vec<String> = cells[..ncells].iter().map(u32::to_string).collect();
-    Some(format!("/scheme/irq/phandle-{parent}/{}", addr.join(",")))
+    Some((format!("/scheme/irq/phandle-{parent}/{}", addr.join(",")), spi))
 }
 
 /// Does the root node carry one of the given compatibles?
