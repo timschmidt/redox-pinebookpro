@@ -338,11 +338,59 @@ impl PciFunctionHandle {
             }
         };
 
-        Self {
+        let mut handle = Self {
             channel,
             config,
             mapped_bars: [const { None }; 6],
+        };
+        if cfg!(target_arch = "aarch64") {
+            handle.resolve_acpi_irq();
         }
+        handle
+    }
+
+    // Ask from the client, outside the pcid event loop. Evaluating AML
+    // can call into pcid to read PCI configuration operation regions.
+    fn resolve_acpi_irq(&mut self) {
+        use common::pci_irq::{PciIrq, PATH};
+        use libredox::flag::{O_CLOEXEC, O_RDWR};
+
+        let func = self.config.func;
+        let Some(mut line) = func.legacy_interrupt_line else {
+            return;
+        };
+        if line.phandled.is_some() {
+            return; // already resolved by the DT interrupt map
+        }
+        let Ok(fd) = libredox::Fd::open(PATH, O_RDWR | O_CLOEXEC, 0) else {
+            return;
+        };
+        // SAFETY: the aligned dword is in the PCI type 0 header. Byte
+        // 0x3d is the read-only Interrupt Pin.
+        let pin = (unsafe { self.read_config(0x3c) } >> 8) as u8;
+        let addr = func.addr;
+        let mut payload = PciIrq {
+            segment: addr.segment(),
+            bus: addr.bus(),
+            device: addr.device(),
+            function: addr.function(),
+            pin,
+        }
+        .encode();
+        if fd.call_rw(&mut payload, syscall::CallFlags::empty(), &[]) != Ok(4) {
+            log::warn!("ACPI: no interrupt route for {addr} pin {pin}");
+            return;
+        }
+        let gsi = u32::from_le_bytes(payload[..4].try_into().unwrap());
+        if !(32..1020).contains(&gsi) {
+            log::warn!("ACPI: {addr} pin {pin} GSI {gsi} is not a GIC SPI");
+            return;
+        }
+        // On AArch64 the kernel represents the MADT GIC as phandle 0.
+        // GSI is an absolute INTID. The GIC SPI binding counts from 32.
+        line.phandled = Some((0, [0, gsi - 32, 4], 3));
+        self.config.func.legacy_interrupt_line = Some(line);
+        log::info!("ACPI: PCI {addr} pin {pin} uses GSI {gsi}");
     }
 
     pub fn into_inner_fd(self) -> RawFd {

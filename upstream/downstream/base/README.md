@@ -309,6 +309,7 @@ Base `9aa20b1a39cdbc55b7db23a798ef16e97ea1a198`. [Replay manifest](series.json).
 | [302](302-pmu-power-key-wake.patch) | Arm PMU wake on a low-going Pinebook Pro power key (Codex) | ae279e9a4 |
 | [303](303-typec-resume.patch) | Revalidate USB-C after returning from suspend (Codex) | dccb4f46f |
 | [304](304-acpi-pci-route.patch) | Expose ACPI PCI root bus interrupt routing (Codex) | f6bb2ac15 |
+| [305](305-acpi-arm-pci-intx.patch) | Use ACPI interrupt routes for AArch64 PCI clients (Codex) | a3eda4eb8 |
 
 ### Review note for 298
 
@@ -391,3 +392,16 @@ swizzling is outside this change.
 The request codec has host tests. On AArch64 QEMU virt, acpid returned
 GSI 36 for INTA in slot 1 and GSI 38 for the same device in slot 7.
 The next patch consumes these routes without blocking pcid on AML.
+
+### Review note for 305
+
+Please review the client-side lookup and the use of the kernel's
+MADT GIC phandle 0. Asking from the client keeps pcid available for
+PCI configuration access during AML execution. A device tree route
+still takes precedence. The preceding patch supplies the acpid call.
+
+On QEMU virt with ACPI the NVMe controller previously timed out on
+namespace initialization. Both GICv2 and GICv3 now boot a persistent
+disk, pass two CPU park cycles and reach a timed shell command. Slot 1
+uses GSI 36 and slot 7 uses 38. Device tree boot passed with slot 7.
+This covers root-bus devices with an available interrupt line.

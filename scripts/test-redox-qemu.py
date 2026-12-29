@@ -26,6 +26,18 @@ def park_verified(serial, cpus):
             and b"stuck at stage" not in serial and b"SYSTEM_SUSPEND entry=" not in serial)
 
 
+def acpi_disk_gsi(serial, slot):
+    """Return the firmware route reported by the disk driver on QEMU virt."""
+    address = f"0000:00:{slot:02x}.0".encode()
+    pattern = rb"ACPI: PCI " + re.escape(address) + rb" pin [1-4] uses GSI (\d+)\b"
+    routes = {int(m) for m in re.findall(pattern, serial)}
+    if len(routes) == 1:
+        gsi = routes.pop()
+        if 32 <= gsi < 1020:
+            return gsi
+    return None
+
+
 def boot_failures(serial, yield_probe=False):
     """A successful login can coexist with panics, aborts and failed units."""
     errors = []
@@ -51,6 +63,8 @@ def main():
     parser.add_argument("--seconds", type=int, default=90)
     parser.add_argument("--gic-version", choices=("2", "3"), default="3")
     parser.add_argument("--acpi", choices=("off", "on"), default="off")
+    parser.add_argument("--pci-slot", type=int, default=1,
+                        help="root PCI slot for the disk (1 through 31)")
     parser.add_argument("--disk", choices=("nvme", "virtio"), default="nvme",
                         help="NVMe supports INTx on AArch64. virtio-blk currently needs MSI-X.")
     parser.add_argument("--cpus", type=int, default=1, help="requested and required online CPU count")
@@ -70,6 +84,8 @@ def main():
         parser.error("image and firmware must exist")
     if args.cpus < 1:
         parser.error("CPU count must be positive")
+    if not 1 <= args.pci_slot <= 31:
+        parser.error("--pci-slot must be between 1 and 31")
     if args.park_test and args.cpus < 2:
         parser.error("--park-test needs at least two CPUs")
     if args.gdb_port is not None and not 1 <= args.gdb_port <= 65535:
@@ -78,6 +94,7 @@ def main():
         parser.error("--gdb-wait requires --gdb-port or --gdb-pipe")
     args.output.mkdir(parents=True, exist_ok=True)
     disk = "nvme,drive=redox,serial=PBP0001" if args.disk == "nvme" else "virtio-blk-pci,drive=redox"
+    disk += f",addr=0x{args.pci_slot:x}"
     command = [args.qemu, "-machine", f"virt,gic-version={args.gic_version},virtualization=on,acpi={args.acpi}",
                "-cpu", "cortex-a72", "-smp", str(args.cpus), "-m", "2048", "-bios", str(args.firmware),
                "-drive", f"if=none,id=redox,file={args.image},format=raw,snapshot=on",
@@ -121,15 +138,18 @@ def main():
         try:
             while process.poll() is None and time.monotonic() - started < args.seconds:
                 if password_time is not None and command_time is None and time.monotonic() - password_time >= 1:
+                    # ACPI sets up the interrupt controller before the SPCR
+                    # console. Recover those messages from the kernel log.
+                    early = b"cat /scheme/sys/log && " if args.acpi == "on" else b""
                     if args.yield_probe:
-                        send(b"/usr/bin/port-yield-probe\r")
+                        send(early + b"/usr/bin/port-yield-probe\r")
                     else:
                         prefix = (b"port-check-static > /dev/null && port-check-dynamic > /dev/null "
                                   b"&& port-check-unwind && " if args.runtime_probe else b"")
                         if args.park_test:
                             prefix = (b"printf park-test > /scheme/sys/suspend && " * PARK_CYCLES
                                       + b"printf '%s_%s\\n' PBP RESUMES && cat /scheme/sys/resume_count && ")
-                        send(prefix + b"uname -a && sleep 2 && printf '%s_%s\\n' PBP SHELL_OK\r")
+                        send(early + prefix + b"uname -a && sleep 2 && printf '%s_%s\\n' PBP SHELL_OK\r")
                     command_time = time.monotonic()
                     stage = "shell-command"
                 if not selector.select(0.2):
@@ -184,6 +204,12 @@ def main():
                 process.wait()
             selector.close()
     limitations = boot_failures(data, args.yield_probe)
+    disk_gsi = acpi_disk_gsi(clean, args.pci_slot)
+    if args.acpi == "on":
+        if b"using ACPI backend" not in clean or disk_gsi is None:
+            limitations.append("Missing ACPI PCI interrupt route for the disk.")
+    elif b"using devicetree backend" not in clean:
+        limitations.append("Missing device-tree hardware discovery.")
     if args.park_test and not park_verified(clean, args.cpus):
         limitations.append("Incomplete CPU parking or an unexpected system suspend.")
     if limitations:
@@ -208,6 +234,8 @@ def main():
         "time_utc": datetime.now(timezone.utc).isoformat(),
         "platform": f"QEMU virt, GICv{args.gic_version}, ACPI {args.acpi}, Cortex-A72, {args.cpus} CPUs, UEFI EL2 to EL1",
         "disk": args.disk,
+        "pci_slot": args.pci_slot,
+        "acpi_disk_gsi": disk_gsi,
         "requested_cpus": args.cpus,
         "online_cpus": online_cpus,
         "ap_sgi_timer_self_tests": ap_self_tests,

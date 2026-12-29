@@ -13,6 +13,15 @@ selected_packages = recorder["selected_packages"]
 
 
 class BootReports(unittest.TestCase):
+    def test_acpi_route_is_for_the_disk(self):
+        lookup = runner["acpi_disk_gsi"]
+        other = b"ACPI: PCI 0000:00:01.0 pin 1 uses GSI 36\n"
+        disk = b"ACPI: PCI 0000:00:07.0 pin 1 uses GSI 38\n"
+        self.assertEqual(lookup(other + disk * 2, 7), 38)
+        for bad in (other, disk + disk.replace(b"38", b"37"), disk.replace(b"38", b"29"),
+                    disk.replace(b".0 ", b".1 "), disk.replace(b"pin 1", b"pin 0")):
+            self.assertIsNone(lookup(bad, 7))
+
     def test_park_needs_two_complete_restarts_without_sleep(self):
         verify = runner["park_verified"]
         cycle = b"suspend: park-test: 5 of 5 CPUs restarted\n"

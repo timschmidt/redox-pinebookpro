@@ -1,6 +1,6 @@
 {
   "base": "9aa20b1a39cdbc55b7db23a798ef16e97ea1a198",
-  "tree": "58ba333cb0e5ad875d629192428cb060628f1831",
+  "tree": "939385995e0f362cf852fc9436e97251f6b15b77",
   "patches": [
     {
       "file": "001-hwd-only-start-pcid-when-the-device-tree-has-an-ecam-pci-host.patch",
@@ -1856,6 +1856,12 @@
       "file": "304-acpi-pci-route.patch",
       "source": [
         "f6bb2ac15d3a7bceb71b2e71d501a7dba9416a47"
+      ]
+    },
+    {
+      "file": "305-acpi-arm-pci-intx.patch",
+      "source": [
+        "a3eda4eb89b42059f42e601650093dcfc0f2c302"
       ]
     }
   ]

@@ -144,6 +144,17 @@ versions passed on six CPUs using the device tree. This exercises the
 CPU portion of the suspend path without powering down the system.
 The physical board still needs the [attended checks](docs/board-checks.md).
 
+Use `--acpi on` to test an ACPI-described guest. The runner recovers
+early kernel messages from `/scheme/sys/log` since the ACPI console
+starts after interrupt setup. It checks the active hardware backend
+and the interrupt route reported for the disk. Moving the NVMe disk
+from the default slot to `--pci-slot 7` changed the global system
+interrupt from 36 to 38 in QEMU. Redox uses the firmware's
+[`_PRT` table](https://uefi.org/sites/default/files/resources/ACPI_Spec_6_5_Aug29.pdf#page=436)
+for PCI root-bus devices. Interrupt pin routing through secondary
+bridges and sharing a single interrupt across drivers remain untested.
+The Pinebook Pro uses the device-tree path.
+
 ### Check the installed files and runtime
 
 With Cargo, `sfdisk` and mtools installed, compare the image's EFI loader,
