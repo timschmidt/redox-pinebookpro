@@ -1,6 +1,6 @@
 {
   "base": "f71658dfca2b978bee55a4c19d95ab926a948c21",
-  "tree": "a42dddcece143e0688daf2861877de2aa5514e33",
+  "tree": "027f9e96326e378f025c9f661b5cd5caa95bcbb6",
   "patches": [
     {
       "file": "001-src-cook-script-rs.patch",
@@ -915,6 +915,12 @@
       "file": "126-local-binary-repository.patch",
       "source": [
         "a655f04d264515078920fa25be981f545d396e7f"
+      ]
+    },
+    {
+      "file": "127-plan-binary-inputs.patch",
+      "source": [
+        "e579be357742268346e944ea453b13ce043551f4"
       ]
     }
   ]

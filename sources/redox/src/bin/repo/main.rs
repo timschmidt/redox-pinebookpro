@@ -59,9 +59,11 @@ const REPO_HELP_STR: &str = r#"
         --category=<category>      apply to all recipes in <cookbook_dir>/<category>
         --filesystem=<filesystem>  override recipes config using installer file
         --repo-binary              override recipes config to use repo_binary
+        --only-binaries            in "fetch", skip recipes resolved to local or source builds
         --sysroot=<sysroot_dir>    used in "push", the "root" dir, default to $PWD/sysroot
         --no-metadata              used in "push", do not write pkgar_head or etc dir
-        --display=<format>         used in "*-list", either "name", "path", "csv", "tree"
+        --display=<format>         used in "*-list": "name", "path", "csv", "tree" or "binaries"
+                                   "binaries" lists package names to fetch, one per line
         --set-rule=<rule>          used in "change-rule", set wanted config rule
         --rollback                 used in "capture-rev", allow git to rollback
         --unset                    used in "capture-rev" and "change-rule", unset locks
@@ -470,6 +472,7 @@ fn parse_args(args: Vec<String>) -> Result<(CliConfig, CliCommand, Vec<CookRecip
     let mut command: Option<String> = None;
     let mut recipe_names: Vec<PackageName> = Vec::new();
     let mut override_filesystem_repo_binary = false;
+    let mut only_binaries = false;
     for arg in args {
         if arg.starts_with("--") {
             if let Some((key, value)) = arg.split_once('=') {
@@ -496,6 +499,7 @@ fn parse_args(args: Vec<String>) -> Result<(CliConfig, CliCommand, Vec<CookRecip
             } else {
                 match arg.as_str() {
                     "--repo-binary" => override_filesystem_repo_binary = true,
+                    "--only-binaries" => only_binaries = true,
                     "--with-package-deps" => config.with_package_deps = true,
                     "--no-metadata" => config.no_metadata = true,
                     "--rollback" => config.with_rollback = true,
@@ -544,6 +548,9 @@ fn parse_args(args: Vec<String>) -> Result<(CliConfig, CliCommand, Vec<CookRecip
             }
             str::parse(&command)?
         };
+    if only_binaries && command != CliCommand::Fetch {
+        bail_options_err!("--only-binaries requires fetch");
+    }
     if command.is_informational() {
         // avoid extra data that clobber stdout
         config.cook.verbose = false;
@@ -773,6 +780,11 @@ fn parse_args(args: Vec<String>) -> Result<(CliConfig, CliCommand, Vec<CookRecip
         recipes
     };
 
+    // Resolve the complete graph first. A source build can require
+    // binary dependencies, and some requested binaries are unavailable.
+    if only_binaries {
+        recipes.retain(|recipe| recipe.rule == "binary");
+    }
     if !get_config().recipe_lock.is_empty() {
         for recipe in recipes.iter_mut() {
             if let Some(gitrev) = lock

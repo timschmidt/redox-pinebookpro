@@ -1,0 +1,160 @@
+diff --git a/src/bin/repo/main.rs b/src/bin/repo/main.rs
+index 5a88095a27f9da0aeb9c5337830e87c76eae1737..8be522aba3b18bbe313c2a048912bfed29889674 100644
+--- a/src/bin/repo/main.rs
++++ b/src/bin/repo/main.rs
+@@ -59,9 +59,11 @@ const REPO_HELP_STR: &str = r#"
+         --category=<category>      apply to all recipes in <cookbook_dir>/<category>
+         --filesystem=<filesystem>  override recipes config using installer file
+         --repo-binary              override recipes config to use repo_binary
++        --only-binaries            in "fetch", skip recipes resolved to local or source builds
+         --sysroot=<sysroot_dir>    used in "push", the "root" dir, default to $PWD/sysroot
+         --no-metadata              used in "push", do not write pkgar_head or etc dir
+-        --display=<format>         used in "*-list", either "name", "path", "csv", "tree"
++        --display=<format>         used in "*-list": "name", "path", "csv", "tree" or "binaries"
++                                   "binaries" lists package names to fetch, one per line
+         --set-rule=<rule>          used in "change-rule", set wanted config rule
+         --rollback                 used in "capture-rev", allow git to rollback
+         --unset                    used in "capture-rev" and "change-rule", unset locks
+@@ -470,6 +472,7 @@ fn parse_args(args: Vec<String>) -> Result<(CliConfig, CliCommand, Vec<CookRecip
+     let mut command: Option<String> = None;
+     let mut recipe_names: Vec<PackageName> = Vec::new();
+     let mut override_filesystem_repo_binary = false;
++    let mut only_binaries = false;
+     for arg in args {
+         if arg.starts_with("--") {
+             if let Some((key, value)) = arg.split_once('=') {
+@@ -496,6 +499,7 @@ fn parse_args(args: Vec<String>) -> Result<(CliConfig, CliCommand, Vec<CookRecip
+             } else {
+                 match arg.as_str() {
+                     "--repo-binary" => override_filesystem_repo_binary = true,
++                    "--only-binaries" => only_binaries = true,
+                     "--with-package-deps" => config.with_package_deps = true,
+                     "--no-metadata" => config.no_metadata = true,
+                     "--rollback" => config.with_rollback = true,
+@@ -544,6 +548,9 @@ fn parse_args(args: Vec<String>) -> Result<(CliConfig, CliCommand, Vec<CookRecip
+             }
+             str::parse(&command)?
+         };
++    if only_binaries && command != CliCommand::Fetch {
++        bail_options_err!("--only-binaries requires fetch");
++    }
+     if command.is_informational() {
+         // avoid extra data that clobber stdout
+         config.cook.verbose = false;
+@@ -773,6 +780,11 @@ fn parse_args(args: Vec<String>) -> Result<(CliConfig, CliCommand, Vec<CookRecip
+         recipes
+     };
+ 
++    // Resolve the complete graph first. A source build can require
++    // binary dependencies, and some requested binaries are unavailable.
++    if only_binaries {
++        recipes.retain(|recipe| recipe.rule == "binary");
++    }
+     if !get_config().recipe_lock.is_empty() {
+         for recipe in recipes.iter_mut() {
+             if let Some(gitrev) = lock
+diff --git a/src/cook/tree.rs b/src/cook/tree.rs
+index 12056c1763ac68c666bd902c05ef5bfea6da59ac..fe8bf18a69f073a72a253465aee8cb79d4bf209b 100644
+--- a/src/cook/tree.rs
++++ b/src/cook/tree.rs
+@@ -75,6 +75,7 @@ impl TreeData {
+ pub enum DisplayOptions {
+     Name,
+     Path,
++    Binaries,
+     Csv,
+     #[default]
+     Tree,
+@@ -87,6 +88,7 @@ impl FromStr for DisplayOptions {
+         match s {
+             "name" => Ok(DisplayOptions::Name),
+             "path" => Ok(DisplayOptions::Path),
++            "binaries" => Ok(DisplayOptions::Binaries),
+             "csv" => Ok(DisplayOptions::Csv),
+             "tree" => Ok(DisplayOptions::Tree),
+             _ => Err(Error::Options(format!("unknown display: {s}"))),
+@@ -121,7 +123,7 @@ pub fn display_tree_entry(
+     display_opt: DisplayOptions,
+ ) -> Result<TreeData> {
+     let mut data = TreeData::new();
+-    let num_roots = package_roots.len() - 1;
++    let num_roots = package_roots.len().saturating_sub(1);
+     let dependents = if matches!(display_opt, DisplayOptions::Csv | DisplayOptions::Tree) {
+         Some(build_dependents(recipe_map, tree_opt))
+     } else {
+@@ -147,6 +149,7 @@ pub fn display_tree_entry(
+             match display_opt {
+                 DisplayOptions::Name => display_name_fn,
+                 DisplayOptions::Path => display_path_fn,
++                DisplayOptions::Binaries => display_binaries_fn,
+                 DisplayOptions::Csv => display_csv_fn,
+                 DisplayOptions::Tree => display_tree_fn,
+             },
+@@ -352,6 +355,35 @@ fn display_path_fn(item: TreeItem) -> Result<bool> {
+     Ok(false)
+ }
+ 
++/// Report the files fetch_remote will request, including split packages.
++/// The final recipe rule already accounts for source dependencies and
++/// packages missing from the binary index.
++fn binary_names(recipe: &CookRecipe) -> Result<Vec<String>> {
++    if recipe.rule != "binary" {
++        return Ok(Vec::new());
++    }
++    let name = recipe
++        .dir
++        .file_name()
++        .and_then(|name| name.to_str())
++        .ok_or("Unable to get recipe name")?;
++    Ok(recipe
++        .recipe
++        .get_packages_list()
++        .into_iter()
++        .map(|package| super::package::get_package_name(name, package))
++        .collect())
++}
++
++fn display_binaries_fn(item: TreeItem) -> Result<bool> {
++    if item.entry.is_valid() {
++        for name in binary_names(item.recipe)? {
++            println!("{name}");
++        }
++    }
++    Ok(false)
++}
++
+ fn csv_names<'a>(names: impl Iterator<Item = &'a PackageName>) -> String {
+     let mut names: Vec<_> = names.map(|n| n.as_str()).collect();
+     names.sort_unstable();
+@@ -444,3 +476,31 @@ fn dependency_fields_are_stable() {
+     assert_eq!(csv_names(names.iter().rev()), "bzip2;libc;xz");
+     assert!(csv_names(std::iter::empty()).is_empty());
+ }
++
++#[cfg(test)]
++#[test]
++fn binary_inputs_follow_final_rules_and_split_packages() {
++    let mut recipe = CookRecipe::dummy(&PackageName::new("example").unwrap());
++    recipe.dir = "recipes/test/example".into();
++    recipe
++        .recipe
++        .optional_packages
++        .push(crate::recipe::OptionalPackageRecipe {
++            name: "dev".into(),
++            ..Default::default()
++        });
++    recipe.rule = "binary".into();
++    assert_eq!(binary_names(&recipe).unwrap(), ["example.dev", "example"]);
++    for rule in ["source", "local", "ignore"] {
++        recipe.rule = rule.into();
++        assert!(binary_names(&recipe).unwrap().is_empty());
++    }
++    let empty = display_tree_entry(
++        &[],
++        &HashMap::new(),
++        TreeOptions::Cook,
++        "binaries".parse().unwrap(),
++    )
++    .unwrap();
++    assert_eq!(empty.total_count, 0);
++}

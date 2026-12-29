@@ -131,6 +131,7 @@ Base `f71658dfca2b978bee55a4c19d95ab926a948c21`. [Replay manifest](series.json).
 | [124](124-binary-index-cache.patch) | Reuse the package index between online and offline builds (Codex) | dd2533124 |
 | [125](125-stable-cook-lists.patch) | Keep dependency reports ordered and separate from diagnostics (Codex) | 1f179a59e |
 | [126](126-local-binary-repository.patch) | Build from a saved repository of signed binary packages (Codex) | a655f04d2 |
+| [127](127-plan-binary-inputs.patch) | List and prefetch the binary inputs of a filesystem build (Codex) | e579be357 |
 
 ### Review note for 119
 
@@ -224,3 +225,18 @@ another valid package in place of netdb all failed before staging.
 A separate online build fetched the original archive byte for byte.
 Use a fresh target directory when switching repositories. This covers
 the package source and does not vendor Git, Cargo or tar sources.
+
+### Review note for 127
+
+With a mixed source and binary filesystem, deciding which files to
+save for an offline build requires the resolved rules, including
+packages missing from the binary repository. The new cook-list
+display lists the archives fetched by each binary recipe. The fetch
+filter uses the same resolution, including binary dependencies of
+source recipes. Existing flags and CSV columns keep their meanings.
+
+The 17 Cookbook library tests passed. A three-profile AArch64 run
+listed 16, 29 and 74 packages and fetched exactly their combined
+85 files plus metadata. The local repository test also exercises
+a missing binary that would otherwise fall back to a source fetch.
+No patch or message has been submitted.

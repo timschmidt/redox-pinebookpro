@@ -75,6 +75,7 @@ impl TreeData {
 pub enum DisplayOptions {
     Name,
     Path,
+    Binaries,
     Csv,
     #[default]
     Tree,
@@ -87,6 +88,7 @@ impl FromStr for DisplayOptions {
         match s {
             "name" => Ok(DisplayOptions::Name),
             "path" => Ok(DisplayOptions::Path),
+            "binaries" => Ok(DisplayOptions::Binaries),
             "csv" => Ok(DisplayOptions::Csv),
             "tree" => Ok(DisplayOptions::Tree),
             _ => Err(Error::Options(format!("unknown display: {s}"))),
@@ -121,7 +123,7 @@ pub fn display_tree_entry(
     display_opt: DisplayOptions,
 ) -> Result<TreeData> {
     let mut data = TreeData::new();
-    let num_roots = package_roots.len() - 1;
+    let num_roots = package_roots.len().saturating_sub(1);
     let dependents = if matches!(display_opt, DisplayOptions::Csv | DisplayOptions::Tree) {
         Some(build_dependents(recipe_map, tree_opt))
     } else {
@@ -147,6 +149,7 @@ pub fn display_tree_entry(
             match display_opt {
                 DisplayOptions::Name => display_name_fn,
                 DisplayOptions::Path => display_path_fn,
+                DisplayOptions::Binaries => display_binaries_fn,
                 DisplayOptions::Csv => display_csv_fn,
                 DisplayOptions::Tree => display_tree_fn,
             },
@@ -352,6 +355,35 @@ fn display_path_fn(item: TreeItem) -> Result<bool> {
     Ok(false)
 }
 
+/// Report the files fetch_remote will request, including split packages.
+/// The final recipe rule already accounts for source dependencies and
+/// packages missing from the binary index.
+fn binary_names(recipe: &CookRecipe) -> Result<Vec<String>> {
+    if recipe.rule != "binary" {
+        return Ok(Vec::new());
+    }
+    let name = recipe
+        .dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or("Unable to get recipe name")?;
+    Ok(recipe
+        .recipe
+        .get_packages_list()
+        .into_iter()
+        .map(|package| super::package::get_package_name(name, package))
+        .collect())
+}
+
+fn display_binaries_fn(item: TreeItem) -> Result<bool> {
+    if item.entry.is_valid() {
+        for name in binary_names(item.recipe)? {
+            println!("{name}");
+        }
+    }
+    Ok(false)
+}
+
 fn csv_names<'a>(names: impl Iterator<Item = &'a PackageName>) -> String {
     let mut names: Vec<_> = names.map(|n| n.as_str()).collect();
     names.sort_unstable();
@@ -443,4 +475,32 @@ fn dependency_fields_are_stable() {
     assert_eq!(csv_names(names.iter()), "bzip2;libc;xz");
     assert_eq!(csv_names(names.iter().rev()), "bzip2;libc;xz");
     assert!(csv_names(std::iter::empty()).is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn binary_inputs_follow_final_rules_and_split_packages() {
+    let mut recipe = CookRecipe::dummy(&PackageName::new("example").unwrap());
+    recipe.dir = "recipes/test/example".into();
+    recipe
+        .recipe
+        .optional_packages
+        .push(crate::recipe::OptionalPackageRecipe {
+            name: "dev".into(),
+            ..Default::default()
+        });
+    recipe.rule = "binary".into();
+    assert_eq!(binary_names(&recipe).unwrap(), ["example.dev", "example"]);
+    for rule in ["source", "local", "ignore"] {
+        recipe.rule = rule.into();
+        assert!(binary_names(&recipe).unwrap().is_empty());
+    }
+    let empty = display_tree_entry(
+        &[],
+        &HashMap::new(),
+        TreeOptions::Cook,
+        "binaries".parse().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(empty.total_count, 0);
 }
