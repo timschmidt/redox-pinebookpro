@@ -325,6 +325,7 @@ Base `9aa20b1a39cdbc55b7db23a798ef16e97ea1a198`. [Replay manifest](series.json).
 | [318](318-nvme-probe-failure.patch) | Isolate NVMe namespace probe failures (Codex) | 2d3de4f45 |
 | [319](319-nvme-ready.patch) | Check NVMe status and mapped doorbells (Codex) | ffa474af2 |
 | [320](320-nvme-geometry.patch) | Validate NVMe discovery and transfer sizes (Codex) | fd82acf2d |
+| [321](321-nvme-phase-ordering.patch) | Order NVMe completion loads after the phase tag (Codex) | a909a80da |
 
 ### Review note for 298
 
@@ -635,3 +636,15 @@ nvme/geometry.rs. The AArch64 guest skipped an extended LBA with eight
 metadata bytes and read 4 KiB from a plain sibling. A separate run
 repeated the mixed read error probe. Admin failure handling was checked
 by inspection. The guest did not simulate rejected queue creation.
+
+### Review note for 321
+
+Please review the DMA read barrier alongside the existing write
+barrier. Loading an entire completion first can combine the old CID
+with the new phase. The target binary now loads a halfword at offset
+14 and branches on the phase before dmb oshld and the CQE loads.
+
+Verified both guest boots and the host readback of an A/B install on
+QEMU with 128 KiB MDTS and MQES 127. An ACPI guest also booted with the
+NIC and disk sharing INTx. QEMU cannot reproduce bus ordering on the
+Pinebook Pro itself. See docs/storage.md for the objdump check.

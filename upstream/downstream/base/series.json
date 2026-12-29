@@ -1,6 +1,6 @@
 {
   "base": "9aa20b1a39cdbc55b7db23a798ef16e97ea1a198",
-  "tree": "715c2507d24f519cfe32496b89c8c7052821585e",
+  "tree": "41953a81d97867d9ec01716adc62873a781eb5e8",
   "patches": [
     {
       "file": "001-hwd-only-start-pcid-when-the-device-tree-has-an-ecam-pci-host.patch",
@@ -1952,6 +1952,12 @@
       "file": "320-nvme-geometry.patch",
       "source": [
         "fd82acf2d5e1bd9e81546aabfbbda881d8bd256b"
+      ]
+    },
+    {
+      "file": "321-nvme-phase-ordering.patch",
+      "source": [
+        "a909a80da4d4dc38a8c4423093129f63993b1b7b"
       ]
     }
   ]

@@ -49,6 +49,21 @@ pub struct NvmeComp {
     pub status: u16,
 }
 
+const _: () = assert!(core::mem::size_of::<NvmeComp>() == 16);
+const _: () = assert!(core::mem::offset_of!(NvmeComp, status) == 14);
+
+/// Order the device's phase tag before subsequent reads of the CQE
+/// and of data transferred by that command.
+#[inline]
+fn read_barrier() {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        core::arch::asm!("dmb oshld", options(nostack, preserves_flags));
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
+}
+
 /// Orders earlier memory accesses before a following doorbell write.
 #[inline]
 fn write_barrier() {
@@ -87,17 +102,22 @@ impl NvmeCompQueue {
 
     /// Get a new completion queue entry, or return None if no entry is available yet.
     pub(crate) fn complete(&mut self) -> Option<NvmeComp> {
-        let entry = unsafe { ptr::read_volatile(self.data[usize::from(self.head)].get()) };
-
-        if ((entry.status & 1) == 1) == self.phase {
-            self.head = (self.head + 1) % (self.data.len() as u16);
-            if self.head == 0 {
-                self.phase = !self.phase;
-            }
-            Some(entry)
-        } else {
-            None
+        let slot = self.data[usize::from(self.head)].get();
+        // A whole volatile struct load can fetch the command ID before
+        // the phase changes. Read the aligned status word first (DMA
+        // page base + 16 * head + 14). The device cannot reuse this
+        // entry until we advance the CQ doorbell.
+        let status = unsafe { ptr::read_volatile(ptr::addr_of!((*slot).status)) };
+        if (status & 1 != 0) != self.phase {
+            return None;
         }
+        read_barrier();
+        let entry = unsafe { ptr::read_volatile(slot) };
+        self.head = (self.head + 1) % (self.data.len() as u16);
+        if self.head == 0 {
+            self.phase = !self.phase;
+        }
+        Some(entry)
     }
 
     /// Get a new CQ entry, busy waiting until an entry appears.

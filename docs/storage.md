@@ -39,6 +39,28 @@ are available. The driver handles all 64 indices. It skips formats
 with metadata, since the current read and write paths only supply space
 for the logical block data.
 
+## DMA completion ordering
+
+The submission queue uses a barrier before the doorbell write. On the
+return path, the controller publishes the phase bit in the last word
+of a 16-byte completion entry. The driver checks that bit before reading
+the other fields or the data buffer. On AArch64 it orders those loads
+with `dmb oshld`, as in the
+[Linux NVMe completion loop](https://github.com/torvalds/linux/blob/master/drivers/nvme/host/pci.c#L1734-L1742)
+and [arm64 DMA barriers](https://github.com/torvalds/linux/blob/master/arch/arm64/include/asm/barrier.h).
+
+To check a source build, inspect the target executable with
+
+```sh
+target=aarch64-unknown-redox
+exe=redox/recipes/core/base/target/$target/build/$target/release/nvmed
+llvm-objdump -d --no-show-raw-insn "$exe" | grep -B10 -A8 'dmb[[:space:]]*oshld'
+```
+
+Look for a halfword load at offset 14, the phase comparison and branch,
+then the barrier before the remaining loads. A QEMU boot checks that
+the queues still work. It cannot rule out a physical bus ordering issue.
+
 ## What a failed probe does
 
 * The driver allows five seconds for namespace and I/O queue setup,
