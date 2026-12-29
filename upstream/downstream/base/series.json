@@ -1,6 +1,6 @@
 {
   "base": "9aa20b1a39cdbc55b7db23a798ef16e97ea1a198",
-  "tree": "c33c0a591328819f0c068a638fd6a74fb5a976b1",
+  "tree": "96ce84687f38f631aaade911279305059dad94b9",
   "patches": [
     {
       "file": "001-hwd-only-start-pcid-when-the-device-tree-has-an-ecam-pci-host.patch",
@@ -2120,6 +2120,12 @@
       "file": "348-rk808-ldo-selectors.patch",
       "source": [
         "2c6a683837af1c38a35cae478c475d40abd00dd8"
+      ]
+    },
+    {
+      "file": "349-rk808-sleep-settings.patch",
+      "source": [
+        "c5acde6c66b07efc62c307852c35641897c48c1e"
       ]
     }
   ]

@@ -158,3 +158,143 @@ fn ldo_enable_requires_verified_selector() {
     enable(&bus, 3, None);
     assert!(bus.writes.borrow().is_empty());
 }
+
+fn running_board() -> I2c {
+    let bus = I2c::new();
+    {
+        let mut regs = bus.regs.borrow_mut();
+        regs[0x23] = 0x6f;
+        regs[0x24] = 0xff;
+        regs[0x25] = 0xff;
+        regs[0x26] = 0xff;
+        for (reg, code) in [
+            (0x2f, 0x14),
+            (0x33, 0x15),
+            (0x38, 0),
+            (0x3b, 0x13),
+            (0x3d, 0x13), // unused
+            (0x3f, 0x1a),
+            (0x41, 12),
+            (0x43, 12),
+            (0x45, 7),
+            (0x47, 10),
+            (0x49, 12),
+        ] {
+            regs[reg] = code;
+            regs[reg + 1] = 0xa1;
+        }
+    }
+    bus
+}
+
+#[test]
+fn sleep_matches_enabled_outputs_and_only_changes_sleep_registers() {
+    let bus = running_board();
+    let old = *bus.regs.borrow();
+    {
+        let _guard = Rk808::new(0x1b).prepare_suspend(&bus, false).unwrap();
+        assert_eq!(
+            *bus.writes.borrow(),
+            [
+                (0x30, 0x94),
+                (0x34, 0x95),
+                (0x39, 0xa0),
+                (0x40, 0xaa),
+                (0x42, 0xac),
+                (0x44, 0xac),
+                (0x46, 0xa7),
+                (0x48, 0xaa),
+                (0x4a, 0xac),
+                (0x25, 0x90),
+                (0x26, 3),
+            ]
+        );
+    }
+    assert_eq!(*bus.regs.borrow(), old);
+    let writes = bus.writes.borrow();
+    assert_eq!(writes.len(), 22);
+    for i in 0..11 {
+        let reg = writes[i].0;
+        assert_eq!(writes[21 - i], (reg, old[reg as usize]));
+    }
+}
+
+#[test]
+fn rails_off_is_temporary_and_never_sets_unused_ldos() {
+    let bus = running_board();
+    let old = *bus.regs.borrow();
+    let mut guard = Rk808::new(0x1b).prepare_suspend(&bus, true).unwrap();
+    assert_eq!(
+        *bus.writes.borrow(),
+        [
+            (0x39, 0xa0),
+            (0x40, 0xaa),
+            (0x42, 0xac),
+            (0x46, 0xa7),
+            (0x4a, 0xac),
+            (0x25, 0xf3),
+            (0x26, 0x53),
+        ]
+    );
+    guard.restore().unwrap();
+    assert_eq!(*bus.regs.borrow(), old);
+    drop(guard);
+    assert_eq!(bus.writes.borrow().len(), 14);
+}
+
+#[test]
+fn no_writes_before_all_sleep_settings_are_known() {
+    let bus = running_board();
+    bus.fail_read.set(Some(0x26));
+    assert!(Rk808::new(0x1b).prepare_suspend(&bus, false).is_err());
+    bus.regs.borrow_mut()[0x3f] = 14;
+    assert!(Rk808::new(0x1b).prepare_suspend(&bus, false).is_err());
+    assert!(bus.writes.borrow().is_empty());
+    // Disabled rails are not touched or validated.
+    bus.regs.borrow_mut()[0x24] &= !4;
+    let _guard = Rk808::new(0x1b).prepare_suspend(&bus, false).unwrap();
+    assert_eq!(bus.regs.borrow()[0x26], 7);
+    assert!(!bus.writes.borrow().iter().any(|w| w.0 == 0x40));
+}
+
+#[test]
+fn lost_ack_and_ignored_sleep_writes_unwind_every_touched_register() {
+    for off in [false, true] {
+        let reference = running_board();
+        let _guard = Rk808::new(0x1b).prepare_suspend(&reference, off).unwrap();
+        for &(reg, _) in reference.writes.borrow().iter() {
+            for lost_ack in [false, true] {
+                let bus = running_board();
+                let old = *bus.regs.borrow();
+                if lost_ack {
+                    bus.fail_write.set(Some(reg));
+                } else {
+                    bus.ignore.set(Some(reg));
+                }
+                assert!(Rk808::new(0x1b).prepare_suspend(&bus, off).is_err());
+                assert_eq!(*bus.regs.borrow(), old);
+            }
+            let bus = running_board();
+            let old = *bus.regs.borrow();
+            let mut guard = Rk808::new(0x1b).prepare_suspend(&bus, off).unwrap();
+            bus.ignore.set(Some(reg));
+            assert!(guard.restore().is_err());
+            let count = bus.writes.borrow().len();
+            drop(guard);
+            assert_eq!(bus.writes.borrow().len(), count);
+            let mut actual = *bus.regs.borrow();
+            assert_ne!(actual[reg as usize], old[reg as usize]);
+            actual[reg as usize] = old[reg as usize];
+            assert_eq!(actual, old);
+        }
+    }
+}
+
+#[test]
+fn unchanged_settings_are_read_only() {
+    let bus = running_board();
+    let _guard = Rk808::new(0x1b).prepare_suspend(&bus, false).unwrap();
+    bus.writes.borrow_mut().clear();
+    drop(Rk808::new(0x1b).prepare_suspend(&bus, false).unwrap());
+    assert!(bus.writes.borrow().is_empty());
+}

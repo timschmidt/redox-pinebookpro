@@ -1,0 +1,405 @@
+diff --git a/drivers/power/rk3399-powerd/src/rk808.rs b/drivers/power/rk3399-powerd/src/rk808.rs
+index 576c19ddb3e4f8d79413af192ee6963b6a47994f..9cdcd523dc2799c1362398518ed0f76b84b27c6e 100644
+--- a/drivers/power/rk3399-powerd/src/rk808.rs
++++ b/drivers/power/rk3399-powerd/src/rk808.rs
+@@ -9,6 +9,9 @@
+ //! References: RK808 Datasheet rev 1.6 and the Linux rtc-rk808,
+ //! rk8xx-core and rk808-regulator drivers.
+ 
++#[path = "rk808/sleep.rs"]
++mod sleep;
++
+ use log::{info, warn};
+ 
+ use crate::i2c::{I2c, I2cError};
+@@ -373,61 +376,6 @@ impl Rk808 {
+         Ok(out)
+     }
+ 
+-    /// Prepare for system suspend. TF-A asserts the RK808 sleep pin, which
+-    /// switches every output to its sleep setting: off if its bit in
+-    /// SLEEP_SET_OFF_REG1/2 is set, else at its *_SLP_VSEL voltage. Linux
+-    /// programs these from the device tree's regulator-state-mem; here
+-    /// every output simply keeps its running state, so the PMU's own
+-    /// supplies (vcc_3v0, vcc1v8_pmupll) and DDR stay up.
+-    pub fn prepare_suspend(&self, i2c: &I2c) -> Result<(), I2cError> {
+-        const SLEEP_SET_OFF: [u8; 2] = [0x25, 0x26];
+-        // (ON_VSEL, SLP_VSEL): BUCK1, BUCK2, BUCK4, LDO1..LDO8.
+-        const VSEL: [(u8, u8); 11] = [
+-            (0x2f, 0x30),
+-            (0x33, 0x34),
+-            (0x38, 0x39),
+-            (0x3b, 0x3c),
+-            (0x3d, 0x3e),
+-            (0x3f, 0x40),
+-            (0x41, 0x42),
+-            (0x43, 0x44),
+-            (0x45, 0x46),
+-            (0x47, 0x48),
+-            (0x49, 0x4a),
+-        ];
+-        let mut changed = Vec::new();
+-        for (on, slp) in VSEL {
+-            let v = i2c.read_reg(self.addr, on)?;
+-            let old = i2c.read_reg(self.addr, slp)?;
+-            if old != v {
+-                i2c.write_reg(self.addr, slp, v)?;
+-                changed.push(format!("{slp:#04x} {old:#04x}->{v:#04x}"));
+-            }
+-        }
+-        for reg in SLEEP_SET_OFF {
+-            let old = i2c.read_reg(self.addr, reg)?;
+-            if old != 0 {
+-                i2c.write_reg(self.addr, reg, 0)?;
+-                changed.push(format!("{reg:#04x} {old:#04x}->0"));
+-            }
+-        }
+-        info!("RK808 sleep state = run state ({})", if changed.is_empty() { "unchanged".to_string() } else { changed.join(", ") });
+-        Ok(())
+-    }
+-
+-    /// Test aid: the Pinebook Pro device tree's regulator-state-mem (what
+-    /// Linux programs, and what the RK808 held from Manjaro): vdd_center,
+-    /// vdd_cpu_l, vcc3v3_s3, vcc3v3_s0 and LDO5/LDO7 off in sleep, LDO1/2
+-    /// at 1.8 V. With these the armed power key fires as soon as the board
+-    /// sleeps, which makes a suspend/resume cycle without a key press.
+-    pub fn prepare_suspend_rails_off(&self, i2c: &I2c) -> Result<(), I2cError> {
+-        for (reg, val) in [(0x3c, 0x13), (0x3e, 0x13), (0x25, 0x63), (0x26, 0x50)] {
+-            i2c.write_reg(self.addr, reg, val)?;
+-        }
+-        info!("RK808 sleep state = device tree state-mem (rails off)");
+-        Ok(())
+-    }
+-
+     /// Turn the board off. Only called on an explicit request.
+     pub fn power_off(&self, i2c: &I2c) -> Result<(), I2cError> {
+         let devctrl = i2c.read_reg(self.addr, REG_DEVCTRL)?;
+diff --git a/drivers/power/rk3399-powerd/src/rk808/sleep.rs b/drivers/power/rk3399-powerd/src/rk808/sleep.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..e80a98558fba9eccaea28757141f9433bd498a7f
+--- /dev/null
++++ b/drivers/power/rk3399-powerd/src/rk808/sleep.rs
+@@ -0,0 +1,120 @@
++//! RK808 sleep settings, held only for the duration of one kernel request.
++//! Only the power daemon owns this PMIC. The same thread performs DVFS.
++
++use super::{ldo_mask, ldo_uv, I2c, I2cError, Rk808};
++use log::warn;
++
++const DCDC_EN: u8 = 0x23;
++const LDO_EN: u8 = 0x24;
++const SLEEP_SET_OFF1: u8 = 0x25;
++const SLEEP_SET_OFF2: u8 = 0x26;
++
++struct Change {
++    reg: u8,
++    mask: u8,
++    old: u8,
++    new: u8,
++}
++
++#[must_use = "dropping the guard restores the pre-suspend settings"]
++pub(crate) struct SleepSettings<'a> {
++    bus: &'a I2c,
++    addr: u8,
++    changes: Vec<Change>,
++    touched: usize,
++}
++
++impl Rk808 {
++    /// Copy live selectors to the sleep bank for supplies remaining
++    /// enabled. The optional test switches off only the Pinebook Pro
++    /// regulator-off-in-suspend group. LDO1/2 are unused on this board.
++    pub(crate) fn prepare_suspend<'a>(
++        &self,
++        bus: &'a I2c,
++        rails_off: bool,
++    ) -> Result<SleepSettings<'a>, I2cError> {
++        let mut settings = SleepSettings {
++            bus,
++            addr: self.addr,
++            changes: Vec::new(),
++            touched: 0,
++        };
++        // Bits 4 and 7 in SLEEP_SET_OFF1 are reserved. Leave disabled
++        // outputs and the unused LDOs' settings alone.
++        let dcdc = bus.read_reg(self.addr, DCDC_EN)? & 0x6f;
++        let ldo = bus.read_reg(self.addr, LDO_EN)? & 0xfc;
++        // BUCK1/2, SWITCH1/2 and LDO5/7. Never disable DDR (BUCK3),
++        // VCC_1V8 (BUCK4), the PMU PLL (LDO3) or VCC_3V0 (LDO8).
++        let (dcdc_off, ldo_off) = if rails_off { (0x63, 0x50) } else { (0, 0) };
++        for (bit, on, mask) in [(0, 0x2f, 0x3f), (1, 0x33, 0x3f), (3, 0x38, 0x0f)] {
++            if dcdc & !dcdc_off & (1 << bit) != 0 {
++                settings.plan(on + 1, mask, bus.read_reg(self.addr, on)?)?;
++            }
++        }
++        for num in 3..=8 {
++            if ldo & !ldo_off & (1 << (num - 1)) != 0 {
++                let on = 0x3b + (num - 1) * 2;
++                let mask = ldo_mask(num);
++                let code = bus.read_reg(self.addr, on)? & mask;
++                if ldo_uv(num, code).is_none() {
++                    warn!("RK808: LDO{num} has unknown selector {code}");
++                    return Err(I2cError::Invalid("unknown LDO voltage"));
++                }
++                settings.plan(on + 1, mask, code)?;
++            }
++        }
++        settings.plan(SLEEP_SET_OFF1, dcdc, dcdc_off)?;
++        settings.plan(SLEEP_SET_OFF2, ldo, ldo_off)?;
++
++        // Finish all reads and validation before the first write. A lost
++        // ACK can still mean the PMIC accepted the write, so include the
++        // current register in rollback before touching the bus.
++        for change in &settings.changes {
++            settings.touched += 1;
++            settings.write_checked(change, change.new)?;
++        }
++        Ok(settings)
++    }
++}
++
++impl SleepSettings<'_> {
++    fn plan(&mut self, reg: u8, mask: u8, value: u8) -> Result<(), I2cError> {
++        let old = self.bus.read_reg(self.addr, reg)?;
++        let new = (old & !mask) | (value & mask);
++        if old != new {
++            self.changes.push(Change { reg, mask, old, new });
++        }
++        Ok(())
++    }
++
++    fn write_checked(&self, change: &Change, value: u8) -> Result<(), I2cError> {
++        self.bus.write_reg(self.addr, change.reg, value)?;
++        let actual = self.bus.read_reg(self.addr, change.reg)?;
++        if (actual ^ value) & change.mask != 0 {
++            warn!("RK808: sleep register {:#04x} reads {actual:#04x}, wrote {value:#04x}", change.reg);
++            return Err(I2cError::Invalid("sleep setting did not latch"));
++        }
++        Ok(())
++    }
++
++    /// Try every saved register even if the first restore fails. Never
++    /// replay a failed write in Drop after an explicit restore.
++    pub(crate) fn restore(&mut self) -> Result<(), I2cError> {
++        let mut result = Ok(());
++        while self.touched > 0 {
++            self.touched -= 1;
++            let change = &self.changes[self.touched];
++            if let Err(err) = self.write_checked(change, change.old) {
++                warn!("RK808: failed to restore sleep register {:#04x}: {err}", change.reg);
++                result = Err(err);
++            }
++        }
++        result
++    }
++}
++
++impl Drop for SleepSettings<'_> {
++    fn drop(&mut self) {
++        let _ = self.restore();
++    }
++}
+diff --git a/drivers/power/rk3399-powerd/src/scheme.rs b/drivers/power/rk3399-powerd/src/scheme.rs
+index 319a37df9d60b14d7e5092c8be98418a321ddeff..7fb6e3f39085935ec58c9256aa7f99c4782717ab 100644
+--- a/drivers/power/rk3399-powerd/src/scheme.rs
++++ b/drivers/power/rk3399-powerd/src/scheme.rs
+@@ -280,7 +280,7 @@ impl Hw {
+     /// Suspend to RAM (`mem`, optionally followed by `edge` or `debounce`
+     /// for the power key interrupt, `timeout=1` through `timeout=31`
+     /// for a PMU wake timer in seconds, `rails-off` (test aid, see
+-    /// `Rk808::prepare_suspend_rails_off`) and kernel options such as
++    /// `Rk808::prepare_suspend`) and kernel options such as
+     /// `led=...`): prepare the PMIC, suspend through the kernel, and set the
+     /// system clock from the RTC afterwards (the CPU counters stop while
+     /// suspended).
+@@ -298,12 +298,7 @@ impl Hw {
+             Error::new(EIO)
+         })?;
+         info!("power key wake: {:?}, PMU falling edge, timer {:?}", request.mode, request.timeout);
+-        let prepared = if request.rails_off {
+-            pmic.chip.prepare_suspend_rails_off(&pmic.i2c)
+-        } else {
+-            pmic.chip.prepare_suspend(&pmic.i2c)
+-        };
+-        prepared.map_err(|err| {
++        let mut sleep = pmic.chip.prepare_suspend(&pmic.i2c, request.rails_off).map_err(|err| {
+             error!("suspend: PMIC preparation failed: {err}");
+             Error::new(EIO)
+         })?;
+@@ -328,6 +323,9 @@ impl Hw {
+         let start = pmic.chip.read_time(&pmic.i2c).ok().map(|(_, epoch)| epoch);
+         let attempt = armed.attempt(|| crate::kernel_suspend(file, request.kernel));
+         drop(armed);
++        // Continue restoring the port, panel and clock even on an I2C
++        // failure. Preserve any earlier error returned by the kernel.
++        let restored = sleep.restore();
+         if let Some(typec) = self.typec.as_mut() {
+             typec.resume();
+         }
+@@ -362,10 +360,16 @@ impl Hw {
+         crate::note_resume();
+         self.wake_attempts = self.wake_attempts.saturating_add(1);
+         self.wake_report = attempt.report(&request, resumed, (start, end));
++        self.wake_report.push_str(if restored.is_ok() {
++            "pmic_restored=1\n"
++        } else {
++            "pmic_restored=0\n"
++        });
+         attempt.result.map_err(|err| {
+             error!("suspend failed: {err}");
+             Error::new(err.raw_os_error().unwrap_or(EIO))
+-        })
++        })?;
++        restored.map_err(|_| Error::new(EIO))
+     }
+ 
+     fn power_off(&mut self) -> Result<()> {
+diff --git a/drivers/power/rk3399-powerd/tests/rk808.rs b/drivers/power/rk3399-powerd/tests/rk808.rs
+index 840347f955a95871876b0b12b4e657c76ca09317..30883ef8e266014662be8bd3bbbb06d8ac92cec5 100644
+--- a/drivers/power/rk3399-powerd/tests/rk808.rs
++++ b/drivers/power/rk3399-powerd/tests/rk808.rs
+@@ -158,3 +158,143 @@ fn ldo_enable_requires_verified_selector() {
+     enable(&bus, 3, None);
+     assert!(bus.writes.borrow().is_empty());
+ }
++
++fn running_board() -> I2c {
++    let bus = I2c::new();
++    {
++        let mut regs = bus.regs.borrow_mut();
++        regs[0x23] = 0x6f;
++        regs[0x24] = 0xff;
++        regs[0x25] = 0xff;
++        regs[0x26] = 0xff;
++        for (reg, code) in [
++            (0x2f, 0x14),
++            (0x33, 0x15),
++            (0x38, 0),
++            (0x3b, 0x13),
++            (0x3d, 0x13), // unused
++            (0x3f, 0x1a),
++            (0x41, 12),
++            (0x43, 12),
++            (0x45, 7),
++            (0x47, 10),
++            (0x49, 12),
++        ] {
++            regs[reg] = code;
++            regs[reg + 1] = 0xa1;
++        }
++    }
++    bus
++}
++
++#[test]
++fn sleep_matches_enabled_outputs_and_only_changes_sleep_registers() {
++    let bus = running_board();
++    let old = *bus.regs.borrow();
++    {
++        let _guard = Rk808::new(0x1b).prepare_suspend(&bus, false).unwrap();
++        assert_eq!(
++            *bus.writes.borrow(),
++            [
++                (0x30, 0x94),
++                (0x34, 0x95),
++                (0x39, 0xa0),
++                (0x40, 0xaa),
++                (0x42, 0xac),
++                (0x44, 0xac),
++                (0x46, 0xa7),
++                (0x48, 0xaa),
++                (0x4a, 0xac),
++                (0x25, 0x90),
++                (0x26, 3),
++            ]
++        );
++    }
++    assert_eq!(*bus.regs.borrow(), old);
++    let writes = bus.writes.borrow();
++    assert_eq!(writes.len(), 22);
++    for i in 0..11 {
++        let reg = writes[i].0;
++        assert_eq!(writes[21 - i], (reg, old[reg as usize]));
++    }
++}
++
++#[test]
++fn rails_off_is_temporary_and_never_sets_unused_ldos() {
++    let bus = running_board();
++    let old = *bus.regs.borrow();
++    let mut guard = Rk808::new(0x1b).prepare_suspend(&bus, true).unwrap();
++    assert_eq!(
++        *bus.writes.borrow(),
++        [
++            (0x39, 0xa0),
++            (0x40, 0xaa),
++            (0x42, 0xac),
++            (0x46, 0xa7),
++            (0x4a, 0xac),
++            (0x25, 0xf3),
++            (0x26, 0x53),
++        ]
++    );
++    guard.restore().unwrap();
++    assert_eq!(*bus.regs.borrow(), old);
++    drop(guard);
++    assert_eq!(bus.writes.borrow().len(), 14);
++}
++
++#[test]
++fn no_writes_before_all_sleep_settings_are_known() {
++    let bus = running_board();
++    bus.fail_read.set(Some(0x26));
++    assert!(Rk808::new(0x1b).prepare_suspend(&bus, false).is_err());
++    bus.regs.borrow_mut()[0x3f] = 14;
++    assert!(Rk808::new(0x1b).prepare_suspend(&bus, false).is_err());
++    assert!(bus.writes.borrow().is_empty());
++    // Disabled rails are not touched or validated.
++    bus.regs.borrow_mut()[0x24] &= !4;
++    let _guard = Rk808::new(0x1b).prepare_suspend(&bus, false).unwrap();
++    assert_eq!(bus.regs.borrow()[0x26], 7);
++    assert!(!bus.writes.borrow().iter().any(|w| w.0 == 0x40));
++}
++
++#[test]
++fn lost_ack_and_ignored_sleep_writes_unwind_every_touched_register() {
++    for off in [false, true] {
++        let reference = running_board();
++        let _guard = Rk808::new(0x1b).prepare_suspend(&reference, off).unwrap();
++        for &(reg, _) in reference.writes.borrow().iter() {
++            for lost_ack in [false, true] {
++                let bus = running_board();
++                let old = *bus.regs.borrow();
++                if lost_ack {
++                    bus.fail_write.set(Some(reg));
++                } else {
++                    bus.ignore.set(Some(reg));
++                }
++                assert!(Rk808::new(0x1b).prepare_suspend(&bus, off).is_err());
++                assert_eq!(*bus.regs.borrow(), old);
++            }
++            let bus = running_board();
++            let old = *bus.regs.borrow();
++            let mut guard = Rk808::new(0x1b).prepare_suspend(&bus, off).unwrap();
++            bus.ignore.set(Some(reg));
++            assert!(guard.restore().is_err());
++            let count = bus.writes.borrow().len();
++            drop(guard);
++            assert_eq!(bus.writes.borrow().len(), count);
++            let mut actual = *bus.regs.borrow();
++            assert_ne!(actual[reg as usize], old[reg as usize]);
++            actual[reg as usize] = old[reg as usize];
++            assert_eq!(actual, old);
++        }
++    }
++}
++
++#[test]
++fn unchanged_settings_are_read_only() {
++    let bus = running_board();
++    let _guard = Rk808::new(0x1b).prepare_suspend(&bus, false).unwrap();
++    bus.writes.borrow_mut().clear();
++    drop(Rk808::new(0x1b).prepare_suspend(&bus, false).unwrap());
++    assert!(bus.writes.borrow().is_empty());
++}

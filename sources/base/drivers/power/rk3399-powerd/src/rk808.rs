@@ -9,6 +9,9 @@
 //! References: RK808 Datasheet rev 1.6 and the Linux rtc-rk808,
 //! rk8xx-core and rk808-regulator drivers.
 
+#[path = "rk808/sleep.rs"]
+mod sleep;
+
 use log::{info, warn};
 
 use crate::i2c::{I2c, I2cError};
@@ -371,61 +374,6 @@ impl Rk808 {
             out.push('\n');
         }
         Ok(out)
-    }
-
-    /// Prepare for system suspend. TF-A asserts the RK808 sleep pin, which
-    /// switches every output to its sleep setting: off if its bit in
-    /// SLEEP_SET_OFF_REG1/2 is set, else at its *_SLP_VSEL voltage. Linux
-    /// programs these from the device tree's regulator-state-mem; here
-    /// every output simply keeps its running state, so the PMU's own
-    /// supplies (vcc_3v0, vcc1v8_pmupll) and DDR stay up.
-    pub fn prepare_suspend(&self, i2c: &I2c) -> Result<(), I2cError> {
-        const SLEEP_SET_OFF: [u8; 2] = [0x25, 0x26];
-        // (ON_VSEL, SLP_VSEL): BUCK1, BUCK2, BUCK4, LDO1..LDO8.
-        const VSEL: [(u8, u8); 11] = [
-            (0x2f, 0x30),
-            (0x33, 0x34),
-            (0x38, 0x39),
-            (0x3b, 0x3c),
-            (0x3d, 0x3e),
-            (0x3f, 0x40),
-            (0x41, 0x42),
-            (0x43, 0x44),
-            (0x45, 0x46),
-            (0x47, 0x48),
-            (0x49, 0x4a),
-        ];
-        let mut changed = Vec::new();
-        for (on, slp) in VSEL {
-            let v = i2c.read_reg(self.addr, on)?;
-            let old = i2c.read_reg(self.addr, slp)?;
-            if old != v {
-                i2c.write_reg(self.addr, slp, v)?;
-                changed.push(format!("{slp:#04x} {old:#04x}->{v:#04x}"));
-            }
-        }
-        for reg in SLEEP_SET_OFF {
-            let old = i2c.read_reg(self.addr, reg)?;
-            if old != 0 {
-                i2c.write_reg(self.addr, reg, 0)?;
-                changed.push(format!("{reg:#04x} {old:#04x}->0"));
-            }
-        }
-        info!("RK808 sleep state = run state ({})", if changed.is_empty() { "unchanged".to_string() } else { changed.join(", ") });
-        Ok(())
-    }
-
-    /// Test aid: the Pinebook Pro device tree's regulator-state-mem (what
-    /// Linux programs, and what the RK808 held from Manjaro): vdd_center,
-    /// vdd_cpu_l, vcc3v3_s3, vcc3v3_s0 and LDO5/LDO7 off in sleep, LDO1/2
-    /// at 1.8 V. With these the armed power key fires as soon as the board
-    /// sleeps, which makes a suspend/resume cycle without a key press.
-    pub fn prepare_suspend_rails_off(&self, i2c: &I2c) -> Result<(), I2cError> {
-        for (reg, val) in [(0x3c, 0x13), (0x3e, 0x13), (0x25, 0x63), (0x26, 0x50)] {
-            i2c.write_reg(self.addr, reg, val)?;
-        }
-        info!("RK808 sleep state = device tree state-mem (rails off)");
-        Ok(())
     }
 
     /// Turn the board off. Only called on an explicit request.

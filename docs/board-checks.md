@@ -298,6 +298,24 @@ The driver declines to set either 13 or the undocumented code 14.
 It leaves active voltages alone and verifies changed selectors
 before enabling the corresponding output.
 
+For a power-scheme deep-sleep request the daemon now saves the
+[RK808 sleep settings](../sources/base/drivers/power/rk3399-powerd/src/rk808/sleep.rs),
+programs and checks the sleep selectors of the enabled outputs, and
+restores the changed registers on return. The optional `rails-off`
+diagnostic applies the [board's suspend-off group](https://github.com/torvalds/linux/blob/666539eecdf4db623f5e3c3e55cf9f2dfad24aa4/arch/arm64/boot/dts/rockchip/rk3399-pinebook-pro.dts#L454)
+(BUCK1/2, SWITCH1/2 and LDO5/7). It no longer writes undocumented
+selector 0x13 to the unused LDO1/2 outputs. Both settings leave the
+running voltage registers alone. The earlier hardware checks predate
+this change.
+
+On a new build, compare `/scheme/power/pmic` before and after the test.
+Check 0x25–0x26 and the sleep selectors at 0x30, 0x34, 0x39 and even
+addresses 0x3c–0x4a. Running BUCK2 at 0x33 can change with CPU load.
+If `pmic_restored=0` appears in the wake report or sleep settings
+disagree, stop suspend testing and retain the PMIC log. The driver
+continues restoring other outputs after an error and returns a failed
+write to the caller. Calling the kernel directly bypasses this work.
+
 Run `scripts/test-bringup.sh` for simulated I²C transfers, RK808
 selector checks, battery, CPU frequency, wake, kernel and storage
 tests. The test binaries are temporary.

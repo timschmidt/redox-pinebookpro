@@ -280,7 +280,7 @@ impl Hw {
     /// Suspend to RAM (`mem`, optionally followed by `edge` or `debounce`
     /// for the power key interrupt, `timeout=1` through `timeout=31`
     /// for a PMU wake timer in seconds, `rails-off` (test aid, see
-    /// `Rk808::prepare_suspend_rails_off`) and kernel options such as
+    /// `Rk808::prepare_suspend`) and kernel options such as
     /// `led=...`): prepare the PMIC, suspend through the kernel, and set the
     /// system clock from the RTC afterwards (the CPU counters stop while
     /// suspended).
@@ -298,12 +298,7 @@ impl Hw {
             Error::new(EIO)
         })?;
         info!("power key wake: {:?}, PMU falling edge, timer {:?}", request.mode, request.timeout);
-        let prepared = if request.rails_off {
-            pmic.chip.prepare_suspend_rails_off(&pmic.i2c)
-        } else {
-            pmic.chip.prepare_suspend(&pmic.i2c)
-        };
-        prepared.map_err(|err| {
+        let mut sleep = pmic.chip.prepare_suspend(&pmic.i2c, request.rails_off).map_err(|err| {
             error!("suspend: PMIC preparation failed: {err}");
             Error::new(EIO)
         })?;
@@ -328,6 +323,9 @@ impl Hw {
         let start = pmic.chip.read_time(&pmic.i2c).ok().map(|(_, epoch)| epoch);
         let attempt = armed.attempt(|| crate::kernel_suspend(file, request.kernel));
         drop(armed);
+        // Continue restoring the port, panel and clock even on an I2C
+        // failure. Preserve any earlier error returned by the kernel.
+        let restored = sleep.restore();
         if let Some(typec) = self.typec.as_mut() {
             typec.resume();
         }
@@ -362,10 +360,16 @@ impl Hw {
         crate::note_resume();
         self.wake_attempts = self.wake_attempts.saturating_add(1);
         self.wake_report = attempt.report(&request, resumed, (start, end));
+        self.wake_report.push_str(if restored.is_ok() {
+            "pmic_restored=1\n"
+        } else {
+            "pmic_restored=0\n"
+        });
         attempt.result.map_err(|err| {
             error!("suspend failed: {err}");
             Error::new(err.raw_os_error().unwrap_or(EIO))
-        })
+        })?;
+        restored.map_err(|_| Error::new(EIO))
     }
 
     fn power_off(&mut self) -> Result<()> {
