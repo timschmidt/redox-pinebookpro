@@ -361,6 +361,7 @@ Base `9aa20b1a39cdbc55b7db23a798ef16e97ea1a198`. [Replay manifest](series.json).
 | [354](354-suspend-inhibitor-guard.patch) | A driver guard for short operations that cannot span suspend (Codex) | bfb472964 |
 | [355](355-mmc-suspend-holds.patch) | Protect active SD and eMMC requests from suspend (Codex) | e8b18c1ad |
 | [356](356-owned-mmio-region.patch) | Share bounded register windows across drivers (Codex) | 54a8be169 |
+| [357](357-spi-transfer-errors.patch) | Report SPI FIFO, busy and clock failures (Codex) | 553ed9dbd |
 
 ### Review note for 298
 
@@ -949,3 +950,7 @@ The driver uses the new common SuspendLock. Earlier kernels without the inhibito
 ### Review note for 356
 
 Please review the checks around unaligned page boundaries and Send without Sync. The mock mapping tests cover unmapping once on drop, access widths, write protection and overflow. Bluetooth, graphics, MMC, SPI, power and Wi-Fi drivers cross-build.
+
+### Review note for 357
+
+This changes the polled SPI1 transport only. A stuck controller could stall the flash scheme or let a failed transfer look successful. RK3399 TRM SPI_ENR and SPI_BAUDR define the FIFO reset and divider rules. Run rustc --edition=2021 --test drivers/storage/rk3399-spinord/tests/spi.rs -o /tmp/spi && /tmp/spi. Five tests and an aarch64-unknown-redox release build passed. Hardware fault injection remains untested.

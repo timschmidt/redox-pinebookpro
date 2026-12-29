@@ -1,6 +1,6 @@
 {
   "base": "9aa20b1a39cdbc55b7db23a798ef16e97ea1a198",
-  "tree": "55287b47eab2fe46297360ba18e46f45927ab5c0",
+  "tree": "b43ca0951e0ebd879de83560e5b5ae1a90f7deae",
   "patches": [
     {
       "file": "001-hwd-only-start-pcid-when-the-device-tree-has-an-ecam-pci-host.patch",
@@ -2168,6 +2168,12 @@
       "file": "356-owned-mmio-region.patch",
       "source": [
         "54a8be16977d7b00460e2aaa5971b50f50ff02d4"
+      ]
+    },
+    {
+      "file": "357-spi-transfer-errors.patch",
+      "source": [
+        "553ed9dbdf872631e219f2e28c3682af8789ce06"
       ]
     }
   ]
