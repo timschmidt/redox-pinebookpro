@@ -41,6 +41,10 @@ using two separate Redox build trees produced identical files. The
 loader region, factory FIT and replacement FIT matched the archived
 reference bytes.
 
+Use [the board image builder](recovery.md) to place the verified
+files at the correct offsets in a fresh GPT image alongside the EFI
+and RedoxFS partitions.
+
 ## Reference inputs and manual verification
 
 * Manjaro U-Boot 2021.10-2 for Pinebook Pro, built 2021-12-25 16:31:17

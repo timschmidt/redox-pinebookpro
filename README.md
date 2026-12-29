@@ -1,6 +1,6 @@
 # Redox on Pinebook Pro
 
-[Image verification and build inputs](docs/verification/README.md) · [Hardware checks still needed](docs/board-checks.md) · [Patch queue](upstream/README.md)
+[Build a bootable board image](docs/recovery.md) · [Image verification and build inputs](docs/verification/README.md) · [Hardware checks still needed](docs/board-checks.md) · [Patch queue](upstream/README.md)
 
 A Redox OS port to the PINE64 Pinebook Pro (Rockchip RK3399). On the physical
 laptop it is installed on the eMMC and boots to the Orbital desktop with the
@@ -98,6 +98,11 @@ packages with the installer log before starting the next build. Look in
 `evidence/<profile>/{inputs.json,result.json,serial.log}` **under the
 work directory**. A complete three-image run also writes
 `evidence/images.json` and `evidence/packages.tsv`.
+
+The Make images use the machine's existing UEFI firmware. To include
+the RK3399 boot stages as well, follow [boot and recovery images](docs/recovery.md).
+The builder creates a new disk file with one or two systems and an
+adjacent verification manifest. No board backup is required.
 
 If a step fails after setup, repeat the command with `--resume`. Check
 the named log first. A boot timeout can be increased with `--seconds`.
@@ -373,9 +378,16 @@ update is on trial `try=b` and `tries=N`). Each trial boot counts down
 `tries`; the new system confirms itself late in boot
 (`init.d/35_redox-slot-good` runs `redox-slot mark-good`) and becomes the
 default. A trial that never confirms falls back to the default once its
-tries are used up, and a slot without a usable RedoxFS falls back to the
-other one. In the boot menu, `s` boots the other slot once. The kernel
-environment carries `REDOX_SLOT` (and `REDOX_SLOT_TRIAL=1`).
+tries are used up. The current loader also uses the default if it
+cannot save the reduced retry count. A missing root can fall back
+only to an eligible slot on that same disk. In the boot menu, `s`
+boots the other slot once. The kernel environment carries
+`REDOX_SLOT` and, for an actual trial, `REDOX_SLOT_TRIAL=1`.
+
+Fresh A/B images and new migrations identify the boot disk with
+`REDOX_SLOT_DISK` in `redox/env`. Preserve this line when editing
+the ESP. A single older untagged disk still works. See
+[disk selection and QEMU tests](docs/recovery.md#verify-the-disks).
 
 `redox-slot` (base) manages it:
 
