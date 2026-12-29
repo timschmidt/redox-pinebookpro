@@ -32,14 +32,25 @@ Keep `.build/firmware-inputs` or specify `--cache`. Pass `--offline`
 and a new output directory to rebuild from these cached files.
 
 The output contains `loader.bin` (the padded first-stage region from
-sector 64 up to sector 0x4000), `factory.itb`, `bl31.elf`, `u-boot.itb`
-and `firmware.json`. Only BL31 is compiled. The Manjaro loader,
+sector 64 up to sector 0x4000), `factory.itb`, `bl31.elf`, `u-boot.itb`,
+`rk3399-pinebook-pro.dtb` and `firmware.json`. Only BL31 is compiled. The Manjaro loader,
 U-Boot and DTB are extracted from the pinned binary distribution.
 The generated FIT must match the tested replacement before publication.
 On December 29, 2026 the clean public build and an offline rebuild
 using two separate Redox build trees produced identical files. The
 loader region, factory FIT and replacement FIT matched the archived
 reference bytes.
+
+The separate DTB is the board description embedded in U-Boot, before
+any runtime firmware fixups. Its SHA-256 is
+`080e7eb23bea31e862c052748c2b334d81824f45d585223626474f51d48b4e6b`.
+Use it to exercise the driver parsers alongside the pinned Linux DTB.
+It does not need a separate partition or an EFI override.
+
+```sh
+PBP_BOARD_DTB="$PWD/.build/board-firmware/rk3399-pinebook-pro.dtb" scripts/test-dtb.sh
+.build/dtb-test-target/debug/check-board-dtb .build/board-firmware/rk3399-pinebook-pro.dtb
+```
 
 Use [the board image builder](recovery.md) to place the verified
 files at the correct offsets in a fresh GPT image alongside the EFI

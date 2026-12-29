@@ -133,14 +133,23 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--require-reference", action="store_true",
                         help="write only if identical to the hardware-tested FIT")
+    parser.add_argument("--extract-dtb", type=Path,
+                        help="also save the verified input FIT's device tree to a new file")
     args = parser.parse_args()
     try:
-        itb = build(*board_images(args.boot_area), load_segments(args.bl31.read_bytes()))
+        if args.extract_dtb and (args.extract_dtb.resolve() == args.output.resolve()
+                                 or args.extract_dtb.exists() or args.extract_dtb.is_symlink()):
+            raise ValueError("Device tree needs its own new output file")
+        uboot, dtb = board_images(args.boot_area)
+        itb = build(uboot, dtb, load_segments(args.bl31.read_bytes()))
         digest = hashlib.sha256(itb).hexdigest()
         if args.require_reference and digest != REFERENCE_SHA256:
             raise ValueError(f"FIT differs from hardware-tested image (sha256 {digest})")
         with args.output.open("xb") as stream:
             stream.write(itb)
+        if args.extract_dtb:
+            with args.extract_dtb.open("xb") as stream:
+                stream.write(dtb)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         parser.error(str(error))
     print(f"{args.output}: {len(itb)} bytes = {len(itb) // 512:#x} blocks, "

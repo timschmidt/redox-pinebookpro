@@ -29,6 +29,7 @@ FILES = {
                    "21591c14219a3f3802ce7c7334c2fbbb9669514f35e9f173c5a06db5ef1a7fd8"),
     "factory.itb": (FIT_SIZE, "f1069aedb30f91907fa4367ed2b4450d31f265177f48c4b8d10bae710e0e2485"),
     "u-boot.itb": (FIT_SIZE, "e58acf553533f5c240a141fbd72ad49477bdb2895765db51a6ad62aea6bd133e"),
+    "rk3399-pinebook-pro.dtb": (0x10fc8, "080e7eb23bea31e862c052748c2b334d81824f45d585223626474f51d48b4e6b"),
 }
 
 
@@ -138,6 +139,7 @@ def build(args):
         elf = result / "bl31.elf"
         shutil.copyfile(work / "build/rk3399/release/bl31/bl31.elf", elf)
         subprocess.run([ROOT / "scripts/rebuild-uboot-itb.py", "--require-reference",
+                        "--extract-dtb", result / "rk3399-pinebook-pro.dtb",
                         result / "factory.itb", elf, result / "u-boot.itb"], env=env, check=True)
         for name in FILES:
             read_firmware(result, name)

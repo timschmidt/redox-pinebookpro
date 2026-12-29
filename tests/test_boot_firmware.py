@@ -84,6 +84,21 @@ class BoardFirmware(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "unknown or truncated FIT"):
                 FW["board_images"](path)
 
+    def test_dtb_extraction_uses_the_approved_fit(self):
+        main = FW["main"]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            dtb, out = root / "board.dtb", root / "new.itb"
+            source, bl31 = root / "factory.itb", root / "bl31"
+            bl31.write_bytes(elf())
+            argv = ["rebuild", str(source), str(bl31), str(out), "--extract-dtb", str(dtb)]
+            with patch("sys.argv", argv), patch.dict(main.__globals__, {
+                    "board_images": lambda path: (b"u-boot", b"verified device tree"),
+                    "build": lambda uboot, data, segments: uboot + data}):
+                main()
+            self.assertEqual(dtb.read_bytes(), b"verified device tree")
+            self.assertEqual(out.read_bytes(), b"u-boot" + dtb.read_bytes())
+
     @unittest.skipUnless(shutil.which("dtc"), "device tree compiler unavailable")
     def test_fit_uses_external_data_in_spl_order(self):
         parts = load(elf())
