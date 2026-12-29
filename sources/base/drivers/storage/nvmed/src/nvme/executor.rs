@@ -19,9 +19,11 @@ impl Hardware for NvmeHw {
     type GlobalCtxt = Arc<Nvme>;
 
     fn mask_vector(ctxt: &Arc<Nvme>, iv: Self::Iv) {
+        let Some(_access) = ctxt.power.queues() else { return };
         ctxt.set_vector_masked(iv, true)
     }
     fn unmask_vector(ctxt: &Arc<Nvme>, iv: Self::Iv) {
+        let Some(_access) = ctxt.power.queues() else { return };
         ctxt.set_vector_masked(iv, false)
     }
     fn set_sqe_cmdid(sqe: &mut NvmeCmd, id: CmdId) {
@@ -57,6 +59,7 @@ impl Hardware for NvmeHw {
         let ctxt = nvme.cur_thread_ctxt();
         let ctxt = ctxt.lock();
 
+        let Some(_access) = nvme.power.queues() else { return };
         for (sq_cq_id, (sq, cq)) in ctxt.queues.borrow_mut().iter_mut() {
             while let Some(cqe) = cq.complete() {
                 sq.head = cqe.sq_head;

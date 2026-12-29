@@ -30,10 +30,12 @@ impl Disk for NvmeDisk {
     }
 
     async fn read(&mut self, block: u64, buffer: &mut [u8]) -> syscall::Result<usize> {
+        let _access = self.nvme.begin().await?;
         self.nvme.namespace_read(&self.ns, block, buffer).await
     }
 
     async fn write(&mut self, block: u64, buffer: &[u8]) -> syscall::Result<usize> {
+        let _access = self.nvme.begin().await?;
         self.nvme.namespace_write(&self.ns, block, buffer).await
     }
 
@@ -43,6 +45,7 @@ impl Disk for NvmeDisk {
         addr: PhysAddr,
         num_sectors: u32,
     ) -> syscall::Result<()> {
+        let _access = self.nvme.begin().await?;
         self.nvme
             .namespace_write_zerocopy(
                 &self.ns,
@@ -59,6 +62,7 @@ impl Disk for NvmeDisk {
         addr: PhysAddr,
         num_sectors: u32,
     ) -> syscall::Result<()> {
+        let _access = self.nvme.begin().await?;
         self.nvme
             .namespace_read_zerocopy(
                 &self.ns,
@@ -100,7 +104,11 @@ fn failed(daemon: daemon::Daemon, name: &str, marker: Option<&str>, why: &str) {
 // Do not probe partitions or free queues and buffers that a late DMA
 // completion can still target. Let the spawner continue with other
 // devices and keep the executor available to acknowledge interrupts.
-async fn offline(daemon: daemon::Daemon, name: &str, marker: Option<&str>, why: &str) -> ! {
+async fn offline(
+    setup: &mut Option<common::resume::DeviceAccess>,
+    daemon: daemon::Daemon, name: &str, marker: Option<&str>, why: &str,
+) -> ! {
+    drop(setup.take());
     failed(daemon, name, marker, why);
     loop {
         futures::future::pending::<()>().await;
@@ -175,6 +183,14 @@ fn daemon(daemon: daemon::Daemon, mut pcid_handle: PciFunctionHandle) -> ! {
         failed(daemon, &scheme_name, marker, "invalid register BAR");
         std::process::exit(0);
     }
+    let (power, access) = match nvme::power::Power::open(&mut pcid_handle) {
+        Ok(pair) => pair,
+        Err(err) => {
+            failed(daemon, &scheme_name, marker, &format!("device access failed: {err}"));
+            std::process::exit(0);
+        }
+    };
+    let mut setup = Some(access);
     let bar = unsafe { pcid_handle.map_bar(0, MemoryType::Uncacheable) };
     let (address, size) = (bar.ptr.as_ptr() as usize, bar.bar_size);
 
@@ -183,7 +199,7 @@ fn daemon(daemon: daemon::Daemon, mut pcid_handle: PciFunctionHandle) -> ! {
     let intx = interrupt_vector.is_intx();
     let irq_handle = interrupt_vector.irq_handle().try_clone().unwrap();
 
-    let mut nvme = match Nvme::new(address, size, interrupt_vector, pcid_handle) {
+    let nvme = match Nvme::new(address, size, interrupt_vector, pcid_handle, power) {
         Ok(nvme) => nvme,
         Err(err) => {
             failed(daemon, &scheme_name, marker, &format!("controller setup failed: {err}"));
@@ -195,7 +211,7 @@ fn daemon(daemon: daemon::Daemon, mut pcid_handle: PciFunctionHandle) -> ! {
     let nvme = Arc::new(nvme);
     let executor = nvme::executor::init(Arc::clone(&nvme), iv, intx, irq_handle);
     if initialized.is_err() {
-        executor.block_on(offline(daemon, &scheme_name, marker, "initialization failed"));
+        executor.block_on(offline(&mut setup, daemon, &scheme_name, marker, "initialization failed"));
     }
     log::debug!("Finished base initialization");
 
@@ -216,10 +232,10 @@ fn daemon(daemon: daemon::Daemon, mut pcid_handle: PciFunctionHandle) -> ! {
         match futures::future::select(namespaces_future, time_future).await {
             futures::future::Either::Left((Ok(namespaces), _)) => (daemon, namespaces),
             futures::future::Either::Left((Err(_), _)) => {
-                offline(daemon, &scheme_name, marker, "namespace initialization failed").await
+                offline(&mut setup, daemon, &scheme_name, marker, "namespace initialization failed").await
             }
             futures::future::Either::Right(_) => {
-                offline(daemon, &scheme_name, marker, "namespace initialization timed out").await
+                offline(&mut setup, daemon, &scheme_name, marker, "namespace initialization timed out").await
             }
         }
     });
@@ -248,7 +264,7 @@ fn daemon(daemon: daemon::Daemon, mut pcid_handle: PciFunctionHandle) -> ! {
                 }
                 futures::future::Either::Right(_) => {
                     nvme.log_stuck_state();
-                    offline(daemon, &scheme_name, marker, "first read timed out").await
+                    offline(&mut setup, daemon, &scheme_name, marker, "first read timed out").await
                 }
             }
         }
@@ -256,7 +272,7 @@ fn daemon(daemon: daemon::Daemon, mut pcid_handle: PciFunctionHandle) -> ! {
             namespaces.remove(&id);
         }
         if namespaces.is_empty() {
-            offline(daemon, &scheme_name, marker, "no readable namespaces").await
+            offline(&mut setup, daemon, &scheme_name, marker, "no readable namespaces").await
         }
         daemon
     });
@@ -282,6 +298,7 @@ fn daemon(daemon: daemon::Daemon, mut pcid_handle: PciFunctionHandle) -> ! {
         executor.clone(),
     )));
 
+    drop(setup);
     let mut scheme_events = Box::pin(executor.register_external_event(
         scheme.borrow().event_handle().raw(),
         event::EventFlags::READ,

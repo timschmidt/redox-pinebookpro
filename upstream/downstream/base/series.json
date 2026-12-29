@@ -1,6 +1,6 @@
 {
   "base": "9aa20b1a39cdbc55b7db23a798ef16e97ea1a198",
-  "tree": "6c6faed509c5770e1d0e95a37133d0e8a39b15b5",
+  "tree": "3c027df89eaf0b9fc00c5c7a176a54fc9949b526",
   "patches": [
     {
       "file": "001-hwd-only-start-pcid-when-the-device-tree-has-an-ecam-pci-host.patch",
@@ -2234,6 +2234,12 @@
       "file": "367-nvme-buffered-io.patch",
       "source": [
         "f6cbe6e334171d2279e0c5a66bcdf64f06a9633c"
+      ]
+    },
+    {
+      "file": "368-nvme-system-resume.patch",
+      "source": [
+        "377d36871c695f1cacedf6a909b58b0e8dcc1691"
       ]
     }
   ]

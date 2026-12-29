@@ -17,6 +17,7 @@ mod controller;
 pub mod executor;
 mod geometry;
 pub mod identify;
+pub mod power;
 pub mod queues;
 
 use self::controller::Caps;
@@ -56,11 +57,15 @@ pub struct NvmeRegs {
     cmbsz: Mmio<u32>,
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct NvmeNamespace {
     pub id: u32,
     pub blocks: u64,
     pub block_size: u64,
+    capacity: u64,
+    nguid: [u8; 16],
+    eui64: u64,
+    format: u8,
 }
 
 pub type CqId = u16;
@@ -77,7 +82,33 @@ const MAX_TRANSFER_CAP: usize = 512 * 4096;
 /// Until the controller is identified, stay with what two PRP entries hold.
 const MAX_TRANSFER_DEFAULT: usize = 8192;
 
+#[derive(PartialEq, Eq)]
+struct Identity {
+    controller: identify::ControllerId,
+    namespaces: BTreeMap<u32, NvmeNamespace>,
+}
+
+impl Identity {
+    fn verify(
+        expected: &std::sync::OnceLock<Self>,
+        controller: identify::ControllerId,
+        namespaces: &BTreeMap<u32, NvmeNamespace>,
+    ) -> Result<()> {
+        let original = expected.get_or_init(|| Self {
+            controller: controller.clone(),
+            namespaces: namespaces.clone(),
+        });
+        if original.controller != controller || &original.namespaces != namespaces {
+            log::error!("nvmed: controller or namespace identity changed");
+            return Err(Error::new(syscall::ENODEV));
+        }
+        Ok(())
+    }
+}
+
 pub struct Nvme {
+    power: power::Power,
+    identity: std::sync::OnceLock<Identity>,
     interrupt_vector: Mutex<InterruptVector>,
     pcid_interface: Mutex<PciFunctionHandle>,
     regs: RwLock<&'static mut NvmeRegs>,
@@ -172,6 +203,7 @@ impl Nvme {
         bar_size: usize,
         interrupt_vector: InterruptVector,
         pcid_interface: PciFunctionHandle,
+        power: power::Power,
     ) -> Result<Self> {
         if bar_size < core::mem::size_of::<NvmeRegs>() {
             return Err(Error::new(EIO));
@@ -186,6 +218,8 @@ impl Nvme {
         })?;
 
         Ok(Nvme {
+            power,
+            identity: std::sync::OnceLock::new(),
             regs: RwLock::new(regs),
             thread_ctxts: RwLock::new(
                 iter::once((
@@ -232,10 +266,10 @@ impl Nvme {
         Arc::clone(self.thread_ctxts.read().get(&0).unwrap())
     }
 
-    fn wait_ready(&mut self, enable: bool) -> Result<()> {
+    fn wait_ready(&self, enable: bool) -> Result<()> {
         let timeout = self.caps.timeout();
         let start = Instant::now();
-        let regs = self.regs.get_mut();
+        let regs = self.regs.read();
         controller::wait_ready(
             enable,
             || regs.csts.read(),
@@ -253,34 +287,38 @@ impl Nvme {
         })
     }
 
-    pub unsafe fn init(&mut self) -> Result<()> {
-        // first (zero) offset of io_cq_id / io_sq_id
-        let asq_doorbell = self.get_doorbell(0);
-        let acq_doorbell = self.get_doorbell(1);
-
+    /// # Safety
+    /// The PCI memory window must be live and the caller must have
+    /// exclusive access to all queues, including the interrupt path.
+    pub unsafe fn init(&self) -> Result<()> {
         log::debug!("Disabling controller.");
-        let regs = self.regs.get_mut();
-        let cc = regs.cc.read();
+        let cc = self.regs.read().cc.read();
         if cc == u32::MAX {
             log::error!("nvmed: unreadable controller configuration");
             return Err(Error::new(EIO));
         }
-        regs.cc.write(cc & !1);
+        self.regs.write().cc.write(cc & !1);
         self.wait_ready(false)?;
 
-        if !self.interrupt_vector.get_mut().set_masked_if_fast(false) {
-            self.regs.get_mut().intms.write(0xFFFF_FFFF);
-            self.regs.get_mut().intmc.write(0x0000_0001);
+        if !self.interrupt_vector.lock().set_masked_if_fast(false) {
+            self.regs.write().intms.write(0xFFFF_FFFF);
+            self.regs.write().intmc.write(0x0000_0001);
         }
 
         {
-            let main_ctxt = self.thread_ctxts.get_mut().get(&0).unwrap().lock();
+            let ctxt = self.cur_thread_ctxt();
+            let main_ctxt = ctxt.lock();
+            // Only now can the previous queue memory and its exclusive
+            // doorbell references be released.
+            main_ctxt.queues.borrow_mut().clear();
+            let asq_doorbell = self.get_doorbell(0);
+            let acq_doorbell = self.get_doorbell(1);
 
             for (i, prp) in main_ctxt.buffer_prp.borrow_mut().iter_mut().enumerate() {
                 *prp = (main_ctxt.buffer.borrow_mut().physical() + i * 4096) as u64;
             }
 
-            let regs = self.regs.get_mut();
+            let mut regs = self.regs.write();
 
             let mut queues = main_ctxt.queues.borrow_mut();
             let asq = NvmeCmdQueue::new(asq_doorbell, NvmeCmdQueue::DEFAULT_LEN)?;
@@ -301,7 +339,7 @@ impl Nvme {
         // 16-byte completions, 64-byte submissions, NVM command set,
         // 4 KiB pages, round-robin arbitration and CC.EN.
         log::debug!("Enabling controller.");
-        self.regs.get_mut().cc.write((4 << 20) | (6 << 16) | 1);
+        self.regs.write().cc.write((4 << 20) | (6 << 16) | 1);
         self.wait_ready(true)
     }
 
@@ -420,7 +458,7 @@ impl Nvme {
     }
 
     pub async fn init_with_queues(&self) -> Result<BTreeMap<u32, NvmeNamespace>> {
-        self.identify_controller().await?;
+        let controller = self.identify_controller().await?;
         let nsids = self.identify_namespace_list(0).await?;
         let mut namespaces = BTreeMap::new();
         for nsid in nsids {
@@ -431,6 +469,7 @@ impl Nvme {
                 Err(err) => log::warn!("nvmed: skipping namespace {nsid}: {err}"),
             }
         }
+        Identity::verify(&self.identity, controller, &namespaces)?;
         if !namespaces.is_empty() {
             self.create_io_queues().await?;
         }

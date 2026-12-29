@@ -237,6 +237,23 @@ def suspend_command(device):
     return count + cycle * SUSPEND_CYCLES
 
 
+def nvme_resume_verified(serial):
+    """A still-powered QEMU device must not hide missing queue recovery."""
+    prefix = b"nvmed: restored controller and namespaces for resume "
+    if serial.count(prefix) != SUSPEND_CYCLES or b"nvmed: offline after resume" in serial:
+        return False
+    remaining = serial
+    for generation in range(1, SUSPEND_CYCLES + 1):
+        _, start, remaining = remaining.partition(b"suspend: back from SYSTEM_SUSPEND: Ok(())")
+        cycle, awake, remaining = remaining.partition(b"\nPBP_AWAKE\n")
+        queues = cycle.find(b"nvmed: I/O queue entries SQ=")
+        ready = cycle.find(prefix + str(generation).encode() + b"\n")
+        read = cycle.find(b"512 bytes copied")
+        if not start or not awake or not 0 <= queues < ready < read:
+            return False
+    return True
+
+
 def suspend_times(serial, cpus):
     """Counter intervals on QEMU can be zero. Validate the entire sequence."""
     if (cpus < 2 or b"NOTICE:  BL31:" not in serial
@@ -810,6 +827,8 @@ def boot(args, *, change=None):
                               or clean.find(b"PBP_INHIBIT_OK") > clean.find(b"suspend: park-test:")):
         limitations.append("Missing driver suspend inhibition before CPU parking.")
     suspended = suspend_times(clean, args.cpus) if args.suspend_test else None
+    if args.suspend_test and not nvme_resume_verified(clean):
+        limitations.append("Missing re-created NVMe queues, identity check or new transfer after resume.")
     if args.suspend_test and suspended is None:
         limitations.append("Missing ordered TF-A suspend, CPU restart, resume count or disk evidence.")
     if args.park_test and not park_verified(clean, args.cpus, args.missed_ipi, args.delayed_off):
@@ -899,6 +918,7 @@ def boot(args, *, change=None):
         "verified_slots": slot_result,
         "suspend_inhibition_verified": bool(success and args.inhibit_test),
         "system_suspend_ms": suspended if success else None,
+        "nvme_resume_verified": success and args.suspend_test,
         "firmware_sha256": hashlib.sha256(args.firmware.read_bytes()).hexdigest(),
         "cpu_park_cycles_verified": PARK_CYCLES if success and args.park_test else 0,
         "missed_park_ipi_verified": success and args.missed_ipi,

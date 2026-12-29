@@ -231,6 +231,21 @@ class BootReports(unittest.TestCase):
             with self.subTest(event=before):
                 self.assertIsNone(times(log.replace(before, after, 1), 6))
 
+    def test_resume_requires_new_nvme_queues_before_each_read(self):
+        verified = runner["nvme_resume_verified"]
+        log = b""
+        for n in (1, 2):
+            log += (b"suspend: back from SYSTEM_SUSPEND: Ok(())\n"
+                    b"nvmed: I/O queue entries SQ=64 CQ=128\n"
+                    b"nvmed: restored controller and namespaces for resume %d\n"
+                    b"512 bytes copied\nPBP_AWAKE\n" % n)
+        self.assertTrue(verified(log))
+        for token in (b"Ok(())", b"I/O queue entries", b"resume 1", b"resume 2",
+                      b"512 bytes copied", b"PBP_AWAKE"):
+            self.assertFalse(verified(log.replace(token, b"", 1)))
+        self.assertFalse(verified(log.replace(b"resume 1", b"resume 10")))
+        self.assertFalse(verified(log + b"nvmed: offline after resume 2"))
+
     def test_mounted_nvme_requires_correct_sizes_and_both_conflicts(self):
         verify = runner["nvme_access_verified"]
         path = b"/scheme/disk.test/1"

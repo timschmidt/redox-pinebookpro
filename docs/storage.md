@@ -203,6 +203,32 @@ Host tests in `pcid/src/cfg_access/rockchip/endpoint.rs` simulate
 changed devices, unclaimed functions, lost links and ignored writes.
 Only physical deep sleep can verify the PHY and the link returning.
 
+## NVMe after deep sleep
+
+The disk driver holds a suspend inhibitor through command completion,
+including transfers that use the caller's memory. A pending interrupt
+can arrive before the first disk request on wake. The executor checks
+the generation before inspecting completions or touching registers.
+
+The first request after a change in `resume_count` goes through
+`pcid` before any controller access. The driver checks the PCI ID,
+memory decoding, bus mastering and controller capabilities. It waits
+for the controller to stop before replacing the old queues. It then
+repeats Identify and compares the controller, firmware, namespace IDs,
+identifiers, sizes and block formats with the boot records. Requests
+wait for this check. A mismatch or failed reset leaves the disk offline
+until restart. This recovery path supports legacy INTx only.
+
+Identify and I/O queue setup have a five-second deadline after reset.
+If the timer wins, the driver keeps the pending command's DMA storage
+alive until exit. An ordinary I/O request still depends on the device
+completing it. These checks cannot recover a stalled MMIO transaction.
+
+The [firmware test](light-sleep.md#firmware-suspend-in-qemu) uses
+a mounted NVMe root and requires two successive controller restores
+and sector reads. Run the [board checks](board-checks.md#one-attended-session)
+separately to exercise RK3399 link training and the physical drive.
+
 ## Register checks
 
 The driver needs 4 KiB pages and four doorbells, two for the admin

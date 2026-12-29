@@ -26,8 +26,17 @@ pub struct IdentifyControllerData {
 
 const _: () = assert!(core::mem::size_of::<IdentifyControllerData>() == 4096);
 
+#[derive(Clone, Eq, PartialEq)]
+pub(super) struct ControllerId {
+    vendor: u16,
+    subsystem: u16,
+    serial: [u8; 20],
+    model: [u8; 40],
+    firmware: [u8; 8],
+}
+
 impl Nvme {
-    pub async fn identify_controller(&self) -> Result<()> {
+    pub(super) async fn identify_controller(&self) -> Result<ControllerId> {
         let data: Dma<IdentifyControllerData> = unsafe { Dma::zeroed()?.assume_init() };
 
         let comp = self
@@ -55,7 +64,13 @@ impl Nvme {
             serial,
             firmware,
         );
-        Ok(())
+        Ok(ControllerId {
+            vendor: data.vid,
+            subsystem: data.ssvid,
+            serial: data.serial_no,
+            model: data.model_no,
+            firmware: data.firmware_rev,
+        })
     }
 
     pub async fn identify_namespace_list(&self, base: u32) -> Result<Vec<u32>> {
@@ -108,6 +123,61 @@ impl Nvme {
             id: nsid,
             blocks: size,
             block_size,
+            capacity,
+            nguid: data.nguid,
+            eui64: data.eui64,
+            format: data.flbas,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::Identity;
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::sync::OnceLock;
+
+    #[test]
+    fn only_an_unchanged_controller_and_namespace_set_may_reuse_handles() {
+        let original = OnceLock::new();
+        let id = ControllerId {
+            vendor: 1,
+            subsystem: 2,
+            serial: [0x20; 20],
+            model: [b'A'; 40],
+            firmware: [b'1'; 8],
+        };
+        let ns = NvmeNamespace {
+            id: 1,
+            blocks: 2048,
+            block_size: 512,
+            capacity: 2048,
+            nguid: [1; 16],
+            eui64: 8,
+            format: 1,
+        };
+        let found = BTreeMap::from([(1, ns)]);
+        Identity::verify(&original, id.clone(), &found).unwrap();
+        for field in 0..11 {
+            let mut ids = found.clone();
+            let mut ctrl = id.clone();
+            let n = ids.get_mut(&1).unwrap();
+            match field {
+                0 => ctrl.serial[0] ^= 1,
+                1 => ctrl.firmware[0] ^= 1,
+                2 => ctrl.model[0] ^= 1,
+                3 => n.blocks /= 2,
+                4 => n.block_size *= 2,
+                5 => n.capacity /= 2,
+                6 => n.nguid[0] ^= 1,
+                7 => n.eui64 ^= 1,
+                8 => n.format ^= 1,
+                9 => ids.clear(),
+                _ => { ids.insert(2, NvmeNamespace { id: 2, ..ns }); }
+            }
+            assert_eq!(Identity::verify(&original, ctrl, &ids), Err(Error::new(syscall::ENODEV)));
+        }
+        Identity::verify(&original, id, &found).unwrap();
     }
 }

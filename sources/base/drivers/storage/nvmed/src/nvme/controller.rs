@@ -25,6 +25,10 @@ impl Caps {
         Ok(caps)
     }
 
+    pub(super) fn matches(self, low: u32, high: u32) -> bool {
+        self.0 == u64::from(low) | (u64::from(high) << 32)
+    }
+
     pub(super) fn doorbell(self, index: usize) -> usize {
         assert!(index < Self::DOORBELLS);
         let dstrd = (self.0 >> 32) & 0xf;
@@ -114,6 +118,15 @@ mod tests {
             assert_eq!(caps.transfer_limit(mdts, cap), cap);
         }
         assert_eq!(caps.transfer_limit(5, cap), 128 * 1024);
+    }
+
+    #[test]
+    fn restore_requires_the_same_doorbell_and_queue_capabilities() {
+        let caps = Caps::decode(127, 1, 0x2000).unwrap();
+        assert!(caps.matches(127, 1));
+        assert!(!caps.matches(127, 0));
+        assert!(!caps.matches(63, 1));
+        assert!(!caps.matches(u32::MAX, u32::MAX));
     }
 
     #[test]

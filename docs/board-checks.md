@@ -420,6 +420,11 @@ retention and RTC timing still need the checks below.
    If the timer works, repeat and press the key early. Record elapsed
    time, key response, `/scheme/sys/resume_count` and the
    [wake report](#reading-wake-observations) for each cycle.
+   With the NVMe drive attached, read a file on its mounted partition
+   or read one sector of `1p0` if unmounted. Look for `rk3399 pcie:
+   restored endpoint` followed by `nvmed: restored controller and
+   namespaces` with the current resume count in `/scheme/sys/log`.
+   A size query alone can use cached metadata.
    If resume works, leave the Ethernet adapter attached for a cycle.
    Check that `/scheme/power/typec` reports the correct orientation
    and `vbus_out=1` again, then verify a transfer. In a separate cycle

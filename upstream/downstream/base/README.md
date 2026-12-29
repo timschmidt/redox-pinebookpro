@@ -372,6 +372,7 @@ Base `9aa20b1a39cdbc55b7db23a798ef16e97ea1a198`. [Replay manifest](series.json).
 | [365](365-ring-dma-extent.patch) | Validate complete DMA requests in the shared disk ring (Codex) | a66bc44e6 |
 | [366](366-nvme-write-fua.patch) | Request persistent completion of NVMe writes without a flush API (Codex) | 1261945c2 |
 | [367](367-nvme-buffered-io.patch) | Keep one buffered NVMe transfer in flight per staging buffer (Codex) | f6cbe6e33 |
+| [368](368-nvme-system-resume.patch) | Restore legacy INTx NVMe controllers after system suspend (Codex) | 377d36871 |
 
 ### Review note for 298
 
@@ -1004,3 +1005,12 @@ This affects every nvmed client. There can be a throughput cost on drives with v
 ### Review note for 367
 
 The lock only covers buffered transfers. Nonblocking zero-copy clients keep their existing queue depth. Ten nvmed tests and an AArch64 NVMe boot with limited queues and the mounted-disk checks passed. A dedicated concurrent buffered-transfer stress test remains useful.
+
+### Review note for 368
+
+Please review guard lifetime through ring DMA and the order of PCI and
+controller access. Requires the common suspend guard and fallible pcid
+config read patches. QEMU virt with a mounted root passed two successive
+TF-A SYSTEM_SUSPEND calls, new queue setup and sector reads, plus the
+five probe fault cases. A physical link reset remains to be tested.
+A timeout during recovery deliberately retains the DMA buffers.
