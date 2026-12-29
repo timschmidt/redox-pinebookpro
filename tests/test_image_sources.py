@@ -1,5 +1,6 @@
 """Exercise the public source tree in a new build directory without the network."""
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -16,6 +17,22 @@ def git(path, *args):
 
 
 class ImageSources(unittest.TestCase):
+    def test_alternate_initfs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            core = Path(directory) / "recipes/core"
+            server = core / "base/target/aarch64-unknown-redox/build/initfs/bin/redoxfs"
+            recipe = core / "redoxfs/target/aarch64-unknown-redox/stage/usr/bin/redoxfs"
+            for path in (server, recipe):
+                path.parent.mkdir(parents=True)
+                path.write_bytes(b"current")
+            (core / "base/recipe.toml").touch()
+            check = ROOT / "scripts/check-initfs.sh"
+            subprocess.run([check], cwd=directory, check=True, capture_output=True)
+            server.write_bytes(b"stale")
+            result = subprocess.run([check], cwd=directory, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(b"differs", result.stderr)
+
     def test_fresh_setup(self):
         with tempfile.TemporaryDirectory() as directory:
             dest = Path(directory).resolve()
@@ -65,6 +82,20 @@ class ImageSources(unittest.TestCase):
                 text = (redox / "recipes/core/uutils" / patch).read_text()
                 self.assertIn((dest / "filetime").as_uri(), text)
             self.assertIn((dest / "libc").as_uri(), text)
+
+            # Repeat at the same path with a different inherited Git identity.
+            # Path substitutions deliberately affect trees in other directories.
+            heads = {name: git(dest / name, "rev-parse", "HEAD")
+                     for name in snapshots if "/" not in name}
+            previous = dest / "previous"
+            previous.mkdir()
+            for name in heads:
+                (dest / name).rename(previous / name)
+            subprocess.run([sys.executable, SETUP, dest], check=True,
+                           env=dict(os.environ, GIT_AUTHOR_NAME="Another builder",
+                                    GIT_COMMITTER_DATE="@1700000000 -0500"))
+            for name, head in heads.items():
+                self.assertEqual(git(dest / name, "rev-parse", "HEAD"), head, name)
 
             repeat = subprocess.run([sys.executable, SETUP, dest], capture_output=True, text=True)
             self.assertNotEqual(repeat.returncode, 0)

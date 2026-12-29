@@ -143,7 +143,8 @@ The older `upstream-*.json` files support the bring-up scripts.
 Setup creates independent Git repositories beside `sources/` for Cookbook
 to clone. It substitutes local paths in recipes, patches and Cargo files,
 and updates the local dependency IDs in the lockfiles. Run it once per
-fresh checkout. It refuses to replace existing development trees.
+fresh checkout. Synthetic commits use fixed author and committer metadata.
+Their IDs repeat for identical inputs at the same absolute path. Setup refuses to replace existing development trees.
 To try another snapshot without disturbing those trees, run
 `python3 scripts/setup-pinebookpro.py /absolute/path/to/new-build` and
 build from that directory's `redox/`. Run the Autoconf helper in the

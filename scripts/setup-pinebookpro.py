@@ -13,7 +13,16 @@ SOURCES = ROOT / "sources"
 
 
 def git(repo, *args):
-    return subprocess.check_output(["git", "-C", repo, *args], text=True).strip()
+    # Cookbook and Cargo record the synthetic origin IDs. A fixed epoch
+    # identifies a snapshot, independent of the builder and wall clock.
+    env = os.environ.copy()
+    for role in ("AUTHOR", "COMMITTER"):
+        env[f"GIT_{role}_NAME"] = "Pinebook Pro"
+        env[f"GIT_{role}_EMAIL"] = "build@localhost"
+        env[f"GIT_{role}_DATE"] = "@946684800 +0000"
+    return subprocess.check_output(
+        ["git", "-C", repo, "-c", "core.autocrlf=false", *args], env=env, text=True
+    ).strip()
 
 
 def setup(root):
@@ -47,10 +56,9 @@ def setup(root):
                                         git(root / dep, "rev-parse", "HEAD").encode())
                 path.write_bytes(data)
 
-        git(repo, "init", "-q", "-b", revisions[name]["branch"])
+        git(repo, "init", "--object-format=sha1", "-q", "-b", revisions[name]["branch"])
         git(repo, "add", "-f", ".")
-        git(repo, "-c", "user.name=Pinebook Pro", "-c", "user.email=build@localhost",
-            "commit", "-q", "--no-gpg-sign", "-m", f"Snapshot of {name} {revisions[name]['revision']}")
+        git(repo, "commit", "-q", "--no-gpg-sign", "-m", f"Snapshot of {name} {revisions[name]['revision']}")
 
     tools = root / ".build/bin"
     tools.mkdir(parents=True, exist_ok=True)
