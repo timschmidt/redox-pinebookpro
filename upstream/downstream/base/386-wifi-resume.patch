@@ -1,0 +1,407 @@
+diff --git a/drivers/net/rk3399-wifid/src/ctl.rs b/drivers/net/rk3399-wifid/src/ctl.rs
+index f5ac1d6e891f76e0dffcff8dc96b63cd6d9c0fbf..e1a3560eeb3260ddd72f7cb37905f0ea64591243 100644
+--- a/drivers/net/rk3399-wifid/src/ctl.rs
++++ b/drivers/net/rk3399-wifid/src/ctl.rs
+@@ -91,7 +91,10 @@ impl Ctl {
+     }
+ 
+     /// Answer all pending requests.
+-    pub fn tick(&mut self, wl: &mut Wl) -> io::Result<()> {
++    pub fn tick(&mut self, mut wl: Option<&mut Wl>) -> io::Result<()> {
++        if wl.is_none() {
++            self.data.discard_partial_requests();
++        }
+         loop {
+             let request = match self.socket.next_request(SignalBehavior::Restart) {
+                 Ok(Some(request)) => request,
+@@ -101,6 +104,13 @@ impl Ctl {
+             };
+             match request.kind() {
+                 RequestKind::Call(call) => {
++                    let Some(wl) = wl.as_deref_mut() else {
++                        self.socket.write_response(
++                            redox_scheme::Response::err(syscall::ENETDOWN, call),
++                            SignalBehavior::Restart,
++                        )?;
++                        continue;
++                    };
+                     let mut view = View {
+                         ctl: &mut self.data,
+                         wl,
+@@ -110,7 +120,9 @@ impl Ctl {
+                         .write_response(response, SignalBehavior::Restart)?;
+                 }
+                 RequestKind::OnClose { id } => {
+-                    if let Some(Handle::Connect(Some(buf))) = self.data.handles.remove(&id) {
++                    if let (Some(wl), Some(Handle::Connect(Some(buf)))) =
++                        (wl.as_deref_mut(), self.data.handles.remove(&id))
++                    {
+                         if !buf.is_empty() {
+                             match parse_connect(&buf) {
+                                 Ok(network) => self.data.connect(wl, network),
+@@ -126,6 +138,16 @@ impl Ctl {
+ }
+ 
+ impl Data {
++    // The close of a split write must never apply the prefix of a failed
++    // connect request as a different network.
++    fn discard_partial_requests(&mut self) {
++        for handle in self.handles.values_mut() {
++            if let Handle::Connect(slot) = handle {
++                *slot = None;
++            }
++        }
++    }
++
+     fn insert(&mut self, handle: Handle) -> usize {
+         self.next_id += 1;
+         self.handles.insert(self.next_id, handle);
+@@ -389,3 +411,25 @@ impl SchemeSync for View<'_> {
+         Ok(())
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn failure_during_a_split_connect_prevents_a_partial_join_on_close() {
++        let mut data = Data {
++            handles: HashMap::new(),
++            next_id: 0,
++            config: None,
++        };
++        let root = data.insert(Handle::Root);
++        let writing = data.insert(Handle::Connect(Some(b"part\n".to_vec())));
++        data.discard_partial_requests();
++        assert!(matches!(data.handles[&root], Handle::Root));
++        assert!(matches!(
++            data.handles.remove(&writing),
++            Some(Handle::Connect(None))
++        ));
++    }
++}
+diff --git a/drivers/net/rk3399-wifid/src/main.rs b/drivers/net/rk3399-wifid/src/main.rs
+index d69917fdf699a388d9968d1f19a5b2f0c3c77833..be2dfec54bf7ad30d0727ec34178fc687dd07eff 100644
+--- a/drivers/net/rk3399-wifid/src/main.rs
++++ b/drivers/net/rk3399-wifid/src/main.rs
+@@ -188,6 +188,7 @@ fn read_config(text: &str) -> Option<wl::Network> {
+ }
+ 
+ fn probe() -> Result<(), String> {
++    let (_resume, _access) = common::resume::ResumeGate::open().map_err(|e| e.to_string())?;
+     let (mut wl, _irq) = start_firmware(&Blobs::load()?)?;
+     let e = |err| format!("{err:?}");
+     wl.start_scan().map_err(e)?;
+@@ -381,6 +382,14 @@ fn daemon(daemon: daemon::Daemon) -> ! {
+         daemon.ready();
+         process::exit(0);
+     }
++    let power = match common::resume::ResumeGate::open() {
++        Ok(power) => power,
++        Err(err) => {
++            error!("cannot monitor device power: {err}");
++            daemon.ready();
++            process::exit(1);
++        }
++    };
+     let started = Blobs::load().and_then(|blobs| Ok((start_firmware(&blobs)?, blobs)));
+     let ((mut wl, irq), blobs) = match started {
+         Ok(v) => v,
+@@ -450,5 +459,12 @@ fn daemon(daemon: daemon::Daemon) -> ! {
+             log::warn!("link not up yet; continuing in the background");
+         }
+     }
+-    net::run(daemon, wl, irq, config, net::Restart { blobs, power_save })
++    net::run(
++        daemon,
++        wl,
++        irq,
++        config,
++        net::Restart { blobs, power_save },
++        power,
++    )
+ }
+diff --git a/drivers/net/rk3399-wifid/src/net.rs b/drivers/net/rk3399-wifid/src/net.rs
+index a4c7400ce5b5266eeea5f52dce665d17a7f6eb3e..d117471933899ead95698829d55c720cc6f7d8e5 100644
+--- a/drivers/net/rk3399-wifid/src/net.rs
++++ b/drivers/net/rk3399-wifid/src/net.rs
+@@ -1,9 +1,11 @@
+ //! `network.wifi` scheme for the network stack, and the driver's event
+ //! loop: scheme requests plus a periodic tick that services the SDIO bus.
+ 
++use std::io;
+ use std::process;
+ use std::time::{Duration, Instant};
+ 
++use common::resume::{DeviceAccess, ResumeGate};
+ use driver_network::{NetworkAdapter, NetworkScheme};
+ use event::{EventFlags, RawEventQueue};
+ use log::{error, info, warn};
+@@ -50,12 +52,21 @@ fn describe(f: &[u8]) -> String {
+ 
+ struct Adapter {
+     wl: Wl,
++    available: bool,
+     logged: crate::bus::Stats,
+     last_log: Instant,
+     last_missed_log: Instant,
+ }
+ 
+ impl Adapter {
++    // Let the network scheme service callers with link down until the
++    // next successful restore. No packet from the old generation survives.
++    fn offline(&mut self) {
++        self.available = false;
++        self.wl.bus.rx.clear();
++        self.wl.bus.rx_more = false;
++    }
++
+     fn service(&mut self) {
+         let t0 = Instant::now();
+         let res = self.wl.poll();
+@@ -105,7 +116,7 @@ impl NetworkAdapter for Adapter {
+     }
+ 
+     fn write_packet(&mut self, buf: &[u8]) -> Result<usize> {
+-        if !self.wl.link_is_up() || buf.len() < 14 {
++        if !self.available || !self.wl.link_is_up() || buf.len() < 14 {
+             return Ok(buf.len());
+         }
+         log::trace!("tx {}", describe(buf));
+@@ -138,35 +149,47 @@ pub struct Restart {
+ impl Restart {
+     /// The SDIO controller lost its registers and the chip its firmware
+     /// while suspended: bring both up again and rejoin the network.
+-    fn restart(&self, wl: &mut Wl, irq: bool) {
++    fn restart(&self, wl: &mut Wl, irq: Option<&str>) -> io::Result<bool> {
+         info!("system resumed: restarting the Wi-Fi chip");
+-        let network = wl.network.clone();
+-        match crate::start_firmware(&self.blobs) {
+-            Ok((mut new, _)) => {
+-                if !self.power_save {
+-                    if let Err(err) = new.set_power_save(false) {
+-                        warn!("cannot turn power save off: {err:?}");
+-                    }
+-                }
+-                if irq {
+-                    if let Err(err) = new.bus.enable_irq() {
+-                        warn!("cannot enable the card interrupt after resume: {err:?}");
+-                    }
+-                }
+-                new.configure(network);
+-                *wl = new;
++        let (mut new, route) = crate::start_firmware(&self.blobs).map_err(io::Error::other)?;
++        check_device(wl.mac, new.mac, irq, route.as_deref())?;
++        if !self.power_save {
++            if let Err(err) = new.set_power_save(false) {
++                warn!("cannot turn power save off: {err:?}");
+             }
+-            Err(err) => error!("restart after resume failed: {err}"),
+         }
++        let interrupt = irq.is_some()
++            && new
++                .bus
++                .enable_irq()
++                .inspect_err(|err| warn!("cannot restore the card interrupt: {err:?}; polling"))
++                .is_ok();
++        new.configure(wl.network.clone());
++        *wl = new;
++        Ok(interrupt)
+     }
+ }
+ 
++// netstack keeps the registered MAC and the driver keeps its IRQ file.
++fn check_device(
++    registered: [u8; 6],
++    current: [u8; 6],
++    subscribed: Option<&str>,
++    route: Option<&str>,
++) -> io::Result<()> {
++    if registered != current || (subscribed.is_some() && subscribed != route) {
++        return Err(io::Error::other("Wi-Fi device or interrupt route changed"));
++    }
++    Ok(())
++}
++
+ pub fn run(
+     daemon: daemon::Daemon,
+     mut wl: Wl,
+     irq: Option<String>,
+     config: Option<std::fs::File>,
+     restart: Restart,
++    (mut power, initial): (ResumeGate, DeviceAccess),
+ ) -> ! {
+     use std::io::{Read, Write};
+     let mut irq_file = irq.as_ref().and_then(|path| {
+@@ -185,14 +208,11 @@ pub fn run(
+             irq_file = None;
+         }
+     }
+-    let tick_ms = if irq_file.is_some() {
+-        IRQ_TICK_MS
+-    } else {
+-        POLL_TICK_MS
+-    };
++    let mut interrupt = irq_file.is_some();
+     let mut scheme = NetworkScheme::new(
+         move || Adapter {
+             wl,
++            available: true,
+             logged: Default::default(),
+             last_log: Instant::now(),
+             last_missed_log: Instant::now(),
+@@ -236,14 +256,12 @@ pub fn run(
+         error!("cannot subscribe to events: {err}");
+         process::exit(1);
+     }
+-    let mut resume = common::resume::ResumeWatch::open()
+-        .inspect_err(|err| info!("no resume notification: {err}"))
+-        .ok();
+     if let Err(err) = libredox::call::setrens(0, 0) {
+         warn!("cannot enter the null namespace: {err}");
+     }
+ 
+-    let arm = |fd: &libredox::Fd| {
++    let arm = |fd: &libredox::Fd, interrupt: bool| {
++        let tick_ms = if interrupt { IRQ_TICK_MS } else { POLL_TICK_MS };
+         let mut now = syscall::data::TimeSpec::default();
+         if fd.read(&mut now).is_ok() {
+             let nsec = i64::from(now.tv_nsec) + tick_ms * 1_000_000;
+@@ -252,52 +270,65 @@ pub fn run(
+             let _ = fd.write(&now);
+         }
+     };
+-    arm(&timer);
++    arm(&timer, interrupt);
+     if let Err(err) = scheme.tick() {
+         error!("scheme: {err}");
+         process::exit(1);
+     }
++    drop(initial);
++    let mut pending_irq = None;
+     for event in queue {
+         let event = event.unwrap_or_else(|err| {
+             error!("event queue: {err}");
+             process::exit(1);
+         });
++        // Keep the kernel IRQ masked until the card can be acknowledged,
++        // even if this interrupt arrived before the first timer tick.
++        if event.user_data == 2 && pending_irq.is_none() {
++            if let Some(f) = irq_file.as_mut() {
++                let mut count = [0u8; size_of::<usize>()];
++                if f.read(&mut count).unwrap_or(0) == count.len() {
++                    pending_irq = Some(count);
++                }
++            }
++        }
++        let access = power.acquire(|_| {
++            let path = irq_file.as_ref().and(irq.as_deref());
++            interrupt = restart.restart(&mut scheme.adapter_mut().wl, path)?;
++            Ok(())
++        });
+         if event.user_data == 1 {
+-            arm(&timer);
+-            if resume.as_mut().is_some_and(|r| r.resumed() > 0) {
+-                restart.restart(&mut scheme.adapter_mut().wl, irq_file.is_some());
++            arm(&timer, interrupt);
++        }
++        if let Err(err) = &access {
++            if err.kind() != io::ErrorKind::WouldBlock {
++                error!("Wi-Fi unavailable: {err}");
++            }
++            scheme.adapter_mut().offline();
++        } else {
++            scheme.adapter_mut().available = true;
++            if let (Some(f), Some(count)) = (irq_file.as_mut(), pending_irq.take()) {
++                let a = scheme.adapter_mut();
++                a.wl.bus.stats.irqs += 1;
++                a.wl.bus.ack_irq();
++                if let Err(err) = f.write_all(&count) {
++                    warn!("cannot acknowledge card interrupt: {err}; polling");
++                    interrupt = false;
++                }
++                a.service();
+             }
+         }
+         if event.user_data == 3 {
+-            // Control requests may talk to the firmware, which services the
+-            // bus meanwhile: the frames that brings in are passed on below.
+             if let Some(c) = ctl.as_mut() {
+-                if let Err(err) = c.tick(&mut scheme.adapter_mut().wl) {
++                let wl = access.is_ok().then(|| &mut scheme.adapter_mut().wl);
++                if let Err(err) = c.tick(wl) {
+                     warn!("wifi scheme: {err}");
+                 }
+             }
+-        } else if event.user_data == 2 {
+-            if let Some(f) = irq_file.as_mut() {
+-                let mut count = [0u8; size_of::<usize>()];
+-                if f.read(&mut count).unwrap_or(0) == count.len() {
+-                    let a = scheme.adapter_mut();
+-                    a.wl.bus.stats.irqs += 1;
+-                    // Acknowledge the controller's latched card interrupt
+-                    // before servicing, so one raised meanwhile is kept.
+-                    a.wl.bus.ack_irq();
+-                    let _ = f.write(&count);
+-                    a.service();
+-                }
+-            }
+-        } else {
++        } else if access.is_ok() && event.user_data != 2 {
+             let a = scheme.adapter_mut();
+             let before = a.wl.bus.stats.rx_data + a.wl.bus.stats.rx_ctl;
+-            // With interrupts, read on every tick even when the device
+-            // announced nothing: frames it never announced would otherwise
+-            // sit in the firmware for good, and control replies queue
+-            // behind them (every command then times out and the network
+-            // stops). An empty read is one short transfer.
+-            let timer_read = event.user_data == 1 && irq_file.is_some();
++            let timer_read = event.user_data == 1 && interrupt;
+             if timer_read {
+                 a.wl.bus.rx_more = true;
+             }
+@@ -313,6 +344,7 @@ pub fn run(
+                 }
+             }
+         }
++        let draining = Instant::now();
+         loop {
+             if let Err(err) = scheme.tick() {
+                 error!("scheme: {err}");
+@@ -326,7 +358,13 @@ pub fn run(
+             }
+             // A burst stopped at its limit: the device will not interrupt
+             // again for the frames left, so keep reading.
+-            if !scheme.adapter().wl.bus.rx_more {
++            if access.is_err() || !scheme.adapter().wl.bus.rx_more {
++                break;
++            }
++            // Allow suspend and control requests between receive bursts
++            // even if a busy network never leaves the FIFO empty.
++            if draining.elapsed() >= Duration::from_millis(10) {
++                arm(&timer, false);
+                 break;
+             }
+             scheme.adapter_mut().service();
+@@ -334,3 +372,19 @@ pub fn run(
+     }
+     process::exit(0);
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn resume_preserves_the_registered_adapter_and_subscribed_route() {
++        let mac = [2, 3, 4, 5, 6, 7];
++        assert!(check_device(mac, [0; 6], None, None).is_err());
++        assert!(check_device(mac, mac, Some("card"), None).is_err());
++        assert!(check_device(mac, mac, Some("card"), Some("other")).is_err());
++        assert!(check_device(mac, mac, Some("card"), Some("card")).is_ok());
++        assert!(check_device(mac, mac, None, Some("card")).is_ok());
++        assert!(check_device(mac, mac, None, None).is_ok());
++    }
++}

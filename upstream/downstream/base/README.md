@@ -390,6 +390,7 @@ Base `9aa20b1a39cdbc55b7db23a798ef16e97ea1a198`. [Replay manifest](series.json).
 | [383](383-input-caps-snapshot.patch) | Keep Caps Lock LEDs consistent with inputd after reconnect (Codex) | c17203125 |
 | [384](384-hid-detach.patch) | Handle device removal while reading HID reports (Codex) | 09b344a47 |
 | [385](385-resume-gate.patch) | Protect a serialized driver event loop across suspend (Codex) | 28c6ea64d |
+| [386](386-wifi-resume.patch) | Recover the Wi-Fi card before requests, interrupts and polls (Codex) | e4d6a2afe |
 
 ### Review note for 298
 
@@ -1130,3 +1131,7 @@ A host reset can disconnect the device while usbhidd is waiting on its interrupt
 ### Review note for 385
 
 A scheme call or interrupt can arrive before the first timer tick after wake. ResumeGate wraps DevicePower for drivers that serialize their requests, with a guard for setup and a callback for each new generation. It retries failed resets and propagates unreadable counts. Tests use file-backed controls and cover skipped generations, exact hold and release order, rate limiting, and failures.
+
+### Review note for 386
+
+The timer can lose the race with an IRQ or a scheme request. Check ResumeGate on all three paths and keep the link unavailable on a failed restart. Yield between long receive bursts. Unit tests check the subscribed route and MAC and a partially written connection request. The Redox AArch64 build passes. A live SDIO rejoin under traffic is outstanding.

@@ -1,9 +1,11 @@
 //! `network.wifi` scheme for the network stack, and the driver's event
 //! loop: scheme requests plus a periodic tick that services the SDIO bus.
 
+use std::io;
 use std::process;
 use std::time::{Duration, Instant};
 
+use common::resume::{DeviceAccess, ResumeGate};
 use driver_network::{NetworkAdapter, NetworkScheme};
 use event::{EventFlags, RawEventQueue};
 use log::{error, info, warn};
@@ -50,12 +52,21 @@ fn describe(f: &[u8]) -> String {
 
 struct Adapter {
     wl: Wl,
+    available: bool,
     logged: crate::bus::Stats,
     last_log: Instant,
     last_missed_log: Instant,
 }
 
 impl Adapter {
+    // Let the network scheme service callers with link down until the
+    // next successful restore. No packet from the old generation survives.
+    fn offline(&mut self) {
+        self.available = false;
+        self.wl.bus.rx.clear();
+        self.wl.bus.rx_more = false;
+    }
+
     fn service(&mut self) {
         let t0 = Instant::now();
         let res = self.wl.poll();
@@ -105,7 +116,7 @@ impl NetworkAdapter for Adapter {
     }
 
     fn write_packet(&mut self, buf: &[u8]) -> Result<usize> {
-        if !self.wl.link_is_up() || buf.len() < 14 {
+        if !self.available || !self.wl.link_is_up() || buf.len() < 14 {
             return Ok(buf.len());
         }
         log::trace!("tx {}", describe(buf));
@@ -138,27 +149,38 @@ pub struct Restart {
 impl Restart {
     /// The SDIO controller lost its registers and the chip its firmware
     /// while suspended: bring both up again and rejoin the network.
-    fn restart(&self, wl: &mut Wl, irq: bool) {
+    fn restart(&self, wl: &mut Wl, irq: Option<&str>) -> io::Result<bool> {
         info!("system resumed: restarting the Wi-Fi chip");
-        let network = wl.network.clone();
-        match crate::start_firmware(&self.blobs) {
-            Ok((mut new, _)) => {
-                if !self.power_save {
-                    if let Err(err) = new.set_power_save(false) {
-                        warn!("cannot turn power save off: {err:?}");
-                    }
-                }
-                if irq {
-                    if let Err(err) = new.bus.enable_irq() {
-                        warn!("cannot enable the card interrupt after resume: {err:?}");
-                    }
-                }
-                new.configure(network);
-                *wl = new;
+        let (mut new, route) = crate::start_firmware(&self.blobs).map_err(io::Error::other)?;
+        check_device(wl.mac, new.mac, irq, route.as_deref())?;
+        if !self.power_save {
+            if let Err(err) = new.set_power_save(false) {
+                warn!("cannot turn power save off: {err:?}");
             }
-            Err(err) => error!("restart after resume failed: {err}"),
         }
+        let interrupt = irq.is_some()
+            && new
+                .bus
+                .enable_irq()
+                .inspect_err(|err| warn!("cannot restore the card interrupt: {err:?}; polling"))
+                .is_ok();
+        new.configure(wl.network.clone());
+        *wl = new;
+        Ok(interrupt)
     }
+}
+
+// netstack keeps the registered MAC and the driver keeps its IRQ file.
+fn check_device(
+    registered: [u8; 6],
+    current: [u8; 6],
+    subscribed: Option<&str>,
+    route: Option<&str>,
+) -> io::Result<()> {
+    if registered != current || (subscribed.is_some() && subscribed != route) {
+        return Err(io::Error::other("Wi-Fi device or interrupt route changed"));
+    }
+    Ok(())
 }
 
 pub fn run(
@@ -167,6 +189,7 @@ pub fn run(
     irq: Option<String>,
     config: Option<std::fs::File>,
     restart: Restart,
+    (mut power, initial): (ResumeGate, DeviceAccess),
 ) -> ! {
     use std::io::{Read, Write};
     let mut irq_file = irq.as_ref().and_then(|path| {
@@ -185,14 +208,11 @@ pub fn run(
             irq_file = None;
         }
     }
-    let tick_ms = if irq_file.is_some() {
-        IRQ_TICK_MS
-    } else {
-        POLL_TICK_MS
-    };
+    let mut interrupt = irq_file.is_some();
     let mut scheme = NetworkScheme::new(
         move || Adapter {
             wl,
+            available: true,
             logged: Default::default(),
             last_log: Instant::now(),
             last_missed_log: Instant::now(),
@@ -236,14 +256,12 @@ pub fn run(
         error!("cannot subscribe to events: {err}");
         process::exit(1);
     }
-    let mut resume = common::resume::ResumeWatch::open()
-        .inspect_err(|err| info!("no resume notification: {err}"))
-        .ok();
     if let Err(err) = libredox::call::setrens(0, 0) {
         warn!("cannot enter the null namespace: {err}");
     }
 
-    let arm = |fd: &libredox::Fd| {
+    let arm = |fd: &libredox::Fd, interrupt: bool| {
+        let tick_ms = if interrupt { IRQ_TICK_MS } else { POLL_TICK_MS };
         let mut now = syscall::data::TimeSpec::default();
         if fd.read(&mut now).is_ok() {
             let nsec = i64::from(now.tv_nsec) + tick_ms * 1_000_000;
@@ -252,52 +270,65 @@ pub fn run(
             let _ = fd.write(&now);
         }
     };
-    arm(&timer);
+    arm(&timer, interrupt);
     if let Err(err) = scheme.tick() {
         error!("scheme: {err}");
         process::exit(1);
     }
+    drop(initial);
+    let mut pending_irq = None;
     for event in queue {
         let event = event.unwrap_or_else(|err| {
             error!("event queue: {err}");
             process::exit(1);
         });
-        if event.user_data == 1 {
-            arm(&timer);
-            if resume.as_mut().is_some_and(|r| r.resumed() > 0) {
-                restart.restart(&mut scheme.adapter_mut().wl, irq_file.is_some());
-            }
-        }
-        if event.user_data == 3 {
-            // Control requests may talk to the firmware, which services the
-            // bus meanwhile: the frames that brings in are passed on below.
-            if let Some(c) = ctl.as_mut() {
-                if let Err(err) = c.tick(&mut scheme.adapter_mut().wl) {
-                    warn!("wifi scheme: {err}");
-                }
-            }
-        } else if event.user_data == 2 {
+        // Keep the kernel IRQ masked until the card can be acknowledged,
+        // even if this interrupt arrived before the first timer tick.
+        if event.user_data == 2 && pending_irq.is_none() {
             if let Some(f) = irq_file.as_mut() {
                 let mut count = [0u8; size_of::<usize>()];
                 if f.read(&mut count).unwrap_or(0) == count.len() {
-                    let a = scheme.adapter_mut();
-                    a.wl.bus.stats.irqs += 1;
-                    // Acknowledge the controller's latched card interrupt
-                    // before servicing, so one raised meanwhile is kept.
-                    a.wl.bus.ack_irq();
-                    let _ = f.write(&count);
-                    a.service();
+                    pending_irq = Some(count);
                 }
             }
+        }
+        let access = power.acquire(|_| {
+            let path = irq_file.as_ref().and(irq.as_deref());
+            interrupt = restart.restart(&mut scheme.adapter_mut().wl, path)?;
+            Ok(())
+        });
+        if event.user_data == 1 {
+            arm(&timer, interrupt);
+        }
+        if let Err(err) = &access {
+            if err.kind() != io::ErrorKind::WouldBlock {
+                error!("Wi-Fi unavailable: {err}");
+            }
+            scheme.adapter_mut().offline();
         } else {
+            scheme.adapter_mut().available = true;
+            if let (Some(f), Some(count)) = (irq_file.as_mut(), pending_irq.take()) {
+                let a = scheme.adapter_mut();
+                a.wl.bus.stats.irqs += 1;
+                a.wl.bus.ack_irq();
+                if let Err(err) = f.write_all(&count) {
+                    warn!("cannot acknowledge card interrupt: {err}; polling");
+                    interrupt = false;
+                }
+                a.service();
+            }
+        }
+        if event.user_data == 3 {
+            if let Some(c) = ctl.as_mut() {
+                let wl = access.is_ok().then(|| &mut scheme.adapter_mut().wl);
+                if let Err(err) = c.tick(wl) {
+                    warn!("wifi scheme: {err}");
+                }
+            }
+        } else if access.is_ok() && event.user_data != 2 {
             let a = scheme.adapter_mut();
             let before = a.wl.bus.stats.rx_data + a.wl.bus.stats.rx_ctl;
-            // With interrupts, read on every tick even when the device
-            // announced nothing: frames it never announced would otherwise
-            // sit in the firmware for good, and control replies queue
-            // behind them (every command then times out and the network
-            // stops). An empty read is one short transfer.
-            let timer_read = event.user_data == 1 && irq_file.is_some();
+            let timer_read = event.user_data == 1 && interrupt;
             if timer_read {
                 a.wl.bus.rx_more = true;
             }
@@ -313,6 +344,7 @@ pub fn run(
                 }
             }
         }
+        let draining = Instant::now();
         loop {
             if let Err(err) = scheme.tick() {
                 error!("scheme: {err}");
@@ -326,11 +358,33 @@ pub fn run(
             }
             // A burst stopped at its limit: the device will not interrupt
             // again for the frames left, so keep reading.
-            if !scheme.adapter().wl.bus.rx_more {
+            if access.is_err() || !scheme.adapter().wl.bus.rx_more {
+                break;
+            }
+            // Allow suspend and control requests between receive bursts
+            // even if a busy network never leaves the FIFO empty.
+            if draining.elapsed() >= Duration::from_millis(10) {
+                arm(&timer, false);
                 break;
             }
             scheme.adapter_mut().service();
         }
     }
     process::exit(0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resume_preserves_the_registered_adapter_and_subscribed_route() {
+        let mac = [2, 3, 4, 5, 6, 7];
+        assert!(check_device(mac, [0; 6], None, None).is_err());
+        assert!(check_device(mac, mac, Some("card"), None).is_err());
+        assert!(check_device(mac, mac, Some("card"), Some("other")).is_err());
+        assert!(check_device(mac, mac, Some("card"), Some("card")).is_ok());
+        assert!(check_device(mac, mac, None, Some("card")).is_ok());
+        assert!(check_device(mac, mac, None, None).is_ok());
+    }
 }

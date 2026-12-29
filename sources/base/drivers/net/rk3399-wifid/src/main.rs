@@ -188,6 +188,7 @@ fn read_config(text: &str) -> Option<wl::Network> {
 }
 
 fn probe() -> Result<(), String> {
+    let (_resume, _access) = common::resume::ResumeGate::open().map_err(|e| e.to_string())?;
     let (mut wl, _irq) = start_firmware(&Blobs::load()?)?;
     let e = |err| format!("{err:?}");
     wl.start_scan().map_err(e)?;
@@ -381,6 +382,14 @@ fn daemon(daemon: daemon::Daemon) -> ! {
         daemon.ready();
         process::exit(0);
     }
+    let power = match common::resume::ResumeGate::open() {
+        Ok(power) => power,
+        Err(err) => {
+            error!("cannot monitor device power: {err}");
+            daemon.ready();
+            process::exit(1);
+        }
+    };
     let started = Blobs::load().and_then(|blobs| Ok((start_firmware(&blobs)?, blobs)));
     let ((mut wl, irq), blobs) = match started {
         Ok(v) => v,
@@ -450,5 +459,12 @@ fn daemon(daemon: daemon::Daemon) -> ! {
             log::warn!("link not up yet; continuing in the background");
         }
     }
-    net::run(daemon, wl, irq, config, net::Restart { blobs, power_save })
+    net::run(
+        daemon,
+        wl,
+        irq,
+        config,
+        net::Restart { blobs, power_save },
+        power,
+    )
 }

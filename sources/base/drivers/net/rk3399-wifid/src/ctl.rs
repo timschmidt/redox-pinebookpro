@@ -91,7 +91,10 @@ impl Ctl {
     }
 
     /// Answer all pending requests.
-    pub fn tick(&mut self, wl: &mut Wl) -> io::Result<()> {
+    pub fn tick(&mut self, mut wl: Option<&mut Wl>) -> io::Result<()> {
+        if wl.is_none() {
+            self.data.discard_partial_requests();
+        }
         loop {
             let request = match self.socket.next_request(SignalBehavior::Restart) {
                 Ok(Some(request)) => request,
@@ -101,6 +104,13 @@ impl Ctl {
             };
             match request.kind() {
                 RequestKind::Call(call) => {
+                    let Some(wl) = wl.as_deref_mut() else {
+                        self.socket.write_response(
+                            redox_scheme::Response::err(syscall::ENETDOWN, call),
+                            SignalBehavior::Restart,
+                        )?;
+                        continue;
+                    };
                     let mut view = View {
                         ctl: &mut self.data,
                         wl,
@@ -110,7 +120,9 @@ impl Ctl {
                         .write_response(response, SignalBehavior::Restart)?;
                 }
                 RequestKind::OnClose { id } => {
-                    if let Some(Handle::Connect(Some(buf))) = self.data.handles.remove(&id) {
+                    if let (Some(wl), Some(Handle::Connect(Some(buf)))) =
+                        (wl.as_deref_mut(), self.data.handles.remove(&id))
+                    {
                         if !buf.is_empty() {
                             match parse_connect(&buf) {
                                 Ok(network) => self.data.connect(wl, network),
@@ -126,6 +138,16 @@ impl Ctl {
 }
 
 impl Data {
+    // The close of a split write must never apply the prefix of a failed
+    // connect request as a different network.
+    fn discard_partial_requests(&mut self) {
+        for handle in self.handles.values_mut() {
+            if let Handle::Connect(slot) = handle {
+                *slot = None;
+            }
+        }
+    }
+
     fn insert(&mut self, handle: Handle) -> usize {
         self.next_id += 1;
         self.handles.insert(self.next_id, handle);
@@ -387,5 +409,27 @@ impl SchemeSync for View<'_> {
             None => return Err(Error::new(EBADF)),
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failure_during_a_split_connect_prevents_a_partial_join_on_close() {
+        let mut data = Data {
+            handles: HashMap::new(),
+            next_id: 0,
+            config: None,
+        };
+        let root = data.insert(Handle::Root);
+        let writing = data.insert(Handle::Connect(Some(b"part\n".to_vec())));
+        data.discard_partial_requests();
+        assert!(matches!(data.handles[&root], Handle::Root));
+        assert!(matches!(
+            data.handles.remove(&writing),
+            Some(Handle::Connect(None))
+        ));
     }
 }

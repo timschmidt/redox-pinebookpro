@@ -52,6 +52,13 @@ other threads. The last user releases it. Compare the generation on
 each access with the last **successful** device setup. Keep access
 alive through hardware completion, including asynchronous callbacks.
 
+In a serialized driver loop use `common::resume::ResumeGate::open`
+before setting up hardware. Keep the initial guard through setup and
+release it before waiting for requests. Acquire again for **every**
+hardware event. If recovery fails, the gate releases the hold, leaves
+the old generation pending and waits one second before another reset
+attempt. A new generation is eligible immediately.
+
 On a disposable minimal image run the following command pair to
 exercise the controls, including duplicate descriptors, overlapping
 holds and release on close. It then requires two successful CPU
@@ -64,6 +71,22 @@ scripts/check-image.py --redox "$work/redox" --profile minimal \
 scripts/test-redox-qemu.py --image "$work/inhibit.img" --cpus 6 \
     --park-test --inhibit-test --output "$work/inhibit-test"
 ```
+
+## Wi-Fi
+
+`rk3399-wifid` can receive an SDIO interrupt or a request on either
+of its schemes before its first timer event. It reloads the cached
+firmware under the hold and checks the MAC and any subscribed interrupt
+route before replacing the adapter. The new instance rejoins the
+configured network asynchronously. If it cannot enable interrupts
+it polls at 5 ms intervals.
+
+Until recovery succeeds the network interface behaves as a down link,
+control operations return `ENETDOWN`, stale frames are discarded and a
+pending interrupt stays masked. Split writes to `wifi/connect` that
+failed during the outage cannot join a partial network name on close.
+The host tests check identity and request handling. The SDIO path still
+needs a board run with traffic across sleep.
 
 ## USB 2 hosts
 
