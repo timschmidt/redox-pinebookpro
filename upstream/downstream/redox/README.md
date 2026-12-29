@@ -141,6 +141,7 @@ Base `f71658dfca2b978bee55a4c19d95ab926a948c21`. [Replay manifest](series.json).
 | [134](134-additional-checksums.patch) | Check Composer and perl-cross downloads (Codex) | d18997d07 |
 | [135](135-go-bootstrap.patch) | Isolate and check the Go bootstrap compiler (Codex) | 4447989de |
 | [136](136-rsille-lock.patch) | Lock the standalone rsille showcase dependencies (Codex) | abfdd373e |
+| [137](137-sdl-gfx-configure.patch) | Build SDL_gfx without host SDL 1.2 macros (Codex) | 3cac68e16 |
 
 ### Review note for 119
 
@@ -349,3 +350,11 @@ Redox constant.
 The AArch64 package installed successfully after pinning libc 0.2.191
 and again after copying this lock. This resolves the build only.
 Terminal interactions have not been tested.
+
+### Review note for 137
+
+The source step failed on a clean host with an undefined AM_PATH_SDL.
+I kept the release configure, including its own SDL checks, and updated
+config.sub as before. The AArch64 full build then packaged SDL_gfx
+2.0.27 with the target sdl1 dependency. I did not run an SDL application
+on the board for this change.

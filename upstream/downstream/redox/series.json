@@ -1,6 +1,6 @@
 {
   "base": "f71658dfca2b978bee55a4c19d95ab926a948c21",
-  "tree": "f94bea80558ec201f73631517eac2947f0ce3d7d",
+  "tree": "975bc6cac7cb8b054bcd6570a41175b3c33cc3d0",
   "patches": [
     {
       "file": "001-src-cook-script-rs.patch",
@@ -975,6 +975,12 @@
       "file": "136-rsille-lock.patch",
       "source": [
         "abfdd373e5f28e1575e2433a96216886aa014d1a"
+      ]
+    },
+    {
+      "file": "137-sdl-gfx-configure.patch",
+      "source": [
+        "3cac68e16b89dd619b13eb9d601eb8a73c231bf6"
       ]
     }
   ]
