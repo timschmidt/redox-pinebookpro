@@ -57,7 +57,9 @@ commands:
   put SLOT FILE PATH          copy FILE of the running system to PATH in SLOT,
                               which must not be the running slot (to test a
                               kernel: put b kernel /usr/lib/boot/kernel, then
-                              try b --tries 1)
+                              try b --tries 1). Read back regular files.
+  compare SLOT FILE PATH      check that regular FILE has the same contents
+                              as PATH in the unmounted slot (read-only)
   boot-ls [DIR]               list DIR on the boot partition (default: its root)
   boot-get PATH FILE          copy PATH on the boot partition to FILE
   boot-put FILE PATH          write FILE to PATH on the boot partition (shared
@@ -152,6 +154,7 @@ fn run() {
         "install" => install(disk, rest),
         "migrate" => migrate(disk, rest),
         "put" => put(disk, rest),
+        "compare" => compare(disk, rest),
         "boot-ls" => boot_ls(disk, rest),
         "boot-get" => boot_get(disk, rest),
         "boot-put" => boot_put(disk, rest),
@@ -644,6 +647,28 @@ fn install(disk: Option<PathBuf>, args: &[String]) -> Result<()> {
     Ok(())
 }
 
+fn check_copy(fs: &mut FileSystem<Part>, slot: Slot, file: &Path, dest: &str) -> Result<()> {
+    if !copy::compare(fs, file, dest).map_err(|e| format!("slot {slot}: {dest}: {e}"))? {
+        return Err(format!("slot {slot}: {dest} differs from {}", file.display()));
+    }
+    say!("redox-slot: verified {dest} in slot {slot}");
+    Ok(())
+}
+
+fn compare(disk: Option<PathBuf>, args: &[String]) -> Result<()> {
+    let [_, file, dest] = args else {
+        return Err("compare needs SLOT FILE PATH".into());
+    };
+    let slot = slot_arg(args)?;
+    let sd = slot_disk(disk)?;
+    let part = sd
+        .open_part(slot.partition(), false)
+        .map_err(|e| format!("slot {slot}: {e}"))?;
+    let mut fs = pollster::block_on(FileSystem::open(part, None, Some(0), false))
+        .map_err(|e| format!("slot {slot}: cannot open RedoxFS: {e}"))?;
+    check_copy(&mut fs, slot, Path::new(file), dest)
+}
+
 fn put(disk: Option<PathBuf>, args: &[String]) -> Result<()> {
     let [_, file, dest] = args else {
         return Err("put needs SLOT FILE PATH".into());
@@ -659,10 +684,18 @@ fn put(disk: Option<PathBuf>, args: &[String]) -> Result<()> {
     let part = sd
         .open_part(slot.partition(), true)
         .map_err(|e| format!("slot {slot}: {e}"))?;
-    let mut fs = pollster::block_on(FileSystem::open(part, None, None, false))
+    let mut fs = pollster::block_on(FileSystem::open(part, None, Some(0), false))
         .map_err(|e| format!("slot {slot}: cannot open RedoxFS: {e}"))?;
-    let copied = copy::put(&mut fs, Path::new(file), dest).map_err(|e| format!("slot {slot}: {dest}: {e}"))?;
-    drop(fs);
+    let src = Path::new(file);
+    let meta = fs::symlink_metadata(src).map_err(|e| format!("{file}: {e}"))?;
+    if !meta.is_file() && !meta.is_dir() && !meta.is_symlink() {
+        return Err(format!("{file}: expected a regular file, link or directory"));
+    }
+    let copied = copy::put(&mut fs, src, dest).map_err(|e| format!("slot {slot}: {dest}: {e}"))?;
+    let mut reopened = reopen_slot(fs, &format!("slot {slot}"))?;
+    if meta.is_file() {
+        check_copy(&mut reopened, slot, src, dest)?;
+    }
     say!("redox-slot: copied {copied} bytes to {dest} in slot {slot}");
     Ok(())
 }

@@ -331,6 +331,7 @@ Base `9aa20b1a39cdbc55b7db23a798ef16e97ea1a198`. [Replay manifest](series.json).
 | [324](324-pcie-guard.patch) | Guard the full RK3399 configuration scan (Codex) | 814124675 |
 | [325](325-pcie-board.patch) | Check RK3399 PCIe device-tree resources (Codex) | 97fac7454 |
 | [326](326-cw2015-soc.patch) | Separate raw state of charge from trusted capacity (Codex) | a2be9ff89 |
+| [327](327-slot-readback.patch) | Compare regular files on an unmounted slot (Codex) | dbcbeb914 |
 
 ### Review note for 298
 
@@ -713,3 +714,16 @@ Replayed the measurements with the adapter removed, including the
 case where GPIO4_D0 remained low. The original report said full.
 The updated driver passes the host tests and cross-build. Actual
 cell voltage and the persistent DC indication need separate checks.
+
+### Review note for 327
+
+This gives a user a way to check a kernel or a settings file without
+copying its contents out of the slot. Compare opens the partition
+read-only. A single regular-file put also checks that the reopened copy
+matches. A directory put checks the generation only.
+
+Twelve host tests passed, including a final-byte mismatch beyond 1 MiB
+and an unchanged generation after comparison. A QEMU AArch64 guest
+read back a put before an install and compared the kept file afterwards.
+On the Pinebook, a temporary build detected matching and different
+files in slot A while running B. That check did not write the slot.

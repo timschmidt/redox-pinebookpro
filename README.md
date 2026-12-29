@@ -440,6 +440,15 @@ the ESP. A single older untagged disk still works. See
   `harddrive.img`, `redoxfs-resize root.img min`, and truncate the file to
   just above the reported size. 1.2 GiB installs in about 2–3 minutes.
 - `redox-slot try SLOT [--tries N]`, `set-default SLOT`, `mark-good`
+- `redox-slot compare SLOT FILE PATH` compares a regular file with an
+  absolute path on the unmounted slot. For example, on B use
+  `redox-slot compare a /usr/lib/boot/kernel /usr/lib/boot/kernel`.
+  A mismatch or read error returns a failure status. No file contents
+  are printed and the destination is opened read-only.
+- `redox-slot put SLOT FILE PATH` copies into the inactive slot. It
+  syncs and reopens RedoxFS and compares the contents for a single
+  regular file. For a directory or symlink only the filesystem
+  identity and generation are checked. This does not schedule a trial.
 - `redox-slot boot-ls [DIR]`, `boot-get PATH FILE`, `boot-put FILE PATH`:
   list, read and write files on the shared EFI partition (`boot-put` reads
   the file back to check it), e.g. to install a new bootloader as

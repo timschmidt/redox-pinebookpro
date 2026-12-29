@@ -113,8 +113,10 @@ BootROM, DRAM initialization, TF-A, U-Boot or physical MMC work together.
   the next boot to resume. Inspect `migration.json` and both boot reports.
 * The install check boots a private A/B copy and attaches a third,
   independent RedoxFS in a snapshot of a Make disk. It creates a test
-  file in the running system and runs the guest's `redox-slot install`
-  against the update partition. The host checks the GPT, original root
+  file in the running system and exercises `redox-slot put` and
+  `compare` on the inactive slot. It runs the guest's `redox-slot install`
+  against the update partition and compares the kept file in the guest.
+  The host checks the GPT, original root
   identity and ESP trial record. It reopens the new filesystem and
   compares the test file, kernel, initfs and slot manager before
   booting the trial. Inspect `install.json` and the `install` and `trial`

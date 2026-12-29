@@ -62,11 +62,20 @@ class Install:
 
     def command(self, slot):
         device = f"{nvme(slot)}p{self.number}"
+        # Exercise the offline writer before replacing that filesystem.
+        # The second compare reads the kept file from the fresh install.
         return (f"printf keepme > {self.marker} && "
-                f"redox-slot install {device} --tries 1 && redox-slot status && ").encode()
+                f"redox-slot put {self.target} {self.marker} /slot-put-test && "
+                f"redox-slot compare {self.target} {self.marker} /slot-put-test && "
+                f"redox-slot install {device} --tries 1 && "
+                f"redox-slot compare {self.target} {self.marker} {self.marker} && "
+                "redox-slot status && ").encode()
 
     def verify(self, args):
         log = (args.output / "serial.log").read_bytes().replace(b"\r", b"")
+        if (log.count(f"verified /slot-put-test in slot {self.target}".encode()) != 2
+                or f"verified {self.marker} in slot {self.target}".encode() not in log):
+            raise ValueError("Missing slot file readback before or after install")
         if (f"redox-slot: slot {self.target} installed".encode() not in log
                 or f"default: slot {self.default}\n".encode() not in log
                 or f"next boot: trial of slot {self.target} (1 boots left)".encode() not in log):

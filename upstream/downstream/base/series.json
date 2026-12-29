@@ -1,6 +1,6 @@
 {
   "base": "9aa20b1a39cdbc55b7db23a798ef16e97ea1a198",
-  "tree": "bdd4c5de2599d09614dcea5cec552f8904026920",
+  "tree": "4ed3cb628a77032409e3919158a37c27523a3144",
   "patches": [
     {
       "file": "001-hwd-only-start-pcid-when-the-device-tree-has-an-ecam-pci-host.patch",
@@ -1988,6 +1988,12 @@
       "file": "326-cw2015-soc.patch",
       "source": [
         "a2be9ff89763aa05a31c33354098e19ed265d378"
+      ]
+    },
+    {
+      "file": "327-slot-readback.patch",
+      "source": [
+        "dbcbeb914ee87ff5e9b61964ce839299e08ce78e"
       ]
     }
   ]

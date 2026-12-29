@@ -183,10 +183,63 @@ pub fn carry_over<D: Disk>(fs: &mut FileSystem<D>, root: &Path, paths: &[&str], 
     Ok(copied)
 }
 
+/// Paths inside a slot are resolved from its root, without following links.
+fn components(dest: &str) -> syscall::Result<Vec<&str>> {
+    let parts: Vec<_> = dest.split('/').filter(|c| !c.is_empty()).collect();
+    if !dest.starts_with('/') || parts.is_empty() || parts.iter().any(|c| matches!(*c, "." | "..")) {
+        return Err(Error::new(syscall::EINVAL));
+    }
+    Ok(parts)
+}
+
+/// Compare regular files without copying the slot's file to the running
+/// filesystem. read_node_inner leaves the slot's access times unchanged.
+pub fn compare<D: Disk>(fs: &mut FileSystem<D>, src: &Path, dest: &str) -> syscall::Result<bool> {
+    let parts = components(dest)?;
+    let meta = fs::symlink_metadata(src).map_err(|e| io_err(src, e))?;
+    if !meta.is_file() {
+        return Err(Error::new(syscall::EINVAL));
+    }
+    let mut file = fs::File::open(src).map_err(|e| io_err(src, e))?;
+    pollster::block_on(fs.tx(async |tx| {
+        let (name, dirs) = parts.split_last().ok_or(Error::new(syscall::EINVAL))?;
+        let mut parent = TreePtr::root();
+        for dir in dirs {
+            let node = tx.find_node(parent, dir).await?;
+            if !node.data().is_dir() {
+                return Err(Error::new(syscall::ENOTDIR));
+            }
+            parent = node.ptr();
+        }
+        let node = tx.find_node(parent, name).await?;
+        if !node.data().is_file() {
+            return Err(Error::new(syscall::EINVAL));
+        }
+        if node.data().size() != meta.len() {
+            return Ok(false);
+        }
+        let mut actual = vec![0; 128 * 1024];
+        let mut expected = vec![0; actual.len()];
+        let mut offset = 0;
+        while offset < meta.len() {
+            let n = tx.read_node_inner(&node, offset, &mut actual).await?;
+            if n == 0 {
+                return Err(Error::new(syscall::EIO));
+            }
+            file.read_exact(&mut expected[..n]).map_err(|e| io_err(src, e))?;
+            if actual[..n] != expected[..n] {
+                return Ok(false);
+            }
+            offset += n as u64;
+        }
+        Ok(file.read(&mut expected[..1]).map_err(|e| io_err(src, e))? == 0)
+    }))
+}
+
 /// Copy the file (or tree) `src` of the running system to `dest` (absolute)
 /// in `fs`, replacing what is there. Returns the bytes of file data copied.
 pub fn put<D: Disk>(fs: &mut FileSystem<D>, src: &Path, dest: &str) -> syscall::Result<u64> {
-    let components: Vec<&str> = dest.split('/').filter(|c| !c.is_empty()).collect();
+    let components = components(dest)?;
     let Some((name, dirs)) = components.split_last() else {
         return Err(Error::new(syscall::EINVAL));
     };
@@ -202,6 +255,49 @@ pub fn put<D: Disk>(fs: &mut FileSystem<D>, src: &Path, dest: &str) -> syscall::
 mod tests {
     use super::*;
     use std::os::unix::ffi::OsStrExt;
+
+    #[test]
+    fn comparison_reads_all_records_without_changing_the_slot() {
+        std::thread::Builder::new()
+            .stack_size(16 << 20)
+            .spawn(|| {
+                let disk = redoxfs::DiskMemory::new(16 << 20);
+                let mut fs = pollster::block_on(FileSystem::create(disk, None, 1, 0)).unwrap();
+                let root = std::env::temp_dir().join(format!("slot-compare-{}-{}", std::process::id(), now().1));
+                fs::create_dir(&root).unwrap();
+                let src = root.join("file");
+                let dest = "/usr/lib/boot/kernel";
+                let mut data = vec![7; 1024 * 1024 + 11];
+                fs::write(&src, &data).unwrap();
+                for bad in ["", "/", "relative", "/../file", "/usr/./file"] {
+                    assert!(put(&mut fs, &src, bad).is_err());
+                    assert!(compare(&mut fs, &src, bad).is_err());
+                }
+                assert_eq!(put(&mut fs, &src, dest).unwrap(), data.len() as u64);
+                let generation = fs.header.generation();
+                assert!(compare(&mut fs, &src, dest).unwrap());
+                *data.last_mut().unwrap() = 6;
+                fs::write(&src, &data).unwrap();
+                assert!(!compare(&mut fs, &src, dest).unwrap());
+                fs::write(&src, b"").unwrap();
+                assert!(!compare(&mut fs, &src, dest).unwrap());
+                assert!(compare(&mut fs, &src, "/usr/lib").is_err());
+                assert!(compare(&mut fs, &src, "/missing/file").is_err());
+                assert!(compare(&mut fs, &root, dest).is_err());
+                assert_eq!(fs.header.generation(), generation);
+                put(&mut fs, &src, dest).unwrap();
+                assert!(compare(&mut fs, &src, dest).unwrap());
+                let link = root.join("link");
+                std::os::unix::fs::symlink("file", &link).unwrap();
+                put(&mut fs, &link, "/link").unwrap();
+                assert!(compare(&mut fs, &src, "/link").is_err());
+                assert!(compare(&mut fs, &link, dest).is_err());
+                fs::remove_dir_all(root).unwrap();
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
 
     #[test]
     fn user_files_must_be_kept_or_fail_the_install() {
