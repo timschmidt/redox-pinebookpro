@@ -1,0 +1,75 @@
+diff --git a/drivers/usb/xhcid/src/main.rs b/drivers/usb/xhcid/src/main.rs
+index f76d77ab10e21b76d411805fcfbc54a22aa78799..9d4a9fa58ac0e187aad9ce1b3f8d74979602e2d7 100644
+--- a/drivers/usb/xhcid/src/main.rs
++++ b/drivers/usb/xhcid/src/main.rs
+@@ -171,14 +171,16 @@ fn platform_daemon(daemon: daemon::Daemon) -> ! {
+     };
+     let name = format!("{:x}_xhci", controller.phys);
+     common::setup_logging("usb", "host", &name, common::output_level(), common::file_level());
+-    let address = match platform::dwc3_host_init(&controller) {
+-        Ok(address) => address,
++    // Keep the controller mapped for run() and all its scheme workers.
++    let regs = match platform::dwc3_host_init(&controller) {
++        Ok(regs) => regs,
+         Err(err) => {
+             log::error!("{err}");
+             daemon.ready();
+             std::process::exit(1);
+         }
+     };
++    let address = regs.as_ptr().expose_provenance();
+     platform::watch_typec(&controller);
+     // The controller's interrupt line from the device tree, unless disabled
+     // (`DRIVER_DISABLE=xhcid-irq` polls the event ring instead).
+diff --git a/drivers/usb/xhcid/src/platform.rs b/drivers/usb/xhcid/src/platform.rs
+index 8866b2786cff90d1d891267f505c2770f5ba426c..4ad331cc880b1ab66a3eb26e77cafd0101c23692 100644
+--- a/drivers/usb/xhcid/src/platform.rs
++++ b/drivers/usb/xhcid/src/platform.rs
+@@ -69,21 +69,23 @@ fn rk3399_grf(phys: usize) -> Option<(usize, usize, usize, u32)> {
+     }
+ }
+ 
+-pub(crate) struct Mmio(*mut u8);
++pub(crate) struct Mmio(common::PhysBorrowed);
+ 
+ impl Mmio {
+     pub(crate) fn map(phys: usize, size: usize) -> Result<Self, String> {
+-        unsafe {
+-            common::physmap(phys, size, common::Prot::RW, common::MemoryType::DeviceMemory)
+-        }
+-        .map(|p| Mmio(p as *mut u8))
+-        .map_err(|err| format!("failed to map {phys:#x}: {err}"))
++        common::PhysBorrowed::map(phys, size, common::Prot::RW, common::MemoryType::DeviceMemory)
++            .map(Mmio)
++            .map_err(|err| format!("failed to map {phys:#x}: {err}"))
++    }
++    fn reg(&self, off: usize) -> *mut u32 {
++        assert!(off % 4 == 0 && off <= self.0.mapped_len() - 4);
++        self.0.as_ptr().cast::<u8>().wrapping_add(off).cast()
+     }
+     pub(crate) fn r32(&self, off: usize) -> u32 {
+-        unsafe { (self.0.add(off) as *const u32).read_volatile() }
++        unsafe { self.reg(off).read_volatile() }
+     }
+     pub(crate) fn w32(&self, off: usize, val: u32) {
+-        unsafe { (self.0.add(off) as *mut u32).write_volatile(val) }
++        unsafe { self.reg(off).write_volatile(val) }
+     }
+     fn modify(&self, off: usize, clear: u32, set: u32) {
+         self.w32(off, (self.r32(off) & !clear) | set);
+@@ -347,7 +349,7 @@ pub fn watch_typec(controller: &Controller) {
+ }
+ 
+ /// Reset the DWC3 core and put it in host mode. Returns the mapped base.
+-pub fn dwc3_host_init(controller: &Controller) -> Result<usize, String> {
++pub fn dwc3_host_init(controller: &Controller) -> Result<common::PhysBorrowed, String> {
+     if controller.rk3399 {
+         rk3399_setup(controller.phys)?;
+     }
+@@ -402,5 +404,5 @@ pub fn dwc3_host_init(controller: &Controller) -> Result<usize, String> {
+     if controller.size < MAP_SIZE {
+         warn!("reg size {:#x} is smaller than the DWC3 register window", controller.size);
+     }
+-    Ok(regs.0 as usize)
++    Ok(regs.0)
+ }

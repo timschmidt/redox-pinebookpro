@@ -344,6 +344,7 @@ Base `9aa20b1a39cdbc55b7db23a798ef16e97ea1a198`. [Replay manifest](series.json).
 | [337](337-dp-discover.patch) | Query DisplayPort capabilities on a 5 V PD source contract (Codex) | 65e868765 |
 | [338](338-dp-mode.patch) | Negotiate DP assignment D and track Attention (Codex) | d773594a8 |
 | [339](339-typec-display-session.patch) | Identify DisplayPort sessions and guard power transitions (Codex) | cb06799e8 |
+| [340](340-xhcid-phy-mappings.patch) | Release temporary platform mappings in xhcid (Codex) | 45abcf905 |
 
 ### Review note for 298
 
@@ -864,3 +865,7 @@ and rollover of the three-bit message ID. Analyzer validation is open.
 ### Review note for 339
 
 Please review the power scheme ABI and sleep interlocks. A client observing the same CC polarity after a cable change needs an independent indication that the previous configuration expired. The identifier is local to the running power service. All 35 host tests pass including the emulated FUSB302 exchange. Cross-built for AArch64 Redox. No physical PD or display test yet.
+
+### Review note for 340
+
+Please review the lifetime of the DWC3 window in platform_daemon. The controller remains mapped while run serves the scheme. Failed probes and repeated orientation changes now drop their temporary windows. Built for aarch64-unknown-redox, cable churn on RK3399 still needs a board test.

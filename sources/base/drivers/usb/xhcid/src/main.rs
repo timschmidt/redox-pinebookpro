@@ -171,14 +171,16 @@ fn platform_daemon(daemon: daemon::Daemon) -> ! {
     };
     let name = format!("{:x}_xhci", controller.phys);
     common::setup_logging("usb", "host", &name, common::output_level(), common::file_level());
-    let address = match platform::dwc3_host_init(&controller) {
-        Ok(address) => address,
+    // Keep the controller mapped for run() and all its scheme workers.
+    let regs = match platform::dwc3_host_init(&controller) {
+        Ok(regs) => regs,
         Err(err) => {
             log::error!("{err}");
             daemon.ready();
             std::process::exit(1);
         }
     };
+    let address = regs.as_ptr().expose_provenance();
     platform::watch_typec(&controller);
     // The controller's interrupt line from the device tree, unless disabled
     // (`DRIVER_DISABLE=xhcid-irq` polls the event ring instead).

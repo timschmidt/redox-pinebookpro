@@ -69,21 +69,23 @@ fn rk3399_grf(phys: usize) -> Option<(usize, usize, usize, u32)> {
     }
 }
 
-pub(crate) struct Mmio(*mut u8);
+pub(crate) struct Mmio(common::PhysBorrowed);
 
 impl Mmio {
     pub(crate) fn map(phys: usize, size: usize) -> Result<Self, String> {
-        unsafe {
-            common::physmap(phys, size, common::Prot::RW, common::MemoryType::DeviceMemory)
-        }
-        .map(|p| Mmio(p as *mut u8))
-        .map_err(|err| format!("failed to map {phys:#x}: {err}"))
+        common::PhysBorrowed::map(phys, size, common::Prot::RW, common::MemoryType::DeviceMemory)
+            .map(Mmio)
+            .map_err(|err| format!("failed to map {phys:#x}: {err}"))
+    }
+    fn reg(&self, off: usize) -> *mut u32 {
+        assert!(off % 4 == 0 && off <= self.0.mapped_len() - 4);
+        self.0.as_ptr().cast::<u8>().wrapping_add(off).cast()
     }
     pub(crate) fn r32(&self, off: usize) -> u32 {
-        unsafe { (self.0.add(off) as *const u32).read_volatile() }
+        unsafe { self.reg(off).read_volatile() }
     }
     pub(crate) fn w32(&self, off: usize, val: u32) {
-        unsafe { (self.0.add(off) as *mut u32).write_volatile(val) }
+        unsafe { self.reg(off).write_volatile(val) }
     }
     fn modify(&self, off: usize, clear: u32, set: u32) {
         self.w32(off, (self.r32(off) & !clear) | set);
@@ -347,7 +349,7 @@ pub fn watch_typec(controller: &Controller) {
 }
 
 /// Reset the DWC3 core and put it in host mode. Returns the mapped base.
-pub fn dwc3_host_init(controller: &Controller) -> Result<usize, String> {
+pub fn dwc3_host_init(controller: &Controller) -> Result<common::PhysBorrowed, String> {
     if controller.rk3399 {
         rk3399_setup(controller.phys)?;
     }
@@ -402,5 +404,5 @@ pub fn dwc3_host_init(controller: &Controller) -> Result<usize, String> {
     if controller.size < MAP_SIZE {
         warn!("reg size {:#x} is smaller than the DWC3 register window", controller.size);
     }
-    Ok(regs.0 as usize)
+    Ok(regs.0)
 }
