@@ -1,0 +1,33 @@
+diff --git a/config/aarch64/pinebookpro/desktop.toml b/config/aarch64/pinebookpro/desktop.toml
+index cb882d9f000f946151a396c76d80242fe8f7ba73..b912c1a3889adf2c9a98fd35b9bd674ef3096e52 100644
+--- a/config/aarch64/pinebookpro/desktop.toml
++++ b/config/aarch64/pinebookpro/desktop.toml
+@@ -11,6 +11,8 @@ kernel = "source"
+ bootloader = "source"
+ base = "source"
+ relibc = "source"
++# The prebuilt unwinder cannot find exception tables in shared objects.
++libgcc = "source"
+ redoxfs = "source"
+ pkgutils = "source"
+ # Wi-Fi firmware for rk3399-wifid (recipes/firmware).
+diff --git a/config/aarch64/pinebookpro/minimal.toml b/config/aarch64/pinebookpro/minimal.toml
+index 3ce16f49c907c1481d51fbc2788ee5b8c335e9a0..bd72cca2192b34269f7e245f38361df826e5fb70 100644
+--- a/config/aarch64/pinebookpro/minimal.toml
++++ b/config/aarch64/pinebookpro/minimal.toml
+@@ -1,5 +1,5 @@
+ # Pinebook Pro bring-up through U-Boot UEFI and the firmware console.
+-# Device support beyond the serial console is still under development.
++# Use desktop or full for an Orbital session.
+ include = ["../../minimal.toml"]
+ 
+ [general]
+@@ -11,6 +11,8 @@ kernel = "source"
+ bootloader = "source"
+ base = "source"
+ relibc = "source"
++# The prebuilt unwinder cannot find exception tables in shared objects.
++libgcc = "source"
+ redoxfs = "source"
+ pkgutils = "source"
+ # Wi-Fi firmware for rk3399-wifid (recipes/firmware).

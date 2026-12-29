@@ -1,6 +1,6 @@
 {
   "base": "f71658dfca2b978bee55a4c19d95ab926a948c21",
-  "tree": "9d4bd90066e8d2e96aca7b3f7f66f26b579734e9",
+  "tree": "d8e68d946ed62a6850fd328d525c62f2d7db34c6",
   "patches": [
     {
       "file": "001-src-cook-script-rs.patch",
@@ -1005,6 +1005,12 @@
       "file": "141-rust-demo-locks.patch",
       "source": [
         "f52d1af20c4907e6bf1425ea3b79c13c109882d6"
+      ]
+    },
+    {
+      "file": "142-shared-cxx-unwind.patch",
+      "source": [
+        "b7bbf3fae27fe9d8abae2a39e91271ef78e4da82"
       ]
     }
   ]

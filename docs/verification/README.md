@@ -58,6 +58,26 @@ and timestamps vary. Use the reports to investigate changes, not as a
 requirement for byte-identical output. See the [attended board checks](../board-checks.md)
 before installing on hardware.
 
+## Shared C++ unwinding
+
+On December 29, two copies of a minimal image in six-CPU QEMU
+differed only in the installed `/usr/lib/libgcc_s.so.1`. With the
+prebuilt library (SHA-256
+`b90736b396d978e22485b13bc919c6f70191a900cc924b68787869213101c262`)
+a Clang++ program aborted in `__cxa_throw` before reaching its catch
+block. Replacing that library with the one from the pinned cross
+toolchain (`c2a019b1ab1c9c1d04f1f2ad5aa3de0fe3a14939615d9b95655c69485c3b06fc`)
+let both Clang++ and G++ variants catch the exception. The second
+library imports `dl_iterate_phdr` to find unwind tables at runtime.
+
+All three profiles now select the source recipe for libgcc. It packages
+the cross toolchain's libraries. Use a fresh checkout to avoid reusing a
+binary package left by an older profile. The
+[runtime check](../../README.md#check-the-installed-files-and-runtime)
+compares the installed library to this recipe, then tests exception
+propagation and destructor cleanup in the guest. Both rebuilt minimal
+and desktop printed `PBP_UNWIND_OK`, `PBP_CXX_OK` and `PBP_SHELL_OK`.
+
 ## Use a local binary repository
 
 Cookbook accepts `COOKBOOK_BINARY_REPO=/absolute/path/to/pkg`. The

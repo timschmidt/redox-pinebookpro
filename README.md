@@ -278,7 +278,7 @@ The Pinebook Pro uses the device-tree path.
 ### Check the installed files and runtime
 
 With Cargo, `sfdisk` and mtools installed, compare the image's EFI loader,
-kernel, initfs, libc, filesystem server, package manager, slot tool, board drivers and audio
+kernel, initfs, libc, shared libgcc, filesystem server, package manager, slot tool, board drivers and audio
 service with the staged recipe outputs. This reads the original disk
 image without mounting it. Omit `--runtime-copy` for just the comparison.
 The optional copy needs an unused path and enough space for another image.
@@ -293,7 +293,10 @@ python3 scripts/test-redox-qemu.py --cpus 6 --runtime-probe \
 The added tests locate code in the main executable using
 `dl_iterate_phdr` under both static and dynamic linking. A static Rust
 program captures a backtrace and unwinds through a caught panic on
-two threads. The diagnostic copy is for the emulator only.
+two threads. A C++ program throws through shared libstdc++, checks a
+destructor ran and catches the exception by its base class. See the
+[unwinder regression](docs/verification/README.md#shared-c-unwinding).
+The diagnostic copy is for the emulator only.
 
 To check the context switch itself, use Clang and LLD on the host
 after the image check. This builds a separate, static assembly probe
@@ -557,10 +560,11 @@ Expect `0:Found no CPUs with profiling enabled, exiting`. This leaves
 the installed daemon unchanged.
 
 Run `scripts/pbp-status.py --test-runtime` to build and transfer the
-three [runtime checks](#check-the-installed-files-and-runtime) one at
+four [runtime checks](#check-the-installed-files-and-runtime) one at
 a time. Use `--redox /path/to/build/redox` for an alternate prefix.
 The static probes exercise the host build's libc on the laptop. The
-dynamic probe exercises the laptop's installed loader and libc. Each
+dynamic probes exercise the laptop's installed loader, libc and C++
+runtime. Each
 successful check prints the SHA-256 of the program it ran. The same
 UART digest check and temporary-directory cleanup apply.
 

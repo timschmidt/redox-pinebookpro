@@ -11,6 +11,8 @@ kernel = "source"
 bootloader = "source"
 base = "source"
 relibc = "source"
+# The prebuilt unwinder cannot find exception tables in shared objects.
+libgcc = "source"
 redoxfs = "source"
 pkgutils = "source"
 # Wi-Fi firmware for rk3399-wifid (recipes/firmware).

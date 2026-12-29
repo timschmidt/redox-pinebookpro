@@ -1,5 +1,5 @@
 # Pinebook Pro bring-up through U-Boot UEFI and the firmware console.
-# Device support beyond the serial console is still under development.
+# Use desktop or full for an Orbital session.
 include = ["../../minimal.toml"]
 
 [general]
@@ -11,6 +11,8 @@ kernel = "source"
 bootloader = "source"
 base = "source"
 relibc = "source"
+# The prebuilt unwinder cannot find exception tables in shared objects.
+libgcc = "source"
 redoxfs = "source"
 pkgutils = "source"
 # Wi-Fi firmware for rk3399-wifid (recipes/firmware).

@@ -24,6 +24,7 @@ EXPECTED = {
     "static": b"0:Name: ",
     "dynamic": b"0:Name: ",
     "unwind": b"0:PBP_UNWIND_OK",
+    "cxx": b"0:PBP_CXX_OK",
     "wake": b"0:PBP_WAKE_OK PMU_WAKEUP_CFG1 ",
     "timeout": b"0:PBP_TIMEOUT_OK PMU_WAKEUP_CFG4,TIMEOUT_CNT ",
     "go": b"0:PBP_GO_OK redox arm64 ",

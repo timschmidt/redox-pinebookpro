@@ -47,8 +47,6 @@
   "pkg/aarch64-unknown-redox/ion.toml": "99bd27302fa39dd4c36d39fb65c4f328a609bcbd1481b688009525b3ebf37ac7",
   "pkg/aarch64-unknown-redox/kibi.pkgar": "717ea6c80d329f5593622589561a05f715524f19cfea13e5a9c5760c2b4f7cc6",
   "pkg/aarch64-unknown-redox/kibi.toml": "b4e3e49c8a38eae88605f61eeecdd478cba8008d567a7a2aed62031c9abf2119",
-  "pkg/aarch64-unknown-redox/libgcc.pkgar": "54b53878c2eac634b0795f054796d403b4401c28f017d7a4d8a5afc33ffbdfc1",
-  "pkg/aarch64-unknown-redox/libgcc.toml": "eacd31f26c7ebbaddc32e9b9a75385a77f74307d9f75ecf2aa94e505f03a2f92",
   "pkg/aarch64-unknown-redox/libiconv.pkgar": "8d02077091af2951f89d9b4dffe0a223afd9a999291aabc731a800a32a4e9aa0",
   "pkg/aarch64-unknown-redox/libiconv.toml": "45d7ee1bc785dbf232875923b8a828a9b49a6e68cef7869813ae16bcbf18bf37",
   "pkg/aarch64-unknown-redox/libjpeg.pkgar": "00dda54d34a38630dbc793163932432a2755dcfed8c94cfb6797fba1201727be",

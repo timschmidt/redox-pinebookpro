@@ -5,7 +5,7 @@ import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
 TARGET = "aarch64-unknown-redox"
-PROBES = ("static", "dynamic", "unwind")
+PROBES = ("static", "dynamic", "unwind", "cxx")
 # Always separate from the diagnostics accepted by pbp-status on a board.
 QEMU_PROBES = ("irq",)
 
@@ -52,6 +52,11 @@ def build_probe(redox, kind, directory):
                    "-Ctarget-feature=+crt-static", f"-Cpanic={panic}", "-Copt-level=2",
                    "-Cforce-frame-pointers=yes", f"-Clinker={cc}", "-Clink-arg=-lgcc",
                    ROOT / f"tests/aarch64-{kind}-probe.rs"]
+    elif kind == "cxx":
+        # Some cross Clang releases select the x86_64 loader for
+        # AArch64. Use the same interpreter as the native driver.
+        command = [prefix / (TARGET + "-clang++"), "-std=c++17", "-Wall", "-Wextra", "-Werror",
+                   "-Wl,--dynamic-linker=/lib/ld.so.1", ROOT / "tests/aarch64-cxx-probe.cpp"]
     else:
         command = [cc, "-Wall", "-Wextra", "-Werror"]
         if kind == "static":

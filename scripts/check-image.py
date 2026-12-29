@@ -24,6 +24,7 @@ FILES = {
     ],
     "bootloader": ["usr/lib/boot/bootloader.efi"],
     "kernel": ["usr/lib/boot/kernel"],
+    "libgcc": ["usr/lib/libgcc_s.so.1"],
     "pkgutils": ["usr/bin/pkg"],
     "redoxfs": ["usr/bin/redoxfs"],
     "relibc": ["usr/lib/libc.so"],

@@ -312,7 +312,7 @@ def main():
     probe.add_argument("--yield-probe", action="store_true",
                        help="run the installed static port-yield-probe instead of the default uname/sleep test")
     probe.add_argument("--runtime-probe", action="store_true",
-                       help="also check the C and Rust probes installed by check-image.py --runtime-copy")
+                       help="check the C, Rust and C++ probes installed by check-image.py --runtime-copy")
     probe.add_argument("--park-test", action="store_true",
                        help="park and restart all secondary CPUs twice without suspending the system")
     probe.add_argument("--freeze-test", action="store_true",
@@ -533,7 +533,7 @@ def boot(args, *, change=None):
                         send(early + b"/usr/bin/port-yield-probe\r")
                     else:
                         prefix = (b"port-check-static > /dev/null && port-check-dynamic > /dev/null "
-                                  b"&& port-check-unwind && " if args.runtime_probe else b"")
+                                  b"&& port-check-unwind && port-check-cxx && " if args.runtime_probe else b"")
                         if args.park_test:
                             # A buffered printf retries its data at exit on
                             # EBUSY. cat uses an unbuffered writer on Redox.
@@ -616,7 +616,8 @@ def boot(args, *, change=None):
                     break
                 if not args.yield_probe and b"\nPBP_SHELL_OK\n" in clean and command_time is not None:
                     success = (time.monotonic() - command_time >= 2 and
-                               (not args.runtime_probe or b"\nPBP_UNWIND_OK\n" in clean))
+                               (not args.runtime_probe or
+                                (b"\nPBP_UNWIND_OK\n" in clean and b"\nPBP_CXX_OK\n" in clean)))
                     break
                 if b"KERNEL PANIC" in clean and b"\nHALT" in clean:
                     break

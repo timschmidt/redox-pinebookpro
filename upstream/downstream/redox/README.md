@@ -146,6 +146,7 @@ Base `f71658dfca2b978bee55a4c19d95ab926a948c21`. [Replay manifest](series.json).
 | [139](139-ui-example-locks.patch) | Pin dependency resolution for the UI examples (Codex) | 9a72f3ce1 |
 | [140](140-application-locks.patch) | Retain the tested lci, perg and rusty-checkers dependencies (Codex) | dd39a5125 |
 | [141](141-rust-demo-locks.patch) | Lock the remaining Rust examples in the full system (Codex) | f52d1af20 |
+| [142](142-shared-cxx-unwind.patch) | Use the cross toolchain unwinder in every Pinebook Pro profile (Codex) | b7bbf3fae |
 
 ### Review note for 119
 
@@ -397,3 +398,18 @@ with metadata --locked --offline on the pinned source archive.
 
 No upstream checkout or source manifest needs changing. Updating any
 of these versions requires updating the recipe digest as well.
+
+### Review note for 142
+
+Please check the AArch64 binary libgcc package's support for shared
+object unwinding. Its libgcc_s.so.1 lacks the dl_iterate_phdr import.
+Throwing std::runtime_error through shared libstdc++ and catching by
+const std::exception & aborted in __cxa_throw on an emulated AArch64
+installation. Changing only libgcc_s.so.1 to the copy from the cross
+toolchain restored the catch in programs built by Clang++ and G++.
+
+The minimal and desktop Pinebook Pro profiles now select the same
+source recipe as full. Both rebuilt disks passed the exception and
+destructor test with six CPUs in QEMU. When a refreshed binary passes
+this test the profile overrides can be reconsidered. Board testing of
+the C++ probe is outstanding.

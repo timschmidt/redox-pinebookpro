@@ -29,7 +29,8 @@ or terminal output reached the serial log. SSH was off. See the
   The static C program located its own load segment via `dl_iterate_phdr`
   with the updated relibc. The dynamic C program passed using the
   installed loader. The static Rust test captured backtraces and caught
-  panics on two threads. Repeat with `scripts/pbp-status.py --test-runtime`.
+  panics on two threads. The current `scripts/pbp-status.py --test-runtime`
+  also checks C++ exceptions. That fourth check has only run in QEMU.
 * With the charger disconnected, a temporary program built by the
   updated host Go compiler printed `PBP_GO_OK redox arm64 go1.27.3`.
   The newly built `redox-slot status` recognized eMMC, slot B running

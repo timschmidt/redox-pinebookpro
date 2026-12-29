@@ -32,6 +32,9 @@ class BoardStatus(unittest.TestCase):
     def test_runtime_requires_success_and_the_expected_marker(self):
         receive = STATUS["receive"]
         receive(io.BytesIO(report(b"0:PBP_UNWIND_OK\n")), "tag", "unwind")
+        receive(io.BytesIO(report(b"0:PBP_CXX_OK\n")), "tag", "cxx")
+        with self.assertRaises(ValueError):
+            receive(io.BytesIO(report(b"0:PBP_UNWIND_OK\n")), "tag", "cxx")
         for bad in (b"1:PBP_UNWIND_OK", b"0:", b"0:Name: static"):
             with self.assertRaises(ValueError):
                 receive(io.BytesIO(report(bad)), "tag", "unwind")
