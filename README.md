@@ -77,7 +77,11 @@ to install native dependencies. This can invoke sudo and install Rust tools.
 Make sure `rustup`, `just`, `cbindgen`, `nasm` (or Yasm), GNU Make, GCC,
 curl, wget, patch, pkg-config and FUSE development files are installed.
 The Rust toolchain file selects nightly-2026-05-24. Run the actual build
-as your regular user with access to `/dev/fuse`.
+as your regular user with access to `/dev/fuse`. On hosts with wget2,
+the [host wrapper](scripts/host-bin/wget) normalizes output paths. For
+Cookbook HTTPS archives it retries wget network and TLS failures with
+curl 7.71 or newer, starting in a separate temporary file. Recipe hashes
+and certificate checks still apply.
 
 ### Build and verify in a separate directory
 

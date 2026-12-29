@@ -2,14 +2,39 @@
 # wget2 (Fedora) rejects output paths containing "..", which the cookbook
 # uses for recipes that share a source (e.g. ncursesw -> ../ncurses).
 # Normalize the -O argument and run the system wget.
+set -eu
 args=()
 while [ $# -gt 0 ]; do
     if [ "$1" = "-O" ] && [ $# -gt 1 ]; then
-        args+=("-O" "$(realpath -m -- "$2")")
+        output=$(realpath -m -- "$2")
+        args+=("-O" "$output")
         shift 2
         continue
     fi
     args+=("$1")
     shift
 done
-exec /usr/bin/wget "${args[@]}"
+# Only handle Cookbook's single-file HTTPS download form. Preserve
+# normal wget behavior for other options, protocols and error classes.
+if [[ ${#args[@]} != 4 || ${args[0]} != https://* ||
+      ${args[1]} != --continue || ${args[2]} != -O ]]; then
+    exec /usr/bin/wget "${args[@]}"
+fi
+
+/usr/bin/wget "${args[@]}" && exit 0
+status=$?
+case "$status" in
+    4|5) ;; # network or TLS failure
+    *) exit "$status" ;;
+esac
+command -v curl >/dev/null || exit "$status"
+
+# wget2 can fail during TLS negotiation with a release server. Restart
+# from byte zero without mixing response bodies or publishing a partial
+# download. Cookbook still checks the recipe digest before extraction.
+printf 'wget transport failure (%s), retrying HTTPS download with curl\n' "$status" >&2
+tmp=$(mktemp "${args[3]}.curl.XXXXXXXX")
+trap 'rm -f -- "$tmp"' EXIT
+curl --disable --proto '=https' --proto-redir '=https' -fsSL \
+    --connect-timeout 15 --retry 4 --retry-all-errors --output "$tmp" -- "${args[0]}"
+mv -T -- "$tmp" "${args[3]}"
