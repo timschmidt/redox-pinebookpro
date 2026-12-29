@@ -109,10 +109,16 @@ def package_inventory(serial):
     return sorted(names)
 
 
-def park_verified(serial, cpus):
+def park_verified(serial, cpus, missed_ipi=False):
     """Each PSCI round trip must restore every AP and leave the system awake."""
     counts = re.findall(rb"suspend: park-test: (\d+) of (\d+) CPUs restarted", serial)
     aps = str(cpus - 1).encode()
+    timeout = b"suspend: park IPI timeout, cancelled before CPU_OFF"
+    marker = b"\nPBP_CANCELLED\n"
+    if serial.count(timeout) != int(missed_ipi) or serial.count(marker) != int(missed_ipi):
+        return False
+    if missed_ipi and not serial.index(timeout) < serial.index(marker) < serial.find(b"suspend: park-test:"):
+        return False
     return (cpus >= 2 and counts == [(aps, aps)] * PARK_CYCLES
             and b"\nPBP_RESUMES\n0\n" in serial
             and b"stuck at stage" not in serial and b"SYSTEM_SUSPEND entry=" not in serial)
@@ -199,6 +205,8 @@ def main():
                        help="also check the C and Rust probes installed by check-image.py --runtime-copy")
     probe.add_argument("--park-test", action="store_true",
                        help="park and restart all secondary CPUs twice without suspending the system")
+    parser.add_argument("--missed-ipi", action="store_true",
+                        help="first expect a cancelled round on a test-only missed-park-ipi kernel")
     probe.add_argument("--package-test", action="store_true",
                        help="read the installed package inventory using the guest's pkg command")
     probe.add_argument("--irq-test", action="store_true",
@@ -229,6 +237,8 @@ def main():
         parser.error("--require-shared-intx needs --acpi on and a virtio GPU or NIC")
     if args.park_test and args.cpus < 2:
         parser.error("--park-test needs at least two CPUs")
+    if args.missed_ipi and not args.park_test:
+        parser.error("--missed-ipi requires --park-test")
     if (args.peer_image or args.slot_switch or args.slot_rollback or args.slot_readonly) and not args.slot_test:
         parser.error("slot options need --slot-test")
     if args.interrupt_copy and not args.migration_test:
@@ -358,8 +368,13 @@ def boot(args, *, change=None):
                         prefix = (b"port-check-static > /dev/null && port-check-dynamic > /dev/null "
                                   b"&& port-check-unwind && " if args.runtime_probe else b"")
                         if args.park_test:
-                            prefix = (b"printf park-test > /scheme/sys/suspend && " * PARK_CYCLES
+                            # A buffered printf retries its data at exit on
+                            # EBUSY. cat uses an unbuffered writer on Redox.
+                            write = b"printf park-test | cat > /scheme/sys/suspend"
+                            prefix = ((write + b" && ") * PARK_CYCLES
                                       + b"printf '%s_%s\\n' PBP RESUMES && cat /scheme/sys/resume_count && ")
+                            if args.missed_ipi:
+                                prefix = (write + b" || printf '%s_%s\\n' PBP CANCELLED && " + prefix)
                         if args.package_test:
                             prefix = (b"printf '%s_%s\\n' PBP PACKAGES && pkg --yes list && "
                                       b"printf '%s_%s\\n' PBP PACKAGES_END && ")
@@ -442,7 +457,7 @@ def boot(args, *, change=None):
             limitations.append("Missing ACPI PCI interrupt route for the disk.")
     elif b"using devicetree backend" not in clean:
         limitations.append("Missing device-tree hardware discovery.")
-    if args.park_test and not park_verified(clean, args.cpus):
+    if args.park_test and not park_verified(clean, args.cpus, args.missed_ipi):
         limitations.append("Incomplete CPU parking or an unexpected system suspend.")
     if irq is not None and not irq.verified(clean):
         limitations.append(irq_error or f"IRQ probe stopped after {irq.index} of {len(irq.steps)} steps.")
@@ -502,6 +517,7 @@ def boot(args, *, change=None):
         "installed_packages": packages,
         "verified_slots": slot_result,
         "cpu_park_cycles_verified": PARK_CYCLES if success and args.park_test else 0,
+        "missed_park_ipi_verified": success and args.missed_ipi,
         "gicv3_initialized": gic_initialized,
         "virtual_timer_initialized": timer_initialized,
         "limitations": limitations,

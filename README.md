@@ -223,6 +223,27 @@ versions passed on six CPUs using the device tree. This exercises the
 CPU portion of the suspend path without powering down the system.
 The physical board still needs the [attended checks](docs/board-checks.md).
 
+To test a missed interrupt, use a separate Git export and the
+[test-only patch](tests/missed-park-ipi.patch). It skips CPU 1's first
+park interrupt. Never install this diagnostic build. The first request
+must fail before any CPU powers off, then both normal rounds must pass.
+The shell uses `printf park-test | cat > /scheme/sys/suspend`. Direct
+redirection from the buffered `printf` retried the request after EBUSY.
+
+```sh
+set -eu
+efi=/usr/share/edk2/aarch64/QEMU_EFI.silent.fd
+mkdir -p .build
+miss=$(mktemp -d "$PWD/.build/park-XXXXXX")
+git archive HEAD | tar -x -C "$miss"
+patch -d "$miss/sources/kernel" -p1 --fuzz=0 < tests/missed-park-ipi.patch
+"$miss/scripts/reproduce-images.py" --work "$miss/work" --firmware "$efi" \
+    --cache "$PWD/.build/image-inputs"
+scripts/test-redox-qemu.py --cpus 6 --firmware "$efi" --park-test --missed-ipi \
+    --image "$miss/work/redox/build/aarch64/minimal/harddrive.img" \
+    --output "$miss/check"
+```
+
 Use `--acpi on` to test an ACPI-described guest. The runner recovers
 early kernel messages from `/scheme/sys/log` since the ACPI console
 starts after interrupt setup. It checks the active hardware backend

@@ -1,0 +1,15 @@
+diff --git a/src/arch/aarch64/suspend.rs b/src/arch/aarch64/suspend.rs
+--- a/src/arch/aarch64/suspend.rs
++++ b/src/arch/aarch64/suspend.rs
+@@ -308,6 +308,11 @@ fn stage(n: usize) {
+
+ /// Park IPI: power this CPU off until the initiator turns it back on.
+ pub(crate) fn park_this_cpu(token: &mut CleanLockToken) {
++    // Test image only. Withhold the first acknowledgement from CPU 1.
++    static FIRST: AtomicBool = AtomicBool::new(true);
++    if PercpuBlock::current().cpu_id.get() == 1 && FIRST.swap(false, Ordering::AcqRel) {
++        return;
++    }
+     let Some(arrival) = park(PercpuBlock::current().cpu_id).arrive() else {
+         return;
+     };

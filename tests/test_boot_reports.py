@@ -115,6 +115,12 @@ class BootReports(unittest.TestCase):
                         cycle + cycle.replace(b"5 of", b"4 of") + count):
             self.assertFalse(verify(invalid, 6))
         self.assertFalse(verify(cycle * 2 + count, 4))
+        timeout = b"suspend: park IPI timeout, cancelled before CPU_OFF\n"
+        marker = b"PBP_CANCELLED\n"
+        self.assertTrue(verify(timeout + marker + cycle * 2 + count, 6, True))
+        self.assertFalse(verify(timeout + marker + cycle * 2 + count, 6))
+        for invalid in (timeout, b"\n" + marker, b"\n" + marker + timeout, timeout * 2 + marker):
+            self.assertFalse(verify(invalid + cycle * 2 + count, 6, True))
 
     def test_shell_success_does_not_erase_daemon_failure(self):
         panic = b"thread 'main' (1) panicked at src/bin/profiled.rs:131:39:"
