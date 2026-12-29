@@ -39,6 +39,14 @@ count **after** successfully acquiring the hold. Do not operate on
 a controller until reinitialization has succeeded. Keep holds short.
 A device that needs a continuous stream requires its own stop policy.
 
+A driver with several simultaneous operations can share
+`common::resume::DevicePower`. Acquire access before using the controller.
+The first user holds the inhibitor and samples the absolute resume
+counter. Overlapping requests share that hold, including requests on
+other threads. The last user releases it. Compare the generation on
+each access with the last **successful** device setup. Keep access
+alive through hardware completion, including asynchronous callbacks.
+
 On a disposable minimal image run the following command pair to
 exercise the controls, including duplicate descriptors, overlapping
 holds and release on close. It then requires two successful CPU

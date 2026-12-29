@@ -9,7 +9,7 @@
 use std::fs::File;
 use std::io::{self, Write};
 use std::os::unix::fs::FileExt;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 pub struct ResumeWatch {
     file: File,
@@ -123,6 +123,91 @@ impl Drop for SuspendGuard {
     }
 }
 
+/// A device with overlapping requests can hold the system awake once
+/// per busy interval. Snapshot the absolute resume count under the hold.
+/// Compare it with the generation that last finished initialization.
+/// A failed attempt to restore a device must not acknowledge the count.
+pub struct DevicePower {
+    lock: SuspendLock,
+    watch: Option<ResumeWatch>,
+    state: Arc<Mutex<Activity>>,
+}
+
+#[derive(Default)]
+struct Activity {
+    users: usize,
+    guard: Option<SuspendGuard>,
+    generation: u64,
+}
+
+#[must_use = "retain access until the last device operation is complete"]
+pub struct DeviceAccess {
+    state: Arc<Mutex<Activity>>,
+    generation: u64,
+}
+
+impl DevicePower {
+    /// Open while the sys scheme is visible. No descriptors are opened
+    /// when servicing requests in the null namespace.
+    pub fn open() -> io::Result<Self> {
+        let lock = SuspendLock::open()?;
+        let watch = match ResumeWatch::open() {
+            Ok(watch) => Some(watch),
+            Err(e) if !lock.supported() && e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        Ok(Self {
+            lock,
+            watch,
+            state: Arc::default(),
+        })
+    }
+
+    pub fn acquire(&self) -> io::Result<DeviceAccess> {
+        let mut state = self.state.lock().unwrap();
+        if state.users == 0 {
+            let guard = self.lock.hold()?;
+            state.generation = match &self.watch {
+                Some(watch) => watch.read()?,
+                None => 0,
+            };
+            state.guard = Some(guard);
+        } else if !self.lock.supported() {
+            // On a kernel with a counter alone, a transition can still
+            // happen in the middle of an operation. Do not let a new
+            // request reset queues that are in use.
+            if let Some(watch) = &self.watch {
+                if watch.read()? != state.generation {
+                    return Err(io::ErrorKind::ResourceBusy.into());
+                }
+            }
+        }
+        state.users = state.users.checked_add(1).ok_or(io::ErrorKind::ResourceBusy)?;
+        Ok(DeviceAccess {
+            state: self.state.clone(),
+            generation: state.generation,
+        })
+    }
+}
+
+impl DeviceAccess {
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+}
+
+impl Drop for DeviceAccess {
+    fn drop(&mut self) {
+        let mut state = self.state.lock().unwrap();
+        state.users -= 1;
+        if state.users == 0 {
+            // Release while serialized with the next acquisition. Otherwise
+            // a new user could try to hold an already held descriptor.
+            state.guard = None;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -134,6 +219,88 @@ mod tests {
         let lock = SuspendLock::open_path("/scheme/sys/nonexistent-inhibitor-test").unwrap();
         assert!(!lock.supported());
         drop(lock.hold().unwrap());
+    }
+
+    fn scratch(name: &str) -> File {
+        let path = std::env::temp_dir().join(format!("power-{name}-{}", std::process::id()));
+        let file = File::options().read(true).write(true).create_new(true).open(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        file
+    }
+
+    fn watched(lock: SuspendLock, file: &File) -> DevicePower {
+        DevicePower {
+            lock,
+            watch: Some(ResumeWatch { file: file.try_clone().unwrap(), last: 0 }),
+            state: Arc::default(),
+        }
+    }
+
+    #[test]
+    fn overlapping_requests_hold_once_and_release_after_the_last_user() {
+        let commands = Arc::new(scratch("commands"));
+        let count = scratch("count");
+        count.write_all_at(b"3\n", 0).unwrap();
+        let device = watched(SuspendLock(Some(commands.clone())), &count);
+        let first = device.acquire().unwrap();
+        let next = device.acquire().unwrap();
+        assert_eq!(first.generation(), 3);
+        assert_eq!(next.generation(), 3);
+        drop(first);
+        assert_eq!(commands.metadata().unwrap().len(), 4);
+        drop(next);
+        count.write_all_at(b"5\n", 0).unwrap();
+        let next = device.acquire().unwrap();
+        assert_eq!(next.generation(), 5);
+        drop(device);
+        assert_eq!(commands.metadata().unwrap().len(), 15);
+        drop(next);
+        let mut bytes = [0; 22];
+        commands.read_exact_at(&mut bytes, 0).unwrap();
+        assert_eq!(&bytes, b"holdreleaseholdrelease");
+    }
+
+    #[test]
+    fn counter_error_releases_first_hold_and_next_access_retries() {
+        let commands = Arc::new(scratch("retries"));
+        let count = scratch("bad-count");
+        let device = watched(SuspendLock(Some(commands.clone())), &count);
+        assert!(device.acquire().is_err());
+        assert_eq!(commands.metadata().unwrap().len(), 11);
+        count.write_all_at(b"7\n", 0).unwrap();
+        assert_eq!(device.acquire().unwrap().generation(), 7);
+        assert_eq!(commands.metadata().unwrap().len(), 22);
+    }
+
+    #[test]
+    fn concurrent_users_share_the_first_hold() {
+        let commands = Arc::new(scratch("threads"));
+        let count = scratch("threads-count");
+        count.write_all_at(b"8\n", 0).unwrap();
+        let device = watched(SuspendLock(Some(commands.clone())), &count);
+        let barrier = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    let access = device.acquire().unwrap();
+                    barrier.wait();
+                    assert_eq!(access.generation(), 8);
+                });
+            }
+        });
+        assert_eq!(commands.metadata().unwrap().len(), 11);
+    }
+
+    #[test]
+    fn legacy_generation_change_waits_for_outstanding_users() {
+        let count = scratch("legacy");
+        count.write_all_at(b"0\n", 0).unwrap();
+        let device = watched(SuspendLock(None), &count);
+        let active = device.acquire().unwrap();
+        count.write_all_at(b"1\n", 0).unwrap();
+        assert_eq!(device.acquire().err().unwrap().kind(), io::ErrorKind::ResourceBusy);
+        drop(active);
+        assert_eq!(device.acquire().unwrap().generation(), 1);
     }
 
     #[test]

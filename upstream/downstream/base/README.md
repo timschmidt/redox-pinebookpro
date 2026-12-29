@@ -365,6 +365,7 @@ Base `9aa20b1a39cdbc55b7db23a798ef16e97ea1a198`. [Replay manifest](series.json).
 | [358](358-spi-nor-resume.patch) | Recover SPI1 flash state on resume and guard erase through verification (Codex) | 996dc2b87 |
 | [359](359-mmc-block-range.patch) | Check the full byte or sector range before sending MMC commands (Codex) | 0e04a1848 |
 | [360](360-partition-device-size.patch) | Check GPT and MBR partitions against the current disk length (Codex) | f632522a0 |
+| [361](361-device-power-guard.patch) | Share a driver suspend hold across overlapping requests (Codex) | 0ebedc839 |
 
 ### Review note for 298
 
@@ -969,3 +970,7 @@ This keeps address extension out of the advertised capabilities. The test harnes
 ### Review note for 360
 
 The change applies to all partitionlib users and requires SeekFrom::End(0). The driver-block adapter already implements it. Please review whether to expose a dedicated unsupported-entry-size error for GPT layouts other than the 128 bytes decoded by gpt 3.1. cargo test --locked -p partitionlib -p driver-block passed 12 tests. Also checked four Redox disk images and an A/B board image with the host library.
+
+### Review note for 361
+
+This optional wrapper is for queue-based drivers. It leaves the single-request API unchanged. cargo test --locked -p common --lib resume:: passed all six tests, including eight concurrent users. Also cross-built the NVMe driver. The release path is serialized with the next acquisition so the same file can never receive overlapping holds.
