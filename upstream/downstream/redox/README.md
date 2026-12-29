@@ -135,6 +135,7 @@ Base `f71658dfca2b978bee55a4c19d95ab926a948c21`. [Replay manifest](series.json).
 | [128](128-pkgutils-source.patch) | Use the source-built package manager in each Pinebook profile (Codex) | 31289b2ba |
 | [129](129-use-board-pkgar.patch) | Use the board package reader in the host build (Codex) | 9c26debd1 |
 | [130](130-gitoxide-target-zlib.patch) | Find the target zlib in the Gitoxide link probe (Codex) | 5b9536fe8 |
+| [131](131-shared-prepared-git.patch) | Remember patch state on the shared Git checkout (Codex) | 0982fc23e |
 
 ### Review note for 119
 
@@ -278,3 +279,15 @@ linker reported duplicate allocations and panic symbols in gix.
 Adding the target -L path made the same C test link. A fresh
 aarch64 full build got past Gitoxide 0.54.0 and readelf reports
 libz.so.1 on both gix and ein. Static builds were not exercised.
+
+### Review note for 131
+
+Please review the separation of Git checkout identity from package
+metadata. A full AArch64 cookbook build prepares the ARM64 Go port
+and later needs host:go. A reset leaves new files from the first
+patch, which prevented the second target from using the same sources.
+
+The host unit test covers legacy metadata, differing target state,
+new commits and patches, and interrupted preparation. A fresh Go
+checkout in the full build applied the series once. Both go and
+host:go built. This does not clean arbitrary untracked source files.

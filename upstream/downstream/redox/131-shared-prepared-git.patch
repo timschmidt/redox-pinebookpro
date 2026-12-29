@@ -1,0 +1,98 @@
+diff --git a/src/cook/fetch.rs b/src/cook/fetch.rs
+index 6680833628317dd45756846582257f64b336fcf2..c1ca2dd9f6aae615ca4df980801695d8066d4a7b 100644
+--- a/src/cook/fetch.rs
++++ b/src/cook/fetch.rs
+@@ -211,6 +211,10 @@ pub fn fetch(recipe: &CookRecipe, check_source: bool, logger: &PtyOut) -> Result
+                 shallow_clone.unwrap_or_else(|| crate::config::get_config().cook.git_treeless);
+             let mut fetch_is_ran = false;
+             let patches_ident = get_patches_blake3(recipe_dir, patches, script)?;
++            // The Git checkout is shared by the host and all cross targets.
++            // Target-specific package metadata alone cannot tell us whether
++            // this checkout already contains the patch series.
++            let prepared = source_dir.join(".git/cookbook-prepared.toml");
+             let cached = if !source_dir.is_dir() {
+                 // Create source.tmp
+                 let source_dir_tmp = recipe_dir.join("source.tmp");
+@@ -260,6 +264,7 @@ pub fn fetch(recipe: &CookRecipe, check_source: bool, logger: &PtyOut) -> Result
+                 }
+ 
+                 let (head_rev, detached_rev) = get_git_head_rev(&source_dir)?;
++                let cached_info = git_prepared_info(&prepared, cached_info);
+                 match (cached_info, rev, detached_rev) {
+                     (None, _, _) => false,
+                     (Some(s), _, _) if !s.is_updated(&head_rev, &patches_ident) => false,
+@@ -303,6 +308,8 @@ pub fn fetch(recipe: &CookRecipe, check_source: bool, logger: &PtyOut) -> Result
+                 }
+ 
+                 if !patches.is_empty() || script.is_some() {
++                    // A failed re-prepare must not leave the old stamp valid.
++                    serialize_and_write(&prepared, &SourceIdentifier::default())?;
+                     // Hard reset
+                     let mut command = Command::new("git");
+                     command.arg("-C").arg(&source_dir);
+@@ -373,6 +380,16 @@ pub fn fetch(recipe: &CookRecipe, check_source: bool, logger: &PtyOut) -> Result
+             }
+ 
+             let (head_rev, _) = get_git_head_rev(&source_dir)?;
++            if !cached || (check_source && !prepared.exists()) {
++                serialize_and_write(
++                    &prepared,
++                    &SourceIdentifier {
++                        source_identifier: head_rev.clone(),
++                        patch_identifier: patches_ident.clone(),
++                        ..SourceIdentifier::default()
++                    },
++                )?;
++            }
+             FetchResult::new(source_dir, head_rev, patches_ident, cached)
+         }
+         Some(SourceRecipe::Tar {
+@@ -883,3 +900,48 @@ pub fn fetch_get_source_info(recipe: &CookRecipe) -> Result<SourceIdentifier> {
+     let source_toml_path = target_dir.join("source_info.toml");
+     read_toml(&source_toml_path)
+ }
++
++fn git_prepared_info(path: &Path, legacy: Option<SourceIdentifier>) -> Option<SourceIdentifier> {
++    if path.exists() {
++        read_toml(path).ok()
++    } else {
++        // Upgrade a checkout prepared before shared stamps were introduced.
++        legacy
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn shared_git_source_is_independent_of_the_build_target() {
++        let path = std::env::temp_dir().join(format!("cookbook-prepared-{}", std::process::id()));
++        let target = SourceIdentifier {
++            source_identifier: "commit".into(),
++            patch_identifier: "target".into(),
++            ..SourceIdentifier::default()
++        };
++        let host = SourceIdentifier {
++            patch_identifier: "host".into(),
++            ..target.clone()
++        };
++        assert_eq!(
++            git_prepared_info(&path, Some(target.clone())),
++            Some(target.clone())
++        );
++        serialize_and_write(&path, &target).unwrap();
++        let shared = git_prepared_info(&path, None).unwrap();
++        assert!(shared.is_updated("commit", "target"));
++        assert!(!shared.is_updated("commit", "host"));
++        assert!(!shared.is_updated("other", "target"));
++        assert_eq!(git_prepared_info(&path, Some(host.clone())), Some(target));
++        serialize_and_write(&path, &SourceIdentifier::default()).unwrap();
++        assert!(
++            !git_prepared_info(&path, Some(host))
++                .unwrap()
++                .is_updated("commit", "host")
++        );
++        fs::remove_file(path).unwrap();
++    }
++}

@@ -1,6 +1,6 @@
 {
   "base": "f71658dfca2b978bee55a4c19d95ab926a948c21",
-  "tree": "19ebc93ffded9ee8271e0ed715b0a4c3cd901b27",
+  "tree": "cc76741c5de95196cb394fe499b718050a44097a",
   "patches": [
     {
       "file": "001-src-cook-script-rs.patch",
@@ -939,6 +939,12 @@
       "file": "130-gitoxide-target-zlib.patch",
       "source": [
         "5b9536fe849a96b3d5b78f9e94d12ab5f28c7fa8"
+      ]
+    },
+    {
+      "file": "131-shared-prepared-git.patch",
+      "source": [
+        "0982fc23e66684328c5e109ca5689d4eb1e375c6"
       ]
     }
   ]
