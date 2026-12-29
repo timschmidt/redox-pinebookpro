@@ -58,6 +58,23 @@ and timestamps vary. Use the reports to investigate changes, not as a
 requirement for byte-identical output. See the [attended board checks](../board-checks.md)
 before installing on hardware.
 
+## Use a local binary repository
+
+Cookbook accepts `COOKBOOK_BINARY_REPO=/absolute/path/to/pkg`. The
+directory contains `id_ed25519.pub.toml` and
+`aarch64-unknown-redox/{repo.toml,NAME.toml,NAME.pkgar}`. Only the
+public package key belongs here. Use a fresh build directory when
+switching to a different snapshot. A missing file for a package in
+the index is an error. The local source also works when Cookbook
+is offline. This setting only affects recipes using binary packages.
+Source recipes still need their own downloads.
+
+To test the loader, run `scripts/test-package-cache.py` after a
+networked minimal build. Use `--redox` for another checkout. The test
+creates temporary repositories and stages the signed netdb package.
+It also checks rejection of an absent index or archive, unrelated
+package metadata and a different signed archive.
+
 ## Collect another report
 
 Start with the [build prerequisites and setup](../../README.md#building-an-image)

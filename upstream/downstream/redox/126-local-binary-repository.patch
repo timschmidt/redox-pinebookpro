@@ -1,0 +1,318 @@
+diff --git a/src/bin/repo/main.rs b/src/bin/repo/main.rs
+index 24a310bb3dcc252336c26d67817d93bb2c56d7c5..5a88095a27f9da0aeb9c5337830e87c76eae1737 100644
+--- a/src/bin/repo/main.rs
++++ b/src/bin/repo/main.rs
+@@ -68,6 +68,7 @@ const REPO_HELP_STR: &str = r#"
+ 
+     cook env and their defaults:
+         CI=                          set to any value to disable TUI
++        COOKBOOK_BINARY_REPO=        local repository with id_ed25519.pub.toml and TARGET/repo.toml
+         COOKBOOK_LOGS=               whether to capture build logs (default is !CI)
+         COOKBOOK_OFFLINE=false       prevent internet access if possible
+                                         ignored when command "fetch" is used
+@@ -711,7 +712,7 @@ fn parse_args(args: Vec<String>) -> Result<(CliConfig, CliCommand, Vec<CookRecip
+             &binary_names,
+             &mut recipe_name_rules,
+             &config,
+-        );
++        )?;
+ 
+         macro_rules! filter_recipes {
+             ($rules:expr, $pat:pat) => {
+@@ -844,7 +845,7 @@ fn apply_special_rules(
+ 
+     // check if binary repositories are valid
+     if recipes.iter().any(|r| r.rule == "binary") {
+-        let (_, repository) = fetch_repo::get_binary_repo();
++        let (_, repository) = fetch_repo::get_binary_repo()?;
+         for recipe in recipes.iter_mut() {
+             if recipe.rule == "binary" && !repository.packages.contains_key(recipe.name.as_str()) {
+                 if config.cook.verbose {
+@@ -870,7 +871,7 @@ fn apply_special_rules_by_names(
+     binary_names: &HashSet<PackageName>,
+     recipes: &mut BTreeMap<PackageName, RecipeRule>,
+     config: &CliConfig,
+-) {
++) -> Result<()> {
+     for (recipe, rule) in recipes.iter_mut() {
+         if let Some(&special_rule) = special_rules.get(recipe.without_prefix()) {
+             if recipe.is_host() && special_rule == RecipeRule::Binary {
+@@ -899,7 +900,7 @@ fn apply_special_rules_by_names(
+ 
+     // check if binary rules are valid
+     if recipes.values().any(|&r| r == RecipeRule::Binary) {
+-        let (_, repository) = fetch_repo::get_binary_repo();
++        let (_, repository) = fetch_repo::get_binary_repo()?;
+         for (name, rule) in recipes.iter_mut() {
+             if *rule == RecipeRule::Binary && !repository.packages.contains_key(name.as_str()) {
+                 if config.cook.verbose {
+@@ -910,6 +911,7 @@ fn apply_special_rules_by_names(
+             }
+         }
+     }
++    Ok(())
+ }
+ 
+ fn handle_fetch(
+diff --git a/src/cook/cook_build.rs b/src/cook/cook_build.rs
+index 90540a985d9222edaf09e9e1ae7e9c427d918fa0..603d3396c2fe2b986d202905570688bcd02b2cde 100644
+--- a/src/cook/cook_build.rs
++++ b/src/cook/cook_build.rs
+@@ -805,7 +805,7 @@ pub fn build_remote(
+ ) -> Result<BuildResult> {
+     let source_toml = target_dir.join("source.toml");
+     let auto_deps_path = target_dir.join("auto_deps.toml");
+-    let source_pubkey = fetch_repo::get_binary_pubkey();
++    let source_pubkey = fetch_repo::get_binary_pubkey()?;
+ 
+     let packages = recipe.get_packages_list();
+     let mut cached = auto_deps_path.is_file();
+diff --git a/src/cook/fetch.rs b/src/cook/fetch.rs
+index 8ac89fc9d12d80e135f536fe1c148025766a53e5..6680833628317dd45756846582257f64b336fcf2 100644
+--- a/src/cook/fetch.rs
++++ b/src/cook/fetch.rs
+@@ -1,5 +1,5 @@
+ use crate::cook::{
+-    fetch_repo::{self, PlainPtyCallback},
++    fetch_repo::{self, BinarySource, PlainPtyCallback},
+     fs::*,
+     package::{get_package_name, package_source_paths},
+     pty::PtyOut,
+@@ -12,7 +12,7 @@ use crate::{
+     recipe::{BuildKind, CookRecipe, SourceRecipe},
+     wrap_io_err, wrap_other_err,
+ };
+-use pkg::{SourceIdentifier, net_backend::DownloadBackendWriter};
++use pkg::SourceIdentifier;
+ use std::{
+     cell::RefCell,
+     collections::BTreeMap,
+@@ -711,10 +711,10 @@ pub fn fetch_remote(
+     source_dir: PathBuf,
+     logger: &PtyOut,
+ ) -> Result<FetchResult> {
+-    let (mut manager, repository) = fetch_repo::get_binary_repo();
++    let (mut source, repository) = fetch_repo::get_binary_repo()?;
+     let target_dir = create_target_dir(recipe_dir, recipe.target)?;
+-    if logger.is_some() {
+-        let writer = logger.as_ref().unwrap().1.try_clone().unwrap();
++    if let (Some((_, writer)), BinarySource::Server(manager)) = (logger, &mut source) {
++        let writer = writer.try_clone().unwrap();
+         manager.set_callback(Rc::new(RefCell::new(PlainPtyCallback::new(writer))));
+     }
+     let packages = recipe.recipe.get_packages_list();
+@@ -739,7 +739,7 @@ pub fn fetch_remote(
+             bail_other_err!("Package {source_name} does not exist in server repository")
+         };
+ 
+-        if !offline_mode {
++        if !offline_mode || matches!(source, BinarySource::Local(_)) {
+             if source_toml.is_file() {
+                 let pkg_toml = read_source_toml(&source_toml)?;
+                 if &pkg_toml.blake3 != repo_blake3 {
+@@ -751,36 +751,33 @@ pub fn fetch_remote(
+                 }
+             }
+ 
+-            if !source_toml.is_file() {
+-                let pkg_toml = {
+-                    if tmp_toml.is_file() {
+-                        remove_all(&tmp_toml)?;
+-                    }
+-                    let toml_file =
+-                        File::create(&tmp_toml).map_err(wrap_io_err!(tmp_toml, "Creating file"))?;
+-                    let mut writer = DownloadBackendWriter::ToFile(toml_file);
+-                    manager.download(&format!("{}.toml", source_name), None, None, &mut writer)?;
+-                    read_source_toml(&tmp_toml)?
+-                };
+-
++            if !source_toml.is_file() || !source_pkgar.is_file() {
++                if tmp_toml.is_file() {
++                    remove_all(&tmp_toml)?;
++                }
++                source.fetch(&format!("{source_name}.toml"), None, &tmp_toml)?;
++                let pkg_toml = read_source_toml(&tmp_toml)?;
++                if pkg_toml.name.as_str() != source_name
++                    || pkg_toml.target != recipe.target
++                    || &pkg_toml.blake3 != repo_blake3
++                {
++                    bail_other_err!(
++                        "Metadata for {source_name} does not match the binary repository"
++                    );
++                }
+                 if tmp_pkgar.is_file() {
+                     remove_all(&tmp_pkgar)?;
+                 }
+-                let pkgar_file =
+-                    File::create(&tmp_pkgar).map_err(wrap_io_err!(tmp_pkgar, "Creating file"))?;
+-                let mut writer = DownloadBackendWriter::ToFile(pkgar_file);
+-                manager.download(
+-                    &format!("{}.pkgar", source_name),
++                source.fetch(
++                    &format!("{source_name}.pkgar"),
+                     Some(pkg_toml.network_size),
+-                    None,
+-                    &mut writer,
++                    &tmp_pkgar,
+                 )?;
++                source.verify(&tmp_pkgar, repo_blake3)?;
+                 rename(&tmp_pkgar, &source_pkgar)?;
+                 rename(&tmp_toml, &source_toml)?;
+                 cached = false;
+             }
+-
+-            // manager.download(file, 0, dest)
+         } else {
+             offline_check_exists(&source_pkgar)?;
+             offline_check_exists(&source_toml)?;
+diff --git a/src/cook/fetch_repo.rs b/src/cook/fetch_repo.rs
+index e6c5ed9282824812af90c97ddb812eed7f2b2c8b..6cb3b0d1887d64cb9d1bf2b6010cee6925e32a61 100644
+--- a/src/cook/fetch_repo.rs
++++ b/src/cook/fetch_repo.rs
+@@ -10,13 +10,13 @@ use crate::cook::fs;
+ use pkg::{
+     PackageName, RepoManager, Repository,
+     callback::{Callback, PlainCallback, SilentCallback},
+-    net_backend::{CurlBackend, DownloadBackend},
++    net_backend::{CurlBackend, DownloadBackend, DownloadBackendWriter},
+ };
+ 
+ // TODO: This is a workaround, but as long as whole
+ // fetch operation is in single thread, this is ok
+ thread_local! {
+-static BINARY_REPO: RefCell<Option<(RepoManager, Repository)>> = const { RefCell::new(None) };
++static BINARY_REPO: RefCell<Option<(BinarySource, Repository)>> = const { RefCell::new(None) };
+ }
+ 
+ fn load_cached_repo(path: &Path, offline: bool) -> Option<Repository> {
+@@ -34,11 +34,72 @@ fn load_cached_repo(path: &Path, offline: bool) -> Option<Repository> {
+     Repository::from_toml(&toml_str).ok()
+ }
+ 
+-fn init_binary_repo() -> (RepoManager, Repository) {
++/// A directory uses the same public key, target index and packages as
++/// the server. Missing files must never fall back to a different server.
++#[derive(Clone)]
++pub enum BinarySource {
++    Server(RepoManager),
++    Local(PathBuf),
++}
++
++impl BinarySource {
++    fn public_key(&self) -> PathBuf {
++        match self {
++            Self::Local(dir) => dir.join("id_ed25519.pub.toml"),
++            Self::Server(repo) => {
++                PathBuf::from("build/remotes").join(format!("pub_key_{}.toml", repo.remotes[0]))
++            }
++        }
++    }
++
++    pub fn fetch(&self, name: &str, len: Option<u64>, dest: &Path) -> crate::Result<()> {
++        match self {
++            Self::Local(dir) => {
++                let source = dir.join(redoxer::target()).join(name);
++                std::fs::copy(&source, dest).map_err(crate::wrap_io_err!(
++                    source,
++                    dest,
++                    "Copying package"
++                ))?;
++            }
++            Self::Server(repo) => {
++                let file = std::fs::File::create(dest)
++                    .map_err(crate::wrap_io_err!(dest, "Creating file"))?;
++                let mut writer = DownloadBackendWriter::ToFile(file);
++                repo.download(name, len, None, &mut writer)?;
++            }
++        }
++        Ok(())
++    }
++
++    /// Check the signed package header against the selected index before
++    /// committing a new download to the recipe cache. Extraction checks
++    /// the contents of the archive as usual.
++    pub fn verify(&self, path: &Path, expected: &str) -> crate::Result<()> {
++        use pkgar_core::PackageSrc;
++        let key = pkgar_keys::PublicKeyFile::open(self.public_key())?.pkey;
++        let file = pkgar::PackageFile::new(path, &key)?;
++        let actual = blake3::Hash::from_bytes(file.header().blake3);
++        if actual.to_hex().as_str() != expected {
++            crate::bail_other_err!("Package {path:?} does not match the binary repository");
++        }
++        Ok(())
++    }
++}
++
++fn init_binary_repo() -> crate::Result<(BinarySource, Repository)> {
++    let target = redoxer::target();
++    if let Some(dir) = std::env::var_os("COOKBOOK_BINARY_REPO").filter(|d| !d.is_empty()) {
++        let dir = PathBuf::from(dir);
++        let index = Repository::from_file(dir.join(target).join("repo.toml"))?;
++        let source = BinarySource::Local(dir);
++        pkgar_keys::PublicKeyFile::open(source.public_key())?;
++        return Ok((source, index));
++    }
++
+     let callback = Rc::new(RefCell::new(SilentCallback::new()));
+     let download_backend = CurlBackend::new().expect("Curl not found");
+     let mut repo = RepoManager::new(callback, Box::new(download_backend));
+-    let target = redoxer::target();
+     let remote_source = crate::config::translate_mirror(crate::REMOTE_PKG_SOURCE);
+     repo.add_remote(&remote_source, target)
+         .expect("Unable to add remote");
+@@ -55,7 +116,7 @@ fn init_binary_repo() -> (RepoManager, Repository) {
+             "Missing cached repository public key for {}",
+             repo.remotes[0]
+         );
+-        return (repo, Repository::default());
++        return Ok((BinarySource::Server(repo), Repository::default()));
+     }
+     repo.sync_keys().expect("Unable to sync keys");
+ 
+@@ -76,7 +137,7 @@ fn init_binary_repo() -> (RepoManager, Repository) {
+     });
+     // reset here to not clobber pty
+     repo.callback = Rc::new(RefCell::new(PlainCallback::new()));
+-    (repo, repo_toml)
++    Ok((BinarySource::Server(repo), repo_toml))
+ }
+ 
+ fn download_repo(repo: &RepoManager, cache: &Path) -> crate::Result<Repository> {
+@@ -116,26 +177,23 @@ fn cache_round_trip_and_offline_expiry() {
+     std::fs::remove_file(path).unwrap();
+ }
+ 
+-pub fn get_binary_repo() -> (RepoManager, Repository) {
++fn with_binary_repo<T>(f: impl FnOnce(&BinarySource, &Repository) -> T) -> crate::Result<T> {
+     BINARY_REPO.with(|cell| {
+         let mut opt = cell.borrow_mut();
+         if opt.is_none() {
+-            *opt = Some(init_binary_repo());
++            *opt = Some(init_binary_repo()?);
+         }
+-        let (repo, repo_toml) = opt.as_ref().unwrap();
+-        ((*repo).clone(), repo_toml.clone())
++        let (source, index) = opt.as_ref().unwrap();
++        Ok(f(source, index))
+     })
+ }
+-pub fn get_binary_pubkey() -> PathBuf {
+-    BINARY_REPO.with(|cell| {
+-        let mut opt = cell.borrow_mut();
+-        if opt.is_none() {
+-            *opt = Some(init_binary_repo());
+-        }
+-        let (repo, _) = opt.as_ref().unwrap();
+-        let repo_path = PathBuf::from("build/remotes");
+-        repo_path.join(format!("pub_key_{}.toml", repo.remotes[0]))
+-    })
++
++pub fn get_binary_repo() -> crate::Result<(BinarySource, Repository)> {
++    with_binary_repo(|source, index| (source.clone(), index.clone()))
++}
++
++pub fn get_binary_pubkey() -> crate::Result<PathBuf> {
++    with_binary_repo(|source, _| source.public_key())
+ }
+ 
+ pub struct PlainPtyCallback {

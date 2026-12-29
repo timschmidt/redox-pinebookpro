@@ -68,6 +68,7 @@ const REPO_HELP_STR: &str = r#"
 
     cook env and their defaults:
         CI=                          set to any value to disable TUI
+        COOKBOOK_BINARY_REPO=        local repository with id_ed25519.pub.toml and TARGET/repo.toml
         COOKBOOK_LOGS=               whether to capture build logs (default is !CI)
         COOKBOOK_OFFLINE=false       prevent internet access if possible
                                         ignored when command "fetch" is used
@@ -711,7 +712,7 @@ fn parse_args(args: Vec<String>) -> Result<(CliConfig, CliCommand, Vec<CookRecip
             &binary_names,
             &mut recipe_name_rules,
             &config,
-        );
+        )?;
 
         macro_rules! filter_recipes {
             ($rules:expr, $pat:pat) => {
@@ -844,7 +845,7 @@ fn apply_special_rules(
 
     // check if binary repositories are valid
     if recipes.iter().any(|r| r.rule == "binary") {
-        let (_, repository) = fetch_repo::get_binary_repo();
+        let (_, repository) = fetch_repo::get_binary_repo()?;
         for recipe in recipes.iter_mut() {
             if recipe.rule == "binary" && !repository.packages.contains_key(recipe.name.as_str()) {
                 if config.cook.verbose {
@@ -870,7 +871,7 @@ fn apply_special_rules_by_names(
     binary_names: &HashSet<PackageName>,
     recipes: &mut BTreeMap<PackageName, RecipeRule>,
     config: &CliConfig,
-) {
+) -> Result<()> {
     for (recipe, rule) in recipes.iter_mut() {
         if let Some(&special_rule) = special_rules.get(recipe.without_prefix()) {
             if recipe.is_host() && special_rule == RecipeRule::Binary {
@@ -899,7 +900,7 @@ fn apply_special_rules_by_names(
 
     // check if binary rules are valid
     if recipes.values().any(|&r| r == RecipeRule::Binary) {
-        let (_, repository) = fetch_repo::get_binary_repo();
+        let (_, repository) = fetch_repo::get_binary_repo()?;
         for (name, rule) in recipes.iter_mut() {
             if *rule == RecipeRule::Binary && !repository.packages.contains_key(name.as_str()) {
                 if config.cook.verbose {
@@ -910,6 +911,7 @@ fn apply_special_rules_by_names(
             }
         }
     }
+    Ok(())
 }
 
 fn handle_fetch(

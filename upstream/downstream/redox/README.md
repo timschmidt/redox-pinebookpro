@@ -130,6 +130,7 @@ Base `f71658dfca2b978bee55a4c19d95ab926a948c21`. [Replay manifest](series.json).
 | [123](123-libgmp-shared.patch) | Use the target linker flags when configuring GMP (Codex) | 8a09adff9 |
 | [124](124-binary-index-cache.patch) | Reuse the package index between online and offline builds (Codex) | dd2533124 |
 | [125](125-stable-cook-lists.patch) | Keep dependency reports ordered and separate from diagnostics (Codex) | 1f179a59e |
+| [126](126-local-binary-repository.patch) | Build from a saved repository of signed binary packages (Codex) | a655f04d2 |
 
 ### Review note for 119
 
@@ -207,3 +208,19 @@ Ran the 16 library tests, then five fresh cook-list processes for
 each AArch64 profile using an initial online plan and four offline
 plans. All five reports matched in each profile. Each of the 2,400
 rows contained exactly five fields.
+
+### Review note for 126
+
+Pinned source recipes can still depend on binary packages whose
+server index changes between builds. An explicit local directory
+now supplies the public key, target index, package metadata and
+archives. Missing inputs fail without network fallback. Validate
+the selected metadata and signed header before populating the
+cache in either mode. The ordinary archive extractor remains in use.
+
+Cookbook tests passed. In an empty temporary tree, netdb staged
+offline. Missing index, missing archive, different metadata and
+another valid package in place of netdb all failed before staging.
+A separate online build fetched the original archive byte for byte.
+Use a fresh target directory when switching repositories. This covers
+the package source and does not vendor Git, Cargo or tar sources.

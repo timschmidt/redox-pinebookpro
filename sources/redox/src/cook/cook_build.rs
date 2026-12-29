@@ -805,7 +805,7 @@ pub fn build_remote(
 ) -> Result<BuildResult> {
     let source_toml = target_dir.join("source.toml");
     let auto_deps_path = target_dir.join("auto_deps.toml");
-    let source_pubkey = fetch_repo::get_binary_pubkey();
+    let source_pubkey = fetch_repo::get_binary_pubkey()?;
 
     let packages = recipe.get_packages_list();
     let mut cached = auto_deps_path.is_file();

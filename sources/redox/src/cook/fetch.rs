@@ -1,5 +1,5 @@
 use crate::cook::{
-    fetch_repo::{self, PlainPtyCallback},
+    fetch_repo::{self, BinarySource, PlainPtyCallback},
     fs::*,
     package::{get_package_name, package_source_paths},
     pty::PtyOut,
@@ -12,7 +12,7 @@ use crate::{
     recipe::{BuildKind, CookRecipe, SourceRecipe},
     wrap_io_err, wrap_other_err,
 };
-use pkg::{SourceIdentifier, net_backend::DownloadBackendWriter};
+use pkg::SourceIdentifier;
 use std::{
     cell::RefCell,
     collections::BTreeMap,
@@ -711,10 +711,10 @@ pub fn fetch_remote(
     source_dir: PathBuf,
     logger: &PtyOut,
 ) -> Result<FetchResult> {
-    let (mut manager, repository) = fetch_repo::get_binary_repo();
+    let (mut source, repository) = fetch_repo::get_binary_repo()?;
     let target_dir = create_target_dir(recipe_dir, recipe.target)?;
-    if logger.is_some() {
-        let writer = logger.as_ref().unwrap().1.try_clone().unwrap();
+    if let (Some((_, writer)), BinarySource::Server(manager)) = (logger, &mut source) {
+        let writer = writer.try_clone().unwrap();
         manager.set_callback(Rc::new(RefCell::new(PlainPtyCallback::new(writer))));
     }
     let packages = recipe.recipe.get_packages_list();
@@ -739,7 +739,7 @@ pub fn fetch_remote(
             bail_other_err!("Package {source_name} does not exist in server repository")
         };
 
-        if !offline_mode {
+        if !offline_mode || matches!(source, BinarySource::Local(_)) {
             if source_toml.is_file() {
                 let pkg_toml = read_source_toml(&source_toml)?;
                 if &pkg_toml.blake3 != repo_blake3 {
@@ -751,36 +751,33 @@ pub fn fetch_remote(
                 }
             }
 
-            if !source_toml.is_file() {
-                let pkg_toml = {
-                    if tmp_toml.is_file() {
-                        remove_all(&tmp_toml)?;
-                    }
-                    let toml_file =
-                        File::create(&tmp_toml).map_err(wrap_io_err!(tmp_toml, "Creating file"))?;
-                    let mut writer = DownloadBackendWriter::ToFile(toml_file);
-                    manager.download(&format!("{}.toml", source_name), None, None, &mut writer)?;
-                    read_source_toml(&tmp_toml)?
-                };
-
+            if !source_toml.is_file() || !source_pkgar.is_file() {
+                if tmp_toml.is_file() {
+                    remove_all(&tmp_toml)?;
+                }
+                source.fetch(&format!("{source_name}.toml"), None, &tmp_toml)?;
+                let pkg_toml = read_source_toml(&tmp_toml)?;
+                if pkg_toml.name.as_str() != source_name
+                    || pkg_toml.target != recipe.target
+                    || &pkg_toml.blake3 != repo_blake3
+                {
+                    bail_other_err!(
+                        "Metadata for {source_name} does not match the binary repository"
+                    );
+                }
                 if tmp_pkgar.is_file() {
                     remove_all(&tmp_pkgar)?;
                 }
-                let pkgar_file =
-                    File::create(&tmp_pkgar).map_err(wrap_io_err!(tmp_pkgar, "Creating file"))?;
-                let mut writer = DownloadBackendWriter::ToFile(pkgar_file);
-                manager.download(
-                    &format!("{}.pkgar", source_name),
+                source.fetch(
+                    &format!("{source_name}.pkgar"),
                     Some(pkg_toml.network_size),
-                    None,
-                    &mut writer,
+                    &tmp_pkgar,
                 )?;
+                source.verify(&tmp_pkgar, repo_blake3)?;
                 rename(&tmp_pkgar, &source_pkgar)?;
                 rename(&tmp_toml, &source_toml)?;
                 cached = false;
             }
-
-            // manager.download(file, 0, dest)
         } else {
             offline_check_exists(&source_pkgar)?;
             offline_check_exists(&source_toml)?;
