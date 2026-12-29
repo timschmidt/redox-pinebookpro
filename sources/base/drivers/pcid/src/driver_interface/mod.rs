@@ -320,6 +320,48 @@ fn recv<T: DeserializeOwned, R: Read>(r: &mut R) -> T {
     })
 }
 
+/// Check a memory BAR without probing its size. Writing an all-ones
+/// address is only safe during enumeration, before the device is live.
+fn verify_dma_bar(
+    id: FullDeviceId,
+    bar: PciBar,
+    index: u8,
+    mut read: impl FnMut(u16) -> io::Result<u32>,
+) -> io::Result<()> {
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "PCI device or DMA window changed",
+        )
+    };
+    let expected_id = u32::from(id.vendor_id) | (u32::from(id.device_id) << 16);
+    let class = u32::from_le_bytes([id.revision, id.interface, id.subclass, id.class]);
+    if expected_id == u32::MAX || read(0)? != expected_id || read(8)? != class {
+        return Err(invalid());
+    }
+    let command = read(4)?;
+    if command == u32::MAX || command & 6 != 6 {
+        return Err(invalid());
+    }
+    let reg = 0x10 + 4 * u16::from(index);
+    let valid = match bar {
+        PciBar::Memory32 { addr, size } if index < 6 && addr != 0 && size != 0 => {
+            let low = read(reg)?;
+            low & 7 == 0 && low & !0xf == addr
+        }
+        PciBar::Memory64 { addr, size } if index < 5 && addr != 0 && size != 0 => {
+            let low = read(reg)?;
+            low & 7 == 4 && (u64::from(read(reg + 4)?) << 32) | u64::from(low & !0xf) == addr
+        }
+        _ => false,
+    };
+    if valid {
+        Ok(())
+    } else {
+        Err(invalid())
+    }
+}
+
 fn read_config_dword(channel: &mut (impl Read + Write), offset: u16) -> io::Result<u32> {
     if offset & 3 != 0 || offset >= 4096 {
         return Err(io::ErrorKind::InvalidInput.into());
@@ -504,6 +546,23 @@ impl PciFunctionHandle {
             }
         }
     }
+    /// Ask pcid to restore the bridge, then validate the identity,
+    /// command bits and current BAR address before using an existing
+    /// DMA mapping. Only reads standard PCI configuration registers.
+    pub fn verify_dma_bar(&mut self, index: u8) -> io::Result<()> {
+        let func = self.config.func;
+        let bar = func
+            .bars
+            .get(usize::from(index))
+            .copied()
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        verify_dma_bar(func.full_device_id, bar, index, |reg| {
+            // SAFETY: verify_dma_bar reads only standard header fields
+            // and the BAR(s) identified by pcid at enumeration.
+            unsafe { self.try_read_config(reg) }
+        })
+    }
+
     /// Read a configuration dword without terminating the driver on
     /// transport failure. The channel may no longer be usable on error.
     ///
@@ -574,6 +633,67 @@ pub fn pci_daemon<F: FnOnce(Daemon, PciFunctionHandle) -> !>(f: F) -> ! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn identity() -> FullDeviceId {
+        FullDeviceId {
+            vendor_id: 0x1234,
+            device_id: 0x5678,
+            class: 0x0c,
+            subclass: 3,
+            interface: 0x20,
+            revision: 1,
+        }
+    }
+
+    #[test]
+    fn validate_32_bit_dma_mapping_after_wake() {
+        let bar = PciBar::Memory32 {
+            addr: 0xf100_0000,
+            size: 0x1000,
+        };
+        let regs = [0x5678_1234, 0x40_0006, 0x0c03_2001, 0, 0xf100_0008];
+        let check = |regs: [u32; 5]| {
+            verify_dma_bar(identity(), bar, 0, |reg| Ok(regs[usize::from(reg / 4)]))
+        };
+        check(regs).unwrap();
+        for (index, bit) in [
+            (0, 0),
+            (0, 16),
+            (1, 1),
+            (1, 2),
+            (2, 0),
+            (2, 8),
+            (4, 0),
+            (4, 2),
+            (4, 16),
+        ] {
+            let mut invalid = regs;
+            invalid[index] ^= 1 << bit;
+            assert!(check(invalid).is_err());
+        }
+        assert!(check([u32::MAX; 5]).is_err());
+    }
+
+    #[test]
+    fn validate_both_halves_and_propagate_channel_failure() {
+        let bar = PciBar::Memory64 {
+            addr: 0x1_3000_0000,
+            size: 4096,
+        };
+        let check = |high: Option<u32>| {
+            verify_dma_bar(identity(), bar, 2, |off| match off {
+                0 => Ok(0x5678_1234),
+                4 => Ok(6),
+                8 => Ok(0x0c03_2001),
+                0x18 => Ok(0x3000_0004),
+                0x1c => high.ok_or_else(|| io::ErrorKind::BrokenPipe.into()),
+                _ => panic!("unexpected read at {off:#x}"),
+            })
+        };
+        check(Some(1)).unwrap();
+        assert!(check(Some(0)).is_err());
+        assert_eq!(check(None).unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+    }
 
     #[test]
     fn send_buf_too_small() {

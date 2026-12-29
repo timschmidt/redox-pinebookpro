@@ -376,6 +376,7 @@ Base `9aa20b1a39cdbc55b7db23a798ef16e97ea1a198`. [Replay manifest](series.json).
 | [369](369-mali-system-resume.patch) | Keep Mali render files usable across a system suspend (Codex) | 9f16f74fc |
 | [370](370-ohci-phy-clock.patch) | Check the RK3399 USB2 clock before reading the controller (Codex) | f72b577bb |
 | [371](371-ohci-system-resume.patch) | Restore OHCI and EHCI before handling the first event after wake (Codex) | b89d22a5c |
+| [372](372-pci-dma-window.patch) | Reject stale PCI BAR mappings following a device power transition (Codex) | 86fd0eaf4 |
 
 ### Review note for 298
 
@@ -1040,3 +1041,11 @@ the first event after resume. The driver waits for DMA to stop before
 dropping descriptors and invalidates old handles before port reuse.
 Requires the common suspend guard and RK3399 PHY checks. Cross-built
 for AArch64 Redox. The companion handoff needs a physical wake test.
+
+### Review note for 372
+
+Please review the memory BAR validation for 32- and 64-bit devices.
+This builds on the fallible config read and NVMe resume changes.
+Tests cover altered configuration and channel failure. An AArch64
+QEMU guest with a mounted NVMe root passed two EL3 suspend cycles
+and post-wake I/O.

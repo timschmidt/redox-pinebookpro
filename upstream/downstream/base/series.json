@@ -1,6 +1,6 @@
 {
   "base": "9aa20b1a39cdbc55b7db23a798ef16e97ea1a198",
-  "tree": "4787d00c8c6b2635062b28a0faaa35a1601d1807",
+  "tree": "8d6d52f551dc2710086ea9c6b62774e751162b14",
   "patches": [
     {
       "file": "001-hwd-only-start-pcid-when-the-device-tree-has-an-ecam-pci-host.patch",
@@ -2258,6 +2258,12 @@
       "file": "371-ohci-system-resume.patch",
       "source": [
         "b89d22a5c6c71c1789c4e88dd5221e02814de480"
+      ]
+    },
+    {
+      "file": "372-pci-dma-window.patch",
+      "source": [
+        "86fd0eaf4aba7e48d58b1d8269b10a6f9c454b3a"
       ]
     }
   ]

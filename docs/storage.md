@@ -212,7 +212,9 @@ the generation before inspecting completions or touching registers.
 
 The first request after a change in `resume_count` goes through
 `pcid` before any controller access. The driver checks the PCI ID,
-memory decoding, bus mastering and controller capabilities. It waits
+class, revision, memory decoding, bus mastering, BAR type and address
+and controller capabilities. It reads both halves of a 64-bit BAR
+without writing to the register or repeating the size probe. It waits
 for the controller to stop before replacing the old queues. It then
 repeats Identify and compares the controller, firmware, namespace IDs,
 identifiers, sizes and block formats with the boot records. Requests

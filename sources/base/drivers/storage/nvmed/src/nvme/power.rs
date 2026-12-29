@@ -23,20 +23,10 @@ pub struct Power {
 }
 
 fn verify_pci(handle: &mut PciFunctionHandle) -> Result<()> {
-    let id = handle.config().func.full_device_id;
-    let expected = u32::from(id.vendor_id) | (u32::from(id.device_id) << 16);
-    // The first config read asks pcid to restore the bridge before BAR
-    // access. Both dwords are standard type 0 PCI header registers.
-    let read = |handle: &mut PciFunctionHandle, offset| {
-        unsafe { handle.try_read_config(offset) }.map_err(|_| Error::new(ENODEV))
-    };
-    let found = read(handle, 0)?;
-    let command = read(handle, 4)?;
-    if found != expected || command == u32::MAX || command & 6 != 6 {
-        log::error!("nvmed: PCI identity or memory/bus master enable changed");
-        return Err(Error::new(ENODEV));
-    }
-    Ok(())
+    handle.verify_dma_bar(0).map_err(|err| {
+        log::error!("nvmed: PCI verification failed: {err}");
+        Error::new(ENODEV)
+    })
 }
 
 impl Power {
