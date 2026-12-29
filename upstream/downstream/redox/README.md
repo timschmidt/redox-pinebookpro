@@ -138,6 +138,7 @@ Base `f71658dfca2b978bee55a4c19d95ab926a948c21`. [Replay manifest](series.json).
 | [131](131-shared-prepared-git.patch) | Remember patch state on the shared Git checkout (Codex) | 0982fc23e |
 | [132](132-prboom-sdl.patch) | Use the target SDL paths when configuring PrBoom (Codex) | b1f241db7 |
 | [133](133-config-sub.patch) | Pin config.sub and accept a verified local copy (Codex) | cb1b081a2 |
+| [134](134-additional-checksums.patch) | Check Composer and perl-cross downloads (Codex) | d18997d07 |
 
 ### Review note for 119
 
@@ -314,3 +315,13 @@ use the same digest.
 Checked the upstream bytes against several staged copies, used the
 local file with the compiled Cookbook on PrBoom, and tested replacement
 of a link, rejection of corrupt data and AArch64 canonicalization.
+
+### Review note for 134
+
+Please check the SHA-256 values against Composer 2.8.12 and the upstream
+perl-cross 1.6 release. Both scripts run outside the regular tar archive
+fetch path.
+
+Fresh downloads matched the clean build. Deliberately short downloads
+stopped before installation and extraction. Neither change affects the
+version or the selected target files.

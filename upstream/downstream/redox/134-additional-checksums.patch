@@ -1,0 +1,30 @@
+diff --git a/recipes/dev/composer/recipe.toml b/recipes/dev/composer/recipe.toml
+index d39cc80301b89b3575fdb39cbbf042ebd528db05..6709d9aa5ff9fafd82b21e06b055270cbb6ddccb 100644
+--- a/recipes/dev/composer/recipe.toml
++++ b/recipes/dev/composer/recipe.toml
+@@ -5,8 +5,7 @@ description = "A dependency manager for PHP"
+ [build]
+ template = "custom"
+ script = """
+-mkdir -p "${COOKBOOK_STAGE}"/usr/bin
+-wget -c https://getcomposer.org/download/2.8.12/composer.phar
+-chmod a+x composer.phar
+-cp composer.phar ${COOKBOOK_STAGE}/usr/bin/composer
++curl -fsSL --retry 3 -o composer.phar https://getcomposer.org/download/2.8.12/composer.phar
++echo "f446ea719708bb85fcbf4ef18def5d0515f1f9b4d703f6d820c9c1656e10a2f2  composer.phar" | sha256sum -c -
++install -Dm755 composer.phar "${COOKBOOK_STAGE}/usr/bin/composer"
+ """
+diff --git a/recipes/wip/dev/lang/perl5/recipe.toml b/recipes/wip/dev/lang/perl5/recipe.toml
+index 5e1d9b8b93774462bd878da59426e6d2db96f4bf..fc7dd6a31c9b5655c73985cb43a2cf2547899389 100644
+--- a/recipes/wip/dev/lang/perl5/recipe.toml
++++ b/recipes/wip/dev/lang/perl5/recipe.toml
+@@ -9,7 +9,8 @@ description = "Practical Extraction and Reporting Language"
+ tar = "https://www.cpan.org/src/5.0/perl-5.40.0.tar.gz"
+ blake3 = "8bfcbb999e0795a64ca90e1ba7308f49c30ab2619ffa25fa425527c4bfca5e0f"
+ script = """
+-curl -L -O --time-cond perl-cross-1.6.tar.gz https://github.com/arsv/perl-cross/releases/download/1.6/perl-cross-1.6.tar.gz
++curl -fsSL --retry 3 -o perl-cross-1.6.tar.gz https://github.com/arsv/perl-cross/releases/download/1.6/perl-cross-1.6.tar.gz
++echo "5abf198ee50ce9e69eb68fede68c87f65241caa744e4203e97490fa59b45ed69  perl-cross-1.6.tar.gz" | sha256sum -c -
+ tar --strip-components=1 -xvf perl-cross-1.6.tar.gz
+ GNU_CONFIG_GET ./cnf/config.sub
+ """

@@ -1,6 +1,6 @@
 {
   "base": "f71658dfca2b978bee55a4c19d95ab926a948c21",
-  "tree": "7ccdbe08b739deaec4fc808e5b0944d1c6f93546",
+  "tree": "db20d0e6ad2357c2e0da28d33995e5794db1e162",
   "patches": [
     {
       "file": "001-src-cook-script-rs.patch",
@@ -957,6 +957,12 @@
       "file": "133-config-sub.patch",
       "source": [
         "cb1b081a2b2a327d607b14752424ff1199e99adf"
+      ]
+    },
+    {
+      "file": "134-additional-checksums.patch",
+      "source": [
+        "d18997d07af02741a160f4dfba9086ea8a1f0b6e"
       ]
     }
   ]

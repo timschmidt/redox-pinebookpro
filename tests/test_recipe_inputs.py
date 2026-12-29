@@ -3,11 +3,35 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import tomllib
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 REDOX = ROOT / "sources/redox"
 CONFIG = ROOT / "inputs/gnu-config/config.sub"
+
+
+class ExtraDownloads(unittest.TestCase):
+    def test_bad_download_never_reaches_install_or_tar(self):
+        for name, section, filename in (
+            ("dev/composer", "build", "composer.phar"),
+            ("wip/dev/lang/perl5", "source", "perl-cross-1.6.tar.gz"),
+        ):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
+                recipe = REDOX / "recipes" / name / "recipe.toml"
+                script = tomllib.loads(recipe.read_text())[section]["script"]
+                fake = """
+                    curl() { echo partial >"$ARCHIVE"; }
+                    install() { touch used; }
+                    tar() { touch used; }
+                """
+                result = subprocess.run(
+                    ["bash", "-e"], input=fake + script, cwd=tmp, text=True,
+                    env=dict(os.environ, ARCHIVE=filename, COOKBOOK_STAGE=tmp, LC_ALL="C"),
+                    capture_output=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f"{filename}: FAILED", result.stdout)
+                self.assertFalse((Path(tmp) / "used").exists())
 
 
 class ConfigSub(unittest.TestCase):
