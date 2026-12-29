@@ -1,6 +1,6 @@
 {
   "base": "9aa20b1a39cdbc55b7db23a798ef16e97ea1a198",
-  "tree": "20e4d00622b7f08f7d36b2962214703739578595",
+  "tree": "df7ee1aaf8c6947d623934f1c3b690127a8dd458",
   "patches": [
     {
       "file": "001-hwd-only-start-pcid-when-the-device-tree-has-an-ecam-pci-host.patch",
@@ -2012,6 +2012,12 @@
       "file": "330-stage-slot.patch",
       "source": [
         "4be323398769185db537aa5ca198866ee737705d"
+      ]
+    },
+    {
+      "file": "331-sd-phase.patch",
+      "source": [
+        "72f89b77bd97ce212e7debd91397b85ef08606f9"
       ]
     }
   ]

@@ -1,0 +1,189 @@
+diff --git a/drivers/storage/rk3399-mmcd/src/dwmmc.rs b/drivers/storage/rk3399-mmcd/src/dwmmc.rs
+index a5049cb6a3468d1a6a24129511e22bc6f2294ac0..bfb4069207683a0ec3b37da0283512c3a242025f 100644
+--- a/drivers/storage/rk3399-mmcd/src/dwmmc.rs
++++ b/drivers/storage/rk3399-mmcd/src/dwmmc.rs
+@@ -1110,8 +1110,16 @@ impl DwMmc {
+             let result = self.read_blocks(0, &mut blk);
+             let result = match (result, &opts.sample_phase) {
+                 (Err(e), Some(cru)) if target > DS_CLOCK_HZ => {
+-                    self.recover();
+-                    self.pick_sample_phase(cru).ok_or(e)
++                    // read_blocks has already recovered the controller.
++                    let (passes, selected) = crate::phase::tune(
++                        |degrees| cru.set_sdmmc_phases(90, degrees),
++                        || self.read_blocks(0, &mut blk).is_ok(),
++                    );
++                    info!(
++                        "{name}: sample phases 0/90/180/270: {passes:?} -> {}",
++                        selected.map_or("none".to_string(), |degrees| format!("{degrees}°"))
++                    );
++                    selected.map(|_| ()).ok_or(e)
+                 }
+                 (result, _) => result,
+             };
+@@ -1123,54 +1131,20 @@ impl DwMmc {
+                         target / 1_000_000,
+                         DS_CLOCK_HZ / 1_000_000
+                     );
+-                    self.recover();
+                     target = DS_CLOCK_HZ;
+                 }
+                 Err(e) => return Err(format!("test read of block 0 failed: {e:?}")),
+             }
+         }
+         info!(
+-            "{name}: block 0 read OK at {} MHz (signature {:02x}{:02x})",
+-            target / 1_000_000,
++            "{name}: block 0 read OK at {} Hz (signature {:02x}{:02x})",
++            self.clock_hz,
+             blk[510],
+             blk[511]
+         );
+         Ok(())
+     }
+ 
+-    /// Tries each sample phase with reads of block 0 and keeps the passing
+-    /// one whose neighbours pass too (the middle of the window), as tuning
+-    /// does. None (and back at 0°) when none passes. Reads are CRC checked,
+-    /// so a wrong phase fails rather than returning wrong data.
+-    fn pick_sample_phase(&mut self, cru: &crate::cru::Cru) -> Option<()> {
+-        const DRIVE_DEG: u32 = 90;
+-        const TRIES: usize = 4;
+-        let mut blk = [0u8; BLOCK_SIZE];
+-        let mut passes = [false; 4];
+-        for (i, pass) in passes.iter_mut().enumerate() {
+-            cru.set_sdmmc_phases(DRIVE_DEG, 90 * i as u32);
+-            *pass = (0..TRIES).all(|_| match self.read_blocks(0, &mut blk) {
+-                Ok(()) => true,
+-                Err(_) => {
+-                    self.recover();
+-                    false
+-                }
+-            });
+-        }
+-        let score = |i: usize| -> usize {
+-            usize::from(passes[(i + 3) % 4]) + usize::from(passes[(i + 1) % 4])
+-        };
+-        let best = (0..4).filter(|&i| passes[i]).max_by_key(|&i| (score(i), 3 - i));
+-        info!(
+-            "{}: sample phases 0/90/180/270: {:?} -> {}",
+-            self.name,
+-            passes,
+-            best.map_or("none".to_string(), |i| format!("{}°", 90 * i))
+-        );
+-        cru.set_sdmmc_phases(DRIVE_DEG, 90 * best.unwrap_or(0) as u32);
+-        best.map(|_| ())
+-    }
+-
+     /// CMD6 switch to high-speed (50 MHz) timing. Returns true on success.
+     fn switch_high_speed(&mut self) -> bool {
+         let mut status = [0u8; 64];
+diff --git a/drivers/storage/rk3399-mmcd/src/main.rs b/drivers/storage/rk3399-mmcd/src/main.rs
+index 30d5bef35a0a0d94bb4ee9582ace5764c9485141..52f4e44c0daae05b7d72ebb1680fb914e7d652db 100644
+--- a/drivers/storage/rk3399-mmcd/src/main.rs
++++ b/drivers/storage/rk3399-mmcd/src/main.rs
+@@ -31,6 +31,7 @@ mod card;
+ mod cru;
+ mod dt;
+ mod dwmmc;
++mod phase;
+ mod hw;
+ mod sdhci;
+ 
+diff --git a/drivers/storage/rk3399-mmcd/src/phase.rs b/drivers/storage/rk3399-mmcd/src/phase.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..272e841629b9fa35e8b74348f7736884846c533f
+--- /dev/null
++++ b/drivers/storage/rk3399-mmcd/src/phase.rs
+@@ -0,0 +1,91 @@
++//! Coarse sample phase tuning for the RK3399 SD controller.
++
++/// Probe four quarter turns, preferring a passing phase whose neighbours
++/// also pass. The caller's read callback performs recovery on error. Leave
++/// it with data from the selected phase, or restore phase zero for a
++/// retry at default speed. Never assume the card has an MBR signature.
++pub fn tune(
++    mut select: impl FnMut(u32),
++    mut read: impl FnMut() -> bool,
++) -> ([bool; 4], Option<u32>) {
++    let mut passes = [false; 4];
++    for (i, pass) in passes.iter_mut().enumerate() {
++        select(90 * i as u32);
++        *pass = (0..4).all(|_| read());
++    }
++    let score = |i: usize| usize::from(passes[(i + 3) % 4]) + usize::from(passes[(i + 1) % 4]);
++    if let Some(best) = (0..4)
++        .filter(|&i| passes[i])
++        .max_by_key(|&i| (score(i), 3 - i))
++    {
++        let degrees = 90 * best as u32;
++        select(degrees);
++        if read() {
++            return (passes, Some(degrees));
++        }
++    }
++    select(0);
++    (passes, None)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::cell::Cell;
++
++    #[test]
++    fn return_block_from_selected_phase_after_initial_crc_error() {
++        let phase = Cell::new(0);
++        let mut block = [0u8; 512];
++        let mut reads = 0;
++        let result = tune(
++            |p| phase.set(p),
++            || {
++                reads += 1;
++                block[510..].copy_from_slice(match phase.get() {
++                    0 => &[0, 0],
++                    180 => &[0x55, 0xaa],
++                    _ => &[1, 2],
++                });
++                phase.get() != 0
++            },
++        );
++        assert_eq!(result, ([false, true, true, true], Some(180)));
++        assert_eq!(reads, 14);
++        assert_eq!(&block[510..], &[0x55, 0xaa]);
++        assert_eq!(phase.get(), 180);
++    }
++
++    #[test]
++    fn prefer_the_middle_even_across_zero_and_break_ties_consistently() {
++        for (phases, expected) in [
++            ([true, true, false, true], 0),
++            ([true; 4], 0),
++            ([false, true, true, false], 90),
++            ([false, false, false, true], 270),
++        ] {
++            let phase = Cell::new(0);
++            let result = tune(|p| phase.set(p), || phases[phase.get() as usize / 90]);
++            assert_eq!(result, (phases, Some(expected)));
++            assert_eq!(phase.get(), expected);
++        }
++    }
++
++    #[test]
++    fn restore_zero_on_no_pass_or_failure_of_the_final_read() {
++        for good_reads in [0, 16] {
++            let mut calls = 0;
++            let mut phase = 360;
++            let (_, chosen) = tune(
++                |p| phase = p,
++                || {
++                    calls += 1;
++                    calls <= good_reads
++                },
++            );
++            assert_eq!(chosen, None);
++            assert_eq!(phase, 0);
++            assert_eq!(calls, if good_reads == 0 { 4 } else { 17 });
++        }
++    }
++}

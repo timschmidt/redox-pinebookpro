@@ -1,4 +1,6 @@
-//! Host checks for hardware-independent PCIe and NVMe decisions.
+//! Host checks for hardware-independent PCIe, NVMe and SD decisions.
+#[path = "../sources/base/drivers/storage/rk3399-mmcd/src/phase.rs"]
+mod phase;
 #[path = "../sources/base/drivers/storage/nvmed/src/nvme/controller.rs"]
 mod controller;
 #[path = "../sources/base/drivers/storage/nvmed/src/nvme/geometry.rs"]

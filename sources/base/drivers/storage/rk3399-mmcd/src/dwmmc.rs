@@ -1110,8 +1110,16 @@ impl DwMmc {
             let result = self.read_blocks(0, &mut blk);
             let result = match (result, &opts.sample_phase) {
                 (Err(e), Some(cru)) if target > DS_CLOCK_HZ => {
-                    self.recover();
-                    self.pick_sample_phase(cru).ok_or(e)
+                    // read_blocks has already recovered the controller.
+                    let (passes, selected) = crate::phase::tune(
+                        |degrees| cru.set_sdmmc_phases(90, degrees),
+                        || self.read_blocks(0, &mut blk).is_ok(),
+                    );
+                    info!(
+                        "{name}: sample phases 0/90/180/270: {passes:?} -> {}",
+                        selected.map_or("none".to_string(), |degrees| format!("{degrees}°"))
+                    );
+                    selected.map(|_| ()).ok_or(e)
                 }
                 (result, _) => result,
             };
@@ -1123,52 +1131,18 @@ impl DwMmc {
                         target / 1_000_000,
                         DS_CLOCK_HZ / 1_000_000
                     );
-                    self.recover();
                     target = DS_CLOCK_HZ;
                 }
                 Err(e) => return Err(format!("test read of block 0 failed: {e:?}")),
             }
         }
         info!(
-            "{name}: block 0 read OK at {} MHz (signature {:02x}{:02x})",
-            target / 1_000_000,
+            "{name}: block 0 read OK at {} Hz (signature {:02x}{:02x})",
+            self.clock_hz,
             blk[510],
             blk[511]
         );
         Ok(())
-    }
-
-    /// Tries each sample phase with reads of block 0 and keeps the passing
-    /// one whose neighbours pass too (the middle of the window), as tuning
-    /// does. None (and back at 0°) when none passes. Reads are CRC checked,
-    /// so a wrong phase fails rather than returning wrong data.
-    fn pick_sample_phase(&mut self, cru: &crate::cru::Cru) -> Option<()> {
-        const DRIVE_DEG: u32 = 90;
-        const TRIES: usize = 4;
-        let mut blk = [0u8; BLOCK_SIZE];
-        let mut passes = [false; 4];
-        for (i, pass) in passes.iter_mut().enumerate() {
-            cru.set_sdmmc_phases(DRIVE_DEG, 90 * i as u32);
-            *pass = (0..TRIES).all(|_| match self.read_blocks(0, &mut blk) {
-                Ok(()) => true,
-                Err(_) => {
-                    self.recover();
-                    false
-                }
-            });
-        }
-        let score = |i: usize| -> usize {
-            usize::from(passes[(i + 3) % 4]) + usize::from(passes[(i + 1) % 4])
-        };
-        let best = (0..4).filter(|&i| passes[i]).max_by_key(|&i| (score(i), 3 - i));
-        info!(
-            "{}: sample phases 0/90/180/270: {:?} -> {}",
-            self.name,
-            passes,
-            best.map_or("none".to_string(), |i| format!("{}°", 90 * i))
-        );
-        cru.set_sdmmc_phases(DRIVE_DEG, 90 * best.unwrap_or(0) as u32);
-        best.map(|_| ())
     }
 
     /// CMD6 switch to high-speed (50 MHz) timing. Returns true on success.

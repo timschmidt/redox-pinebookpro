@@ -335,6 +335,7 @@ Base `9aa20b1a39cdbc55b7db23a798ef16e97ea1a198`. [Replay manifest](series.json).
 | [328](328-slot-options.patch) | Reject unrecognised migration and install options (Codex) | b7c7c5a4c |
 | [329](329-cpufreq-selector-retry.patch) | Recover one transient RK3399 selector read timeout (Codex) | 3377e954b |
 | [330](330-stage-slot.patch) | Stage an A/B root without writing the boot partition (Codex) | 4be323398 |
+| [331](331-sd-phase.patch) | Validate the chosen SD sample phase (Codex) | 72f89b77b |
 
 ### Review note for 298
 
@@ -763,3 +764,15 @@ All 14 host tests passed. In separate AArch64 QEMU guests I ran
 install and stage followed by compare and try. The staged guest still
 reported the original default without a pending trial before try.
 Both guests booted their new root and confirmed it.
+
+### Review note for 331
+
+On a Pinebook Pro at 49.5 MHz, phase zero failed with a CRC error and
+the three other phases passed. The selected 180 degree setting worked
+but the driver printed an empty signature. Reading the same sector via
+the disk scheme returned 55 aa. Please review the final transfer and the
+fallback to default speed. Cards without an MBR are still supported.
+
+The host tests cover the observed phase pattern and a failed final
+transfer. Cross-built the driver for AArch64. The initial observation
+comes from the earlier driver.

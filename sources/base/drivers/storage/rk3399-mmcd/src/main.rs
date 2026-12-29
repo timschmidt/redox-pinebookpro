@@ -31,6 +31,7 @@ mod card;
 mod cru;
 mod dt;
 mod dwmmc;
+mod phase;
 mod hw;
 mod sdhci;
 
