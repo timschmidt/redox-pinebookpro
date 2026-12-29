@@ -1,6 +1,6 @@
 {
   "base": "9aa20b1a39cdbc55b7db23a798ef16e97ea1a198",
-  "tree": "053b58295567197f27813378dbe49a3c75e3f863",
+  "tree": "f69aebcf2dfb70350fb8da19aff406ce47cbc4b0",
   "patches": [
     {
       "file": "001-hwd-only-start-pcid-when-the-device-tree-has-an-ecam-pci-host.patch",
@@ -2024,6 +2024,12 @@
       "file": "332-ring-access.patch",
       "source": [
         "96931049987e3d0a61ef0040a7bbc0a4609a4e92"
+      ]
+    },
+    {
+      "file": "333-ring-eof.patch",
+      "source": [
+        "a45cca9d4aa07341da900351f01a33c6bf4e00c9"
       ]
     }
   ]

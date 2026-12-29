@@ -132,7 +132,7 @@ class FreezeProbe(IrqProbe):
         return True
 
 
-def nvme_access_command(device):
+def nvme_access_command(device, sibling_size):
     """Probe the standard three-partition image while RedoxFS holds its root."""
     def read(suffix):
         return b"dd if=" + device + suffix + b" bs=512 count=1 of=/dev/null"
@@ -140,20 +140,25 @@ def nvme_access_command(device):
     return (b"printf '%s_%s\\n' PBP ACCESS && stat -c '%s' " + device + b" " + device + b"p2 "
             b"|| echo STAT_FAILED && " + read(b"") + b" || echo BUSY_DISK && "
             + read(b"p2") + b" || echo BUSY_ROOT && " + read(b"p0")
-            + b" && printf '%s_%s\\n' PBP ACCESS_END && ")
+            + b" && printf '%s_%s\\n' PBP ACCESS_END && "
+            + b"dd if=" + device + b"p0 bs=1 skip=" + str(sibling_size - 1).encode()
+            + b" count=2 of=/dev/null || echo EOF_FAILED && printf '%s_%s\\n' PBP EOF_END && ")
 
 
 def nvme_access_verified(serial, device, sizes):
     _, start, rest = serial.partition(b"\nPBP_ACCESS\n")
-    output, end, _ = rest.partition(b"\nPBP_ACCESS_END\n")
-    if not start or not end:
+    output, end, rest = rest.partition(b"\nPBP_ACCESS_END\n")
+    edge, finish, _ = rest.partition(b"\nPBP_EOF_END\n")
+    if not start or not end or not finish:
         return False
     lines = output.splitlines()
     expected = [str(size).encode() for size in sizes]
     for path, marker in [(device, b"BUSY_DISK"), (device + b"p2", b"BUSY_ROOT")]:
         expected += [b"dd: failed to open '" + path + b"': No record locks available", marker]
     return (lines[:len(expected)] == expected and output.count(b"512 bytes copied") == 1
-            and b"512 bytes copied" in lines[-1])
+            and lines[-1].startswith(b"512 bytes copied")
+            and edge.startswith(b"1+0 records in\n1+0 records out\n1 byte copied")
+            and b"EOF_FAILED" not in edge and b"dd:" not in edge)
 
 
 def nvme_error_verified(serial, healthy, failed, mode):
@@ -397,6 +402,7 @@ def boot(args, *, change=None):
         if [p.get("name") for p in table["partitions"]] != ["BIOS", "EFI", "REDOX"]:
             raise ValueError("--nvme-access expects BIOS, EFI and REDOX in that order")
         sizes = (length, table["partitions"][2]["size"] * table["sectorsize"])
+        sibling_size = table["partitions"][0]["size"] * table["sectorsize"]
         device = f"/scheme/disk.pci-0000-00-{args.pci_slot:02x}.0-nvme/1".encode()
     drive = f"if=none,id=redox,file={str(image).replace(',', ',,')},format=raw"
     if not change:
@@ -540,7 +546,7 @@ def boot(args, *, change=None):
                             prefix = (b"printf '%s_%s\\n' PBP PACKAGES && pkg --yes list && "
                                       b"printf '%s_%s\\n' PBP PACKAGES_END && ")
                         if args.nvme_access:
-                            prefix = nvme_access_command(device)
+                            prefix = nvme_access_command(device, sibling_size)
                         if args.nvme_probe:
                             prefix = (b"printf '%s_%s\\n' PBP DISKS && ls -1 /scheme && "
                                       b"printf '%s_%s\\n' PBP DISKS_END && ")

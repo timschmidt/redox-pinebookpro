@@ -129,6 +129,7 @@ impl<T: Disk + ?Sized> Disk for Box<T> {
     }
 }
 
+#[derive(Clone)]
 pub struct DiskWrapper<T> {
     pub disk: T,
     pub pt: Option<PartitionTable>,
@@ -149,16 +150,13 @@ impl<T: Disk> DiskWrapper<T> {
 
         impl<'a, D: Disk, E: ExecutorTrait> Seek for Device<'a, D, E> {
             fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
-                let size = i64::try_from(self.disk.size())
-                    .or(Err(io::Error::other("Disk larger than 2^63 - 1 bytes")))?;
-
+                let size = self.disk.size();
                 self.offset = match from {
-                    SeekFrom::Start(new_pos) => cmp::min(self.disk.size(), new_pos),
-                    SeekFrom::Current(new_pos) => {
-                        cmp::max(0, cmp::min(size, self.offset as i64 + new_pos)) as u64
-                    }
-                    SeekFrom::End(new_pos) => cmp::max(0, cmp::min(size + new_pos, size)) as u64,
-                };
+                    SeekFrom::Start(pos) => pos,
+                    SeekFrom::Current(delta) => self.offset.saturating_add_signed(delta),
+                    SeekFrom::End(delta) => size.saturating_add_signed(delta),
+                }
+                .min(size);
 
                 Ok(self.offset)
             }
@@ -177,7 +175,9 @@ impl<T: Disk> DiskWrapper<T> {
                     }
 
                     let bytes = self.executor.block_on(disk.read(block, block_bytes))?;
-                    assert_eq!(bytes, block_bytes.len());
+                    if bytes != block_bytes.len() {
+                        return Err(io::ErrorKind::UnexpectedEof.into());
+                    }
                     Ok(())
                 };
                 let bytes_read = block_read(self.offset, blksize, buf, read_block)?;
@@ -258,9 +258,10 @@ impl<T: Disk> DiskWrapper<T> {
         }
         if buf.len() < bs {
             let mut bounce = vec![0u8; bs];
-            self.disk.read(start + block, &mut bounce).await?;
-            buf.copy_from_slice(&bounce[..buf.len()]);
-            return Ok(buf.len());
+            let read = self.disk.read(start + block, &mut bounce).await?;
+            let n = read.min(buf.len());
+            buf[..n].copy_from_slice(&bounce[..n]);
+            return Ok(n);
         }
         let blocks = ((buf.len() / bs) as u64).min(size - block) as usize;
         self.disk.read(start + block, &mut buf[..blocks * bs]).await
@@ -274,16 +275,17 @@ impl<T: Disk> DiskWrapper<T> {
         offset: u64,
         buf: &mut [u8],
     ) -> syscall::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
         let bs = u64::from(self.disk.block_size());
         let (block, skip) = (offset / bs, (offset % bs) as usize);
         if skip == 0 {
             return self.read(part_num, block, buf).await;
         }
         let mut bounce = vec![0u8; bs as usize];
-        if self.read(part_num, block, &mut bounce).await? == 0 {
-            return Ok(0);
-        }
-        let n = buf.len().min(bounce.len() - skip);
+        let read = self.read(part_num, block, &mut bounce).await?;
+        let n = buf.len().min(read.min(bounce.len()).saturating_sub(skip));
         buf[..n].copy_from_slice(&bounce[skip..skip + n]);
         Ok(n)
     }
@@ -835,7 +837,7 @@ impl<D: Disk> DiskSchemeInner<D> {
 mod tests {
     use super::*;
 
-    struct MemDisk(Vec<u8>);
+    struct MemDisk(Vec<u8>, usize);
 
     impl Disk for MemDisk {
         fn block_size(&self) -> u32 {
@@ -846,6 +848,8 @@ mod tests {
         }
         async fn read(&mut self, block: u64, buffer: &mut [u8]) -> syscall::Result<usize> {
             let start = block as usize * 512;
+            let n = buffer.len().min(self.1);
+            let buffer = &mut buffer[..n];
             let src = self.0.get(start..start + buffer.len()).ok_or(Error::new(EINVAL))?;
             buffer.copy_from_slice(src);
             Ok(buffer.len())
@@ -869,7 +873,7 @@ mod tests {
         }
         data[510] = 0x55;
         data[511] = 0xAA;
-        DiskWrapper::new(MemDisk(data), &TrivialExecutor)
+        DiskWrapper::new(MemDisk(data, usize::MAX), &TrivialExecutor)
     }
 
     fn run<O>(fut: impl IntoFuture<Output = O>) -> O {
@@ -916,6 +920,25 @@ mod tests {
         assert_eq!(run(d.read_at(Some(0), at(99) + 500, &mut buf[..5])), Ok(5));
         assert_eq!(buf[..5], [1u8; 5]);
         assert_eq!(run(d.read_at(Some(0), at(100) + 3, &mut buf)), Ok(0));
+    }
+
+    #[test]
+    fn short_transfers_never_fabricate_bytes() {
+        let mut d = disk();
+        let mut buf = [0x55; 2];
+        let last = 100 * 512 - 1;
+        assert_eq!(run(d.read_at(Some(0), last, &mut buf)), Ok(1));
+        assert_eq!(buf, [0, 0x55]);
+        assert_eq!(run(d.read_at(Some(0), last + 1, &mut buf)), Ok(0));
+        assert_eq!(buf, [0, 0x55]);
+
+        // A device may return less than a full block even before EOF.
+        d.disk.1 = 1;
+        buf.fill(0x55);
+        assert_eq!(run(d.read_at(None, 0, &mut buf)), Ok(1));
+        assert_eq!(buf, [0, 0x55]);
+        assert_eq!(run(d.read_at(None, 1, &mut buf)), Ok(0));
+        assert!(DiskWrapper::pt(&mut d.disk, &TrivialExecutor).is_none());
     }
 
     #[test]

@@ -337,6 +337,7 @@ Base `9aa20b1a39cdbc55b7db23a798ef16e97ea1a198`. [Replay manifest](series.json).
 | [330](330-stage-slot.patch) | Stage an A/B root without writing the boot partition (Codex) | 4be323398 |
 | [331](331-sd-phase.patch) | Validate the chosen SD sample phase (Codex) | 72f89b77b |
 | [332](332-ring-access.patch) | Keep exclusive disk access while a ring owns the file (Codex) | 969310499 |
+| [333](333-ring-eof.patch) | Use the common block driver for ordinary NVMe partition I/O (Codex) | a45cca9d4 |
 
 ### Review note for 298
 
@@ -791,3 +792,15 @@ conflicting opens, table replacement and pending requests. On QEMU
 with ACPI and device tree, stat returned the disk and partition sizes,
 conflicting reads returned ENOLCK, and reading an unused partition
 succeeded. The physical observation is from before this change.
+
+### Review note for 333
+
+With a Redox NVMe root in QEMU, dd starting at the final byte of
+the unused BIOS partition copied one byte and then failed. This change
+uses the same byte read and partition clipping as other disks. DMA
+requests retain their whole-transfer requirement.
+
+The driver's six host tests passed. A six-CPU AArch64 guest returned
+one byte and a successful EOF with the controller's transfer and queue
+limits enabled. A second guest still skipped an unsupported namespace
+and read the 4096-byte sibling.

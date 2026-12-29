@@ -1,0 +1,396 @@
+diff --git a/drivers/storage/driver-block/src/lib.rs b/drivers/storage/driver-block/src/lib.rs
+index ef1b65692d055be10d73ab003a462fd8e1079614..e2746227bc4bda633234a0ff8ce3aeaa1e2e78a7 100644
+--- a/drivers/storage/driver-block/src/lib.rs
++++ b/drivers/storage/driver-block/src/lib.rs
+@@ -129,6 +129,7 @@ impl<T: Disk + ?Sized> Disk for Box<T> {
+     }
+ }
+ 
++#[derive(Clone)]
+ pub struct DiskWrapper<T> {
+     pub disk: T,
+     pub pt: Option<PartitionTable>,
+@@ -149,16 +150,13 @@ impl<T: Disk> DiskWrapper<T> {
+ 
+         impl<'a, D: Disk, E: ExecutorTrait> Seek for Device<'a, D, E> {
+             fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
+-                let size = i64::try_from(self.disk.size())
+-                    .or(Err(io::Error::other("Disk larger than 2^63 - 1 bytes")))?;
+-
++                let size = self.disk.size();
+                 self.offset = match from {
+-                    SeekFrom::Start(new_pos) => cmp::min(self.disk.size(), new_pos),
+-                    SeekFrom::Current(new_pos) => {
+-                        cmp::max(0, cmp::min(size, self.offset as i64 + new_pos)) as u64
+-                    }
+-                    SeekFrom::End(new_pos) => cmp::max(0, cmp::min(size + new_pos, size)) as u64,
+-                };
++                    SeekFrom::Start(pos) => pos,
++                    SeekFrom::Current(delta) => self.offset.saturating_add_signed(delta),
++                    SeekFrom::End(delta) => size.saturating_add_signed(delta),
++                }
++                .min(size);
+ 
+                 Ok(self.offset)
+             }
+@@ -177,7 +175,9 @@ impl<T: Disk> DiskWrapper<T> {
+                     }
+ 
+                     let bytes = self.executor.block_on(disk.read(block, block_bytes))?;
+-                    assert_eq!(bytes, block_bytes.len());
++                    if bytes != block_bytes.len() {
++                        return Err(io::ErrorKind::UnexpectedEof.into());
++                    }
+                     Ok(())
+                 };
+                 let bytes_read = block_read(self.offset, blksize, buf, read_block)?;
+@@ -258,9 +258,10 @@ impl<T: Disk> DiskWrapper<T> {
+         }
+         if buf.len() < bs {
+             let mut bounce = vec![0u8; bs];
+-            self.disk.read(start + block, &mut bounce).await?;
+-            buf.copy_from_slice(&bounce[..buf.len()]);
+-            return Ok(buf.len());
++            let read = self.disk.read(start + block, &mut bounce).await?;
++            let n = read.min(buf.len());
++            buf[..n].copy_from_slice(&bounce[..n]);
++            return Ok(n);
+         }
+         let blocks = ((buf.len() / bs) as u64).min(size - block) as usize;
+         self.disk.read(start + block, &mut buf[..blocks * bs]).await
+@@ -274,16 +275,17 @@ impl<T: Disk> DiskWrapper<T> {
+         offset: u64,
+         buf: &mut [u8],
+     ) -> syscall::Result<usize> {
++        if buf.is_empty() {
++            return Ok(0);
++        }
+         let bs = u64::from(self.disk.block_size());
+         let (block, skip) = (offset / bs, (offset % bs) as usize);
+         if skip == 0 {
+             return self.read(part_num, block, buf).await;
+         }
+         let mut bounce = vec![0u8; bs as usize];
+-        if self.read(part_num, block, &mut bounce).await? == 0 {
+-            return Ok(0);
+-        }
+-        let n = buf.len().min(bounce.len() - skip);
++        let read = self.read(part_num, block, &mut bounce).await?;
++        let n = buf.len().min(read.min(bounce.len()).saturating_sub(skip));
+         buf[..n].copy_from_slice(&bounce[skip..skip + n]);
+         Ok(n)
+     }
+@@ -835,7 +837,7 @@ impl<D: Disk> DiskSchemeInner<D> {
+ mod tests {
+     use super::*;
+ 
+-    struct MemDisk(Vec<u8>);
++    struct MemDisk(Vec<u8>, usize);
+ 
+     impl Disk for MemDisk {
+         fn block_size(&self) -> u32 {
+@@ -846,6 +848,8 @@ mod tests {
+         }
+         async fn read(&mut self, block: u64, buffer: &mut [u8]) -> syscall::Result<usize> {
+             let start = block as usize * 512;
++            let n = buffer.len().min(self.1);
++            let buffer = &mut buffer[..n];
+             let src = self.0.get(start..start + buffer.len()).ok_or(Error::new(EINVAL))?;
+             buffer.copy_from_slice(src);
+             Ok(buffer.len())
+@@ -869,7 +873,7 @@ mod tests {
+         }
+         data[510] = 0x55;
+         data[511] = 0xAA;
+-        DiskWrapper::new(MemDisk(data), &TrivialExecutor)
++        DiskWrapper::new(MemDisk(data, usize::MAX), &TrivialExecutor)
+     }
+ 
+     fn run<O>(fut: impl IntoFuture<Output = O>) -> O {
+@@ -918,6 +922,25 @@ mod tests {
+         assert_eq!(run(d.read_at(Some(0), at(100) + 3, &mut buf)), Ok(0));
+     }
+ 
++    #[test]
++    fn short_transfers_never_fabricate_bytes() {
++        let mut d = disk();
++        let mut buf = [0x55; 2];
++        let last = 100 * 512 - 1;
++        assert_eq!(run(d.read_at(Some(0), last, &mut buf)), Ok(1));
++        assert_eq!(buf, [0, 0x55]);
++        assert_eq!(run(d.read_at(Some(0), last + 1, &mut buf)), Ok(0));
++        assert_eq!(buf, [0, 0x55]);
++
++        // A device may return less than a full block even before EOF.
++        d.disk.1 = 1;
++        buf.fill(0x55);
++        assert_eq!(run(d.read_at(None, 0, &mut buf)), Ok(1));
++        assert_eq!(buf, [0, 0x55]);
++        assert_eq!(run(d.read_at(None, 1, &mut buf)), Ok(0));
++        assert!(DiskWrapper::pt(&mut d.disk, &TrivialExecutor).is_none());
++    }
++
+     #[test]
+     fn offsets_must_be_aligned() {
+         assert_eq!(block_of(1024, 512), Ok(2));
+diff --git a/drivers/storage/driver-block/src/ring.rs b/drivers/storage/driver-block/src/ring.rs
+index e130fed58243077067759894198f4538c3a878c6..96605ada30ecbe818b0f0b01ba401d35040c0aac 100644
+--- a/drivers/storage/driver-block/src/ring.rs
++++ b/drivers/storage/driver-block/src/ring.rs
+@@ -1,10 +1,9 @@
+ mod locks;
+ 
+-use std::cmp;
+ use std::collections::BTreeMap;
+ use std::convert::TryFrom;
+ use std::fmt::Write;
+-use std::io::{self, Read, Seek, SeekFrom};
++use std::io;
+ use std::pin::{pin, Pin};
+ use std::rc::Rc;
+ use std::sync::{Mutex, RwLock};
+@@ -13,7 +12,6 @@ use common::dma::Dma;
+ use event::EventFlags;
+ use executor::{yield_now, Hardware, JoinHandle, LocalExecutor, WorkQueue};
+ use libredox::{flag, Fd};
+-use partitionlib::LogicalBlockSize;
+ use redox_rings::op::{
+     DiskOpCqe, DiskOpKind, DiskOpSqe, RingCallVerb, RingSetupFlags, RingSetupParams,
+     RING_MAX_CQ_ENTRIES, RING_MAX_SQ_ENTRIES,
+@@ -65,112 +63,10 @@ impl<'a, Ev: EventSource> WaitNotifyAsync for RingEventSource<'a, Ev> {
+     }
+ }
+ 
+-#[derive(Clone)]
+-struct PartitionTable {
+-    partitions: Vec<Rc<partitionlib::Partition>>,
+-    kind: partitionlib::PartitionTableKind,
+-}
+-
+-#[derive(Clone)]
+-pub struct RingDiskWrapper<T> {
+-    pub disk: T,
+-    pub pt: Option<PartitionTable>,
+-}
+-
+-impl<T: Disk> RingDiskWrapper<T> {
+-    fn pt<Hw: Hardware>(disk: &mut T, executor: &Rc<LocalExecutor<Hw>>) -> Option<PartitionTable> {
+-        use super::ExecutorTrait;
+-        let bs = match disk.block_size() {
+-            512 => LogicalBlockSize::Lb512,
+-            4096 => LogicalBlockSize::Lb4096,
+-            _ => return None,
+-        };
+-        struct Device<'a, D: Disk, E: ExecutorTrait> {
+-            disk: &'a mut D,
+-            executor: &'a E,
+-            offset: u64,
+-        }
+-
+-        impl<'a, D: Disk, E: ExecutorTrait> Seek for Device<'a, D, E> {
+-            fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
+-                let size = i64::try_from(self.disk.size())
+-                    .or(Err(io::Error::other("Disk larger than 2^63 - 1 bytes")))?;
+-
+-                self.offset = match from {
+-                    SeekFrom::Start(new_pos) => cmp::min(self.disk.size(), new_pos),
+-                    SeekFrom::Current(new_pos) => {
+-                        cmp::max(0, cmp::min(size, self.offset as i64 + new_pos)) as u64
+-                    }
+-                    SeekFrom::End(new_pos) => cmp::max(0, cmp::min(size + new_pos, size)) as u64,
+-                };
+-
+-                Ok(self.offset)
+-            }
+-        }
+-        // TODO: Perhaps this impl should be used in the rest of the scheme.
+-        impl<'a, D: Disk, E: ExecutorTrait> Read for Device<'a, D, E> {
+-            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+-                let blksize = self.disk.block_size();
+-                let size_in_blocks = self.disk.size() / u64::from(blksize);
+-
+-                let disk = &mut self.disk;
+-
+-                let read_block = |block: u64, block_bytes: &mut [u8]| {
+-                    if block >= size_in_blocks {
+-                        return Err(io::Error::from_raw_os_error(syscall::EOVERFLOW));
+-                    }
+-
+-                    let bytes = self.executor.block_on(disk.read(block, block_bytes))?;
+-                    assert_eq!(bytes, block_bytes.len());
+-                    Ok(())
+-                };
+-                let bytes_read = super::block_read(self.offset, blksize, buf, read_block)?;
+-
+-                self.offset += bytes_read as u64;
+-                Ok(bytes_read)
+-            }
+-        }
+-
+-        let table = partitionlib::get_partitions(
+-            &mut Device {
+-                disk,
+-                offset: 0,
+-                executor,
+-            },
+-            bs,
+-        )
+-        .ok()
+-        .flatten()?;
+-
+-        Some(PartitionTable {
+-            partitions: table.partitions.into_iter().map(Rc::new).collect(),
+-            kind: table.kind,
+-        })
+-    }
+-
+-    pub fn new<Hw: Hardware>(mut disk: T, executor: &Rc<LocalExecutor<Hw>>) -> Self {
+-        Self {
+-            pt: Self::pt(&mut disk, executor),
+-            disk,
+-        }
+-    }
+-
+-    pub fn disk(&self) -> &T {
+-        &self.disk
+-    }
+-
+-    pub fn disk_mut(&mut self) -> &mut T {
+-        &mut self.disk
+-    }
+-
+-    pub fn block_size(&self) -> u32 {
+-        self.disk.block_size()
+-    }
+-
+-    pub fn size(&self) -> u64 {
+-        self.disk.size()
+-    }
++/// Ring and regular schemes share partition discovery and byte-level I/O.
++pub type RingDiskWrapper<T> = super::DiskWrapper<T>;
+ 
++impl<T: Disk> super::DiskWrapper<T> {
+     pub async fn read_dma(
+         &mut self,
+         partition: Option<&partitionlib::Partition>,
+@@ -210,70 +106,6 @@ impl<T: Disk> RingDiskWrapper<T> {
+             unsafe { self.disk.write_dma(start_lba, phys_addr, num_sectors) }.await
+         }
+     }
+-
+-    pub async fn read(
+-        &mut self,
+-        part_num: Option<usize>,
+-        start_lba: u64,
+-        buf: &mut [u8],
+-    ) -> syscall::Result<usize> {
+-        if !(buf.len() as u64).is_multiple_of(u64::from(self.disk.block_size())) {
+-            return Err(Error::new(EINVAL));
+-        }
+-
+-        if let Some(part_num) = part_num {
+-            let part = self
+-                .pt
+-                .as_ref()
+-                .ok_or(syscall::Error::new(EBADF))?
+-                .partitions
+-                .get(part_num)
+-                .ok_or(syscall::Error::new(EBADF))?;
+-
+-            let num_sectors = buf.len() as u32 / self.disk.block_size();
+-            let end_lba = start_lba + u64::from(num_sectors);
+-            if end_lba > part.size {
+-                return Err(syscall::Error::new(EOVERFLOW));
+-            }
+-
+-            let abs_block = part.start_lba + start_lba;
+-            self.disk.read(abs_block, buf).await
+-        } else {
+-            self.disk.read(start_lba, buf).await
+-        }
+-    }
+-
+-    pub async fn write(
+-        &mut self,
+-        part_num: Option<usize>,
+-        start_lba: u64,
+-        buf: &[u8],
+-    ) -> syscall::Result<usize> {
+-        if !(buf.len() as u64).is_multiple_of(u64::from(self.disk.block_size())) {
+-            return Err(Error::new(EINVAL));
+-        }
+-
+-        if let Some(part_num) = part_num {
+-            let part = self
+-                .pt
+-                .as_ref()
+-                .ok_or(syscall::Error::new(EBADF))?
+-                .partitions
+-                .get(part_num)
+-                .ok_or(syscall::Error::new(EBADF))?;
+-
+-            let num_sectors = buf.len() as u32 / self.disk.block_size();
+-            let end_lba = start_lba + u64::from(num_sectors);
+-            if end_lba > part.size {
+-                return Err(syscall::Error::new(EOVERFLOW));
+-            }
+-
+-            let abs_block = part.start_lba + start_lba;
+-            self.disk.write(abs_block, buf).await
+-        } else {
+-            self.disk.write(start_lba, buf).await
+-        }
+-    }
+ }
+ 
+ struct RingResource<D: Disk> {
+@@ -680,7 +512,7 @@ impl<T: Disk + Clone + 'static, Hw: Hardware> SchemeAsync for RingDiskSchemeInne
+                     .map(|&id| {
+                         self.handles.get(id).and_then(|handle| match handle {
+                             Handle::Disk { num, pt, lease } => {
+-                                let disk = self.disks.get(num).ok_or(Error::new(EBADF))?.clone();
++                                let disk = self.disks.get(num).ok_or(Error::new(EBADF))?;
+                                 let partition = if let Some(part_num) = pt {
+                                     Some(
+                                         disk.pt
+@@ -696,8 +528,13 @@ impl<T: Disk + Clone + 'static, Hw: Hardware> SchemeAsync for RingDiskSchemeInne
+                                 };
+ 
+                                 Ok(RingResource {
+-                                    disk,
+-                                    partition,
++                                    // A registered file already identifies the partition.
++                                    // Do not clone the full table on every submission.
++                                    disk: RingDiskWrapper {
++                                        disk: disk.disk.clone(),
++                                        pt: None,
++                                    },
++                                    partition: partition.map(Rc::new),
+                                     lease: lease.clone(),
+                                 })
+                             }
+@@ -838,23 +675,7 @@ impl<T: Disk + Clone + 'static, Hw: Hardware> SchemeAsync for RingDiskSchemeInne
+ 
+             Handle::Disk { num, pt, .. } => {
+                 let disk = self.disks.get_mut(&num).ok_or(Error::new(EBADF))?;
+-                // Any offset and length: whole blocks go straight to the
+-                // disk, anything else through one bounce block (a short
+-                // read, as for the other disk schemes).
+-                let bs = u64::from(disk.block_size());
+-                let (block, skip) = (offset / bs, (offset % bs) as usize);
+-                let whole = buf.len() - buf.len() % bs as usize;
+-                if skip == 0 && whole > 0 {
+-                    return disk.read(pt, block, &mut buf[..whole]).await;
+-                }
+-                if buf.is_empty() {
+-                    return Ok(0);
+-                }
+-                let mut bounce = vec![0u8; bs as usize];
+-                disk.read(pt, block, &mut bounce).await?;
+-                let n = buf.len().min(bounce.len() - skip);
+-                buf[..n].copy_from_slice(&bounce[skip..skip + n]);
+-                Ok(n)
++                disk.read_at(pt, offset, buf).await
+             }
+ 
+             Handle::Stat { .. } => Err(Error::new(EBADF)),

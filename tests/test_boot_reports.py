@@ -156,14 +156,18 @@ class BootReports(unittest.TestCase):
                b"dd: failed to open '/scheme/disk.test/1': No record locks available\nBUSY_DISK\n"
                b"dd: failed to open '/scheme/disk.test/1p2': No record locks available\nBUSY_ROOT\n"
                b"1+0 records in\n1+0 records out\n512 bytes copied, 0.02 s, 25 kB/s\n"
-               b"PBP_ACCESS_END\n")
+               b"PBP_ACCESS_END\n1+0 records in\n1+0 records out\n1 byte copied, 0.01 s, 100 B/s\n"
+               b"PBP_EOF_END\n")
         sizes = (536870912, 400556032)
         self.assertTrue(verify(log, path, sizes))
         self.assertFalse(verify(log, path, sizes[::-1]))
         for token in (b"536870912", b"400556032", b"BUSY_DISK", b"BUSY_ROOT", b"1p2",
-                      b"No record locks available", b"512 bytes copied", b"PBP_ACCESS_END"):
+                      b"No record locks available", b"512 bytes copied", b"PBP_ACCESS_END",
+                      b"1 byte copied", b"PBP_EOF_END"):
             with self.subTest(token=token):
                 self.assertFalse(verify(log.replace(token, b""), path, sizes))
+        failure = b"dd: IO error: Value too large for defined data type\nEOF_FAILED\n"
+        self.assertFalse(verify(log.replace(b"PBP_EOF_END", failure + b"PBP_EOF_END"), path, sizes))
 
     def test_offline_nvme_needs_one_error_and_no_published_scheme(self):
         verify = runner["nvme_error_verified"]

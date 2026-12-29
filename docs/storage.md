@@ -35,7 +35,8 @@ Run the following on the host with the standard BIOS, EFI and REDOX
 partition layout. The probe compares the guest's sizes to the host
 image length and `sfdisk --json`. It requires both conflicting reads
 to fail with `ENOLCK` and one sector of the BIOS partition to be
-readable. It uses QEMU's disposable overlay.
+readable. Requesting two bytes from its last byte must return a
+single byte and then EOF. It uses QEMU's disposable overlay.
 
 ```sh
 work=.build/reproduction
