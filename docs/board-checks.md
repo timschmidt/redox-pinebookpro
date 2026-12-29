@@ -25,6 +25,11 @@ or terminal output reached the serial log. SSH was off. See the
   (SHA-256 `98e9aa70697a3a27ad57c7a10529985769155fbb1c92ccd57433477abace86e9`)
   returned status zero after reporting no CPUs with profiling enabled.
   Neither slot was replaced. The new I²C code still needs a test boot.
+* The three temporary runtime checks passed over the same connection.
+  The static C program located its own load segment via `dl_iterate_phdr`
+  with the updated relibc. The dynamic C program passed using the
+  installed loader. The static Rust test captured backtraces and caught
+  panics on two threads. Repeat with `scripts/pbp-status.py --test-runtime`.
 
 ## One attended session
 

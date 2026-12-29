@@ -25,15 +25,27 @@ class BoardStatus(unittest.TestCase):
     def test_profile_requires_clean_exit(self):
         log = b"Found no CPUs with profiling enabled, exiting\n"
         receive = STATUS["receive"]
-        self.assertTrue(receive(io.BytesIO(report(b"0:" + log)), "tag", True))
+        self.assertTrue(receive(io.BytesIO(report(b"0:" + log)), "tag", "profiled"))
         with self.assertRaises(ValueError):
-            receive(io.BytesIO(report(b"101:" + log)), "tag", True)
+            receive(io.BytesIO(report(b"101:" + log)), "tag", "profiled")
+
+    def test_runtime_requires_success_and_the_expected_marker(self):
+        receive = STATUS["receive"]
+        receive(io.BytesIO(report(b"0:PBP_UNWIND_OK\n")), "tag", "unwind")
+        for bad in (b"1:PBP_UNWIND_OK", b"0:", b"0:Name: static"):
+            with self.assertRaises(ValueError):
+                receive(io.BytesIO(report(bad)), "tag", "unwind")
 
     def test_board_commands_are_single_lines(self):
         args = ("10.42.0.139", "10.42.0.1", 24000, "tag")
-        test = STATUS["profile_command"](*args, b"staged")
-        self.assertIn(hashlib.sha256(b"staged").hexdigest().encode(), test)
-        for cmd in (test, STATUS["command"](*args)):
+        cases = [STATUS["command"](*args)]
+        for name in STATUS["EXPECTED"].keys() - {"status"}:
+            test = STATUS["test_command"](*args, b"staged", name)
+            self.assertIn(hashlib.sha256(b"staged").hexdigest().encode(), test)
+            cases.append(test)
+        with self.assertRaises(ValueError):
+            STATUS["test_command"](*args, b"staged", "unknown")
+        for cmd in cases:
             self.assertLess(len(cmd), 4096)
             self.assertTrue(cmd.endswith(b"\r"))
             self.assertEqual(len(cmd.splitlines()), 1)

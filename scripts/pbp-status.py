@@ -12,10 +12,17 @@ from pathlib import Path
 import secrets
 import socket
 import stat
+import tempfile
 import time
 
-PROFILED = (Path(__file__).resolve().parents[1] /
-            "redox/recipes/core/profiled/target/aarch64-unknown-redox/stage/usr/bin/profiled")
+REDOX = Path(__file__).resolve().parents[1] / "redox"
+EXPECTED = {
+    "status": b"Redox ",
+    "profiled": b"0:Found no CPUs with profiling enabled, exiting",
+    "static": b"0:Name: ",
+    "dynamic": b"0:Name: ",
+    "unwind": b"0:PBP_UNWIND_OK",
+}
 
 CHECKS = """uname -a; uptime; lscpu | head -12; lsusb; redox-slot status; redox-slot boot-ls redox; lsblk;
 echo resume_count; cat /scheme/sys/resume_count /scheme/power/{ac,battery,thermal,typec};
@@ -40,10 +47,13 @@ def command(board, host, port, marker):
     return f"""bash -c '{checks}' | python3 -c "{sender}"\r""".encode()
 
 
-def profile_command(board, host, port, marker, data):
+def test_command(board, host, port, marker, data, name):
     # The expected digest goes over the physical console. The network
     # peer cannot select which program runs or supply command arguments.
+    if name not in EXPECTED or name == "status" or not data:
+        raise ValueError("Expected a known, nonempty diagnostic")
     digest = hashlib.sha256(data).hexdigest()
+    argv = "[p,p+'.data']" if name == "profiled" else "[p]"
     test = (
         "import socket,sys,os,hashlib,tempfile,subprocess;"
         "s=socket.socket();"
@@ -52,16 +62,16 @@ def profile_command(board, host, port, marker, data):
         f"a[0]=='{host}' or sys.exit(1);"
         f"b=c.makefile('rb').read({len(data)});"
         f"hashlib.sha256(b).hexdigest()=='{digest}' or sys.exit(1);"
-        "d=tempfile.TemporaryDirectory();p=d.name+'/profiled';"
+        f"d=tempfile.TemporaryDirectory();p=d.name+'/{name}';"
         "open(p,'xb').write(b);os.chmod(p,448);"
-        "r=subprocess.run([p,p+'.data'],capture_output=True);d.cleanup();"
+        f"r=subprocess.run({argv},capture_output=True);d.cleanup();"
         "out=str(r.returncode).encode()+b':'+r.stdout+r.stderr;"
         f"c.sendall(b'{marker}'+len(out).to_bytes(4,'big')+out);c.close()"
     )
     return f'python3 -c "{test}"\r'.encode()
 
 
-def receive(stream, marker, profile=False):
+def receive(stream, marker, name="status"):
     token = marker.encode()
     if stream.read(len(token)) != token:
         raise ValueError("Unexpected reply marker")
@@ -72,21 +82,16 @@ def receive(stream, marker, profile=False):
     if not 0 < size < 65536:
         raise ValueError("Empty or oversized status report")
     data = stream.read(size)
-    if profile:
-        expected = b"0:Found no CPUs with profiling enabled, exiting"
-    else:
-        expected = b"Redox "
-    if len(data) != size or not data.startswith(expected):
+    if len(data) != size or not data.startswith(EXPECTED[name]):
         raise ValueError("Unexpected or incomplete board response")
     return data.decode(errors="replace")
 
 
-def query(board, host, fifo, profile=False):
+def query(board, host, fifo, name="status", data=None):
     port = 20000 + secrets.randbelow(30000)
     marker = secrets.token_hex(12)
-    if profile:
-        data = PROFILED.read_bytes()
-        line = profile_command(board, host, port, marker, data)
+    if name != "status":
+        line = test_command(board, host, port, marker, data, name)
     else:
         line = command(board, host, port, marker)
     fd = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
@@ -110,10 +115,10 @@ def query(board, host, fifo, profile=False):
             continue
         with conn:
             conn.settimeout(25)
-            if profile:
+            if name != "status":
                 conn.sendall(data)
             with conn.makefile("rb") as stream:
-                return receive(stream, marker, profile)
+                return receive(stream, marker, name)
 
 
 if __name__ == "__main__":
@@ -121,10 +126,27 @@ if __name__ == "__main__":
     parser.add_argument("--board", type=ipaddress.IPv4Address, default="10.42.0.139")
     parser.add_argument("--host", type=ipaddress.IPv4Address, default="10.42.0.1")
     parser.add_argument("--fifo", type=Path, default=Path.home() / ".cache/pbp-serial/in.fifo")
-    parser.add_argument("--test-profiled", action="store_true",
+    parser.add_argument("--redox", type=Path, default=REDOX, help="generated build checkout")
+    tests = parser.add_mutually_exclusive_group()
+    tests.add_argument("--test-profiled", action="store_true",
                         help="test staged profiled in a temporary directory on a non-profiling kernel")
+    tests.add_argument("--test-runtime", action="store_true",
+                       help="build and run temporary program header and unwinding tests")
     args = parser.parse_args()
+    endpoint = args.board, args.host, args.fifo
     try:
-        print(query(args.board, args.host, args.fifo, args.test_profiled), end="")
+        if args.test_runtime:
+            from runtime_probes import PROBES, build_probe
+
+            with tempfile.TemporaryDirectory() as directory:
+                for kind in PROBES:
+                    data = build_probe(args.redox.resolve(), kind, Path(directory)).read_bytes()
+                    query(*endpoint, kind, data)
+                    print(kind, "passed", hashlib.sha256(data).hexdigest(), flush=True)
+        elif args.test_profiled:
+            path = args.redox / "recipes/core/profiled/target/aarch64-unknown-redox/stage/usr/bin/profiled"
+            print(query(*endpoint, "profiled", path.read_bytes()), end="")
+        else:
+            print(query(*endpoint), end="")
     except (OSError, ValueError) as error:
         parser.exit(1, f"pbp-status: {error}\n")

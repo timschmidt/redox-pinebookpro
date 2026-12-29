@@ -343,6 +343,14 @@ UART, runs it in a temporary directory and reports its exit status.
 Expect `0:Found no CPUs with profiling enabled, exiting`. This leaves
 the installed daemon unchanged.
 
+Run `scripts/pbp-status.py --test-runtime` to build and transfer the
+three [runtime checks](#check-the-installed-files-and-runtime) one at
+a time. Use `--redox /path/to/build/redox` for an alternate prefix.
+The static probes exercise the host build's libc on the laptop. The
+dynamic probe exercises the laptop's installed loader and libc. Each
+successful check prints the SHA-256 of the program it ran. The same
+UART digest check and temporary-directory cleanup apply.
+
 ## Firmware
 
 The eMMC's `u-boot.itb` (sector 0x4000, 0x744 blocks) is Manjaro's U-Boot
