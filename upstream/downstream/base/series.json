@@ -1,6 +1,6 @@
 {
   "base": "9aa20b1a39cdbc55b7db23a798ef16e97ea1a198",
-  "tree": "efdcca2b27d75d786b50674b9b69caa95d935703",
+  "tree": "8777f733dc86a4504810433803f13525cd9b9be7",
   "patches": [
     {
       "file": "001-hwd-only-start-pcid-when-the-device-tree-has-an-ecam-pci-host.patch",
@@ -2210,6 +2210,12 @@
       "file": "363-pcid-power-restore.patch",
       "source": [
         "ab3c870e3cd5ab6c794c44026c20db3f2fb5ad0e"
+      ]
+    },
+    {
+      "file": "364-pcid-try-config.patch",
+      "source": [
+        "c43ba36b7c93974476ac97f6a0eac46cdaaca3b8"
       ]
     }
   ]

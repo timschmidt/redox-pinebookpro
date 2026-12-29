@@ -1,0 +1,139 @@
+diff --git a/drivers/pcid/src/driver_interface/mod.rs b/drivers/pcid/src/driver_interface/mod.rs
+index 03e308cc90a00db2b03c06ff36c40ef73559c4b4..e5914a8f6a1dbd1700c7a975e18f7e16ab886247 100644
+--- a/drivers/pcid/src/driver_interface/mod.rs
++++ b/drivers/pcid/src/driver_interface/mod.rs
+@@ -283,33 +283,52 @@ pub struct PciFunctionHandle {
+     mapped_bars: [Option<MappedBar>; 6],
+ }
+ 
++fn try_send<T: Serialize, W: Write>(w: &mut W, message: &T) -> io::Result<()> {
++    let data = postcard::to_stdvec(message)
++        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid pcid request"))?;
++    // The scheme treats each write as a complete request.
++    if w.write(&data)? != data.len() {
++        return Err(io::Error::new(io::ErrorKind::WriteZero, "short pcid request"));
++    }
++    Ok(())
++}
++
+ fn send<T: Serialize, W: Write>(w: &mut W, message: &T) {
+-    let data = postcard::to_stdvec(message).expect("couldn't serialize pcid message");
+-    match w.write(&data) {
+-        Ok(len) => assert_eq!(len, data.len()),
+-        Err(err) => {
+-            log::error!("writing pcid request failed: {err}");
+-            process::exit(1);
+-        }
++    if let Err(err) = try_send(w, message) {
++        log::error!("writing pcid request failed: {err}");
++        process::exit(1);
+     }
+ }
+-fn recv<T: DeserializeOwned, R: Read>(r: &mut R) -> T {
++
++fn try_recv<T: DeserializeOwned, R: Read>(r: &mut R) -> io::Result<T> {
+     let mut length_bytes = [0u8; 8];
+-    if let Err(err) = r.read_exact(&mut length_bytes) {
+-        log::error!("reading pcid response length failed: {err}");
+-        process::exit(1);
+-    }
++    r.read_exact(&mut length_bytes)?;
+     let length = u64::from_le_bytes(length_bytes);
+     if length > 0x100_000 {
+-        panic!("pcid_interface: buffer too large");
++        return Err(io::Error::new(io::ErrorKind::InvalidData, "oversized pcid response"));
+     }
+     let mut data = vec![0u8; length as usize];
+-    if let Err(err) = r.read_exact(&mut data) {
++    r.read_exact(&mut data)?;
++    postcard::from_bytes(&data)
++        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid pcid response"))
++}
++
++fn recv<T: DeserializeOwned, R: Read>(r: &mut R) -> T {
++    try_recv(r).unwrap_or_else(|err| {
+         log::error!("reading pcid response failed: {err}");
+         process::exit(1);
+-    }
++    })
++}
+ 
+-    postcard::from_bytes(&data[..]).expect("couldn't deserialize pcid message")
++fn read_config_dword(channel: &mut (impl Read + Write), offset: u16) -> io::Result<u32> {
++    if offset & 3 != 0 || offset >= 4096 {
++        return Err(io::ErrorKind::InvalidInput.into());
++    }
++    try_send(channel, &PcidClientRequest::ReadConfig(offset))?;
++    match try_recv(channel)? {
++        PcidClientResponse::ReadConfig(value) => Ok(value),
++        _ => Err(io::Error::new(io::ErrorKind::InvalidData, "unexpected pcid response")),
++    }
+ }
+ 
+ impl PciFunctionHandle {
+@@ -485,15 +504,20 @@ impl PciFunctionHandle {
+             }
+         }
+     }
++    /// Read a configuration dword without terminating the driver on
++    /// transport failure. The channel may no longer be usable on error.
++    ///
++    /// # Safety
++    /// The offset must identify a register safe to read on this device.
++    pub unsafe fn try_read_config(&mut self, offset: u16) -> io::Result<u32> {
++        read_config_dword(&mut self.channel, offset)
++    }
++
+     pub unsafe fn read_config(&mut self, offset: u16) -> u32 {
+-        self.send(&PcidClientRequest::ReadConfig(offset));
+-        match self.recv() {
+-            PcidClientResponse::ReadConfig(value) => value,
+-            other => {
+-                log::error!("received wrong pcid response: {other:?}");
+-                process::exit(1);
+-            }
+-        }
++        unsafe { self.try_read_config(offset) }.unwrap_or_else(|err| {
++            log::error!("reading PCI configuration failed: {err}");
++            process::exit(1);
++        })
+     }
+     pub unsafe fn write_config(&mut self, offset: u16, value: u32) {
+         self.send(&PcidClientRequest::WriteConfig(offset, value));
+@@ -552,10 +576,34 @@ mod tests {
+     use super::*;
+ 
+     #[test]
+-    #[should_panic]
+     fn send_buf_too_small() {
+         let mut buf = std::io::Cursor::new([0u8; 0]);
+-        send(&mut buf, &PcidClientRequest::RequestConfig);
++        let err = try_send(&mut buf, &PcidClientRequest::RequestConfig).unwrap_err();
++        assert_eq!(err.kind(), io::ErrorKind::WriteZero);
++    }
++
++    fn channel(response: PcidClientResponse) -> io::Cursor<Vec<u8>> {
++        let mut frame = postcard::to_stdvec(&PcidClientRequest::ReadConfig(0)).unwrap();
++        let body = postcard::to_stdvec(&response).unwrap();
++        frame.extend((body.len() as u64).to_le_bytes());
++        frame.extend(body);
++        io::Cursor::new(frame)
++    }
++
++    #[test]
++    fn config_read_is_fallible_across_device_loss() {
++        let mut good = channel(PcidClientResponse::ReadConfig(0x2522_8086));
++        assert_eq!(read_config_dword(&mut good, 0).unwrap(), 0x2522_8086);
++        let mut wrong = channel(PcidClientResponse::EnabledDevice);
++        assert_eq!(read_config_dword(&mut wrong, 0).unwrap_err().kind(), io::ErrorKind::InvalidData);
++        let mut short = channel(PcidClientResponse::ReadConfig(123));
++        short.get_mut().pop();
++        assert_eq!(read_config_dword(&mut short, 0).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
++        for offset in [1, 4096] {
++            let mut channel = channel(PcidClientResponse::ReadConfig(0));
++            assert_eq!(read_config_dword(&mut channel, offset).unwrap_err().kind(), io::ErrorKind::InvalidInput);
++            assert_eq!(channel.position(), 0);
++        }
+     }
+ 
+     #[test]

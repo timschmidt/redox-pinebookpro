@@ -368,6 +368,7 @@ Base `9aa20b1a39cdbc55b7db23a798ef16e97ea1a198`. [Replay manifest](series.json).
 | [361](361-device-power-guard.patch) | Share a driver suspend hold across overlapping requests (Codex) | 0ebedc839 |
 | [362](362-pcid-channel-claims.patch) | Keep PCI channel ownership independent of metadata handles (Codex) | 2b4c407d4 |
 | [363](363-pcid-power-restore.patch) | Re-establish the RK3399 PCIe root and verify all function mappings (Codex) | ab3c870e3 |
+| [364](364-pcid-try-config.patch) | Let driver clients handle failure when reading a PCI register (Codex) | c43ba36b7 |
 
 ### Review note for 298
 
@@ -984,3 +985,7 @@ This affects the generic PCI scheme. Channel ownership needs to describe live dr
 ### Review note for 363
 
 This handles the root complex. Clients with mapped BARs must separately inhibit suspend and request configuration access before using them again. The bridge only routes INTx. Host pcid tests (10) and the Redox AArch64 cross-build passed. The mock covers identity, window, command readback and link failure. Actual PERST#, PHY and link recovery await hardware testing.
+
+### Review note for 364
+
+The new try_read_config lets a resumed client avoid BAR access when pcid cannot recover its controller. API users still choose when a configuration register is safe to read. The request and response types are unchanged. Four interface tests and ten PCI service tests passed. The NVMe client cross-build also passed.
