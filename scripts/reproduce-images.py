@@ -26,7 +26,7 @@ def snapshot(root):
         "setup-pinebookpro.py", "host-bin/wget", "build-host-tools.sh",
         "build-autoconf-2.69.sh", "image_inputs.py",
     )]
-    for subdir in ("sources", "inputs/redox"):
+    for subdir in ("sources", "inputs/redox", "inputs/gnu-config"):
         paths.extend((root / subdir).rglob("*"))
     digest = hashlib.sha256()
     for path in sorted(paths):
@@ -97,6 +97,7 @@ def environment(work, cache):
     tools = work / ".build"
     env["CARGO_HOME"] = str(tools / "cargo-home")
     env["COOKBOOK_BINARY_REPO"] = str(cache / "pkg")
+    env["COOKBOOK_CONFIG_SUB"] = str(ROOT / "inputs/gnu-config/config.sub")
     env["PATH"] = str(tools / "bin") + os.pathsep + env["PATH"]
     env["ACLOCAL_PATH"] = str(tools / "share/aclocal")
     if os.getenv("ACLOCAL_PATH"):

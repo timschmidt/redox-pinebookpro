@@ -137,6 +137,7 @@ Base `f71658dfca2b978bee55a4c19d95ab926a948c21`. [Replay manifest](series.json).
 | [130](130-gitoxide-target-zlib.patch) | Find the target zlib in the Gitoxide link probe (Codex) | 5b9536fe8 |
 | [131](131-shared-prepared-git.patch) | Remember patch state on the shared Git checkout (Codex) | 0982fc23e |
 | [132](132-prboom-sdl.patch) | Use the target SDL paths when configuring PrBoom (Codex) | b1f241db7 |
+| [133](133-config-sub.patch) | Pin config.sub and accept a verified local copy (Codex) | cb1b081a2 |
 
 ### Review note for 119
 
@@ -302,3 +303,14 @@ used a different variable for flags than for the SDL version check.
 
 Checked both SDL paths in the generated Makefile. The AArch64 Redox
 build produced the client and server. Gameplay was not tested.
+
+### Review note for 133
+
+Please review GNU_CONFIG_GET and the four remaining direct callers.
+They previously downloaded master on each preparation. The helper
+accepts COOKBOOK_CONFIG_SUB or fetches the pinned revision. Both paths
+use the same digest.
+
+Checked the upstream bytes against several staged copies, used the
+local file with the compiled Cookbook on PrBoom, and tested replacement
+of a link, rejection of corrupt data and AArch64 canonicalization.

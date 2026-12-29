@@ -82,9 +82,24 @@ function DYNAMIC_STATIC_INIT {
     fi
 }
 
-function GNU_CONFIG_GET {
-  wget -O "$1" "https://gitlab.redox-os.org/redox-os/gnu-config/-/raw/master/config.sub?inline=false"
-}
+function GNU_CONFIG_GET (
+    set -e
+    local rev=ff53d915cadc22c1029c93e434c652e19b46355e
+    local sha=4e2a6b07e5778d5e64745d32c371864e56495a659d114e3b8a2d63dc75b2408f
+    local tmp
+    tmp=$(mktemp "${1}.XXXXXXXX")
+    trap 'rm -f -- "$tmp"' EXIT
+    if [[ -n ${COOKBOOK_CONFIG_SUB:-} ]]; then
+        cp -- "$COOKBOOK_CONFIG_SUB" "$tmp"
+    else
+        curl -fsSL --retry 3 -o "$tmp" \
+            "https://gitlab.redox-os.org/redox-os/gnu-config/-/raw/$rev/config.sub?inline=false"
+    fi
+    echo "$sha  $tmp" | sha256sum -c -
+    chmod 755 "$tmp"
+    # Autotools may have installed a link into the host's data directory.
+    mv -f -- "$tmp" "$1"
+)
 
 # Bash error hook
 error_hook() { 

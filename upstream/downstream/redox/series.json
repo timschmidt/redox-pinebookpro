@@ -1,6 +1,6 @@
 {
   "base": "f71658dfca2b978bee55a4c19d95ab926a948c21",
-  "tree": "90ce291e13ad42c1c97e95a3064eb982ddd26ef3",
+  "tree": "7ccdbe08b739deaec4fc808e5b0944d1c6f93546",
   "patches": [
     {
       "file": "001-src-cook-script-rs.patch",
@@ -951,6 +951,12 @@
       "file": "132-prboom-sdl.patch",
       "source": [
         "b1f241db727b57a01fd874ac279b36f25368808a"
+      ]
+    },
+    {
+      "file": "133-config-sub.patch",
+      "source": [
+        "cb1b081a2b2a327d607b14752424ff1199e99adf"
       ]
     }
   ]

@@ -73,6 +73,7 @@ class ImageBuild(unittest.TestCase):
         for key in ("COOKBOOK_OFFLINE", "RUSTFLAGS", "CARGO_TARGET_DIR"):
             self.assertNotIn(key, env)
         self.assertEqual(env["COOKBOOK_BINARY_REPO"], str(self.args.cache / "pkg"))
+        self.assertEqual(env["COOKBOOK_CONFIG_SUB"], str(builder.ROOT / "inputs/gnu-config/config.sub"))
         self.assertEqual(env["CARGO_HOME"], str(self.work / ".build/cargo-home"))
         log = self.work / "image.log"
         with redirect_stdout(io.StringIO()):

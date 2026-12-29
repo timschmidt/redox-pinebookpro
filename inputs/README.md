@@ -1,4 +1,16 @@
-# Redox binary inputs
+# Redox build inputs
+
+## Autotools target names
+
+The isolated builder sets `COOKBOOK_CONFIG_SUB` to the unmodified
+[config.sub](gnu-config/config.sub) from
+[Redox GNU config at ff53d915](https://gitlab.redox-os.org/redox-os/gnu-config/-/blob/ff53d915cadc22c1029c93e434c652e19b46355e/config.sub).
+It recognizes `aarch64-redox` as `aarch64-unknown-redox`. See the
+[GPLv3 license](gnu-config/COPYING) and the exception in the file.
+Cookbook checks the same SHA-256 for a local copy and a direct download.
+Run `python3 tests/test_recipe_inputs.py` to exercise the local path.
+
+## Binary lock
 
 The [SHA-256 lock](redox/sha256.json) covers the files used to build on
 x86-64 Linux for AArch64 Redox. The [repository index](redox/repo.toml)

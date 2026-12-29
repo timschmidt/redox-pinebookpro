@@ -121,6 +121,7 @@ Cargo source downloads.
 scripts/build-host-tools.sh
 python3 scripts/image_inputs.py prepare
 export COOKBOOK_BINARY_REPO="$PWD/.build/image-inputs/pkg"
+export COOKBOOK_CONFIG_SUB="$PWD/inputs/gnu-config/config.sub"
 
 cd redox
 export PATH="$PWD/../.build/bin:$PATH"

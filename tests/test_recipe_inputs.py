@@ -1,0 +1,49 @@
+"""Run the Cookbook fetch helpers on local inputs in disposable trees."""
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+REDOX = ROOT / "sources/redox"
+CONFIG = ROOT / "inputs/gnu-config/config.sub"
+
+
+class ConfigSub(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.work = Path(tmp.name)
+        script = (REDOX / "src/cook/script.rs").read_text()
+        self.preamble = script.split('SHARED_PRESCRIPT: &str = r#"', 1)[1].split('"#;', 1)[0]
+        self.dest = self.work / "config.sub"
+        self.host = self.work / "host"
+        self.host.write_text("host copy\n")
+        self.dest.symlink_to(self.host)
+
+    def install(self, source):
+        result = subprocess.run(
+            ["bash", "-e"], input=self.preamble + '\nGNU_CONFIG_GET config.sub\n',
+            cwd=self.work, text=True, env=dict(os.environ, COOKBOOK_CONFIG_SUB=str(source)),
+            capture_output=True)
+        self.assertEqual(self.host.read_text(), "host copy\n")
+        self.assertFalse(list(self.work.glob("config.sub.*")))
+        return result
+
+    def test_local_copy_replaces_link_and_understands_redox(self):
+        result = self.install(CONFIG)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(self.dest.is_symlink())
+        self.assertEqual(self.dest.read_bytes(), CONFIG.read_bytes())
+        self.assertEqual(subprocess.check_output([self.dest, "aarch64-redox"], text=True),
+                         "aarch64-unknown-redox\n")
+
+    def test_missing_or_mismatched_copy_preserves_link(self):
+        for source in (self.host, self.work / "missing"):
+            self.assertNotEqual(self.install(source).returncode, 0)
+            self.assertTrue(self.dest.is_symlink())
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,84 @@
+diff --git a/recipes/dev/patch/recipe.toml b/recipes/dev/patch/recipe.toml
+index 76f2ff4238b5df086af98cbc2191928c81e10176..4d65f3d684751d6e6f09945c97489cc10c02d41a 100644
+--- a/recipes/dev/patch/recipe.toml
++++ b/recipes/dev/patch/recipe.toml
+@@ -9,7 +9,7 @@ patches = [
+     "02_renameat2.patch",
+ ]
+ script = """
+-wget -O build-aux/config.sub "https://gitlab.redox-os.org/redox-os/gnu-config/-/raw/master/config.sub?inline=false"
++GNU_CONFIG_GET build-aux/config.sub
+ autoreconf
+ """
+ 
+diff --git a/recipes/libs/libsodium/recipe.toml b/recipes/libs/libsodium/recipe.toml
+index 0139e47177ce991899aa55182dfc673f22bfe66d..225dd73ea777ae65f57f188947833dcdf6698847 100644
+--- a/recipes/libs/libsodium/recipe.toml
++++ b/recipes/libs/libsodium/recipe.toml
+@@ -6,7 +6,7 @@ tar = "https://github.com/jedisct1/libsodium/archive/1.0.16.tar.gz"
+ blake3 = "2482633f872c173f9a42e6badb44c3efb042e783e664fdf8b1046babfa2405e7"
+ script = """
+ autotools_recursive_regenerate
+-wget -O build-aux/config.sub "https://gitlab.redox-os.org/redox-os/gnu-config/-/raw/master/config.sub?inline=false"
++GNU_CONFIG_GET build-aux/config.sub
+ """
+ 
+ [build]
+diff --git a/recipes/sound/timidity/recipe.toml b/recipes/sound/timidity/recipe.toml
+index 2e69f3ef2e77abbbebc03d34cd2a2f8803ef7e24..d4097725d9d0848755c8b76cf4e5477f90b63920 100644
+--- a/recipes/sound/timidity/recipe.toml
++++ b/recipes/sound/timidity/recipe.toml
+@@ -3,7 +3,7 @@ git = "https://gitlab.redox-os.org/redox-os/timidity.git"
+ branch = "redox"
+ script = """
+ autoreconf -f -i
+-wget -O autoconf/config.sub "https://gitlab.redox-os.org/redox-os/gnu-config/-/raw/master/config.sub?inline=false"
++GNU_CONFIG_GET autoconf/config.sub
+ """
+ 
+ [build]
+diff --git a/recipes/wip/emu/pc/vice/recipe.toml b/recipes/wip/emu/pc/vice/recipe.toml
+index 0fc49681628d76fed00228dc2ae1b6549f786e56..595b49b4880d889859894f0a9c02fd00c7d4d60c 100644
+--- a/recipes/wip/emu/pc/vice/recipe.toml
++++ b/recipes/wip/emu/pc/vice/recipe.toml
+@@ -10,7 +10,7 @@ dependencies = [
+ ]
+ script = """
+ DYNAMIC_INIT
+-wget -O config.sub "https://gitlab.redox-os.org/redox-os/gnu-config/-/raw/master/config.sub?inline=false"
++GNU_CONFIG_GET config.sub
+ #export sdl_config="{COOKBOOK_SYSROOT}/bin/sdl-config"
+ export CFLAGS="-I{COOKBOOK_SYSROOT}/include -I{COOKBOOK_SYSROOT}/include/SDL"
+ export CXXFLAGS="$CFLAGS"
+diff --git a/src/cook/script.rs b/src/cook/script.rs
+index e85ce0b8713063cdea9f0ebfcffc8e685684229f..8cd702742f064ca179321d9e34b54395c3b31733 100644
+--- a/src/cook/script.rs
++++ b/src/cook/script.rs
+@@ -82,9 +82,24 @@ function DYNAMIC_STATIC_INIT {
+     fi
+ }
+ 
+-function GNU_CONFIG_GET {
+-  wget -O "$1" "https://gitlab.redox-os.org/redox-os/gnu-config/-/raw/master/config.sub?inline=false"
+-}
++function GNU_CONFIG_GET (
++    set -e
++    local rev=ff53d915cadc22c1029c93e434c652e19b46355e
++    local sha=4e2a6b07e5778d5e64745d32c371864e56495a659d114e3b8a2d63dc75b2408f
++    local tmp
++    tmp=$(mktemp "${1}.XXXXXXXX")
++    trap 'rm -f -- "$tmp"' EXIT
++    if [[ -n ${COOKBOOK_CONFIG_SUB:-} ]]; then
++        cp -- "$COOKBOOK_CONFIG_SUB" "$tmp"
++    else
++        curl -fsSL --retry 3 -o "$tmp" \
++            "https://gitlab.redox-os.org/redox-os/gnu-config/-/raw/$rev/config.sub?inline=false"
++    fi
++    echo "$sha  $tmp" | sha256sum -c -
++    chmod 755 "$tmp"
++    # Autotools may have installed a link into the host's data directory.
++    mv -f -- "$tmp" "$1"
++)
+ 
+ # Bash error hook
+ error_hook() { 
