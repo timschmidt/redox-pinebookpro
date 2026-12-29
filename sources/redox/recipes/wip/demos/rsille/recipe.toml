@@ -2,6 +2,13 @@
 [source]
 git = "https://github.com/nidhoggfgg/rsille"
 shallow_clone = true
+script = """
+# This example is outside the workspace and ships no lockfile.
+# crossterm 0.28 uses rustix 0.38, which expects libc::VSWTC on Redox.
+# libc 0.2.192 renamed the constant to VSWTCH.
+echo "a34bc85cfc8eb2eee6dbf1bcd73942631eb8ac3a2b94639a2aeb0ee03d65f3ad  ../rsille-showcase.lock" | sha256sum -c -
+cp ../rsille-showcase.lock examples/rsille-showcase/Cargo.lock
+"""
 [build]
 template = "cargo"
 cargopath = "examples/rsille-showcase"

@@ -140,6 +140,7 @@ Base `f71658dfca2b978bee55a4c19d95ab926a948c21`. [Replay manifest](series.json).
 | [133](133-config-sub.patch) | Pin config.sub and accept a verified local copy (Codex) | cb1b081a2 |
 | [134](134-additional-checksums.patch) | Check Composer and perl-cross downloads (Codex) | d18997d07 |
 | [135](135-go-bootstrap.patch) | Isolate and check the Go bootstrap compiler (Codex) | 4447989de |
+| [136](136-rsille-lock.patch) | Lock the standalone rsille showcase dependencies (Codex) | abfdd373e |
 
 ### Review note for 119
 
@@ -337,3 +338,14 @@ after 68. The [Go target patches](../go/) remain in their own queue.
 Built both Linux amd64 and Redox arm64 with the amd64 archive. The
 staged host compiler cross-built a Redox program. The corrupt-cache
 checks cover both hosts. A native arm64 Linux host was not tested.
+
+### Review note for 136
+
+A clean build of 1fbe811 failed with E0425 in rustix 0.38.44. The
+showcase lives outside the workspace. Please check the separate lock
+used by cargo install and revisit it when rustix supports the renamed
+Redox constant.
+
+The AArch64 package installed successfully after pinning libc 0.2.191
+and again after copying this lock. This resolves the build only.
+Terminal interactions have not been tested.
