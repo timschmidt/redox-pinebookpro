@@ -36,6 +36,30 @@ or terminal output reached the serial log. SSH was off. See the
   and default, and the inactive RedoxFS in slot A. Use `--test-go`
   and `--test-slots` separately. These checks left the boot selection
   unchanged and did not install any packages.
+* A temporary build of `redox-slot compare` matched the Wi-Fi settings,
+  Python 3.12, Bash and the slot confirmation unit in the unmounted A
+  slot to B. The kernel, initfs and several drivers differed. No file
+  contents were returned by the comparison.
+
+## CPU frequency scaling
+
+At 09:55:13 UTC the old driver logged `cpufreq: Big: read 0x0: timeout
+in STOP (IPD 0x3)` after more than six hours of uptime. Both clusters
+stopped scaling. The next thermal report showed 46.25 °C, LITTLE at
+1416 MHz and big at 1200 MHz. The log is available on Redox with
+
+```sh
+grep cpufreq /scheme/logging/misc/power/rk3399-powerd.log
+cat /scheme/power/thermal
+```
+
+This boot predates the I²C progress deadline fix. The timeout alone
+cannot identify its cause. The current governor also retries a timed-out
+regulator selector read once after the controller stops. It never retries
+a voltage write. The host tests exercise both clusters against simulated
+registers, including failed verification and throttling after recovery.
+For a longer board run, record the elapsed time, read retries, transition
+count and any `cpufreq=disabled` line along with the USB-C errors below.
 
 ## Battery and external power
 
@@ -53,6 +77,8 @@ been independently measured.
 | Disconnected, 09:28 UTC | 4,145,255 | Low on subsequent reads | 100% |
 | Disconnected, 09:29 UTC | 4,140,070 | Low | 100% |
 | Disconnected, 09:30 UTC | 4,130,615 | Low | 100% |
+| Disconnected, 09:45 UTC | 4,101,640 | Low | 98% |
+| Disconnected, 09:55 UTC | 4,051,315 | Low | 94% |
 
 USB-C reported no attachment or VBUS. With the barrel supply disconnected,
 `GPIO4_SWPORTA_DDR` was `0x0c000000`, `GPIO4_EXT_PORTA` was `0x048f3f0f`

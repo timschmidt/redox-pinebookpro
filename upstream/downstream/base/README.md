@@ -333,6 +333,7 @@ Base `9aa20b1a39cdbc55b7db23a798ef16e97ea1a198`. [Replay manifest](series.json).
 | [326](326-cw2015-soc.patch) | Separate raw state of charge from trusted capacity (Codex) | a2be9ff89 |
 | [327](327-slot-readback.patch) | Compare regular files on an unmounted slot (Codex) | dbcbeb914 |
 | [328](328-slot-options.patch) | Reject unrecognised migration and install options (Codex) | b7c7c5a4c |
+| [329](329-cpufreq-selector-retry.patch) | Recover one transient RK3399 selector read timeout (Codex) | 3377e954b |
 
 ### Review note for 298
 
@@ -736,3 +737,16 @@ The standalone slot manager now checks the complete option list
 before looking for a disk. There are no new dependencies. All 13
 host tests passed, including the misspelt dry run and ambiguous
 image operands, and the AArch64 release build succeeded.
+
+### Review note for 329
+
+The installed driver stopped scaling both clusters on one STOP
+timeout while reading the big cluster selector. It predates the I2C
+progress deadline change. I do not know which condition caused the
+timeout. This separate fix is confined to idempotent reads in cpufreq.
+
+Run rustc --edition=2021 --test tests/cpufreq.rs from rk3399-powerd.
+The simulated register tests cover a timeout before and after writing,
+a persistent timeout, NAK, failed write, wrong readback and a later
+thermal limit. All passed and the AArch64 driver built. A longer board
+run is still needed.

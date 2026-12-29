@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use log::{debug, error, info, warn};
 
-use crate::i2c::I2c;
+use crate::i2c::{I2c, I2cError};
 use crate::mmio::{hiword_update, Mmio};
 
 const RK808_ADDR: u8 = 0x1b;
@@ -173,11 +173,9 @@ impl CpuFreq {
     pub fn new(cru_base: usize, i2c: &I2c) -> Result<Self, String> {
         let cru = Mmio::map(cru_base, 0x200, true)?;
         log_state(&cru, i2c);
-        let little = i2c
-            .read_reg(RK808_ADDR, RK808_BUCK2_ON_VSEL)
+        let little = read_vsel(i2c, RK808_ADDR, RK808_BUCK2_ON_VSEL)
             .map_err(|e| format!("RK808 BUCK2: {e}"))?;
-        let big = i2c
-            .read_reg(SYR827_ADDR, SYR827_VSEL0)
+        let big = read_vsel(i2c, SYR827_ADDR, SYR827_VSEL0)
             .map_err(|e| format!("SYR827: {e}"))?;
         let load = LoadSampler::open()
             .inspect_err(|e| warn!("cpufreq: no CPU load ({e}); running at full speed"))
@@ -221,8 +219,8 @@ impl CpuFreq {
             s.push_str("cpufreq=disabled\n");
         } else {
             s.push_str(if self.load.is_some() { "governor=ondemand\n" } else { "governor=performance\n" });
-            s.push_str(&format!("cpufreq_transitions={}\n", self.transitions));
         }
+        s.push_str(&format!("cpufreq_transitions={}\n", self.transitions));
         s
     }
 
@@ -396,6 +394,20 @@ fn spin(d: Duration) {
     }
 }
 
+/// A selector read is idempotent. On timeout the bus driver has already
+/// requested STOP and disabled the controller. Take one fresh reading
+/// before giving up on frequency scaling. Never replay a regulator write
+/// or bypass verification, even when its final read timed out.
+fn read_vsel(i2c: &I2c, addr: u8, reg: u8) -> Result<u8, I2cError> {
+    match i2c.read_reg(addr, reg) {
+        Err(e @ I2cError::Timeout { .. }) => {
+            warn!("cpufreq: {addr:#x} reg {reg:#x}: {e}, retrying read once");
+            i2c.read_reg(addr, reg)
+        }
+        result => result,
+    }
+}
+
 /// Set a cluster supply, in steps of at most 100 mV, and verify it.
 fn set_voltage(i2c: &I2c, c: Cluster, uv: u32) -> Result<(), String> {
     let target = uv_to_sel(uv);
@@ -409,7 +421,7 @@ fn set_voltage(i2c: &I2c, c: Cluster, uv: u32) -> Result<(), String> {
         Cluster::Big => (SYR827_ADDR, &[SYR827_VSEL0, SYR827_VSEL1]),
     };
     for &reg in regs {
-        let old = i2c.read_reg(addr, reg).map_err(|e| format!("read {reg:#x}: {e}"))?;
+        let old = read_vsel(i2c, addr, reg).map_err(|e| format!("read {reg:#x}: {e}"))?;
         let keep = old & !VSEL_MASK;
         let mut sel = old & VSEL_MASK;
         while sel != target {
@@ -422,7 +434,7 @@ fn set_voltage(i2c: &I2c, c: Cluster, uv: u32) -> Result<(), String> {
                 .map_err(|e| format!("write {reg:#x}: {e}"))?;
             thread::sleep(Duration::from_micros(300));
         }
-        let now = i2c.read_reg(addr, reg).map_err(|e| format!("read {reg:#x}: {e}"))?;
+        let now = read_vsel(i2c, addr, reg).map_err(|e| format!("read {reg:#x}: {e}"))?;
         if now != keep | target {
             return Err(format!("{addr:#x} reg {reg:#x} reads {now:#04x}, wrote {:#04x}", keep | target));
         }
