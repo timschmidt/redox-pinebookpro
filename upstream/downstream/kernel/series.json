@@ -1,6 +1,6 @@
 {
   "base": "8f0e965e99856fc6215294663fa1a9d1018a7eb2",
-  "tree": "6c9638bcbd8067b8726579fba9b7c502e6455638",
+  "tree": "223cb9786487c765cea507cb85ca4643886b9848",
   "patches": [
     {
       "file": "001-cpu-discovery-boot-interrupts-and-time.patch",
@@ -643,6 +643,12 @@
       "file": "107-aarch64-high-irq-stats.patch",
       "source": [
         "8b14c332df632b07d57f52560af84e146e4bb618"
+      ]
+    },
+    {
+      "file": "108-irq-controller-dirs.patch",
+      "source": [
+        "468b75cc5109e74d5afb7e14350cde2674deb499"
       ]
     }
   ]

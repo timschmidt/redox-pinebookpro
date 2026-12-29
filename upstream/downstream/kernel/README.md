@@ -112,6 +112,7 @@ Base `8f0e965e99856fc6215294663fa1a9d1018a7eb2`. [Replay manifest](series.json).
 | [105](105-shared-phandle-irq.patch) | Share phandle IRQs and wait for each participating driver (Codex) | fc6d41e55 |
 | [106](106-dt-irq-index.patch) | Keep high virtual IRQs distinct through dispatch and shared ACKs (Codex) | aceaaa048 |
 | [107](107-aarch64-high-irq-stats.patch) | Include high GIC interrupts in kernel CPU and system totals (Codex) | 8b14c332d |
+| [108](108-irq-controller-dirs.patch) | Open listed IRQ controller directories by full phandle (Codex) | 468b75cc5 |
 
 ### Review note for 100
 
@@ -218,3 +219,16 @@ On six emulated cores the guest read /scheme/sys/irq and /scheme/sys/stat
 before and after injecting IRQs 223, 224, 255, 256 and 287. The individual
 counters in both views rose by exactly three for each IRQ. Tested on
 GICv3 with a device tree and GICv2 with ACPI.
+
+### Review note for 108
+
+Opening a controller listed under /scheme/irq could fail because the
+bare name was parsed with its prefix or compared to a controller index.
+Keep the complete firmware ID through lookup, stat and fpath. The
+scheme accepts device-specific child addresses and has no fixed list
+of children to return.
+
+The six-core GICv2 device-tree and GICv3 ACPI guests enumerated, opened
+and inspected the controller directory and rejected overflowing IDs and
+incomplete CPU names. The same tests then delivered and acknowledged
+all five shared high IRQs.

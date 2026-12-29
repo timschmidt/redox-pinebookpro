@@ -1,0 +1,119 @@
+diff --git a/src/dtb/irqchip.rs b/src/dtb/irqchip.rs
+index e32fd8ab4318d95ade580fe9b0a32bcd11cf7bcf..8dbda783c520c0f28e79ecddc0aeadafb855eea9 100644
+--- a/src/dtb/irqchip.rs
++++ b/src/dtb/irqchip.rs
+@@ -324,16 +324,6 @@ impl IrqChipCore {
+             .iter()
+             .position(|x| x.phandle == phandle)
+     }
+-
+-    pub fn irq_iter_for(&self, ic_idx: u32) -> impl Iterator<Item = u8> + '_ {
+-        self.irq_desc.iter().filter_map(move |x| {
+-            if x.basic.ic_idx == ic_idx as usize {
+-                Some(x.basic.ic_irq as u8)
+-            } else {
+-                None
+-            }
+-        })
+-    }
+ }
+ 
+ /// Userspace has handled the interrupt.
+diff --git a/src/scheme/irq.rs b/src/scheme/irq.rs
+index e7dc91f2af5a1e03ac6203163cd222047a99aad3..11d5bc1868561cc4b8dd4b0d4927c9026657b4dd 100644
+--- a/src/scheme/irq.rs
++++ b/src/scheme/irq.rs
+@@ -99,7 +99,7 @@ enum Handle {
+     },
+     Avail(LogicalCpuId),
+     TopLevel,
+-    Phandle(u8, Vec<u8>),
++    Phandle(u32),
+     Bsp,
+ }
+ 
+@@ -341,8 +341,9 @@ impl crate::scheme::KernelScheme for IrqScheme {
+         } else if path_str == "bsp" {
+             (Handle::Bsp, InternalFlags::empty())
+         } else if let Some(path_str) = path_str.strip_prefix("cpu-") {
+-            let cpu_id = u8::from_str_radix(&path_str[..2], 16).or(Err(Error::new(ENOENT)))?;
+-            let path_str = path_str[2..].trim_end_matches('/');
++            let (hex, rest) = path_str.split_at_checked(2).ok_or(Error::new(ENOENT))?;
++            let cpu_id = u8::from_str_radix(hex, 16).or(Err(Error::new(ENOENT)))?;
++            let path_str = rest.trim_end_matches('/');
+ 
+             if path_str.is_empty() {
+                 (
+@@ -357,22 +358,17 @@ impl crate::scheme::KernelScheme for IrqScheme {
+         } else if cfg!(dtb) && path_str.starts_with("phandle-") {
+             #[cfg(dtb)]
+             unsafe {
+-                let (phandle_str, path_str) =
+-                    path_str[8..].split_once('/').unwrap_or((path_str, ""));
+-                let phandle = usize::from_str(phandle_str).or(Err(Error::new(ENOENT)))?;
++                let suffix = &path_str["phandle-".len()..];
++                let (phandle_str, path_str) = suffix.split_once('/').unwrap_or((suffix, ""));
++                let phandle = u32::from_str(phandle_str).or(Err(Error::new(ENOENT)))?;
++                let controller = PHandle::new(phandle);
+                 if path_str.is_empty() {
+-                    let has_any = IRQ_CHIP.irq_iter_for(phandle as u32).next().is_some();
+-                    if has_any {
+-                        let data = String::new();
+-                        (
+-                            Handle::Phandle(phandle as u8, data.into_bytes()),
+-                            InternalFlags::POSITIONED,
+-                        )
+-                    } else {
+-                        return Err(Error::new(ENOENT));
+-                    }
++                    // The firmware handle is not the index of the controller
++                    // in the kernel's list. Use the same lookup as a child IRQ.
++                    IRQ_CHIP.phandle_to_ic_idx(controller).ok_or(Error::new(ENOENT))?;
++                    (Handle::Phandle(phandle), InternalFlags::POSITIONED)
+                 } else {
+-                    Self::open_phandle_irq(flags, PHandle::new(phandle as u32), path_str)?
++                    Self::open_phandle_irq(flags, controller, path_str)?
+                 }
+             }
+             #[cfg(not(dtb))]
+@@ -437,6 +433,8 @@ impl crate::scheme::KernelScheme for IrqScheme {
+         let cpu_id_opt = match *HANDLES.read(token.token()).get(id)? {
+             Handle::TopLevel => None,
+             Handle::Avail(cpu_id) => Some(cpu_id),
++            // Children are addressed by firmware-specific interrupt cells.
++            Handle::Phandle(_) => return Ok(0),
+             _ => return Err(Error::new(ENOTDIR)),
+         };
+ 
+@@ -634,10 +632,10 @@ impl crate::scheme::KernelScheme for IrqScheme {
+                 st_nlink: 2,
+                 ..Default::default()
+             },
+-            Handle::Phandle(phandle, ref buf) => Stat {
++            Handle::Phandle(phandle) => Stat {
+                 st_mode: MODE_DIR | 0o700,
+-                st_size: buf.len() as u64,
+-                st_ino: INO_PHANDLE | (u64::from(phandle) << 32),
++                st_size: 0,
++                st_ino: INO_PHANDLE | u64::from(phandle),
+                 st_nlink: 2,
+                 ..Default::default()
+             },
+@@ -660,7 +658,7 @@ impl crate::scheme::KernelScheme for IrqScheme {
+             Handle::Irq { irq, .. } => format!("irq:{}", irq),
+             Handle::Bsp => "irq:bsp".to_owned(),
+             Handle::Avail(cpu_id) => format!("irq:cpu-{:2x}", cpu_id.get()),
+-            Handle::Phandle(phandle, _) => format!("irq:phandle-{}", phandle),
++            Handle::Phandle(phandle) => format!("irq:phandle-{}", phandle),
+             Handle::TopLevel => "irq:".to_owned(),
+             _ => return Err(Error::new(EBADF)),
+         }
+@@ -680,7 +678,7 @@ impl crate::scheme::KernelScheme for IrqScheme {
+         let irq_opt = match *HANDLES.read(token.token()).get(file)? {
+             Handle::Irq { irq, ref ack, .. } => Some((irq, ack.load(Ordering::SeqCst))),
+             Handle::Bsp => None,
+-            Handle::Avail(_) | Handle::TopLevel | Handle::Phandle(_, _) | Handle::SchemeRoot => {
++            Handle::Avail(_) | Handle::TopLevel | Handle::Phandle(_) | Handle::SchemeRoot => {
+                 return Err(Error::new(EISDIR))
+             }
+         };

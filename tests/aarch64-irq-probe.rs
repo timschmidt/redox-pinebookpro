@@ -85,6 +85,24 @@ fn main() {
         .collect();
     assert_eq!(dirs.len(), 1);
     let dir = &dirs[0];
+    let phandle: u32 = dir
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .strip_prefix("phandle-")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let metadata = dir.metadata().unwrap();
+    assert!(metadata.is_dir());
+    assert_eq!(metadata.ino() as u32, phandle);
+    assert!(fs::read_dir(dir).unwrap().next().is_none());
+    let overflow = u64::from(phandle) + (1 << 32);
+    assert!(fs::metadata(format!("/scheme/irq/phandle-{overflow}")).is_err());
+    for invalid in ["cpu-", "cpu-0", "cpu-xyz"] {
+        assert!(fs::metadata(Path::new("/scheme/irq").join(invalid)).is_err());
+    }
     for invalid in ["0,256,4", "0,988,4", "1,16,4", "0,4294967295,4"] {
         assert!(request(dir, invalid).is_err(), "accepted {invalid}");
     }

@@ -324,16 +324,6 @@ impl IrqChipCore {
             .iter()
             .position(|x| x.phandle == phandle)
     }
-
-    pub fn irq_iter_for(&self, ic_idx: u32) -> impl Iterator<Item = u8> + '_ {
-        self.irq_desc.iter().filter_map(move |x| {
-            if x.basic.ic_idx == ic_idx as usize {
-                Some(x.basic.ic_irq as u8)
-            } else {
-                None
-            }
-        })
-    }
 }
 
 /// Userspace has handled the interrupt.
