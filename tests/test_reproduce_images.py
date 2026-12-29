@@ -68,12 +68,13 @@ class ImageBuild(unittest.TestCase):
 
     def test_private_environment_and_retry_logs(self):
         with patch.dict(os.environ, COOKBOOK_OFFLINE="true", RUSTFLAGS="host", GOROOT_BOOTSTRAP="/host/go",
-                        CARGO_TARGET_DIR="old-target"):
+                        CARGO_TARGET_DIR="old-target", COOKBOOK_CLEAN_TARGET="false"):
             env = builder.environment(self.work, self.args.cache)
         for key in ("COOKBOOK_OFFLINE", "RUSTFLAGS", "CARGO_TARGET_DIR", "GOROOT_BOOTSTRAP"):
             self.assertNotIn(key, env)
         self.assertEqual(env["COOKBOOK_BINARY_REPO"], str(self.args.cache / "pkg"))
         self.assertEqual(env["COOKBOOK_CONFIG_SUB"], str(builder.ROOT / "inputs/gnu-config/config.sub"))
+        self.assertEqual(env["COOKBOOK_CLEAN_TARGET"], "true")
         self.assertEqual(env["CARGO_HOME"], str(self.work / ".build/cargo-home"))
         log = self.work / "image.log"
         with redirect_stdout(io.StringIO()):

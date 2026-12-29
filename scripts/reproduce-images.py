@@ -99,6 +99,9 @@ def environment(work, cache):
     env["CARGO_HOME"] = str(tools / "cargo-home")
     env["COOKBOOK_BINARY_REPO"] = str(cache / "pkg")
     env["COOKBOOK_CONFIG_SUB"] = str(ROOT / "inputs/gnu-config/config.sub")
+    # Image reproduction uses the finished stages and packages. Discard
+    # per-recipe objects and extracted dependency copies as we go.
+    env["COOKBOOK_CLEAN_TARGET"] = "true"
     env["PATH"] = str(tools / "bin") + os.pathsep + env["PATH"]
     env["ACLOCAL_PATH"] = str(tools / "share/aclocal")
     if os.getenv("ACLOCAL_PATH"):

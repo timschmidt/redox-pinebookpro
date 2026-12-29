@@ -98,6 +98,10 @@ packages with the installer log before starting the next build. Look in
 `evidence/<profile>/{inputs.json,result.json,serial.log}` **under the
 work directory**. A complete three-image run also writes
 `evidence/images.json` and `evidence/packages.tsv`.
+The separate builder sets `COOKBOOK_CLEAN_TARGET=true` to free each
+successful recipe's build directory and dependency copies. Its stages,
+packages and logs remain available for verification and resume. Regular
+development builds keep their own Cookbook settings.
 
 The Make images use the machine's existing UEFI firmware. To include
 the RK3399 boot stages as well, follow [boot and recovery images](docs/recovery.md).
