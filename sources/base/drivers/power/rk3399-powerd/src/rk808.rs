@@ -1,16 +1,13 @@
-//! RK808 PMIC: RTC readout and (explicitly requested) power off.
+//! RK808 RTC, board power rails, 32 kHz clock and explicit power off.
 //!
-//! SAFETY POLICY: the RK808 also drives every power rail of the board. This
-//! module only ever writes
-//! - RTC_CTRL (0x10): the GET_TIME bit (to latch the shadow time registers)
-//!   and the READSEL bit (cleared, to read the latched copy, as Linux does
-//!   at probe); all other bits are written back unchanged;
-//! - SECONDS..WEEKS (0x00-0x06) and the STOP bit of RTC_CTRL, only from
-//!   [`Rk808::set_time`] (an explicit request by root);
-//! - DEVCTRL (0x4b): DEV_OFF_RST, only from [`Rk808::power_off`].
+//! Boot can enable the clock, load switches and always-on LDOs from
+//! the device tree. Program fixed voltages only on disabled LDOs.
+//! Suspend programs sleep state separately from the running outputs.
+//! RTC reads pulse GET_TIME. Setting the RTC and powering the board
+//! off require an explicit request.
 //!
-//! Reference: Linux drivers/rtc/rtc-rk808.c, drivers/mfd/rk8xx-core.c,
-//! include/linux/mfd/rk808.h.
+//! References: RK808 Datasheet rev 1.6 and the Linux rtc-rk808,
+//! rk8xx-core and rk808-regulator drivers.
 
 use log::{info, warn};
 
@@ -98,6 +95,23 @@ fn rockchip_date(epoch: i64) -> DateTime {
         }
     }
     dt
+}
+
+fn ldo_mask(num: u8) -> u8 {
+    if num == 3 { 0x0f } else { 0x1f }
+}
+
+// RK808 Datasheet rev 1.6 pp. 58-64. LDO3 has a four-bit field.
+// Linux and the datasheet disagree on code 13, and 14 is not
+// documented. Neither is required for vcc1v8_pmupll (code 10).
+fn ldo_uv(num: u8, code: u8) -> Option<u32> {
+    let step = u32::from(code) * 100_000;
+    match (num, code) {
+        (3, 0..=12) | (6 | 7, 0..=17) => Some(800_000 + step),
+        (3, 15) => Some(2_500_000),
+        (1 | 2 | 4 | 5 | 8, 0..=16) => Some(1_800_000 + step),
+        _ => None,
+    }
 }
 
 impl Rk808 {
@@ -211,10 +225,6 @@ impl Rk808 {
         }
     }
 
-    /// Enable the LDOs the device tree marks always-on, as Linux's
-    /// regulator core does at boot. U-Boot leaves some off (the ES8316
-    /// codec's analog supplies on the Pinebook Pro). A fixed voltage is
-    /// programmed first if the LDO is off and set to something else.
     /// Switch on the always-on load switches (SWITCH_REG1/2: DCDC_EN bits
     /// 5 and 6).
     pub fn enable_always_on_switches(&self, i2c: &I2c, switches: &[crate::dt::AlwaysOnLdo]) {
@@ -276,6 +286,8 @@ impl Rk808 {
         );
     }
 
+    /// U-Boot leaves some always-on regulators off (including the
+    /// ES8316 analog supply). Verify a fixed selector before enabling.
     pub fn enable_always_on_ldos(&self, i2c: &I2c, ldos: &[crate::dt::AlwaysOnLdo]) {
         const REG_LDO_EN: u8 = 0x24;
         let en = match i2c.read_reg(self.addr, REG_LDO_EN) {
@@ -289,43 +301,41 @@ impl Rk808 {
         for ldo in ldos {
             let bit = 1u8 << (ldo.num - 1);
             let vsel_reg = 0x3b + 2 * (ldo.num - 1);
-            // LDO3/6/7: 0.8-2.5 V, others 1.8-3.4 V; 100 mV steps.
-            let (min_uv, max_sel) = match ldo.num {
-                3 | 6 | 7 => (800_000u32, 17u8),
-                _ => (1_800_000u32, 16u8),
+            let mask = ldo_mask(ldo.num);
+            let cur = match i2c.read_reg(self.addr, vsel_reg) {
+                Ok(cur) => cur,
+                Err(e) => {
+                    warn!("RK808 LDO{}: cannot read voltage: {e}", ldo.num);
+                    continue;
+                }
             };
+            let code = cur & mask;
             if en & bit != 0 {
-                match i2c.read_reg(self.addr, vsel_reg) {
-                    Ok(cur) => info!(
-                        "RK808 LDO{} ({}): on, {} uV",
-                        ldo.num,
-                        ldo.name,
-                        min_uv + u32::from(cur & 0x1f) * 100_000
-                    ),
-                    Err(e) => warn!("RK808 LDO{}: cannot read voltage: {e}", ldo.num),
+                match ldo_uv(ldo.num, code) {
+                    Some(uv) => info!("RK808 LDO{} ({}): on, {uv} uV", ldo.num, ldo.name),
+                    None => warn!("RK808 LDO{}: on with unknown selector {code}", ldo.num),
                 }
                 continue;
             }
             if let Some(uv) = ldo.microvolts {
-                let sel = uv.saturating_sub(min_uv) / 100_000;
-                if uv < min_uv || sel > u32::from(max_sel) || min_uv + sel * 100_000 != uv {
+                let Some(sel) = (0..=mask).find(|&s| ldo_uv(ldo.num, s) == Some(uv)) else {
                     warn!("RK808 LDO{} ({}): cannot set {uv} uV, leaving it off", ldo.num, ldo.name);
                     continue;
-                }
-                match i2c.read_reg(self.addr, vsel_reg) {
-                    Ok(cur) if cur & 0x1f == sel as u8 => {}
-                    Ok(cur) => {
-                        let val = (cur & !0x1f) | sel as u8;
-                        if let Err(e) = i2c.write_reg(self.addr, vsel_reg, val) {
-                            warn!("RK808 LDO{}: cannot set voltage: {e}", ldo.num);
-                            continue;
-                        }
+                };
+                if sel != code {
+                    let val = (cur & !mask) | sel;
+                    if let Err(e) = i2c.write_reg(self.addr, vsel_reg, val) {
+                        warn!("RK808 LDO{}: cannot set voltage: {e}", ldo.num);
+                        continue;
                     }
-                    Err(e) => {
-                        warn!("RK808 LDO{}: cannot read voltage: {e}", ldo.num);
+                    if !matches!(i2c.read_reg(self.addr, vsel_reg), Ok(v) if v & mask == sel) {
+                        warn!("RK808 LDO{}: selector did not verify, leaving it off", ldo.num);
                         continue;
                     }
                 }
+            } else if ldo_uv(ldo.num, code).is_none() {
+                warn!("RK808 LDO{}: unknown selector {code}, leaving it off", ldo.num);
+                continue;
             }
             new_en |= bit;
             info!(

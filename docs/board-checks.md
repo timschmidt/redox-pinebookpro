@@ -288,6 +288,20 @@ rk3399-powerd 29376c36a3918dd62664fcc18214853a751db48fc0baa62ba665de947a3972c7
 This verifies register access only. Neither wake from sleep nor the
 elapsed time has been established on the board.
 
+## RK808 regulator checks
+
+The board's PMU PLL uses LDO3 at 1.8 V (selector 10). The
+[RK808 datasheet, rev. 1.6](https://atta.szlcsc.com/upload/public/pdf/source/20240425/B8E89E0BC9643290D08B666B9768CB43.pdf#page=59)
+defines a four-bit selector for this output. Its entry for code 13
+differs from the [Linux voltage table](https://github.com/torvalds/linux/blob/666539eecdf4db623f5e3c3e55cf9f2dfad24aa4/drivers/regulator/rk808-regulator.c#L225).
+The driver declines to set either 13 or the undocumented code 14.
+It leaves active voltages alone and verifies changed selectors
+before enabling the corresponding output.
+
+Run `scripts/test-bringup.sh` for simulated I²C transfers, RK808
+selector checks, battery, CPU frequency, wake, kernel and storage
+tests. The test binaries are temporary.
+
 ## Reading wake observations
 
 The [Pinebook Pro schematic, sheets 2 and 11](https://files.pine64.org/doc/PinebookPro/pinebookpro_schematic_v21a_20220419.pdf#page=3)

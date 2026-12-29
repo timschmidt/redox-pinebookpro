@@ -352,6 +352,7 @@ Base `9aa20b1a39cdbc55b7db23a798ef16e97ea1a198`. [Replay manifest](series.json).
 | [345](345-powerd-vopl-mirror.patch) | Borrow VOP Lite scanout for a connected DP client (Codex) | f329e29a3 |
 | [346](346-rk3399-dp-mirror.patch) | Drive an RGB8 mirror with the Cadence transmitter (Codex) | c48ebe6be |
 | [347](347-rk3399-wake-observations.patch) | rk3399-powerd: preserve wake observations across suspend cleanup (Codex) | 1d81e92fc |
+| [348](348-rk808-ldo-selectors.patch) | RK808 fixed regulator selectors (Codex) | 2c6a68383 |
 
 ### Review note for 298
 
@@ -904,3 +905,7 @@ Please review transfer unit sizing and timing matching. Mirror mode is explicit,
 ### Review note for 347
 
 Please review the ordering of the last key check, register reads and interrupt acknowledgement. Reading power/wake does not access hardware. A simulated key arriving during setup aborts the request and a post-resume EIO preserves evidence of the transition. AArch64 Redox builds and host register tests pass. The board still needs an attended deep-sleep test.
+
+### Review note for 348
+
+Please review the conservative treatment of LDO3 codes 13 and 14. RK808 rev 1.6 and the Linux regulator table disagree at 13. The Pinebook Pro uses 10. Running rails keep their original selectors. Host bus tests and the AArch64 Redox build pass.

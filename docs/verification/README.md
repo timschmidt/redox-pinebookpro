@@ -253,9 +253,8 @@ For the standalone checks after setup, run from the checkout root.
 ```bash
 python3 -m unittest discover -s tests
 cargo test --locked --manifest-path tools/package-file/Cargo.toml --target-dir .build/host-tools-target
-rustc --edition=2021 --test tests/rk3399_i2c.rs -o .build/test-i2c
-.build/test-i2c
 scripts/test-bringup.sh
+scripts/test-displayport.sh
 scripts/test-dtb.sh
 scripts/test-boot-handoff.sh
 scripts/test-gicv3-qemu.sh

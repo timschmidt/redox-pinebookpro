@@ -1,6 +1,6 @@
 {
   "base": "9aa20b1a39cdbc55b7db23a798ef16e97ea1a198",
-  "tree": "691170c0f3381df29696d8183285c0d5dc928b68",
+  "tree": "c33c0a591328819f0c068a638fd6a74fb5a976b1",
   "patches": [
     {
       "file": "001-hwd-only-start-pcid-when-the-device-tree-has-an-ecam-pci-host.patch",
@@ -2114,6 +2114,12 @@
       "file": "347-rk3399-wake-observations.patch",
       "source": [
         "1d81e92fc674e84356fe594e968d0de5c63b6369"
+      ]
+    },
+    {
+      "file": "348-rk808-ldo-selectors.patch",
+      "source": [
+        "2c6a683837af1c38a35cae478c475d40abd00dd8"
       ]
     }
   ]
