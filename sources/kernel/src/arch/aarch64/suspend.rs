@@ -256,11 +256,17 @@ unsafe fn power_down(function: u32, args: impl FnOnce(usize, usize) -> [u64; 3])
 
 /// Local interrupt state the power-down lost.
 fn reinit_local() {
+    // A parked CPU may own a logging lock. Use the same lock-free
+    // diagnostics as the first instructions after SYSTEM_SUSPEND.
+    use core::fmt::Write;
+    let mut raw = hangdiag::Raw;
     if let Err(error) = crate::arch::device::irqchip::init_ap() {
-        error!("resume: local GIC init failed: {:?}", error);
+        LOCAL_FAILED.store(true, Ordering::Release);
+        let _ = writeln!(raw, "resume: local GIC init failed: {:?}", error);
     }
     if let Err(error) = crate::arch::device::generic_timer::init_ap() {
-        error!("resume: local timer init failed: {:?}", error);
+        LOCAL_FAILED.store(true, Ordering::Release);
+        let _ = writeln!(raw, "resume: local timer init failed: {:?}", error);
     }
     // SGIs that were pending were dropped with the redistributor state.
     PercpuBlock::current().maybe_handle_tlb_shootdown();
@@ -279,6 +285,7 @@ static SUSPENDING: AtomicBool = AtomicBool::new(false);
 static PARKED: AtomicUsize = AtomicUsize::new(0);
 static RESUMED: AtomicUsize = AtomicUsize::new(0);
 static PARK_FAILED: AtomicUsize = AtomicUsize::new(0);
+static LOCAL_FAILED: AtomicBool = AtomicBool::new(false);
 
 /// Per-CPU progress, for diagnosing a CPU that does not come back:
 /// 1 park IPI taken, 2 powering off, 3 back in Rust, 4 local state restored.
@@ -423,6 +430,7 @@ fn suspend_on_bsp(park_test: bool, token: &mut CleanLockToken) -> Result<usize> 
     PARKED.store(0, Ordering::Release);
     RESUMED.store(0, Ordering::Release);
     PARK_FAILED.store(0, Ordering::Release);
+    LOCAL_FAILED.store(false, Ordering::Release);
     PARK_REQUESTED.store(true, Ordering::Release);
     crate::ipi::ipi(crate::ipi::IpiKind::Park, crate::ipi::IpiTarget::Other);
 
@@ -456,8 +464,6 @@ fn suspend_on_bsp(park_test: bool, token: &mut CleanLockToken) -> Result<usize> 
         } else {
             outcome = Err(Error::new(EIO));
         }
-        // Report after the other CPUs are back (logging takes locks).
-        PARK_FAILED.fetch_add(if result.is_err() { 1000 } else { 0 }, Ordering::AcqRel);
     }
     PARK_REQUESTED.store(false, Ordering::Release);
     let restarted = unpark(&others);
@@ -480,11 +486,18 @@ fn suspend_on_bsp(park_test: bool, token: &mut CleanLockToken) -> Result<usize> 
     let freq = u64::from(unsafe { control_regs::cntfrq_el0() }).max(1);
     let failed = PARK_FAILED.load(Ordering::Acquire);
     let resumed = RESUMED.load(Ordering::Acquire);
+    // A successful firmware return means drivers must restore their
+    // devices, even when we subsequently fail to restart another CPU.
+    // Keep RESUME_COUNT and the result of the write independent.
+    let local_failed = LOCAL_FAILED.load(Ordering::Acquire);
+    if local_failed || (all_off && (resumed != others.len() || restarted != others.len() || failed != 0)) {
+        warn!(
+            "suspend: incomplete restart: {} started, {} of {} returned, {} refused, local failure {}",
+            restarted, resumed, others.len(), failed, local_failed
+        );
+        return Err(Error::new(EIO));
+    }
     if park_test && outcome.is_ok() {
-        if resumed != others.len() || restarted != others.len() || failed != 0 {
-            warn!("suspend: park-test incomplete: {} of {} CPUs restarted", resumed, others.len());
-            return Err(Error::new(EIO));
-        }
         info!("suspend: park-test: {} of {} CPUs restarted", resumed, others.len());
         return Ok(0);
     }
@@ -493,7 +506,7 @@ fn suspend_on_bsp(park_test: bool, token: &mut CleanLockToken) -> Result<usize> 
             info!(
             "suspend: resumed after {} ms of counter time; {} of {} CPUs restarted",
             asleep_ticks * 1000 / freq,
-            RESUMED.load(Ordering::Acquire),
+            resumed,
             others.len()
             );
         }

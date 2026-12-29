@@ -113,6 +113,7 @@ Base `8f0e965e99856fc6215294663fa1a9d1018a7eb2`. [Replay manifest](series.json).
 | [106](106-dt-irq-index.patch) | Keep high virtual IRQs distinct through dispatch and shared ACKs (Codex) | aceaaa048 |
 | [107](107-aarch64-high-irq-stats.patch) | Include high GIC interrupts in kernel CPU and system totals (Codex) | 8b14c332d |
 | [108](108-irq-controller-dirs.patch) | Open listed IRQ controller directories by full phandle (Codex) | 468b75cc5 |
+| [109](109-suspend-partial-return.patch) | Report CPU and local interrupt restore failures (Codex) | 80b252c00 |
 
 ### Review note for 100
 
@@ -232,3 +233,17 @@ The six-core GICv2 device-tree and GICv3 ACPI guests enumerated, opened
 and inspected the controller directory and rejected overflowing IDs and
 incomplete CPU names. The same tests then delivered and acknowledged
 all five shared high IRQs.
+
+### Review note for 109
+
+Please review the return value after a successful firmware resume.
+Secondary restart counts previously affected only park-test. A real
+suspend could return success with missing CPUs. Keep incrementing the
+live resume count once firmware returns, as drivers may already have
+lost their state. Report EIO to the writer on an incomplete restart.
+Use the raw console for early local GIC and timer diagnostics.
+
+Two park-test cycles restored five of five secondary CPUs each time on
+both QEMU virt GICv3 with DT and GICv2 with ACPI. The system resume
+counter remained zero. System power-down and physical restart failures
+still need hardware testing. See the separate powerd companion.
