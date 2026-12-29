@@ -261,8 +261,12 @@ fn daemon_main(daemon: daemon::Daemon) -> ! {
     .and_then(|(bus, addr)| {
         let i2c = setup_bus(&soc, &bus)?;
         let chip = cw2015::Cw2015::new(addr);
+        // Older firmware can lack the battery link. The Pinebook Pro's
+        // simple-battery node specifies 4.35 V for the original pack.
+        let max_design_uv = dt::battery_max_design_uv(&fdt, bus.base, addr)
+            .or(is_pbp.then_some(4_350_000));
         match chip.init(&i2c) {
-            Ok(()) => Some(scheme::Gauge { i2c, chip }),
+            Ok(()) => Some(scheme::Gauge { i2c, chip, max_design_uv }),
             Err(err) => {
                 warn!("CW2015 at {}:{addr:#04x}: {err}", i2c.name());
                 i2c.dump();

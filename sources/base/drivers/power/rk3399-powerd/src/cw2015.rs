@@ -36,6 +36,7 @@ pub struct Reading {
     /// Remaining run time in minutes as estimated by the gauge.
     pub rrt_min: u16,
     pub alert: bool,
+    pub profile_loaded: bool,
 }
 
 impl Cw2015 {
@@ -99,6 +100,69 @@ impl Cw2015 {
             soc: soc[0],
             rrt_min: rrt & RRT_MASK,
             alert: rrt & RRT_ALERT != 0,
+            profile_loaded: i2c.read_reg(self.addr, REG_CONFIG)? & CONFIG_UPDATE_FLG != 0,
         })
+    }
+}
+
+/// A gauge still responds when the system is externally powered. Its
+/// percentage alone cannot establish the presence of a charged pack.
+#[derive(Default)]
+pub struct BatteryStatus {
+    last_soc: Option<u8>,
+    invalid_soc: bool,
+    above_design: bool,
+}
+
+impl BatteryStatus {
+    pub fn report(&mut self, r: Reading, ac: Option<bool>, max_design_uv: Option<u32>) -> String {
+        let mut text = String::new();
+        if let Some(limit) = max_design_uv.filter(|&uv| r.voltage_uv > uv) {
+            if !self.above_design {
+                warn!(
+                    "CW2015 reports {} uV, exceeding the battery design maximum {limit} uV",
+                    r.voltage_uv
+                );
+            }
+            self.last_soc = None;
+            self.above_design = true;
+        } else {
+            self.above_design = false;
+            // The gauge can report 255 for a while after waking. Keep
+            // the last valid value only while voltage remains plausible.
+            if r.soc <= 100 {
+                self.last_soc = Some(r.soc);
+                self.invalid_soc = false;
+            } else if !self.invalid_soc {
+                warn!("CW2015 reports invalid SoC {}%", r.soc);
+                self.invalid_soc = true;
+            }
+        }
+        let status = match (ac, self.last_soc) {
+            (_, None) | (None, _) => "unknown",
+            (Some(true), Some(100)) => "full",
+            (Some(true), _) => "charging",
+            (Some(false), _) => "discharging",
+        };
+        match self.last_soc {
+            Some(c) => text.push_str(&format!("capacity={c}\n")),
+            None => text.push_str("capacity=unknown\n"),
+        }
+        text.push_str(&format!("voltage_uv={}\nstatus={status}\n", r.voltage_uv));
+        if status == "discharging" && r.rrt_min > 0 && r.rrt_min < RRT_MASK {
+            text.push_str(&format!("time_to_empty_min={}\n", r.rrt_min));
+        }
+        text.push_str(&format!(
+            "alert={}\nprofile_loaded={}\n",
+            u8::from(r.alert),
+            u8::from(r.profile_loaded)
+        ));
+        if let Some(limit) = max_design_uv {
+            text.push_str(&format!("voltage_max_design_uv={limit}\n"));
+        }
+        if self.above_design {
+            text.push_str("error=voltage above design maximum\n");
+        }
+        text
     }
 }

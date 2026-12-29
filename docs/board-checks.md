@@ -31,6 +31,30 @@ or terminal output reached the serial log. SSH was off. See the
   installed loader. The static Rust test captured backtraces and caught
   panics on two threads. Repeat with `scripts/pbp-status.py --test-runtime`.
 
+## Battery and external power
+
+On December 29 the installed image reported AC online, 100% charge
+and 4,815,950 to 4,873,290 µV across four readings. The CW2015
+reported version 0x70, mode 0x00 and config 0x18. The profile flag
+was clear. These are **gauge readings**. The presence of a battery,
+the bypass wiring and actual cell voltage cannot be determined
+from this remote check.
+
+The driver uses the CW2015's 305 µV per step, consistent with the
+[Linux gauge driver](https://github.com/torvalds/linux/blob/master/drivers/power/supply/cw2015_battery.c#L285-L308).
+The [pinned Pinebook Pro battery node](https://github.com/torvalds/linux/blob/666539eecdf4db623f5e3c3e55cf9f2dfad24aa4/arch/arm64/boot/dts/rockchip/rk3399-pinebook-pro.dts#L33-L39)
+specifies a maximum design voltage of 4,350,000 µV. The updated driver
+resolves the gauge's `monitored-battery` phandle and uses the original
+board value when older Pinebook Pro firmware lacks the link.
+
+`/scheme/power/battery` now includes `profile_loaded` and the design
+maximum when known. Above that maximum it reports unknown capacity
+and status, keeps the measured voltage and alert, and discards the
+cached charge estimate. It does not program a battery profile or
+control charging. Host tests replayed the first sample and verified
+the linked maximum in the pinned DTB. The physical laptop still
+runs the previous daemon.
+
 ## Power-key wake
 
 On December 29 the live DT identified an active-low power key on
@@ -99,7 +123,11 @@ elapsed time has been established on the board.
 
 ## One attended session
 
-1. Save any open work. Check the UART return path with a known-good
+1. Verify the power setup first. [PINE64's hardware guide](https://pine64.org/documentation/Pinebook_Pro/Guides/Caring/)
+   requires the battery to be disconnected when the bypass is in use.
+   Confirm whether a battery is fitted and investigate the high reading
+   before testing on battery power. Save any open work.
+   Check the UART return path with a known-good
    debug cable. Keep the USB Wi-Fi hotspot active. A working return
    path is particularly useful for early boot and suspend diagnostics.
 2. Have a spare bootable test SD card and a separate recovery card

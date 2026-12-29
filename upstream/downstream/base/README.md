@@ -313,6 +313,7 @@ Base `9aa20b1a39cdbc55b7db23a798ef16e97ea1a198`. [Replay manifest](series.json).
 | [306](306-virtio-pci-intx.patch) | Use PCI INTx for virtio devices without MSI-X (Codex) | e281e4448 |
 | [307](307-pcid-share-intx.patch) | Allow PCI functions on the same level-triggered line (Codex) | 1c063d206 |
 | [308](308-pmu-wake-timeout.patch) | Offer an additional timer wake source for RK3399 suspend (Codex) | 2252aa5d3 |
+| [309](309-battery-design-limit.patch) | Qualify charge readings against the monitored battery (Codex) | 8cc10a21e |
 
 ### Review note for 298
 
@@ -453,3 +454,20 @@ foreground check on a Pinebook Pro set the count from 0x5dc0 to
 0x50000 and CFG4 from 0 to 0x400. Independent reads confirmed both
 original values afterwards. No actual sleep was attempted. Timing
 and wake under TF-A still need an attended hardware test.
+
+### Review note for 309
+
+A Pinebook Pro on external power returned 100% at 4.82 to 4.87 V.
+Its device tree specifies 4.35 V. The CW2015 had UPDATE_FLG clear.
+This does not establish the state of the physical pack or wiring.
+
+Resolve the I2C gauge's monitored-battery link and use the original
+Pinebook Pro design limit if the link is absent there. Surface the
+voltage, profile flag and an error for readings above that limit.
+Discard the last charge estimate in this case. No profile is written.
+
+Verified the parser on the pinned Pinebook Pro DTB and with an
+unrelated second battery. Host I2C tests replayed the 4,815,950 uV
+sample, a configuration without UPDATE_FLG, valid discharge and
+recovery after a stale estimate. Cross-built for AArch64. The new
+daemon has not replaced the one on the machine.

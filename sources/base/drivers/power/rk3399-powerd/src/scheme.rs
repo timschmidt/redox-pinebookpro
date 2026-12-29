@@ -26,7 +26,7 @@ use syscall::flag::{MODE_DIR, MODE_FILE, O_ACCMODE, O_DIRECTORY, O_RDONLY, O_STA
 use syscall::schemev2::NewFdFlags;
 
 use crate::charger::DcCharger;
-use crate::cw2015::Cw2015;
+use crate::cw2015::{BatteryStatus, Cw2015};
 use crate::i2c::I2c;
 use crate::rk808::Rk808;
 use crate::backlight::Backlight;
@@ -43,6 +43,7 @@ pub struct Pmic {
 pub struct Gauge {
     pub i2c: I2c,
     pub chip: Cw2015,
+    pub max_design_uv: Option<u32>,
 }
 
 #[derive(Default)]
@@ -89,10 +90,7 @@ pub struct Hw {
     guard_checks: u64,
     battery: Cached,
     rtc: Cached,
-    soc_warned: bool,
-    /// Last state of charge in 0..=100; the gauge reports 255 for a while
-    /// after waking up.
-    last_soc: Option<u8>,
+    battery_status: BatteryStatus,
 }
 
 impl Hw {
@@ -120,8 +118,7 @@ impl Hw {
             dc,
             battery: Cached::default(),
             rtc: Cached::default(),
-            soc_warned: false,
-            last_soc: None,
+            battery_status: BatteryStatus::default(),
         }
     }
 
@@ -141,42 +138,12 @@ impl Hw {
         let Some(gauge) = self.gauge.as_ref() else {
             return Ok("status=unknown\nerror=no fuel gauge\n".to_string());
         };
-        let soc_warned = &mut self.soc_warned;
-        let last_soc = &mut self.last_soc;
-        self.battery.get(|| {
-            let mut s = String::new();
-            match gauge.chip.read(&gauge.i2c) {
-                Ok(r) => {
-                    if r.soc <= 100 {
-                        *last_soc = Some(r.soc);
-                    } else if !*soc_warned {
-                        // Like Linux, keep the previous value (if any).
-                        warn!("CW2015 reports invalid SoC {}%", r.soc);
-                        *soc_warned = true;
-                    }
-                    let capacity = *last_soc;
-                    let status = match ac {
-                        Some(true) if capacity == Some(100) => "full",
-                        Some(true) => "charging",
-                        Some(false) => "discharging",
-                        None => "unknown",
-                    };
-                    match capacity {
-                        Some(c) => s.push_str(&format!("capacity={c}\n")),
-                        None => s.push_str("capacity=unknown\n"),
-                    }
-                    s.push_str(&format!("voltage_uv={}\n", r.voltage_uv));
-                    s.push_str(&format!("status={status}\n"));
-                    if status == "discharging" && r.rrt_min > 0 && r.rrt_min < 0x1fff {
-                        s.push_str(&format!("time_to_empty_min={}\n", r.rrt_min));
-                    }
-                    s.push_str(&format!("alert={}\n", u8::from(r.alert)));
-                    Ok(s)
-                }
-                Err(err) => {
-                    warn!("battery: CW2015 read failed: {err}");
-                    Err(EIO)
-                }
+        let status = &mut self.battery_status;
+        self.battery.get(|| match gauge.chip.read(&gauge.i2c) {
+            Ok(r) => Ok(status.report(r, ac, gauge.max_design_uv)),
+            Err(err) => {
+                warn!("battery: CW2015 read failed: {err}");
+                Err(EIO)
             }
         })
     }

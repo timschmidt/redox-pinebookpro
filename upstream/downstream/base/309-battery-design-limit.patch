@@ -1,0 +1,221 @@
+diff --git a/drivers/power/rk3399-powerd/src/cw2015.rs b/drivers/power/rk3399-powerd/src/cw2015.rs
+index 3aed5c6394801de8a932be72c2e74021ae039291..4c9990a9e1cdc83f3f2e61275962b7384dec03c7 100644
+--- a/drivers/power/rk3399-powerd/src/cw2015.rs
++++ b/drivers/power/rk3399-powerd/src/cw2015.rs
+@@ -36,6 +36,7 @@ pub struct Reading {
+     /// Remaining run time in minutes as estimated by the gauge.
+     pub rrt_min: u16,
+     pub alert: bool,
++    pub profile_loaded: bool,
+ }
+ 
+ impl Cw2015 {
+@@ -99,6 +100,69 @@ impl Cw2015 {
+             soc: soc[0],
+             rrt_min: rrt & RRT_MASK,
+             alert: rrt & RRT_ALERT != 0,
++            profile_loaded: i2c.read_reg(self.addr, REG_CONFIG)? & CONFIG_UPDATE_FLG != 0,
+         })
+     }
+ }
++
++/// A gauge still responds when the system is externally powered. Its
++/// percentage alone cannot establish the presence of a charged pack.
++#[derive(Default)]
++pub struct BatteryStatus {
++    last_soc: Option<u8>,
++    invalid_soc: bool,
++    above_design: bool,
++}
++
++impl BatteryStatus {
++    pub fn report(&mut self, r: Reading, ac: Option<bool>, max_design_uv: Option<u32>) -> String {
++        let mut text = String::new();
++        if let Some(limit) = max_design_uv.filter(|&uv| r.voltage_uv > uv) {
++            if !self.above_design {
++                warn!(
++                    "CW2015 reports {} uV, exceeding the battery design maximum {limit} uV",
++                    r.voltage_uv
++                );
++            }
++            self.last_soc = None;
++            self.above_design = true;
++        } else {
++            self.above_design = false;
++            // The gauge can report 255 for a while after waking. Keep
++            // the last valid value only while voltage remains plausible.
++            if r.soc <= 100 {
++                self.last_soc = Some(r.soc);
++                self.invalid_soc = false;
++            } else if !self.invalid_soc {
++                warn!("CW2015 reports invalid SoC {}%", r.soc);
++                self.invalid_soc = true;
++            }
++        }
++        let status = match (ac, self.last_soc) {
++            (_, None) | (None, _) => "unknown",
++            (Some(true), Some(100)) => "full",
++            (Some(true), _) => "charging",
++            (Some(false), _) => "discharging",
++        };
++        match self.last_soc {
++            Some(c) => text.push_str(&format!("capacity={c}\n")),
++            None => text.push_str("capacity=unknown\n"),
++        }
++        text.push_str(&format!("voltage_uv={}\nstatus={status}\n", r.voltage_uv));
++        if status == "discharging" && r.rrt_min > 0 && r.rrt_min < RRT_MASK {
++            text.push_str(&format!("time_to_empty_min={}\n", r.rrt_min));
++        }
++        text.push_str(&format!(
++            "alert={}\nprofile_loaded={}\n",
++            u8::from(r.alert),
++            u8::from(r.profile_loaded)
++        ));
++        if let Some(limit) = max_design_uv {
++            text.push_str(&format!("voltage_max_design_uv={limit}\n"));
++        }
++        if self.above_design {
++            text.push_str("error=voltage above design maximum\n");
++        }
++        text
++    }
++}
+diff --git a/drivers/power/rk3399-powerd/src/dt.rs b/drivers/power/rk3399-powerd/src/dt.rs
+index 82a4a114b04407ceeb166ca2aca5a25d3ba0b509..4108da5e0b02c8e1c01ece52e2f32154058b5bbd 100644
+--- a/drivers/power/rk3399-powerd/src/dt.rs
++++ b/drivers/power/rk3399-powerd/src/dt.rs
+@@ -201,6 +201,24 @@ pub fn find_i2c_device(fdt: &Fdt<'_>, compatible: &[&str]) -> Option<I2cDevice>
+     None
+ }
+ 
++/// Use the battery linked to this gauge, not another battery in the tree.
++pub fn battery_max_design_uv(fdt: &Fdt<'_>, base: usize, addr: u8) -> Option<u32> {
++    let bus = fdt
++        .all_compatible(&["rockchip,rk3399-i2c"])
++        .find(|n| is_okay(n) && top_level_reg_addr(n) == Some(base))?;
++    let gauge = bus.children().iter().find(|n| {
++        is_okay(n)
++            && has_compatible(n, &["cellwise,cw2015"])
++            && prop_u32(n, "reg") == Some(u32::from(addr))
++    })?;
++    let phandle = prop_u32(&gauge, "monitored-battery")?;
++    let battery = find_by_phandle(fdt, phandle)?;
++    if !is_okay(&battery) || !has_compatible(&battery, &["simple-battery"]) {
++        return None;
++    }
++    prop_u32(&battery, "voltage-max-design-microvolt").filter(|&uv| uv > 0)
++}
++
+ /// A GPIO line.
+ #[derive(Clone, Copy, Debug)]
+ pub struct GpioLine {
+diff --git a/drivers/power/rk3399-powerd/src/main.rs b/drivers/power/rk3399-powerd/src/main.rs
+index 8ddab50aa009b7d07e2b707feef8034f3fbbe548..af68b2292d7244d87dff0edce492e6db567c7c76 100644
+--- a/drivers/power/rk3399-powerd/src/main.rs
++++ b/drivers/power/rk3399-powerd/src/main.rs
+@@ -261,8 +261,12 @@ fn daemon_main(daemon: daemon::Daemon) -> ! {
+     .and_then(|(bus, addr)| {
+         let i2c = setup_bus(&soc, &bus)?;
+         let chip = cw2015::Cw2015::new(addr);
++        // Older firmware can lack the battery link. The Pinebook Pro's
++        // simple-battery node specifies 4.35 V for the original pack.
++        let max_design_uv = dt::battery_max_design_uv(&fdt, bus.base, addr)
++            .or(is_pbp.then_some(4_350_000));
+         match chip.init(&i2c) {
+-            Ok(()) => Some(scheme::Gauge { i2c, chip }),
++            Ok(()) => Some(scheme::Gauge { i2c, chip, max_design_uv }),
+             Err(err) => {
+                 warn!("CW2015 at {}:{addr:#04x}: {err}", i2c.name());
+                 i2c.dump();
+diff --git a/drivers/power/rk3399-powerd/src/scheme.rs b/drivers/power/rk3399-powerd/src/scheme.rs
+index 04b3f947ce634a9ab94359666b6c99a7dd42f26d..55896c5ed467a5045198ff8fd4dcb000e9a63b5c 100644
+--- a/drivers/power/rk3399-powerd/src/scheme.rs
++++ b/drivers/power/rk3399-powerd/src/scheme.rs
+@@ -26,7 +26,7 @@ use syscall::flag::{MODE_DIR, MODE_FILE, O_ACCMODE, O_DIRECTORY, O_RDONLY, O_STA
+ use syscall::schemev2::NewFdFlags;
+ 
+ use crate::charger::DcCharger;
+-use crate::cw2015::Cw2015;
++use crate::cw2015::{BatteryStatus, Cw2015};
+ use crate::i2c::I2c;
+ use crate::rk808::Rk808;
+ use crate::backlight::Backlight;
+@@ -43,6 +43,7 @@ pub struct Pmic {
+ pub struct Gauge {
+     pub i2c: I2c,
+     pub chip: Cw2015,
++    pub max_design_uv: Option<u32>,
+ }
+ 
+ #[derive(Default)]
+@@ -89,10 +90,7 @@ pub struct Hw {
+     guard_checks: u64,
+     battery: Cached,
+     rtc: Cached,
+-    soc_warned: bool,
+-    /// Last state of charge in 0..=100; the gauge reports 255 for a while
+-    /// after waking up.
+-    last_soc: Option<u8>,
++    battery_status: BatteryStatus,
+ }
+ 
+ impl Hw {
+@@ -120,8 +118,7 @@ impl Hw {
+             dc,
+             battery: Cached::default(),
+             rtc: Cached::default(),
+-            soc_warned: false,
+-            last_soc: None,
++            battery_status: BatteryStatus::default(),
+         }
+     }
+ 
+@@ -141,42 +138,12 @@ impl Hw {
+         let Some(gauge) = self.gauge.as_ref() else {
+             return Ok("status=unknown\nerror=no fuel gauge\n".to_string());
+         };
+-        let soc_warned = &mut self.soc_warned;
+-        let last_soc = &mut self.last_soc;
+-        self.battery.get(|| {
+-            let mut s = String::new();
+-            match gauge.chip.read(&gauge.i2c) {
+-                Ok(r) => {
+-                    if r.soc <= 100 {
+-                        *last_soc = Some(r.soc);
+-                    } else if !*soc_warned {
+-                        // Like Linux, keep the previous value (if any).
+-                        warn!("CW2015 reports invalid SoC {}%", r.soc);
+-                        *soc_warned = true;
+-                    }
+-                    let capacity = *last_soc;
+-                    let status = match ac {
+-                        Some(true) if capacity == Some(100) => "full",
+-                        Some(true) => "charging",
+-                        Some(false) => "discharging",
+-                        None => "unknown",
+-                    };
+-                    match capacity {
+-                        Some(c) => s.push_str(&format!("capacity={c}\n")),
+-                        None => s.push_str("capacity=unknown\n"),
+-                    }
+-                    s.push_str(&format!("voltage_uv={}\n", r.voltage_uv));
+-                    s.push_str(&format!("status={status}\n"));
+-                    if status == "discharging" && r.rrt_min > 0 && r.rrt_min < 0x1fff {
+-                        s.push_str(&format!("time_to_empty_min={}\n", r.rrt_min));
+-                    }
+-                    s.push_str(&format!("alert={}\n", u8::from(r.alert)));
+-                    Ok(s)
+-                }
+-                Err(err) => {
+-                    warn!("battery: CW2015 read failed: {err}");
+-                    Err(EIO)
+-                }
++        let status = &mut self.battery_status;
++        self.battery.get(|| match gauge.chip.read(&gauge.i2c) {
++            Ok(r) => Ok(status.report(r, ac, gauge.max_design_uv)),
++            Err(err) => {
++                warn!("battery: CW2015 read failed: {err}");
++                Err(EIO)
+             }
+         })
+     }

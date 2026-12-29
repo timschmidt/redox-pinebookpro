@@ -201,6 +201,24 @@ pub fn find_i2c_device(fdt: &Fdt<'_>, compatible: &[&str]) -> Option<I2cDevice> 
     None
 }
 
+/// Use the battery linked to this gauge, not another battery in the tree.
+pub fn battery_max_design_uv(fdt: &Fdt<'_>, base: usize, addr: u8) -> Option<u32> {
+    let bus = fdt
+        .all_compatible(&["rockchip,rk3399-i2c"])
+        .find(|n| is_okay(n) && top_level_reg_addr(n) == Some(base))?;
+    let gauge = bus.children().iter().find(|n| {
+        is_okay(n)
+            && has_compatible(n, &["cellwise,cw2015"])
+            && prop_u32(n, "reg") == Some(u32::from(addr))
+    })?;
+    let phandle = prop_u32(&gauge, "monitored-battery")?;
+    let battery = find_by_phandle(fdt, phandle)?;
+    if !is_okay(&battery) || !has_compatible(&battery, &["simple-battery"]) {
+        return None;
+    }
+    prop_u32(&battery, "voltage-max-design-microvolt").filter(|&uv| uv > 0)
+}
+
 /// A GPIO line.
 #[derive(Clone, Copy, Debug)]
 pub struct GpioLine {
