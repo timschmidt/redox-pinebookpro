@@ -84,6 +84,18 @@ impl PciScheme {
     }
 }
 
+/// PciFunctionHandle::map_bar encodes MemoryType below the BAR index.
+/// Device memory must reach physmap as such for any BAR index.
+fn bar_memory_type(offset: u64) -> MemoryType {
+    match (offset >> (64 - 3 - 2)) & 0b11 {
+        0b00 => MemoryType::Writeback,
+        0b01 => MemoryType::Uncacheable,
+        0b10 => MemoryType::WriteCombining,
+        0b11 => MemoryType::DeviceMemory,
+        _ => unreachable!(),
+    }
+}
+
 impl SchemeSync for PciScheme {
     fn scheme_root(&mut self) -> Result<usize> {
         Ok(self.handles.insert(HandleWrapper {
@@ -389,14 +401,7 @@ impl SchemeSync for PciScheme {
         let _access = self.pcie.acquire(&self.tree)?;
         let bir = (offset >> (64 - 3)) as u8;
         // FIXME check consistent mapping type between mmap calls
-        let memory_type = match (offset >> (64 - 3 - 2)) & 0b11 {
-            // Make sure this stays in sync with the discriminants of MemoryType
-            0b00 => MemoryType::Writeback,
-            0b01 => MemoryType::Uncacheable,
-            0b10 => MemoryType::WriteCombining,
-            0b11 => MemoryType::Writeback,
-            _ => unreachable!(),
-        };
+        let memory_type = bar_memory_type(offset);
 
         let (bar, bar_size) = {
             match self.tree[&addr].inner.bars[bir as usize] {
@@ -533,6 +538,21 @@ fn serialize_response<T: serde::Serialize>(response: &T) -> Result<VecDeque<u8>>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bar_mapping_preserves_all_memory_attributes() {
+        for kind in [
+            MemoryType::Writeback,
+            MemoryType::Uncacheable,
+            MemoryType::WriteCombining,
+            MemoryType::DeviceMemory,
+        ] {
+            for bar in 0u64..6 {
+                let offset = (bar << 61) | ((kind as u64) << 59) | 0x1000;
+                assert_eq!(bar_memory_type(offset), kind);
+            }
+        }
+    }
 
     #[test]
     fn metadata_handles_do_not_claim_or_release_channels() {

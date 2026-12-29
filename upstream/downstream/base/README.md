@@ -377,6 +377,7 @@ Base `9aa20b1a39cdbc55b7db23a798ef16e97ea1a198`. [Replay manifest](series.json).
 | [370](370-ohci-phy-clock.patch) | Check the RK3399 USB2 clock before reading the controller (Codex) | f72b577bb |
 | [371](371-ohci-system-resume.patch) | Restore OHCI and EHCI before handling the first event after wake (Codex) | b89d22a5c |
 | [372](372-pci-dma-window.patch) | Reject stale PCI BAR mappings following a device power transition (Codex) | 86fd0eaf4 |
+| [373](373-pcid-device-memory.patch) | Preserve device memory attributes on PCI mappings (Codex) | f0dfe3900 |
 
 ### Review note for 298
 
@@ -1049,3 +1050,9 @@ This builds on the fallible config read and NVMe resume changes.
 Tests cover altered configuration and channel failure. An AArch64
 QEMU guest with a mounted NVMe root passed two EL3 suspend cycles
 and post-wake I/O.
+
+### Review note for 373
+
+Please review the matching of the map_bar offset to the physmap memory
+type. This changes only explicit DeviceMemory requests. All 17 pcid
+tests passed and the AArch64 Redox daemon cross-compiled.

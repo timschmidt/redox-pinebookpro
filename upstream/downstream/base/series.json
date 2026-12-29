@@ -1,6 +1,6 @@
 {
   "base": "9aa20b1a39cdbc55b7db23a798ef16e97ea1a198",
-  "tree": "8d6d52f551dc2710086ea9c6b62774e751162b14",
+  "tree": "07b0c1e57792147d5be7b4b1be180446af3d187f",
   "patches": [
     {
       "file": "001-hwd-only-start-pcid-when-the-device-tree-has-an-ecam-pci-host.patch",
@@ -2264,6 +2264,12 @@
       "file": "372-pci-dma-window.patch",
       "source": [
         "86fd0eaf4aba7e48d58b1d8269b10a6f9c454b3a"
+      ]
+    },
+    {
+      "file": "373-pcid-device-memory.patch",
+      "source": [
+        "f0dfe3900cb33d95f3789f9a7ee386b7920d41bd"
       ]
     }
   ]
