@@ -21,7 +21,7 @@ use redox_scheme::{CallerCtx, OpenResult};
 use scheme_utils::{FpathWriter, HandleMap};
 use syscall::data::Stat;
 use syscall::dirent::{DirEntry, DirentBuf, DirentKind};
-use syscall::error::{Error, Result, EACCES, EBADF, EINVAL, EIO, EISDIR, ENODEV, ENOENT, ENOTDIR};
+use syscall::error::{Error, Result, EACCES, EBADF, EBUSY, EINVAL, EIO, EISDIR, ENODEV, ENOENT, ENOTDIR};
 use syscall::flag::{MODE_DIR, MODE_FILE, O_ACCMODE, O_DIRECTORY, O_RDONLY, O_STAT, O_WRONLY};
 use syscall::schemev2::NewFdFlags;
 
@@ -276,12 +276,18 @@ impl Hw {
     /// system clock from the RTC afterwards (the CPU counters stop while
     /// suspended).
     fn suspend(&mut self, arg: &[u8]) -> Result<()> {
-        if !arg.starts_with(b"mem") {
-            return Err(Error::new(EINVAL));
+        let request = crate::wake::Request::parse(arg).ok_or(Error::new(EINVAL))?;
+        if crate::SUSPEND.get().is_none() {
+            return Err(Error::new(ENODEV));
         }
         let pmic = self.pmic.as_ref().ok_or(Error::new(ENODEV))?;
-        let rails_off = arg.split(|b| b.is_ascii_whitespace()).any(|w| w == b"rails-off");
-        let prepared = if rails_off {
+        let wake = self.wake.as_mut().ok_or(Error::new(ENODEV))?;
+        let armed = wake.arm(request.mode).map_err(|err| {
+            warn!("cannot arm power key: {err}");
+            Error::new(EIO)
+        })?;
+        info!("power key wake: {:?}, PMU falling edge", request.mode);
+        let prepared = if request.rails_off {
             pmic.chip.prepare_suspend_rails_off(&pmic.i2c)
         } else {
             pmic.chip.prepare_suspend(&pmic.i2c)
@@ -302,24 +308,26 @@ impl Hw {
             b.set(0);
             level
         });
-        if let Some(wake) = self.wake.as_mut() {
-            let mode = crate::wake::KeyMode::from_args(arg);
-            info!("power key wake: {mode:?}");
-            wake.arm(mode);
-        }
-        info!("suspending");
-        let result = crate::kernel_suspend(arg);
-        crate::note_resume();
-        if let Some(wake) = self.wake.as_mut() {
-            wake.disarm();
-        }
-        if let Some(display) = self.display.as_ref() {
-            display.restore();
+        let result = if armed.released() {
+            info!("suspending");
+            crate::kernel_suspend(request.kernel)
+        } else {
+            Err(std::io::Error::from_raw_os_error(EBUSY))
+        };
+        drop(armed);
+        if result.is_ok() {
+            crate::note_resume();
+            if let Some(display) = self.display.as_ref() {
+                display.restore();
+            }
         }
         if let (Some(b), Some(level)) = (self.backlight.as_ref(), brightness) {
             b.set(level);
         }
-        let pmic = self.pmic.as_ref().ok_or(Error::new(ENODEV))?;
+        result.map_err(|err| {
+            error!("suspend failed: {err}");
+            Error::new(err.raw_os_error().unwrap_or(EIO))
+        })?;
         match pmic.chip.read_time(&pmic.i2c) {
             Ok((dt, epoch)) => {
                 info!("resumed; RTC {dt}");
@@ -329,10 +337,7 @@ impl Hw {
         }
         self.rtc.invalidate();
         self.battery.invalidate();
-        result.map_err(|err| {
-            error!("suspend failed: {err}");
-            Error::new(err.raw_os_error().unwrap_or(EIO))
-        })
+        Ok(())
     }
 
     fn power_off(&mut self) -> Result<()> {

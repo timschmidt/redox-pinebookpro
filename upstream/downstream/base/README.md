@@ -306,6 +306,7 @@ Base `9aa20b1a39cdbc55b7db23a798ef16e97ea1a198`. [Replay manifest](series.json).
 | [299](299-standalone-target-flags.patch) | Keep Redoxer target flags for redox-slot (Codex) | 4c5029640 |
 | [300](300-optional-init-tools.patch) | Handle missing overlay and sync (Codex) | 008303fb4 |
 | [301](301-init-scheme-condition.patch) | Require a registered device before starting audiod (Codex) | eb1bc15eb |
+| [302](302-pmu-power-key-wake.patch) | Arm PMU wake on a low-going Pinebook Pro power key (Codex) | ae279e9a4 |
 
 ### Review note for 298
 
@@ -348,3 +349,18 @@ ordering for other architectures and late devices. This condition runs
 once at startup. QEMU skipped audiod with no hardware, and a temporary
 one-shot service conditioned on the existing sys scheme printed its
 marker. The physical audio path still needs a boot with these units.
+
+### Review note for 302
+
+Please review the RK3399 wake routing and suspend error handling.
+TF-A enables GPIO wake in CFG4 while entering sleep. GPIO0_A5 also
+has its own falling-edge enable in CFG1. Retain the GPIO bank IRQ,
+restore the original key bits and LED on return and check the key
+again immediately before requesting suspend.
+
+The foreground --check-wake command checks the live DT, leaves GPIO
+read-only and verifies CFG1 before and after. On the Pinebook Pro
+it returned 0x0 -> 0x20 -> 0x0 with no change to resume_count.
+Simulated register tests cover a held key, failed readback, all three
+GPIO modes, peer changes and preservation of existing enables. The
+actual wake from deep suspend still needs an attended test.

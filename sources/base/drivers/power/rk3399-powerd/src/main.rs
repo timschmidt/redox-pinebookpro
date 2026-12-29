@@ -1,6 +1,6 @@
 //! Pinebook Pro (Rockchip RK3399) power daemon.
 //!
-//! `rk3399-powerd [--no-set-clock]`
+//! `rk3399-powerd [--no-set-clock]` or `rk3399-powerd --check-wake`
 //!
 //! - Drives the rk3x I2C controllers by polling.
 //! - Reads the RK808 PMIC RTC at startup and sets the system clock from it
@@ -69,7 +69,39 @@ const PBP_DC_DET: dt::GpioLine = dt::GpioLine {
 const BUS_HZ: u64 = 100_000;
 
 fn main() {
+    if std::env::args_os().skip(1).any(|a| a == "--check-wake") {
+        if std::env::args_os().len() != 2 {
+            eprintln!("--check-wake must be used alone");
+            process::exit(2);
+        }
+        if let Err(err) = check_wake() {
+            eprintln!("rk3399-powerd: {err}");
+            process::exit(1);
+        }
+        return;
+    }
     daemon::Daemon::new(daemon_main);
+}
+
+fn has_power_key(keys: &[dt::GpioKey]) -> bool {
+    keys.iter().any(|key| {
+        key.input_type == dt::EV_KEY && key.code == keys::KEY_POWER
+            && key.line.bank == 0 && key.line.base == wake::GPIO0_BASE
+            && key.line.pin == wake::POWER_PIN && key.line.active_low
+    })
+}
+
+fn check_wake() -> Result<(), String> {
+    let dtb = dt::read_dtb().ok_or("missing device tree")?;
+    let fdt = Fdt::new_unaligned(&dtb).map_err(|err| format!("bad device tree: {err}"))?;
+    if !dt::machine_is(&fdt, RK3399_COMPATIBLE)
+        || !dt::machine_is(&fdt, PBP_COMPATIBLE)
+        || !has_power_key(&dt::find_gpio_keys(&fdt))
+    {
+        return Err("expected a Pinebook Pro with a GPIO0_A5 power key".into());
+    }
+    common::init();
+    wake::check()
 }
 
 fn exit_quietly(daemon: daemon::Daemon) -> ! {
@@ -275,10 +307,15 @@ fn daemon_main(daemon: daemon::Daemon) -> ! {
     };
 
     // Lid switch and power key.
-    let mut keys = keys::Keys::new(dt::find_gpio_keys(&fdt), &soc);
+    let gpio_keys = dt::find_gpio_keys(&fdt);
+    let power_key = has_power_key(&gpio_keys);
+    let mut keys = keys::Keys::new(gpio_keys, &soc);
 
     let mut power = scheme::PowerScheme::new(scheme::Hw::new(pmic, gauge, dc, tsadc, cpufreq, backlight));
-    if is_pbp {
+    if is_pbp && !power_key {
+        warn!("wake: GPIO0_A5 power key missing in device tree, disabling suspend");
+    }
+    if is_pbp && power_key {
         power.init_suspend(
             display::Display::new()
                 .inspect_err(|err| warn!("display: {err}"))

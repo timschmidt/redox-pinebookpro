@@ -40,8 +40,11 @@ class BoardStatus(unittest.TestCase):
         args = ("10.42.0.139", "10.42.0.1", 24000, "tag")
         cases = [STATUS["command"](*args)]
         for name in STATUS["EXPECTED"].keys() - {"status"}:
-            test = STATUS["test_command"](*args, b"staged", name)
-            self.assertIn(hashlib.sha256(b"staged").hexdigest().encode(), test)
+            staged = b"--check-wake PBP_WAKE_OK" if name == "wake" else b"staged"
+            test = STATUS["test_command"](*args, staged, name)
+            self.assertIn(hashlib.sha256(staged).hexdigest().encode(), test)
+            if name == "wake":
+                self.assertIn(b"run([p,'--check-wake']", test)
             cases.append(test)
         with self.assertRaises(ValueError):
             STATUS["test_command"](*args, b"staged", "unknown")
@@ -51,3 +54,8 @@ class BoardStatus(unittest.TestCase):
             self.assertEqual(len(cmd.splitlines()), 1)
             program = cmd.split(b'python3 -c "', 1)[1].removesuffix(b'"\r')
             compile(program, "<board>", "exec")
+
+    def test_older_daemons_cannot_start_during_wake_check(self):
+        for old in (b"old powerd", b"--check-wake", b"PBP_WAKE_OK"):
+            with self.assertRaises(ValueError):
+                STATUS["test_command"]("10.42.0.139", "10.42.0.1", 24000, "tag", old, "wake")

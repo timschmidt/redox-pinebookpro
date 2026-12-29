@@ -31,6 +31,43 @@ or terminal output reached the serial log. SSH was off. See the
   installed loader. The static Rust test captured backtraces and caught
   panics on two threads. Repeat with `scripts/pbp-status.py --test-runtime`.
 
+## Power-key wake
+
+On December 29 the live DT identified an active-low power key on
+GPIO0_A5. The GPIO data direction bit was clear (input) and the
+released pin read high. The PMU falling-edge enable was clear.
+The [RK3399 TRM, part 1, pp. 497–499](https://opensource.rock-chips.com/images/e/ee/Rockchip_RK3399TRM_V1.4_Part1-20170408.pdf#page=497)
+describes the individual edges in CFG0–3 and the group enables in CFG4.
+[TF-A v2.16.0](https://github.com/ARM-software/arm-trusted-firmware/blob/v2.16.0/plat/rockchip/rk3399/drivers/pmu/pmu.c#L887)
+sets the GPIO group bit before entering sleep. Its resume path clears
+the status and CFG4, so reading them later cannot tell us what woke
+the machine.
+
+The [foreground check](../README.md#serial-input-with-wi-fi-replies)
+runs `rk3399-powerd --check-wake` only. Keep the key released and avoid
+concurrent suspend requests. It maps GPIO read-only and saves, sets,
+reads back and restores bit 5 of PMU_WAKEUP_CFG1 at 0xff310004. It never
+enters sleep or starts a daemon. Observed with kernel db9e0ba and driver
+source ae279e9a on the installed system
+
+```text
+0:PBP_WAKE_OK PMU_WAKEUP_CFG1 0x0 -> 0x20 -> 0x0
+rk3399-powerd f9e2bf938bd53572cd92497d8797488c365a65c72c7c9ecea76cdd1c6820b27f
+```
+
+Independent register reads confirmed CFG1 returned to zero and
+`resume_count` stayed at zero. This checks the awake register path.
+Whether the input reaches the PMU with pads clamped in sleep remains
+an open question. The driver keeps the GPIO bank interrupt enabled
+during a suspend attempt and restores both routes on return.
+
+Run the host regression without hardware using
+
+```sh
+rustc --edition=2021 --test tests/rk3399_wake.rs -o /tmp/pbp-wake
+/tmp/pbp-wake
+```
+
 ## One attended session
 
 1. Save any open work. Check the UART return path with a known-good

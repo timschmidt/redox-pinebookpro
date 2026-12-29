@@ -22,6 +22,7 @@ EXPECTED = {
     "static": b"0:Name: ",
     "dynamic": b"0:Name: ",
     "unwind": b"0:PBP_UNWIND_OK",
+    "wake": b"0:PBP_WAKE_OK PMU_WAKEUP_CFG1 ",
 }
 
 CHECKS = """uname -a; uptime; lscpu | head -12; lsusb; redox-slot status; redox-slot boot-ls redox; lsblk;
@@ -53,7 +54,10 @@ def test_command(board, host, port, marker, data, name):
     if name not in EXPECTED or name == "status" or not data:
         raise ValueError("Expected a known, nonempty diagnostic")
     digest = hashlib.sha256(data).hexdigest()
-    argv = "[p,p+'.data']" if name == "profiled" else "[p]"
+    argv = {"profiled": "[p,p+'.data']", "wake": "[p,'--check-wake']"}.get(name, "[p]")
+    # Older daemons ignore unrecognised options and enter normal startup.
+    if name == "wake" and not (b"--check-wake" in data and b"PBP_WAKE_OK" in data):
+        raise ValueError("Build rk3399-powerd with --check-wake support first")
     test = (
         "import socket,sys,os,hashlib,tempfile,subprocess;"
         "s=socket.socket();"
@@ -132,6 +136,8 @@ if __name__ == "__main__":
                         help="test staged profiled in a temporary directory on a non-profiling kernel")
     tests.add_argument("--test-runtime", action="store_true",
                        help="build and run temporary program header and unwinding tests")
+    tests.add_argument("--test-wake", action="store_true",
+                       help="arm, read back and restore the power-key wake bit without sleeping")
     args = parser.parse_args()
     endpoint = args.board, args.host, args.fifo
     try:
@@ -146,6 +152,11 @@ if __name__ == "__main__":
         elif args.test_profiled:
             path = args.redox / "recipes/core/profiled/target/aarch64-unknown-redox/stage/usr/bin/profiled"
             print(query(*endpoint, "profiled", path.read_bytes()), end="")
+        elif args.test_wake:
+            path = args.redox.resolve().parent / ".build/redox-cargo-target/aarch64-unknown-redox/release/rk3399-powerd"
+            data = path.read_bytes()
+            print(query(*endpoint, "wake", data), end="")
+            print("rk3399-powerd", hashlib.sha256(data).hexdigest())
         else:
             print(query(*endpoint), end="")
     except (OSError, ValueError) as error:

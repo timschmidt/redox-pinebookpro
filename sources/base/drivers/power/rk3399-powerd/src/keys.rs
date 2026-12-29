@@ -9,7 +9,7 @@ use crate::soc::Soc;
 
 const GPIO_EXT_PORTA: usize = 0x50;
 /// linux,code values (input-event-codes.h).
-const KEY_POWER: u32 = 116;
+pub const KEY_POWER: u32 = 116;
 const SW_LID: u32 = 0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
