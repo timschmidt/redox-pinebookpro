@@ -123,7 +123,7 @@ Use a fresh, unmodified test image with the build's default login.
 
 ```sh
 profile=minimal  # or desktop or full
-python3 scripts/test-redox-qemu.py --cpus 6 \
+python3 scripts/test-redox-qemu.py --cpus 6 --package-test \
     --firmware /usr/share/edk2/aarch64/QEMU_EFI.silent.fd \
     --image "redox/build/aarch64/$profile/harddrive.img" \
     --output ".build/qemu-$profile"
@@ -131,7 +131,9 @@ python3 scripts/test-redox-qemu.py --cpus 6 \
 
 The runner uses a temporary disk overlay, boots through UEFI on QEMU
 `virt` and checks six online CPUs, the secondary CPUs' interrupt and
-timer self-tests, serial login, `uname` and a timed sleep. See
+timer self-tests, serial login, `uname` and a timed sleep. The optional
+`--package-test` records the guest's `pkg list` output. When present,
+`scripts/record-images.py` compares it with the installer log. See
 `result.json`, `serial.log` and `qemu.log` in the output directory.
 The test also rejects crash dumps, failed units, missing daemon readiness
 notifications and unexpected interrupts. Use `--gic-version 2` for the
@@ -175,7 +177,7 @@ The Pinebook Pro uses the device-tree path.
 ### Check the installed files and runtime
 
 With Cargo, `sfdisk` and mtools installed, compare the image's EFI loader,
-kernel, initfs, libc, filesystem server, slot tool, board drivers and audio
+kernel, initfs, libc, filesystem server, package manager, slot tool, board drivers and audio
 service with the staged recipe outputs. This reads the original disk
 image without mounting it. Omit `--runtime-copy` for just the comparison.
 The optional copy needs an unused path and enough space for another image.

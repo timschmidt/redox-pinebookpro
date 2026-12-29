@@ -13,6 +13,24 @@ selected_packages = recorder["selected_packages"]
 
 
 class BootReports(unittest.TestCase):
+    def test_package_inventory_requires_bounded_contiguous_unique_rows(self):
+        inventory = runner["package_inventory"]
+        serial = (b"1: echoed\nPBP_PACKAGES\n1: base\n2: kernel\n3: pkgutils\n"
+                  b"4: relibc\n5: lib.dev\nPBP_PACKAGES_END\n6: unrelated\n")
+        names = ["base", "kernel", "lib.dev", "pkgutils", "relibc"]
+        self.assertEqual(inventory(serial), names)
+        for invalid in (serial * 2, serial.split(b"PBP_PACKAGES_END")[0],
+                        serial.replace(b"3: pkgutils", b"3: fake"),
+                        serial.replace(b"2: kernel\n", b""),
+                        serial.replace(b"lib.dev", b"kernel"),
+                        serial.replace(b"3: ", b"2: ")):
+            self.assertIsNone(inventory(invalid))
+        compare = recorder["compare_inventory"]
+        compare("minimal", set(names), names)
+        for entries in (names[:-1], names + ["surprise"], names + ["relibc"]):
+            with self.assertRaisesRegex(ValueError, "pkg list differs"):
+                compare("minimal", set(names), entries)
+
     def test_shared_intx_needs_two_different_routes_to_the_same_line(self):
         peers = runner["shared_peers"]
         slots = dict(blk=5, gpu=1, net=2)

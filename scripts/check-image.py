@@ -23,6 +23,7 @@ FILES = {
     ],
     "bootloader": ["usr/lib/boot/bootloader.efi"],
     "kernel": ["usr/lib/boot/kernel"],
+    "pkgutils": ["usr/bin/pkg"],
     "redoxfs": ["usr/bin/redoxfs"],
     "relibc": ["usr/lib/libc.so"],
 }

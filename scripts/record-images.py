@@ -29,6 +29,14 @@ def selected_packages(log, profile):
     return packages
 
 
+def compare_inventory(profile, selected, installed):
+    if sorted(selected) != installed:
+        missing = sorted(selected.difference(installed))
+        extra = sorted(set(installed).difference(selected))
+        raise ValueError(f"{profile}: pkg list differs from installer "
+                         f"(missing {missing}, unexpected {extra})")
+
+
 def image_info(redox, evidence, profile):
     image = redox / "build/aarch64" / profile / "harddrive.img"
     report = json.loads((evidence / profile / "result.json").read_text())
@@ -38,8 +46,12 @@ def image_info(redox, evidence, profile):
         raise ValueError(f"{profile}: expected a matching six-CPU NVMe smoke test")
     log = (evidence / f"{profile}.log").read_text(errors="replace")
     packages = selected_packages(log, profile)
-    return dict(bytes=image.stat().st_size, sha256=report["image_sha256"],
-                packages=len(packages), boot_utc=report["time_utc"]), packages
+    image_info = dict(bytes=image.stat().st_size, sha256=report["image_sha256"],
+                      packages=len(packages), boot_utc=report["time_utc"])
+    if report.get("installed_packages") is not None:
+        compare_inventory(profile, packages, report["installed_packages"])
+        image_info["guest_inventory_verified"] = True
+    return image_info, packages
 
 
 def capture(redox, profile, image, packages):

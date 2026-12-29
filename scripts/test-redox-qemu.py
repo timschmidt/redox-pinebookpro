@@ -17,6 +17,22 @@ ROOT = Path(__file__).resolve().parent.parent
 PARK_CYCLES = 2
 
 
+def package_inventory(serial):
+    """Read just the numbered rows emitted by pkg list between shell markers."""
+    start = b"\nPBP_PACKAGES\n"
+    end = b"\nPBP_PACKAGES_END\n"
+    if serial.count(start) != 1 or serial.count(end) != 1:
+        return None
+    block, found, _ = serial.split(start)[1].partition(end)
+    rows = re.findall(rb"^(\d+): ([a-zA-Z0-9_.+-]+)$", block, re.MULTILINE)
+    names = [name.decode("ascii") for _, name in rows]
+    if (not found or [int(n) for n, _ in rows] != list(range(1, len(names) + 1))
+            or len(names) != len(set(names))
+            or not {"base", "kernel", "pkgutils", "relibc"} <= set(names)):
+        return None
+    return sorted(names)
+
+
 def park_verified(serial, cpus):
     """Each PSCI round trip must restore every AP and leave the system awake."""
     counts = re.findall(rb"suspend: park-test: (\d+) of (\d+) CPUs restarted", serial)
@@ -107,6 +123,8 @@ def main():
                        help="also check the C and Rust probes installed by check-image.py --runtime-copy")
     probe.add_argument("--park-test", action="store_true",
                        help="park and restart all secondary CPUs twice without suspending the system")
+    probe.add_argument("--package-test", action="store_true",
+                       help="read the installed package inventory using the guest's pkg command")
     args = parser.parse_args()
     if not args.image.is_file() or not args.firmware.is_file():
         parser.error("image and firmware must exist")
@@ -188,6 +206,9 @@ def main():
                         if args.park_test:
                             prefix = (b"printf park-test > /scheme/sys/suspend && " * PARK_CYCLES
                                       + b"printf '%s_%s\\n' PBP RESUMES && cat /scheme/sys/resume_count && ")
+                        if args.package_test:
+                            prefix = (b"printf '%s_%s\\n' PBP PACKAGES && pkg --yes list && "
+                                      b"printf '%s_%s\\n' PBP PACKAGES_END && ")
                         send(early + prefix + b"uname -a && sleep 2 && printf '%s_%s\\n' PBP SHELL_OK\r")
                     command_time = time.monotonic()
                     stage = "shell-command"
@@ -255,6 +276,9 @@ def main():
         limitations.append("Missing device-tree hardware discovery.")
     if args.park_test and not park_verified(clean, args.cpus):
         limitations.append("Incomplete CPU parking or an unexpected system suspend.")
+    packages = package_inventory(clean) if args.package_test else None
+    if args.package_test and packages is None:
+        limitations.append("Missing or incomplete guest package inventory.")
     if limitations:
         success = False
     if b"MSI-X is not implemented on this architecture" in data:
@@ -287,6 +311,7 @@ def main():
         "status": "passed" if success else "failed",
         "test": ("static userspace yield/register probe" if args.yield_probe else
                  "two CPU park/restart cycles, resume count, uname and timed sleep" if args.park_test else
+                 "installed package list, uname and timed sleep" if args.package_test else
                  "static and dynamic headers, unwinding, uname and timed sleep" if args.runtime_probe else
                  "uname and timed sleep"),
         "last_stage": stage,
@@ -294,6 +319,7 @@ def main():
         "serial_login_and_sleep_verified": success and not args.yield_probe,
         "userspace_yield_probe_verified": success and args.yield_probe,
         "runtime_probe_verified": success and args.runtime_probe,
+        "installed_packages": packages,
         "cpu_park_cycles_verified": PARK_CYCLES if success and args.park_test else 0,
         "gicv3_initialized": gic_initialized,
         "virtual_timer_initialized": timer_initialized,
