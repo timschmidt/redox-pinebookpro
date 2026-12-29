@@ -2,5 +2,6 @@
 # build instructions: https://github.com/ebiggers/libdeflate#building
 [source]
 tar = "https://github.com/ebiggers/libdeflate/releases/download/v1.25/libdeflate-1.25.tar.gz"
+blake3 = "d829c9bad4a47e6085830ae7eff244c91e83e9bfa9e7162801f4c1cd082b666d"
 [build]
 template = "cmake"

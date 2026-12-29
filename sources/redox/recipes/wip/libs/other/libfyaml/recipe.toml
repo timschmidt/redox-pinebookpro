@@ -1,6 +1,7 @@
 
 [source]
 tar = "https://github.com/pantoniou/libfyaml/releases/download/v0.9.6/libfyaml-0.9.6.tar.gz"
+blake3 = "18c2deb847c782bcccaabd18bed64a6ad7ab9f900794913bd3b0435b2ddf6112"
 patches = [
     "redox.patch"
 ]

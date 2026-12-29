@@ -3,6 +3,7 @@
 # all build options: https://gitlab.gnome.org/GNOME/gimp/-/blob/master/meson_options.txt?ref_type=heads
 [source]
 tar = "https://download.gimp.org/gimp/v3.2/gimp-3.2.4.tar.xz"
+blake3 = "0c0a60060673cb3f76ebd5cd05b6d9e83db6e861a5c63e4e66a7af9f338cd1f0"
 patches = [
     "redox.patch"
 ]

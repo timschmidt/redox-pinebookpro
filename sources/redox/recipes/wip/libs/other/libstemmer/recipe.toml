@@ -1,6 +1,7 @@
 
 [source]
 tar = "https://snowballstem.org/dist/libstemmer_c-3.1.1.tar.gz"
+blake3 = "755c61e7c481139d0d3214471867c58636a6095908478211206558f0a32c4dd0"
 
 [build]
 template = "custom"

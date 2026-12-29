@@ -1,5 +1,6 @@
 [source]
 tar = "https://download.netsurf-browser.org/libs/releases/libnsgif-1.0.0-src.tar.gz"
+blake3 = "92452f0d774f84b3f0562ce7257f91264cf92d52513534729a6d4a2f5f90cae3"
 
 [build]
 template = "custom"

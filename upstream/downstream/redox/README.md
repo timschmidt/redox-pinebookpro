@@ -123,3 +123,13 @@ Base `f71658dfca2b978bee55a4c19d95ab926a948c21`. [Replay manifest](series.json).
 | [116](116-config-aarch64-pinebookpro-minimal-toml.patch) | config/aarch64/pinebookpro/minimal.toml | 74474eed3, c54b986d6, 57fac8bb7 |
 | [117](117-config-aarch64-pinebookpro-desktop-toml.patch) | config/aarch64/pinebookpro/desktop.toml | c54b986d6, 57fac8bb7 |
 | [118](118-config-aarch64-pinebookpro-full-toml.patch) | config/aarch64/pinebookpro/full.toml | 488ba1584, a64d42d71, a42dd50a2, 89cb58128, 355f1dde3, f915962d6, bcc1646e9, 0a4150beb, 9509d2c92, 27e7e1e36, 0d50b31fc, 7b54a91ed, b27432d11, 50de8bee5, 7b6213d6d, 6fea66e32, e7ede1e63, 26050943e, 6b5dc6bc4, 57e378f87, 7ca8e1b3c, 396ddea31, 382e69332, a8ac7f858, b26ba4174, 73cb9015b, 97548ad51, afd9fb107, 1fec291f9, 31ad25f56, a56b49e2d, 48e3913b8, 585f4d1aa, ea0615c01, 78178108e, efa260cf9, 768da1ef1, adca394d3, 57f98f342, 17ee27e05, 6046cc30f, f0d9b1a7f, a169b872f, cc4ecbf3e, 7fb58b6d9, a443b3598, 2acb75172, c53fa4c42, bee91bc35, 1f65d2d16, 0659df66d, ef1a7a7c1, 790d028dd, 74611eb67, 059fd152b, 1ae4f4005, 2bb0a7d06, 00a8f26c9, 643ce7fac, 0bbf61df3, 05c38e117, 06bd72dc2, 8c7d70214, 6acf272be, 249e176b0, 1b2ade127, e1ccc7b8c, 06cdf27a5, 4e0a13d22, 380bf0f82 |
+| [119](119-archive-checksums.patch) | Pin full-profile archive inputs (Codex) | f07cbfe9c |
+
+### Review note for 119
+
+Cookbook reads `source.blake3`. The bash-completion 2.17.0 release archive
+matches the existing value under the ignored `b3sum` key. The other 33
+values fingerprint the cached tarballs used by the development build,
+including build dependencies. They detect changed downloads. They do
+not establish independent upstream authenticity. Review any mismatch
+against the versioned URL and project release before changing a digest.

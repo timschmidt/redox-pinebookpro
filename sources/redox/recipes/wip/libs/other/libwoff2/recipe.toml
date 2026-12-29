@@ -1,6 +1,7 @@
 #TODO not compiled or tested
 [source]
 tar = "https://github.com/google/woff2/archive/refs/tags/v1.0.2.tar.gz"
+blake3 = "dd53403ff594812edfba056dbbb6b51b1194097e3911b2a4086167b8e57772c8"
 [build]
 template = "cmake"
 dependencies = [

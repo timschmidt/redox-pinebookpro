@@ -1,0 +1,399 @@
+diff --git a/recipes/dev/jq/recipe.toml b/recipes/dev/jq/recipe.toml
+index 22ac451798678f26a12feb0c45892c987bfe7d06..decb412f3529a924bc3fc7a7b8d865e8db830ed9 100644
+--- a/recipes/dev/jq/recipe.toml
++++ b/recipes/dev/jq/recipe.toml
+@@ -4,5 +4,6 @@ description = "Command-line JSON processor"
+ #TODO undefined reference
+ [source]
+ tar = "https://github.com/jqlang/jq/releases/download/jq-1.8.1/jq-1.8.1.tar.gz"
++blake3 = "9cd38d1bbee1edf69145fb22032b12eccc49cda2741d3bc8b6c1eb9d7d10ff1e"
+ [build]
+ template = "configure"
+diff --git a/recipes/libs/mpc/recipe.toml b/recipes/libs/mpc/recipe.toml
+index 6e01de89e545b4d826aaaaa3a290224466122129..8edeb28f6f1c75e91918e883856ff66c0dd84be5 100644
+--- a/recipes/libs/mpc/recipe.toml
++++ b/recipes/libs/mpc/recipe.toml
+@@ -6,6 +6,7 @@ description = "GNU library for arbitrary-precision complex math"
+ 
+ [source]
+ tar = "https://ftp.gnu.org/gnu/mpc/mpc-1.3.1.tar.gz"
++blake3 = "86d083c43c08e98d4470c006a01e0df727c8ff56ddd2956b170566ba8c9a46de"
+ script = """
+ autotools_recursive_regenerate
+ """
+diff --git a/recipes/net/nginx/recipe.toml b/recipes/net/nginx/recipe.toml
+index 75980408e49a401166bf1169cf3f3fb18e045a5e..094bc1dce88a812b861d7f79cabbb1e2f1295e4c 100644
+--- a/recipes/net/nginx/recipe.toml
++++ b/recipes/net/nginx/recipe.toml
+@@ -4,6 +4,7 @@ description = "Web server with cache and proxy abilities"
+ #TODO FastCGI not working
+ [source]
+ tar = "https://nginx.org/download/nginx-1.28.0.tar.gz"
++blake3 = "67d15979c8c7ac9d9ebf253d836f97469f974fb647f50e51d4af2e9d7dfb3c30"
+ patches = [
+     "redox.patch"
+ ]
+diff --git a/recipes/terminal/bash-completion/recipe.toml b/recipes/terminal/bash-completion/recipe.toml
+index 581f5364f7c279ee0c1a8ec3f691bb57428aa405..022f64674d65fa11b0d76b05d4781b0bbc2dd616 100644
+--- a/recipes/terminal/bash-completion/recipe.toml
++++ b/recipes/terminal/bash-completion/recipe.toml
+@@ -1,6 +1,6 @@
+ [source]
+ tar = "https://github.com/scop/bash-completion/releases/download/2.17.0/bash-completion-2.17.0.tar.xz"
+-b3sum = "5d6725f3baea16467f9a360dde24fb1b9ed1cd3c4e9eb7a3b959d94864a98429"
++blake3 = "5d6725f3baea16467f9a360dde24fb1b9ed1cd3c4e9eb7a3b959d94864a98429"
+ 
+ [build]
+ template = "configure"
+diff --git a/recipes/tests/iperf3/recipe.toml b/recipes/tests/iperf3/recipe.toml
+index 0ccf6453abae2d6944b70c500724bd3a4d7e008e..683f6cef7f110e666c748edc181d0ee98deb49fa 100644
+--- a/recipes/tests/iperf3/recipe.toml
++++ b/recipes/tests/iperf3/recipe.toml
+@@ -3,6 +3,7 @@ description = "Multifunctional network performance testing tool"
+ 
+ [source]
+ tar = "https://downloads.es.net/pub/iperf/iperf-3.20.tar.gz"
++blake3 = "e934c953b674bd8bfa1bb5046c388ea3edd374ce14375fd2ce6f9bb3d2ff5d55"
+ 
+ [build]
+ template = "configure"
+diff --git a/recipes/wip/data/poppler-data/recipe.toml b/recipes/wip/data/poppler-data/recipe.toml
+index 9ff376f199b34faf2ae2ea0b7859606a4adb78ac..0ef2a9595af1b2674b2cd0d59e2a26657fbee62c 100644
+--- a/recipes/wip/data/poppler-data/recipe.toml
++++ b/recipes/wip/data/poppler-data/recipe.toml
+@@ -1,5 +1,6 @@
+ #TODO missing script for gnu make
+ [source]
+ tar = "https://poppler.freedesktop.org/poppler-data-0.4.12.tar.gz"
++blake3 = "99ed0902cb041898089ee666e6ae806e953da6d5672081df942a6dfd54f34e33"
+ [build]
+ template = "cmake"
+diff --git a/recipes/wip/demos/mesa-demos/recipe.toml b/recipes/wip/demos/mesa-demos/recipe.toml
+index dfc9bbdb2ac23e741f016c29befc8dc49b493999..ccbb4182eed19bbde0bc22e66a5ba4a54e71c350 100644
+--- a/recipes/wip/demos/mesa-demos/recipe.toml
++++ b/recipes/wip/demos/mesa-demos/recipe.toml
+@@ -1,5 +1,6 @@
+ [source]
+ tar = "https://archive.mesa3d.org/demos/mesa-demos-9.0.0.tar.xz"
++blake3 = "eef628aebdaa65d3bb1078bb6d6bdd7685c41fb67674e7f7b0e1e15f10433240"
+ # redox.patch adds an EGLUT backend for Orbital (eglut_orbital.c): Mesa's
+ # Redox EGL platform renders into an Orbital window given its fd.
+ patches = [
+diff --git a/recipes/wip/dev/ide/geany/recipe.toml b/recipes/wip/dev/ide/geany/recipe.toml
+index def11e95c7929a37dd33ad6e8d85fb7eea74ec63..49331847c01e53c823e6eb0d648982b59eb3fea7 100644
+--- a/recipes/wip/dev/ide/geany/recipe.toml
++++ b/recipes/wip/dev/ide/geany/recipe.toml
+@@ -2,6 +2,7 @@
+ # build instructions: https://github.com/geany/geany#installation-from-sources
+ [source]
+ tar = "https://download.geany.org/geany-2.1.tar.bz2"
++blake3 = "9cb800cb69a17e18285713317fe6ec8965cc3b9f53dc7692b3c91e3799b7eeaf"
+ [build]
+ template = "custom"
+ dependencies = [
+diff --git a/recipes/wip/dev/python/python3-setuptools/recipe.toml b/recipes/wip/dev/python/python3-setuptools/recipe.toml
+index e3d8cce8633236298880de8230ffa3926d07ef3e..07b5665a62501d07f9b1a914309277c9ada902ab 100644
+--- a/recipes/wip/dev/python/python3-setuptools/recipe.toml
++++ b/recipes/wip/dev/python/python3-setuptools/recipe.toml
+@@ -2,6 +2,7 @@
+ # The sdist: a git checkout lacks the generated setuptools.egg-info that
+ # registers its commands (pip failed with "invalid command 'dist_info'").
+ tar = "https://files.pythonhosted.org/packages/source/s/setuptools/setuptools-83.0.0.tar.gz"
++blake3 = "128f7d76a6f244cdc93bb77c9d96250658cd1b9cf12a1e6019cd023c5b15a225"
+ 
+ [build]
+ template = "python"
+diff --git a/recipes/wip/files/tree/recipe.toml b/recipes/wip/files/tree/recipe.toml
+index 21c3377f6963c8e245f98ef47a5220e705340c2c..bf252da167f57f1c87dde21a07d05dbe301f5472 100644
+--- a/recipes/wip/files/tree/recipe.toml
++++ b/recipes/wip/files/tree/recipe.toml
+@@ -1,6 +1,7 @@
+ # Tested on the Pinebook Pro (aarch64).
+ [source]
+ tar = "https://gitlab.com/OldManProgrammer/unix-tree/-/archive/2.3.2/unix-tree-2.3.2.tar.bz2"
++blake3 = "83f69770304eb35d065ee8db52aebcb8d149c5ab6b39ac8d9bb76d5d72a598da"
+ [build]
+ template = "custom"
+ script = """
+diff --git a/recipes/wip/gnome/gimp/recipe.toml b/recipes/wip/gnome/gimp/recipe.toml
+index b5e99475a9b4a1cdbb297562f70f18474ca29864..e42a8b58d55e6e2c798f9f2e4a0b4c9167b485aa 100644
+--- a/recipes/wip/gnome/gimp/recipe.toml
++++ b/recipes/wip/gnome/gimp/recipe.toml
+@@ -3,6 +3,7 @@
+ # all build options: https://gitlab.gnome.org/GNOME/gimp/-/blob/master/meson_options.txt?ref_type=heads
+ [source]
+ tar = "https://download.gimp.org/gimp/v3.2/gimp-3.2.4.tar.xz"
++blake3 = "0c0a60060673cb3f76ebd5cd05b6d9e83db6e861a5c63e4e66a7af9f338cd1f0"
+ patches = [
+     "redox.patch"
+ ]
+diff --git a/recipes/wip/gnome/hitori/recipe.toml b/recipes/wip/gnome/hitori/recipe.toml
+index dd67926c537ebd0e09a716f2783054e2d926f0b5..1dbfce6cbecc5102bfa50acd7b119217aa65814e 100644
+--- a/recipes/wip/gnome/hitori/recipe.toml
++++ b/recipes/wip/gnome/hitori/recipe.toml
+@@ -1,6 +1,7 @@
+ #TODO test
+ [source]
+ tar = "https://download.gnome.org/sources/hitori/44/hitori-44.0.tar.xz"
++blake3 = "bb40dc28ac01883aa2a8fce31465b41406ba7eb143f22be472e06e9f35f113a1"
+ script = """
+ # The help pages need itstool on the build machine; Redox has no help viewer.
+ sed -i "/subdir('help')/d" meson.build
+diff --git a/recipes/wip/libs/gnome/gegl/recipe.toml b/recipes/wip/libs/gnome/gegl/recipe.toml
+index 0df9c929cfdecaad6b978a2ac6aa889cf10a7fa0..829c5bc94908c2fc2242f3760fd8e39616f3189a 100644
+--- a/recipes/wip/libs/gnome/gegl/recipe.toml
++++ b/recipes/wip/libs/gnome/gegl/recipe.toml
+@@ -2,6 +2,7 @@
+ # build instructions: https://gitlab.gnome.org/GNOME/gegl/-/blob/master/docs/development.adoc?ref_type=heads#user-content-debugging
+ [source]
+ tar = "https://download.gimp.org/pub/gegl/0.4/gegl-0.4.72.tar.xz"
++blake3 = "6c9a0d828ffe17718752bbc405b7de1e5a2ec85d1fe5a1c3d531b5e04bf11d48"
+ patches = [
+     "redox.patch"
+ ]
+diff --git a/recipes/wip/libs/gnome/gexiv2/recipe.toml b/recipes/wip/libs/gnome/gexiv2/recipe.toml
+index ae263ee3a9b615a8a02bcd0336c9045fc9301233..19b91df0093fcd8218cadc34de9779ea226fdf5d 100644
+--- a/recipes/wip/libs/gnome/gexiv2/recipe.toml
++++ b/recipes/wip/libs/gnome/gexiv2/recipe.toml
+@@ -2,6 +2,7 @@
+ # build instructions: https://gitlab.gnome.org/GNOME/gexiv2/-/blob/master/INSTALLING?ref_type=heads
+ [source]
+ tar = "https://download.gnome.org/sources/gexiv2/0.14/gexiv2-0.14.2.tar.xz"
++blake3 = "2f65fa75bbd138a8c41c6ec51712cb9c04439c313970ff794c5afaa4d35c1c93"
+ [build]
+ template = "meson"
+ mesonflags = [
+diff --git a/recipes/wip/libs/info/appstream/recipe.toml b/recipes/wip/libs/info/appstream/recipe.toml
+index 67e508c3d3839439b59b21568679f78707935fe9..82d2fbd16f9f4b9682a2df5595360d0c37474892 100644
+--- a/recipes/wip/libs/info/appstream/recipe.toml
++++ b/recipes/wip/libs/info/appstream/recipe.toml
+@@ -1,6 +1,7 @@
+ #TODO compiled but not tested
+ [source]
+ tar = "https://www.freedesktop.org/software/appstream/releases/AppStream-1.1.2.tar.xz"
++blake3 = "5e4685b2100d861b842665b35f4a84c3f337650cac9c8034b2a7a575ee6ea10a"
+ script = """
+ mv AppStream-1.1.2/{*,.*} .
+ rmdir AppStream-1.1.2
+diff --git a/recipes/wip/libs/media/libnsgif/recipe.toml b/recipes/wip/libs/media/libnsgif/recipe.toml
+index 5bec949a05d8c09a092cddd3d6ce95792b35523e..322f38b406cd97082cd66815757a298537bfe4bf 100644
+--- a/recipes/wip/libs/media/libnsgif/recipe.toml
++++ b/recipes/wip/libs/media/libnsgif/recipe.toml
+@@ -1,5 +1,6 @@
+ [source]
+ tar = "https://download.netsurf-browser.org/libs/releases/libnsgif-1.0.0-src.tar.gz"
++blake3 = "92452f0d774f84b3f0562ce7257f91264cf92d52513534729a6d4a2f5f90cae3"
+ 
+ [build]
+ template = "custom"
+diff --git a/recipes/wip/libs/media/libxmp/recipe.toml b/recipes/wip/libs/media/libxmp/recipe.toml
+index 40a3faa0371269f14464ca4ccdf8443791d02290..23130e72a5418b820daf73c2c9e414e48e24f67e 100644
+--- a/recipes/wip/libs/media/libxmp/recipe.toml
++++ b/recipes/wip/libs/media/libxmp/recipe.toml
+@@ -2,5 +2,6 @@
+ # build instructions: https://github.com/libxmp/libxmp/blob/master/INSTALL
+ [source]
+ tar = "https://github.com/libxmp/libxmp/releases/download/libxmp-4.7.0/libxmp-4.7.0.tar.gz"
++blake3 = "73bede08e5ae2aed0ad04a9912bba2d57797b6303b72098514256d895c397441"
+ [build]
+ template = "cmake"
+diff --git a/recipes/wip/libs/media/openexr/recipe.toml b/recipes/wip/libs/media/openexr/recipe.toml
+index 566a7ed7caa3fb95bc22917b4286fdb370488b33..c0c5e896213644511a485ca554f9fdad650c2222 100644
+--- a/recipes/wip/libs/media/openexr/recipe.toml
++++ b/recipes/wip/libs/media/openexr/recipe.toml
+@@ -2,6 +2,7 @@
+ # build instructions: https://openexr.com/en/latest/install.html#linux-macos
+ [source]
+ tar = "https://github.com/AcademySoftwareFoundation/openexr/releases/download/v3.4.7/openexr-3.4.7.tar.gz"
++blake3 = "02c33b391102744224d509503325d0d59fd593edd8468c87a881da941ff90007"
+ [build]
+ template = "cmake"
+ dependencies = [
+diff --git a/recipes/wip/libs/net/nghttp3/recipe.toml b/recipes/wip/libs/net/nghttp3/recipe.toml
+index 3c5b58a02e3e595e2c7011a0a8ee58fb660ec36f..a7b35b4036f324527e3a989e4ab71f28a08d6c7f 100644
+--- a/recipes/wip/libs/net/nghttp3/recipe.toml
++++ b/recipes/wip/libs/net/nghttp3/recipe.toml
+@@ -1,5 +1,6 @@
+ #TODO: test again
+ [source]
+ tar = "https://github.com/ngtcp2/nghttp3/releases/download/v1.15.0/nghttp3-1.15.0.tar.xz"
++blake3 = "043941ceb0ab27bc025d27f5b9a1ef40861edec0987e5293b511d67db37276c5"
+ [build]
+ template = "cmake"
+diff --git a/recipes/wip/libs/net/ngtcp2/recipe.toml b/recipes/wip/libs/net/ngtcp2/recipe.toml
+index 78f099df91b8f81ec71f59530611268dc6bebe95..1c625e95600eef20d63f7ecfc4394a8562cd1e7f 100644
+--- a/recipes/wip/libs/net/ngtcp2/recipe.toml
++++ b/recipes/wip/libs/net/ngtcp2/recipe.toml
+@@ -2,6 +2,7 @@
+ #TODO Maybe need openssl 1.1.1
+ [source]
+ tar = "https://github.com/ngtcp2/ngtcp2/releases/download/v1.21.0/ngtcp2-1.21.0.tar.xz"
++blake3 = "9b379ab68df77ea73e3c9f0117a1e23318b0576948bd092c509070f73a427b35"
+ [build]
+ template = "cmake"
+ cmakeflags = ["-DENABLE_OPENSSL=OFF"]
+diff --git a/recipes/wip/libs/other/libdeflate/recipe.toml b/recipes/wip/libs/other/libdeflate/recipe.toml
+index 012bbb54c8cd6b722321a13e62825a1dd594a43d..580f712eed81a365b05dfebfa70060985c0d41de 100644
+--- a/recipes/wip/libs/other/libdeflate/recipe.toml
++++ b/recipes/wip/libs/other/libdeflate/recipe.toml
+@@ -2,5 +2,6 @@
+ # build instructions: https://github.com/ebiggers/libdeflate#building
+ [source]
+ tar = "https://github.com/ebiggers/libdeflate/releases/download/v1.25/libdeflate-1.25.tar.gz"
++blake3 = "d829c9bad4a47e6085830ae7eff244c91e83e9bfa9e7162801f4c1cd082b666d"
+ [build]
+ template = "cmake"
+diff --git a/recipes/wip/libs/other/libedit/recipe.toml b/recipes/wip/libs/other/libedit/recipe.toml
+index 3304557b4656b30806cdd6cb8220400643e39ab2..b297fb9cb76d1583a86e0920a17f0ba6749f82c9 100644
+--- a/recipes/wip/libs/other/libedit/recipe.toml
++++ b/recipes/wip/libs/other/libedit/recipe.toml
+@@ -1,6 +1,7 @@
+ #TODO promote
+ [source]
+ tar = "https://www.thrysoee.dk/editline/libedit-20250104-3.1.tar.gz"
++blake3 = "67203cdc2a86697de5ea3a85dade36a3bbcafce85d74fed08b61494160b563db"
+ patches = [
+     "redox.patch"
+ ]
+diff --git a/recipes/wip/libs/other/libevent/recipe.toml b/recipes/wip/libs/other/libevent/recipe.toml
+index 93d7b56ea5cc830c3f7f59f6273d206369f23460..b6339655a65355aaaebba65ab0ea5854709f4f5f 100644
+--- a/recipes/wip/libs/other/libevent/recipe.toml
++++ b/recipes/wip/libs/other/libevent/recipe.toml
+@@ -1,6 +1,7 @@
+ #TODO compiles, not tested
+ [source]
+ tar = "https://github.com/libevent/libevent/releases/download/release-2.1.12-stable/libevent-2.1.12-stable.tar.gz"
++blake3 = "72be05db4f7879f05fe6fd95e485958223c4a0c6d3ffbb50d5ae5ebc82b8cc0c"
+ [build]
+ template = "cmake"
+ cmakeflags = [
+diff --git a/recipes/wip/libs/other/libfyaml/recipe.toml b/recipes/wip/libs/other/libfyaml/recipe.toml
+index c22b729fcae065b5d8007ce6ed18d05af540e798..1801a34cfee543e7f31e5a837ac9241cfca77774 100644
+--- a/recipes/wip/libs/other/libfyaml/recipe.toml
++++ b/recipes/wip/libs/other/libfyaml/recipe.toml
+@@ -1,6 +1,7 @@
+ 
+ [source]
+ tar = "https://github.com/pantoniou/libfyaml/releases/download/v0.9.6/libfyaml-0.9.6.tar.gz"
++blake3 = "18c2deb847c782bcccaabd18bed64a6ad7ab9f900794913bd3b0435b2ddf6112"
+ patches = [
+     "redox.patch"
+ ]
+diff --git a/recipes/wip/libs/other/libgumbo/recipe.toml b/recipes/wip/libs/other/libgumbo/recipe.toml
+index fe1a3d4c8311f84597b1f7a726b775c15fdd7038..b968c0e541fccb5602021a8a870d5d3a15638c6a 100644
+--- a/recipes/wip/libs/other/libgumbo/recipe.toml
++++ b/recipes/wip/libs/other/libgumbo/recipe.toml
+@@ -1,6 +1,7 @@
+ #TODO compiled but not tested
+ [source]
+ tar = "https://codeberg.org/gumbo-parser/gumbo-parser/archive/0.13.2.tar.gz"
++blake3 = "3921b85b08a521bd3d16cb82a171617d0f182f2fce376d4860e2e2f669b1a128"
+ [build]
+ template = "meson"
+ mesonflags = [
+diff --git a/recipes/wip/libs/other/libimath/recipe.toml b/recipes/wip/libs/other/libimath/recipe.toml
+index db70f32df60ed1c0da6b7c9f2a668232364f7710..7c4772e4a1a0d0c76beabc41b8366a678bc017f9 100644
+--- a/recipes/wip/libs/other/libimath/recipe.toml
++++ b/recipes/wip/libs/other/libimath/recipe.toml
+@@ -2,6 +2,7 @@
+ # build instructions: https://imath.readthedocs.io/en/latest/install.html#linux-macos
+ [source]
+ tar = "https://github.com/AcademySoftwareFoundation/Imath/releases/download/v3.2.2/Imath-3.2.2.tar.gz"
++blake3 = "095faff1757b42226d65342627dc963942f60f22e712facc0461e9fe6421dce1"
+ [build]
+ template = "cmake"
+ dev-dependencies = [
+diff --git a/recipes/wip/libs/other/liblcms/recipe.toml b/recipes/wip/libs/other/liblcms/recipe.toml
+index ac36be806cb0774a1248166eca1742eab4bac715..14fa4a81ecc0ec7f34b33a65b4b62b1b69534001 100644
+--- a/recipes/wip/libs/other/liblcms/recipe.toml
++++ b/recipes/wip/libs/other/liblcms/recipe.toml
+@@ -1,6 +1,7 @@
+ #TODO compiled but not tested
+ [source]
+ tar = "https://github.com/mm2/Little-CMS/releases/download/lcms2.15/lcms2-2.15.tar.gz"
++blake3 = "baebf40aac99bfd6cad1238d4488b409bd29b4cd361d456db131d878b1532ff2"
+ [build]
+ template = "configure"
+ dependencies = [
+diff --git a/recipes/wip/libs/other/libmypaint/recipe.toml b/recipes/wip/libs/other/libmypaint/recipe.toml
+index 3e14a1e6b15e61c921119317e3aca6e5c06796f7..504dbb8e5f9c0e8cb920c8188f33f69ba02ae6ce 100644
+--- a/recipes/wip/libs/other/libmypaint/recipe.toml
++++ b/recipes/wip/libs/other/libmypaint/recipe.toml
+@@ -1,6 +1,7 @@
+ #TODO compiled but not tested
+ [source]
+ tar = "https://github.com/mypaint/libmypaint/releases/download/v1.6.0/libmypaint-1.6.0.tar.xz"
++blake3 = "b76afb980f320248ab613235a485500921807a40ce6007476c22e8b0c9c7585d"
+ script = """
+ GNU_CONFIG_GET config.sub
+ """
+diff --git a/recipes/wip/libs/other/libstemmer/recipe.toml b/recipes/wip/libs/other/libstemmer/recipe.toml
+index 0ad0ce3348f2c7e89174845c0e24e1e1372f0fb5..090a50733b247974deee46b0d286ba2160566a72 100644
+--- a/recipes/wip/libs/other/libstemmer/recipe.toml
++++ b/recipes/wip/libs/other/libstemmer/recipe.toml
+@@ -1,6 +1,7 @@
+ 
+ [source]
+ tar = "https://snowballstem.org/dist/libstemmer_c-3.1.1.tar.gz"
++blake3 = "755c61e7c481139d0d3214471867c58636a6095908478211206558f0a32c4dd0"
+ 
+ [build]
+ template = "custom"
+diff --git a/recipes/wip/libs/other/libtiff/recipe.toml b/recipes/wip/libs/other/libtiff/recipe.toml
+index 887e9109e1ee6d6a695c274a327664eee8908229..662e981da866fdd8ec517d9e81fc1f3be93cba15 100644
+--- a/recipes/wip/libs/other/libtiff/recipe.toml
++++ b/recipes/wip/libs/other/libtiff/recipe.toml
+@@ -1,5 +1,6 @@
+ #TODO compiled but not tested
+ [source]
+ tar = "https://download.osgeo.org/libtiff/tiff-4.5.0.tar.xz"
++blake3 = "11189c225acd16acce33856da4f2fdb09556e91f2ea23052e2372a0fc39c3a3e"
+ [build]
+ template = "configure"
+diff --git a/recipes/wip/libs/other/libwoff2/recipe.toml b/recipes/wip/libs/other/libwoff2/recipe.toml
+index 140b2a9e3759ccd2c1c71075cc455fadb684d947..946d687bd84ef5062db9c47bc1d8f7a38be4293a 100644
+--- a/recipes/wip/libs/other/libwoff2/recipe.toml
++++ b/recipes/wip/libs/other/libwoff2/recipe.toml
+@@ -1,6 +1,7 @@
+ #TODO not compiled or tested
+ [source]
+ tar = "https://github.com/google/woff2/archive/refs/tags/v1.0.2.tar.gz"
++blake3 = "dd53403ff594812edfba056dbbb6b51b1194097e3911b2a4086167b8e57772c8"
+ [build]
+ template = "cmake"
+ dependencies = [
+diff --git a/recipes/wip/libs/other/libxmlb/recipe.toml b/recipes/wip/libs/other/libxmlb/recipe.toml
+index e436e7a7b77933d7a158267eb219b2bb6cf632dc..06d3a511b4f87a446e91008ee1e19446ad4325e4 100644
+--- a/recipes/wip/libs/other/libxmlb/recipe.toml
++++ b/recipes/wip/libs/other/libxmlb/recipe.toml
+@@ -1,6 +1,7 @@
+ 
+ [source]
+ tar = "https://github.com/hughsie/libxmlb/releases/download/0.3.29/libxmlb-0.3.29.tar.xz"
++blake3 = "4b48d7d77ad083b520566de24e75e34aabf40fff70c94a0a4301de2e909bed1e"
+ 
+ [build]
+ template = "meson"
+diff --git a/recipes/wip/libs/other/mypaint-brushes/recipe.toml b/recipes/wip/libs/other/mypaint-brushes/recipe.toml
+index ab02060b0a0cfa74ed53a773c8671c29829d47bd..78789103b838a1505648b40666bebfea53bc8afe 100644
+--- a/recipes/wip/libs/other/mypaint-brushes/recipe.toml
++++ b/recipes/wip/libs/other/mypaint-brushes/recipe.toml
+@@ -1,6 +1,7 @@
+ #TODO compiled but not tested
+ [source]
+ tar = "https://github.com/mypaint/mypaint-brushes/releases/download/v2.0.2/mypaint-brushes-2.0.2.tar.xz"
++blake3 = "99da603da1e946c2a7f14b3a1cdc87c678ea822d87eef83b7868f2b8f39cf3b2"
+ [build]
+ template = "configure"
+ 
+diff --git a/recipes/wip/libs/other/netsurf-buildsystem/recipe.toml b/recipes/wip/libs/other/netsurf-buildsystem/recipe.toml
+index a5b9781c4f42b68c0db82da936e6b4be41e46c73..9aaeae82996aeb353ce146ddf3c449ab5efec951 100644
+--- a/recipes/wip/libs/other/netsurf-buildsystem/recipe.toml
++++ b/recipes/wip/libs/other/netsurf-buildsystem/recipe.toml
+@@ -1,5 +1,6 @@
+ [source]
+ tar = "https://download.netsurf-browser.org/libs/releases/buildsystem-1.10.tar.gz"
++blake3 = "4eedcb74a40d82c6da25a1a9a46c6619bb17e686b64450e591740b2bed82580a"
+ 
+ [build]
+ template = "custom"

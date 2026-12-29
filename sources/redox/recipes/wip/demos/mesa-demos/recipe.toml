@@ -1,5 +1,6 @@
 [source]
 tar = "https://archive.mesa3d.org/demos/mesa-demos-9.0.0.tar.xz"
+blake3 = "eef628aebdaa65d3bb1078bb6d6bdd7685c41fb67674e7f7b0e1e15f10433240"
 # redox.patch adds an EGLUT backend for Orbital (eglut_orbital.c): Mesa's
 # Redox EGL platform renders into an Orbital window given its fd.
 patches = [

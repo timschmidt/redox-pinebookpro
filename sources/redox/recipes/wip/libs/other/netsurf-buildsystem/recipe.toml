@@ -1,5 +1,6 @@
 [source]
 tar = "https://download.netsurf-browser.org/libs/releases/buildsystem-1.10.tar.gz"
+blake3 = "4eedcb74a40d82c6da25a1a9a46c6619bb17e686b64450e591740b2bed82580a"
 
 [build]
 template = "custom"

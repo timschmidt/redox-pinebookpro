@@ -1,6 +1,7 @@
 #TODO compiled but not tested
 [source]
 tar = "https://github.com/mypaint/libmypaint/releases/download/v1.6.0/libmypaint-1.6.0.tar.xz"
+blake3 = "b76afb980f320248ab613235a485500921807a40ce6007476c22e8b0c9c7585d"
 script = """
 GNU_CONFIG_GET config.sub
 """

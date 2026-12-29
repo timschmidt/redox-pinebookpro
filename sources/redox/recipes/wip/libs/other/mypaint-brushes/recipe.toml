@@ -1,6 +1,7 @@
 #TODO compiled but not tested
 [source]
 tar = "https://github.com/mypaint/mypaint-brushes/releases/download/v2.0.2/mypaint-brushes-2.0.2.tar.xz"
+blake3 = "99da603da1e946c2a7f14b3a1cdc87c678ea822d87eef83b7868f2b8f39cf3b2"
 [build]
 template = "configure"
 

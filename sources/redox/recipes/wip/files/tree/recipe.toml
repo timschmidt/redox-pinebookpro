@@ -1,6 +1,7 @@
 # Tested on the Pinebook Pro (aarch64).
 [source]
 tar = "https://gitlab.com/OldManProgrammer/unix-tree/-/archive/2.3.2/unix-tree-2.3.2.tar.bz2"
+blake3 = "83f69770304eb35d065ee8db52aebcb8d149c5ab6b39ac8d9bb76d5d72a598da"
 [build]
 template = "custom"
 script = """
