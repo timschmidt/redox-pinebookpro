@@ -1,9 +1,44 @@
-//! Pinebook Pro fixed-voltage USB Power Delivery sink policy.
+//! Pinebook Pro fixed-voltage USB Power Delivery policies.
 
 const FIXED_5V: u32 = (5000 / 50) << 10;
 const CURRENT: u32 = 0x3ff;
 const USB_COMM: u32 = 1 << 26;
 const BOARD_MAX_MA: u32 = 2500;
+const SOURCE_MAX_MA: u32 = 1400;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Source(u32);
+
+impl Source {
+    pub(super) fn new(pdo: u32) -> Option<Self> {
+        // Fixed 5 V, USB communications, no dual-role, peak current
+        // or other supply flags. The switch has no voltage selector.
+        let source = Self(pdo);
+        (pdo & !CURRENT == (FIXED_5V | USB_COMM) && (10..=SOURCE_MAX_MA).contains(&source.max_ma()))
+            .then_some(source)
+    }
+
+    pub(super) fn max_ma(self) -> u32 {
+        (self.0 & CURRENT) * 10
+    }
+
+    fn requested_ma(self, rdo: u32) -> Option<u32> {
+        let op = (rdo >> 10) & CURRENT;
+        let max = rdo & CURRENT;
+        let available = self.0 & CURRENT;
+        // Object 1, no GiveBack or reserved/PD 3 fields. With Capability
+        // Mismatch, max can describe an unmet need, never a larger grant.
+        if rdo & 0xf8f0_0000 != 1 << 28
+            || op == 0
+            || op > max
+            || op > available
+            || (max > available && rdo & (1 << 26) == 0)
+        {
+            return None;
+        }
+        Some(op * 10)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Sink {
@@ -55,6 +90,8 @@ const ACK_MS: u64 = 30;
 const RESPONSE_MS: u64 = 30;
 const TRANSITION_MS: u64 = 500;
 const WAIT_MS: u64 = 100;
+const FIRST_CAP_MS: u64 = 100;
+const SRC_TRANSITION_MS: u64 = 35;
 
 impl Sink {
     fn request(self, source: u32) -> Option<(u32, u32)> {
@@ -92,14 +129,25 @@ enum Phase {
     Ready,
     Retry,
     Rejected,
+    SourceStart,
+    Offer,
+    Accepting,
+    Preparing,
+    PowerReady,
     Failed(&'static str),
+}
+
+#[derive(Clone, Copy)]
+enum Role {
+    Sink(Sink),
+    Source(Source),
 }
 
 /// A session belongs to exactly one attachment. The controller handles
 /// GoodCRC and retransmission. Advance the transmit ID only on a matching
 /// acknowledgement and suppress duplicate deliveries of received packets.
 pub(super) struct Session {
-    sink: Sink,
+    role: Role,
     phase: Phase,
     tx_id: u16,
     ack_deadline: Option<u64>,
@@ -112,13 +160,25 @@ pub(super) struct Session {
 
 impl Session {
     pub(super) fn new(sink: Sink) -> Self {
+        Self::start(Role::Sink(sink))
+    }
+
+    pub(super) fn as_source(source: Source) -> Self {
+        Self::start(Role::Source(source))
+    }
+
+    fn start(role: Role) -> Self {
+        let (phase, deadline) = match role {
+            Role::Sink(_) => (Phase::Listening, 0),
+            Role::Source(_) => (Phase::SourceStart, FIRST_CAP_MS),
+        };
         Self {
-            sink,
-            phase: Phase::Listening,
+            role,
+            phase,
             tx_id: 0,
             ack_deadline: None,
             last_rx: None,
-            deadline: 0,
+            deadline,
             retries: 0,
             rdo: 0,
             requested_ma: 0,
@@ -133,6 +193,11 @@ impl Session {
             Phase::Ready => "contract",
             Phase::Retry => "retry",
             Phase::Rejected => "rejected",
+            Phase::SourceStart => "source_start",
+            Phase::Offer => "waiting_for_request",
+            Phase::Accepting => "accepting",
+            Phase::Preparing => "preparing_supply",
+            Phase::PowerReady => "power_ready",
             Phase::Failed(reason) => reason,
         }
     }
@@ -155,9 +220,16 @@ impl Session {
         self.ack_deadline = Some(now + ACK_MS);
         let count = u16::from(object.is_some());
         Some(Tx {
-            header: kind | REV20 | (self.tx_id << 9) | (count << 12),
+            header: kind | REV20 | self.roles() | (self.tx_id << 9) | (count << 12),
             object,
         })
+    }
+
+    fn roles(&self) -> u16 {
+        match self.role {
+            Role::Sink(_) => 0,
+            Role::Source(_) => SOURCE_DFP,
+        }
     }
 
     fn request(&mut self, now: u64) -> Option<Tx> {
@@ -169,7 +241,7 @@ impl Session {
         if self.failed()
             || header & 0x8000 != 0
             || (header >> 12) as usize != data.len()
-            || header & SOURCE_DFP != SOURCE_DFP
+            || header & SOURCE_DFP != (SOURCE_DFP ^ self.roles())
             || !matches!((header >> 6) & 3, 1 | 2)
         {
             return None;
@@ -180,25 +252,36 @@ impl Session {
             if self.ack_deadline.is_some() && id == self.tx_id {
                 self.tx_id = (self.tx_id + 1) & 7;
                 self.ack_deadline = None;
-                if self.phase == Phase::Request {
-                    self.deadline = now + RESPONSE_MS;
+                match self.phase {
+                    Phase::Request | Phase::Offer => self.deadline = now + RESPONSE_MS,
+                    Phase::Accepting => {
+                        self.phase = Phase::Preparing;
+                        self.deadline = now + SRC_TRANSITION_MS;
+                    }
+                    Phase::PowerReady => self.phase = Phase::Ready,
+                    _ => {}
                 }
             }
             return None;
         }
         if data.is_empty() && kind == SOFT_RESET {
-            *self = Self::new(self.sink);
+            *self = Self::start(self.role);
+            self.deadline = now;
             return self.send(now, ACCEPT, None);
         }
         if self.last_rx == Some(id) || self.ack_deadline.is_some() {
             return None;
         }
         self.last_rx = Some(id);
+        let sink = match self.role {
+            Role::Source(source) => return self.source_receive(source, now, kind, data),
+            Role::Sink(sink) => sink,
+        };
         if !data.is_empty() {
             if kind != SOURCE_CAP {
                 return None;
             }
-            let Some((rdo, ma)) = self.sink.request(data[0]) else {
+            let Some((rdo, ma)) = sink.request(data[0]) else {
                 self.fail("unsupported_capabilities");
                 return None;
             };
@@ -218,13 +301,35 @@ impl Session {
                 self.deadline = now + WAIT_MS;
             }
             REJECT | WAIT if self.phase == Phase::Request => self.phase = Phase::Rejected,
-            GET_SINK_CAP => return self.send(now, SINK_CAP, Some(self.sink.pdo)),
+            GET_SINK_CAP => return self.send(now, SINK_CAP, Some(sink.pdo)),
             DR_SWAP | PR_SWAP | VCONN_SWAP | GET_SOURCE_CAP => {
                 return self.send(now, REJECT, None);
             }
             _ => {}
         }
         None
+    }
+
+    fn source_receive(&mut self, source: Source, now: u64, kind: u16, data: &[u32]) -> Option<Tx> {
+        if !matches!(self.phase, Phase::Offer | Phase::Rejected | Phase::Ready) {
+            return None;
+        }
+        match (kind, data) {
+            (REQUEST, [rdo, ..]) => {
+                if let (1, Some(ma)) = (data.len(), source.requested_ma(*rdo)) {
+                    self.requested_ma = ma;
+                    self.phase = Phase::Accepting;
+                    return self.send(now, ACCEPT, None);
+                }
+                if self.phase != Phase::Ready {
+                    self.phase = Phase::Rejected;
+                }
+                self.send(now, REJECT, None)
+            }
+            (GET_SOURCE_CAP, []) => self.send(now, SOURCE_CAP, Some(source.0)),
+            (GET_SINK_CAP | DR_SWAP | PR_SWAP | VCONN_SWAP, []) => self.send(now, REJECT, None),
+            _ => None,
+        }
     }
 
     /// Service queued packets before checking timeouts, including a
@@ -242,6 +347,17 @@ impl Session {
                 }
                 Phase::Request => self.fail("no_response"),
                 Phase::Transition => self.fail("no_ps_rdy"),
+                Phase::SourceStart => {
+                    if let Role::Source(source) = self.role {
+                        self.phase = Phase::Offer;
+                        return self.send(now, SOURCE_CAP, Some(source.0));
+                    }
+                }
+                Phase::Offer => self.fail("no_request"),
+                Phase::Preparing => {
+                    self.phase = Phase::PowerReady;
+                    return self.send(now, PS_RDY, None);
+                }
                 _ => {}
             }
         }
@@ -252,6 +368,118 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const OUT: u32 = FIXED_5V | USB_COMM | 140;
+    const RDO: u32 = (1 << 28) | (3 << 24) | (100 << 10) | 140;
+
+    fn source_session() -> Session {
+        let mut pd = Session::as_source(Source::new(OUT).unwrap());
+        assert_eq!(pd.poll(99), None);
+        assert_eq!(
+            pd.poll(100),
+            Some(Tx {
+                header: 0x1161,
+                object: Some(OUT)
+            })
+        );
+        // No Request before the offer has been acknowledged.
+        assert_eq!(pd.receive(101, 0x1042, &[RDO]), None);
+        pd.receive(102, 0x41, &[]);
+        pd
+    }
+
+    #[test]
+    fn source_never_increases_voltage_or_grants_an_excessive_current() {
+        for pdo in [
+            OUT + 1,
+            OUT - 140,
+            OUT | (1 << 30),
+            OUT | (1 << 29),
+            OUT ^ USB_COMM,
+            OUT + (80 << 10),
+        ] {
+            assert_eq!(Source::new(pdo), None);
+        }
+        let source = Source::new(OUT).unwrap();
+        assert_eq!(source.max_ma(), 1400);
+        assert_eq!(source.requested_ma(RDO), Some(1000));
+        assert_eq!(source.requested_ma((RDO + 1) | (1 << 26)), Some(1000));
+        for rdo in [
+            RDO + 1,
+            RDO - 41,
+            RDO - (100 << 10),
+            RDO | (1 << 27),
+            RDO | (1 << 20),
+            RDO ^ (1 << 28),
+            RDO + (1 << 28),
+            RDO | (1 << 31),
+            (RDO + (41 << 10) + 1) | (1 << 26),
+        ] {
+            let mut pd = source_session();
+            assert_eq!(pd.receive(103, 0x1042, &[rdo]).unwrap().header, 0x364);
+            assert_eq!(pd.contract_ma(), None);
+            assert_eq!(pd.state(), "rejected");
+        }
+        let mut pd = source_session();
+        assert_eq!(pd.receive(103, 0x2042, &[RDO, RDO]).unwrap().header, 0x364);
+    }
+
+    #[test]
+    fn source_waits_for_each_ack_and_the_supply_transition() {
+        let mut pd = source_session();
+        for bad in [0x1162, 0x9042, 0x1002, 0x1e43] {
+            assert_eq!(pd.receive(103, bad, &[RDO]), None);
+        }
+        assert_eq!(pd.receive(103, 0x1042, &[RDO]).unwrap().header, 0x363);
+        pd.receive(104, 0x41, &[]); // stale
+        assert_eq!(pd.state(), "accepting");
+        pd.receive(105, 0x241, &[]);
+        assert_eq!(pd.receive(106, 0x1042, &[RDO]), None);
+        assert_eq!(pd.poll(139), None);
+        assert_eq!(pd.poll(140).unwrap().header, 0x566);
+        assert_eq!(pd.contract_ma(), None);
+        pd.receive(141, 0x441, &[]);
+        assert_eq!(pd.contract_ma(), Some(1000));
+        assert_eq!(pd.receive(142, 0x1042, &[RDO]), None);
+        assert_eq!(pd.receive(143, 0x1242, &[RDO + 1]).unwrap().header, 0x764);
+        pd.receive(144, 0x641, &[]);
+        assert_eq!(pd.contract_ma(), Some(1000));
+        assert_eq!(pd.receive(145, 0x447, &[]).unwrap().object, Some(OUT));
+        pd.receive(146, 0x841, &[]);
+        for (n, kind) in [GET_SINK_CAP, DR_SWAP, PR_SWAP, VCONN_SWAP]
+            .into_iter()
+            .enumerate()
+        {
+            let request = REV20 | ((3 + n as u16) << 9) | kind;
+            let id = ((5 + n as u16) & 7) << 9;
+            assert_eq!(pd.receive(147, request, &[]).unwrap().header, 0x164 | id);
+            pd.receive(148, id | 0x41, &[]);
+            assert_eq!(pd.contract_ma(), Some(1000));
+        }
+        assert_eq!(pd.receive(149, 0x4d, &[]).unwrap().header, 0x163);
+        assert_eq!(pd.contract_ma(), None);
+        pd.receive(150, 0x41, &[]);
+        assert_eq!(pd.poll(150).unwrap().header, 0x1361);
+    }
+
+    #[test]
+    fn source_times_out_missing_requests_and_acks() {
+        let mut pd = source_session();
+        assert_eq!(pd.poll(132), None);
+        assert_eq!(pd.state(), "no_request");
+        assert_eq!(pd.receive(133, 0x1042, &[RDO]), None);
+        for ack_accept in [false, true] {
+            let mut pd = source_session();
+            pd.receive(103, 0x1042, &[RDO]);
+            if ack_accept {
+                pd.receive(104, 0x241, &[]);
+                assert_eq!(pd.poll(140).unwrap().header, 0x566);
+            }
+            assert_eq!(pd.poll(170), None);
+            assert_eq!(pd.state(), "no_goodcrc");
+            assert_eq!(pd.contract_ma(), None);
+        }
+    }
 
     const BOARD: u32 = FIXED_5V | USB_COMM | 250;
     fn session() -> Session {

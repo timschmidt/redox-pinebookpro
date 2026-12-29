@@ -201,26 +201,79 @@ pub fn find_i2c_device(fdt: &Fdt<'_>, compatible: &[&str]) -> Option<I2cDevice> 
     None
 }
 
-/// Single sink PDO and operating power of the connector on this FUSB302.
-/// Never borrow an unrelated port's limits or truncate a property to one cell.
-pub fn typec_sink(fdt: &Fdt<'_>, base: usize, addr: u8) -> Option<(u32, u32)> {
-    let bus = fdt
+/// Resolve one unambiguous port on the controller we actually drive.
+fn typec_connector<'a>(
+    fdt: &Fdt<'a>, base: usize, addr: u8,
+) -> Option<(DtNode<'a>, DtNode<'a>)> {
+    let mut buses = fdt
         .all_compatible(&["rockchip,rk3399-i2c"])
-        .find(|n| is_okay(n) && top_level_reg_addr(n) == Some(base))?;
-    let controller = bus.children().iter().find(|n| {
+        .filter(|n| is_okay(n) && top_level_reg_addr(n) == Some(base));
+    let bus = buses.next()?;
+    let devices = bus.children();
+    let mut controllers = devices.iter().filter(|n| {
         is_okay(n)
             && has_compatible(n, &["fcs,fusb302"])
             && prop_bytes(n, "reg") == Some(&u32::from(addr).to_be_bytes())
-    })?;
+    });
+    let controller = controllers.next()?;
     let children = controller.children();
     let mut ports = children.iter().filter(|n| is_okay(n) && has_compatible(n, &["usb-c-connector"]));
     let connector = ports.next()?;
-    if ports.next().is_some() || !matches!(prop_bytes(&connector, "power-role")?, b"dual\0" | b"sink\0") {
+    if buses.next().is_some()
+        || controllers.next().is_some()
+        || ports.next().is_some()
+        || prop_bytes(&connector, "pd-disable").is_some()
+    {
         return None;
     }
-    let pdo = prop_bytes(&connector, "sink-pdos")?.try_into().ok()?;
-    let power = prop_bytes(&connector, "op-sink-microwatt")?.try_into().ok()?;
-    Some((u32::from_be_bytes(pdo), u32::from_be_bytes(power)))
+    Some((controller, connector))
+}
+
+fn single_cell(node: &DtNode<'_>, name: &str) -> Option<u32> {
+    Some(u32::from_be_bytes(prop_bytes(node, name)?.try_into().ok()?))
+}
+
+/// Single sink PDO and operating power of the connector on this FUSB302.
+pub fn typec_sink(fdt: &Fdt<'_>, base: usize, addr: u8) -> Option<(u32, u32)> {
+    let (_, connector) = typec_connector(fdt, base, addr)?;
+    if !matches!(prop_bytes(&connector, "power-role")?, b"dual\0" | b"sink\0") {
+        return None;
+    }
+    Some((single_cell(&connector, "sink-pdos")?, single_cell(&connector, "op-sink-microwatt")?))
+}
+
+/// Only the Pinebook Pro's fixed 5 V rail on GPIO1_A3 can be switched
+/// by this driver. The policy must also validate the returned source PDO.
+pub fn typec_source(fdt: &Fdt<'_>, base: usize, addr: u8) -> Option<u32> {
+    let (controller, connector) = typec_connector(fdt, base, addr)?;
+    if !matches!(prop_bytes(&connector, "power-role")?, b"dual\0" | b"source\0")
+        || !matches!(prop_bytes(&connector, "data-role")?, b"dual\0" | b"host\0")
+    {
+        return None;
+    }
+    let rail = find_by_phandle(fdt, single_cell(&controller, "vbus-supply")?)?;
+    if !is_okay(&rail)
+        || !has_compatible(&rail, &["regulator-fixed"])
+        || !prop_bytes(&rail, "enable-active-high")?.is_empty()
+        || prop_bytes(&rail, "regulator-always-on").is_some()
+        || single_cell(&rail, "regulator-min-microvolt")? != 5_000_000
+        || single_cell(&rail, "regulator-max-microvolt")? != 5_000_000
+        || prop_bytes(&rail, "gpio")?.len() != 12
+    {
+        return None;
+    }
+    let spec = prop_u32s(&rail, "gpio");
+    let bank = find_by_phandle(fdt, spec[0])?;
+    if spec[1..] != [3, 0]
+        || !is_okay(&bank)
+        || !has_compatible(&bank, &["rockchip,gpio-bank"])
+        || prop_bytes(&bank, "gpio-controller").is_none()
+        || single_cell(&bank, "#gpio-cells")? != 2
+        || top_level_reg_addr(&bank) != Some(RK3399_GPIO_BASES[1])
+    {
+        return None;
+    }
+    single_cell(&connector, "source-pdos")
 }
 
 /// Use the battery linked to this gauge, not another battery in the tree.

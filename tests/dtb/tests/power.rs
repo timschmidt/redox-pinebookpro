@@ -112,12 +112,75 @@ fn sink_properties_are_bound_to_the_enabled_fusb302() {
 }
 
 #[test]
+fn source_pdo_requires_the_switchable_board_rail() {
+    let tree = r#"/dts-v1/;
+/ {
+    #address-cells = <2>;
+    #size-cells = <2>;
+    gpio: gpio@ff730000 {
+        compatible = "rockchip,gpio-bank";
+        reg = <0 0xff730000 0 0x100>;
+        gpio-controller;
+        #gpio-cells = <2>;
+    };
+    rail: regulator {
+        compatible = "regulator-fixed";
+        enable-active-high;
+        gpio = <&gpio 3 0>;
+        regulator-min-microvolt = <5000000>;
+        regulator-max-microvolt = <5000000>;
+    };
+    i2c@ff3d0000 {
+        compatible = "rockchip,rk3399-i2c";
+        reg = <0 0xff3d0000 0 0x1000>;
+        #address-cells = <1>;
+        #size-cells = <0>;
+        fusb30x@22 {
+            compatible = "fcs,fusb302";
+            reg = <0x22>;
+            vbus-supply = <&rail>;
+            connector {
+                compatible = "usb-c-connector";
+                data-role = "host";
+                power-role = "dual";
+                source-pdos = <0x0401908c>;
+            };
+        };
+    };
+};"#;
+    let source = |text: &str| {
+        let data = compile_dtb(text);
+        let fdt = dt::Fdt::new_unaligned(&data).unwrap();
+        dt::typec_source(&fdt, BASE, 0x22)
+    };
+    assert_eq!(source(tree), Some(0x0401908c));
+    for (key, value) in [
+        ("ff730000", "ff720000"),
+        ("enable-active-high;", ""),
+        ("enable-active-high;", "enable-active-high; regulator-always-on;"),
+        ("enable-active-high;", "enable-active-high; status = \"disabled\";"),
+        ("5000000", "9000000"),
+        ("&gpio 3 0", "&gpio 3 1"),
+        ("&gpio 3 0", "&gpio 4 0"),
+        ("<&rail>", "<&gpio>"),
+        ("host", "device"),
+        ("dual", "sink"),
+        ("source-pdos =", "pd-disable; source-pdos ="),
+        ("0x0401908c", "0x0401908c 0x0402d08c"),
+        ("0x22", "0x23"),
+    ] {
+        assert_eq!(source(&tree.replace(key, value)), None, "{key} -> {value}");
+    }
+}
+
+#[test]
 fn pinned_board_power_limits() {
     let Some(path) = std::env::var_os("PBP_BOARD_DTB") else {
         return;
     };
     let data = std::fs::read(path).unwrap();
     let fdt = dt::Fdt::new_unaligned(&data).unwrap();
+    assert_eq!(dt::typec_source(&fdt, BASE, 0x22), Some(0x0401908c));
     assert_eq!(
         dt::typec_sink(&fdt, BASE, 0x22),
         Some((0x040190fa, 1_000_000))

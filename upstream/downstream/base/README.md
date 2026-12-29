@@ -338,6 +338,7 @@ Base `9aa20b1a39cdbc55b7db23a798ef16e97ea1a198`. [Replay manifest](series.json).
 | [331](331-sd-phase.patch) | Validate the chosen SD sample phase (Codex) | 72f89b77b |
 | [332](332-ring-access.patch) | Keep exclusive disk access while a ring owns the file (Codex) | 969310499 |
 | [333](333-ring-eof.patch) | Use the common block driver for ordinary NVMe partition I/O (Codex) | a45cca9d4 |
+| [334](334-fixed-pd-source.patch) | Bound fixed USB PD source requests to the board supply (Codex) | 42981c550 |
 
 ### Review note for 298
 
@@ -804,3 +805,15 @@ The driver's six host tests passed. A six-CPU AArch64 guest returned
 one byte and a successful EOF with the controller's transfer and queue
 limits enabled. A second guest still skipped an unsupported namespace
 and read the 4096-byte sibling.
+
+### Review note for 334
+
+Please review the device tree checks and the PD 2.0 request handling.
+The source needs a real, switchable 5 V supply on GPIO1_A3. The only
+accepted current is within both the source PDO and the Pinebook Pro
+limit. Capability Mismatch can report a larger need in the maximum
+field. It cannot authorize a larger operating current.
+
+I ran the host policy tests and the power FDT tests using both the
+Linux and U-Boot board trees. This patch does not arm the hardware.
+A separate change connects the policy to the FUSB302 driver.
