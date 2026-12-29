@@ -155,6 +155,7 @@ Base `f71658dfca2b978bee55a4c19d95ab926a948c21`. [Replay manifest](series.json).
 | [148](148-winit-examples-lock.patch) | Lock the Winit examples before fetching dependencies (Codex) | dcea750ca |
 | [149](149-rk3399-dptx-firmware.patch) | Package the RK3399 DisplayPort transmitter firmware (Codex) | c4fcd3122 |
 | [150](150-pinebook-display-firmware.patch) | Install the display firmware on the three Pinebook Pro images (Codex) | 7796ab3e1 |
+| [151](151-servo-fetch-locked.patch) | Fetch locked Servo sources before offline metadata (Codex) | c2671a7bb |
 
 ### Review note for 119
 
@@ -489,3 +490,7 @@ Please review the new firmware package for the Cadence transmitter. Both the ori
 ### Review note for 150
 
 Please review the board-only package selection with rk3399-dptx-firmware. All three profiles contain the same AArch64 driver. The three firmware and notice file checks are also exercised in this port's image tests. No automatic PD negotiation or DP activation is introduced. Hardware verification remains pending.
+
+### Review note for 151
+
+A fresh Cargo home lacked winit when the custom build ran offline metadata. Please check the pinned Redox branch head and the lockfile guard for rebuilds. The original lock fetched successfully and two offline metadata runs produced identical patched locks.

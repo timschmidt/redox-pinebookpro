@@ -1,6 +1,6 @@
 {
   "base": "f71658dfca2b978bee55a4c19d95ab926a948c21",
-  "tree": "4b21b4625627c2074c2e0ca6a2a80731d2069320",
+  "tree": "1abf411c0930901c59a0b1ccc15f8a9182ba9b0d",
   "patches": [
     {
       "file": "001-src-cook-script-rs.patch",
@@ -1059,6 +1059,12 @@
       "file": "150-pinebook-display-firmware.patch",
       "source": [
         "7796ab3e1d7623250e812642a87a87bd39c05f9f"
+      ]
+    },
+    {
+      "file": "151-servo-fetch-locked.patch",
+      "source": [
+        "c2671a7bbea6e53b55bddb89fae54f5951809871"
       ]
     }
   ]

@@ -1,6 +1,7 @@
 [source]
 git = "https://gitlab.redox-os.org/redox-os/servo.git"
 branch = "redox-0.7.0"
+rev = "c5aff46ed8b62a00c5522472544a1c23e19a710e"
 shallow_clone = true
 
 [build]
@@ -92,6 +93,12 @@ if [ ! -f "${ORB_DIR}/.redox-patched" ]; then
 fi
 ORB_PATCH="patch.crates-io.orbclient.path='${ORB_DIR}'"
 
+# A custom recipe reaches metadata before cookbook_cargo can fetch
+# Servo's git dependencies. Populate the cache from the upstream lock
+# on first build. A resumed build may already have the path patches.
+if git -C "${COOKBOOK_SOURCE}" diff --quiet HEAD -- Cargo.lock; then
+    (cd "${COOKBOOK_SOURCE}" && cargo fetch --locked)
+fi
 # Point Cargo.lock at the copies (drops the source lines of their crates only)
 (cd "${COOKBOOK_SOURCE}" && cargo metadata --offline --format-version 1 --config "${MOZJS_PATCH}" --config "${ORB_PATCH}" > /dev/null)
 COOKBOOK_CARGO_FLAGS+=(--config "${MOZJS_PATCH}" --config "${ORB_PATCH}")
