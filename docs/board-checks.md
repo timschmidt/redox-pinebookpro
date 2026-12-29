@@ -132,6 +132,9 @@ On the desktop trial at 10:50 UTC the ondemand governor reported
 advance on all six CPUs and counted the three freezes and two park
 tests recorded above. The copy was removed. The trial had run for
 about 31 minutes at that point, much less than the earlier boot.
+At 11:39 UTC, about 80 minutes after boot, ondemand was still active
+after 12,305 transitions with zero read retries and a reported CPU
+temperature of 47.5 °C. Testing stopped because of the battery reading.
 
 ## Battery and external power
 
@@ -157,7 +160,17 @@ After reconnection and booting the trial, the driver reported
 `status=unknown`. At 10:30 UTC the reading immediately after a timed
 wake was 4,352,960 µV. The driver flagged it as above the design
 maximum. The next three samples were 4,284,335, 4,301,720 and
-4,294,705 µV. This does not resolve the earlier high readings.
+4,294,705 µV. The high readings recurred while awake.
+
+| Trial time (UTC) | Reported voltage (µV) |
+| --- | --- |
+| 11:24 | 4,356,620, 4,365,465, 4,372,785, 4,367,600 |
+| 11:33 | 4,361,500 |
+| 11:39 | 4,902,570 |
+
+The last report still had `alert=0` and `gauge_soc=100`. Neither
+field establishes that charging is safe. The trial remained
+unconfirmed with the original full installation as the fallback.
 
 USB-C reported no attachment or VBUS. With the barrel supply disconnected,
 `GPIO4_SWPORTA_DDR` was `0x0c000000`, `GPIO4_EXT_PORTA` was `0x048f3f0f`
@@ -186,8 +199,8 @@ reading independently before resuming charging.
 or with no profile flag it reports unknown capacity and status, keeps
 the measured voltage and alert, and discards the cached estimate. It
 does not program a battery profile or control charging. Host tests
-replay both sets of samples. The physical readings above came from the
-previous daemon.
+replay both sets of samples. The initial readings came from the older
+daemon in B. The A trial used the updated reporting logic.
 
 ## Power-key wake
 

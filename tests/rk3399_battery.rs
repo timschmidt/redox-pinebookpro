@@ -127,6 +127,29 @@ fn missing_profile_does_not_turn_dc_detect_into_a_full_charge() {
 }
 
 #[test]
+fn unprofiled_high_voltage_is_reported_even_without_a_gauge_alert() {
+    let mut state = BatteryStatus::default();
+    for uv in [
+        4_352_960, 4_284_335, 4_356_620, 4_365_465, 4_372_785, 4_367_600, 4_361_500, 4_902_570,
+    ] {
+        let r = Reading {
+            profile_loaded: false,
+            alert: false,
+            ..reading(uv, 100)
+        };
+        let text = state.report(r, Some(true), MAX);
+        assert!(text.starts_with(&format!(
+            "capacity=unknown\nvoltage_uv={uv}\nstatus=unknown\n"
+        )));
+        assert!(text.contains("alert=0\n"));
+        assert_eq!(
+            text.contains("error=voltage above design maximum\n"),
+            uv > MAX.unwrap()
+        );
+    }
+}
+
+#[test]
 fn use_the_attached_pack_limit_and_retain_discharge_time() {
     let mut state = BatteryStatus::default();
     let r = reading(4_210_000, 60);
