@@ -337,9 +337,9 @@ checkout first for the full image. From the original checkout, run
 and export `COOKBOOK_BINARY_REPO` as above. Set `PATH` and `ACLOCAL_PATH`
 from the new build's `redox/` directory. The helper checks the download hashes
 and installs only under the destination's `.build`. libX11, libfontenc
-and other recipes need the X.Org macros from `xorg-macros.m4`,
-`xtrans.m4` and `fontutil.m4` during source preparation, before
-Cookbook creates their target sysroots.
+and the Orbital video driver need the X.Org macros from `xorg-macros.m4`,
+`xtrans.m4`, `fontutil.m4` and `xorg-server.m4` during source preparation,
+before Cookbook creates their target sysroots.
 
 Changes in the generated checkouts stay local. To publish a change, update
 the corresponding tracked source under `sources/` and record its origin in

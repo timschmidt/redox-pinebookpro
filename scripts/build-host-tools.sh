@@ -49,4 +49,11 @@ fetch_archive https://www.x.org/releases/individual/font/font-util-1.4.1.tar.xz 
     install -m 644 fontutil.m4 "$prefix/share/aclocal/"
 )
 test -s share/aclocal/fontutil.m4
+
+# The Orbital video driver regenerates configure with Redox libtool.
+# Keep the X server's extension checks available to that host aclocal.
+fetch_archive https://www.x.org/releases/individual/xserver/xorg-server-21.1.16.tar.xz \
+    b14a116d2d805debc5b5b2aac505a279e69b217dae2fae2dfcb62400471a9970
+tar -xOf xorg-server-21.1.16.tar.xz xorg-server-21.1.16/xorg-server.m4 >share/aclocal/xorg-server.m4
+grep -Fq 'AC_DEFUN([XORG_DRIVER_CHECK_EXT]' share/aclocal/xorg-server.m4
 printf 'Host tools ready in %s\n' "$prefix"
