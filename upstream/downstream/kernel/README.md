@@ -109,6 +109,7 @@ Base `8f0e965e99856fc6215294663fa1a9d1018a7eb2`. [Replay manifest](series.json).
 | [102](102-psci-boot-mpidr.patch) | Restart suspended CPUs at their firmware MPIDRs (Codex) | 57879d012 |
 | [103](103-guard-suspend-requests.patch) | Require explicit sleep and test CPU parking independently (Codex) | 530f4522e |
 | [104](104-soft-float-context.patch) | Keep the soft-float ABI while switching AArch64 FP state (Codex) | c97447bf6 |
+| [105](105-shared-phandle-irq.patch) | Share phandle IRQs and wait for each participating driver (Codex) | fc6d41e55 |
 
 ### Review note for 100
 
@@ -170,3 +171,20 @@ both halves of Q0 through Q31 and nonzero FPCR/FPSR across 1,000 yields.
 It reached BRK 0x600d on six-CPU GICv3 DT and GICv2 ACPI guests. The old
 kernel also passed the yield probe. It tests preservation on return,
 not initial state before a thread runs.
+
+### Review note for 105
+
+On QEMU virt the PCI interrupt pins of slots 1 and 5 both route to
+GSI 36. Opening the second phandle used to fail with EEXIST. Keep
+the existing path exclusive and allow drivers to append /shared.
+Serialize reservation and release against changes in the owner set.
+A late joiner owes no ACK for an interrupt already in flight.
+Coalesce duplicate replies and finish the interrupt when the last
+outstanding owner replies or leaves.
+
+Tested on six AArch64 CPUs with the companion PCI client change.
+GPU and block shared GSI 36 with ACPI and GICv3. Network and disk
+shared IRQ 37 with DT on GICv2 and GICv3. The storage, display,
+DHCP and serial checks completed. Closing a driver mid-interrupt
+was not induced. A driver must service the line even when it was
+another device that raised it.

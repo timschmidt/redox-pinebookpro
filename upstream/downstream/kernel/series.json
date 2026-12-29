@@ -1,6 +1,6 @@
 {
   "base": "8f0e965e99856fc6215294663fa1a9d1018a7eb2",
-  "tree": "4a995886a684bddf879431d0610d5a505de892c3",
+  "tree": "e3102c63c48171419ef692089ab9bf28ad4460ed",
   "patches": [
     {
       "file": "001-cpu-discovery-boot-interrupts-and-time.patch",
@@ -625,6 +625,12 @@
       "file": "104-soft-float-context.patch",
       "source": [
         "c97447bf68b03d4b9913078e4a071609e7d054ca"
+      ]
+    },
+    {
+      "file": "105-shared-phandle-irq.patch",
+      "source": [
+        "fc6d41e557397034db848a19d5bfc39dea37074b"
       ]
     }
   ]

@@ -1,0 +1,176 @@
+diff --git a/src/scheme/irq.rs b/src/scheme/irq.rs
+index 85aaa7a4d1e13f04bd2c484fb825b263a6b6dc39..b232b2112fbffe4f15b9e4eb91b80e78608dffa5 100644
+--- a/src/scheme/irq.rs
++++ b/src/scheme/irq.rs
+@@ -60,10 +60,11 @@ const INO_PHANDLE: u64 = 0x8003_0000_0000_0000;
+ 
+ /// Add to the input queue
+ pub fn irq_trigger(irq: u8, token: &mut CleanLockToken) {
+-    COUNTS.lock()[irq as usize] += 1;
+     let fds: SmallVec<[usize; 8]> = {
+-        HANDLES
+-            .read(token.token())
++        // Publish the count to the same set of owners that we will wake.
++        let handles = HANDLES.read(token.token());
++        COUNTS.lock()[irq as usize] += 1;
++        handles
+             .iter()
+             .filter_map(|(fd, handle)| Some((fd, handle.as_irq_handle()?)))
+             .filter(|&(_, (_, handle_irq))| handle_irq == irq)
+@@ -94,6 +95,22 @@ enum Handle {
+ struct IrqReservation {
+     cpu_id: LogicalCpuId,
+     index: u8,
++    #[cfg(dtb)]
++    shared: bool,
++}
++
++/// Only actual owners participate. In particular, stat handles must
++/// neither delay an interrupt nor be mistaken for a shared reservation.
++#[cfg(dtb)]
++fn shared_acks(handles: &HandleMap<Handle>, index: u8) -> impl Iterator<Item = usize> + '_ {
++    handles.iter().filter_map(move |(_, handle)| match handle {
++        Handle::Irq {
++            ack,
++            reservation: Some(r),
++            ..
++        } if r.shared && r.index == index => Some(ack.load(Ordering::SeqCst)),
++        _ => None,
++    })
+ }
+ 
+ impl Handle {
+@@ -197,6 +214,9 @@ impl IrqScheme {
+         path_str: &str,
+     ) -> Result<(Handle, InternalFlags)> {
+         unsafe {
++            // Sharing is opt-in for every driver, including the first.
++            let shared = path_str.ends_with("/shared");
++            let path_str = path_str.strip_suffix("/shared").unwrap_or(path_str);
+             let addr: Vec<u32> = path_str
+                 .split(',')
+                 .map(|x| u32::from_str(x).or(Err(Error::new(ENOENT))))
+@@ -217,14 +237,16 @@ impl IrqScheme {
+                 }
+                 debug!("open_phandle_irq  virq={}", irq_number);
+                 let reservation = if flags & O_STAT == 0 {
+-                    let cpu_id = LogicalCpuId::BSP;
+-                    if is_reserved(cpu_id, irq_number) {
+-                        return Err(Error::new(EEXIST));
++                    if shared {
++                        let desc = &IRQ_CHIP.irq_desc[irq_number as usize];
++                        if desc.handler.is_some() || desc.basic.child_ic_idx.is_some() {
++                            return Err(Error::new(EBUSY));
++                        }
+                     }
+-                    set_reserved(cpu_id, irq_number, true);
+                     Some(IrqReservation {
+-                        cpu_id,
++                        cpu_id: LogicalCpuId::BSP,
+                         index: irq_number,
++                        shared,
+                     })
+                 } else {
+                     None
+@@ -359,7 +381,28 @@ impl crate::scheme::KernelScheme for IrqScheme {
+         } else {
+             return Err(Error::new(ENOENT));
+         };
+-        let fd = HANDLES.write(token.token()).insert(handle);
++        let mut handles = HANDLES.write(token.token());
++        #[cfg(dtb)]
++        if let Handle::Irq {
++            ack,
++            reservation: Some(r),
++            ..
++        } = &handle
++        {
++            // Check, reserve and insert under the same lock as close. A
++            // late joiner owes no ACK for an interrupt already in flight.
++            if r.shared {
++                ack.store(COUNTS.lock()[r.index as usize], Ordering::SeqCst);
++            }
++            if is_reserved(r.cpu_id, r.index) {
++                if !r.shared || shared_acks(&handles, r.index).next().is_none() {
++                    return Err(Error::new(EEXIST));
++                }
++            } else {
++                set_reserved(r.cpu_id, r.index, true);
++            }
++        }
++        let fd = handles.insert(handle);
+         Ok(OpenResult::SchemeLocal(fd, int_flags))
+     }
+     fn getdents(
+@@ -466,13 +509,30 @@ impl crate::scheme::KernelScheme for IrqScheme {
+     }
+ 
+     fn close(&self, id: usize, token: &mut CleanLockToken) -> Result<()> {
+-        let handle = HANDLES.write(token.token()).remove(id)?;
++        let mut handles = HANDLES.write(token.token());
++        let handle = handles.remove(id)?;
+ 
+         if let Handle::Irq {
+             reservation: Some(reservation),
++            #[cfg(dtb)]
++            ack,
+             ..
+         } = handle
+         {
++            #[cfg(dtb)]
++            if reservation.shared {
++                let index = reservation.index;
++                let current = COUNTS.lock()[index as usize];
++                let mut peers = shared_acks(&handles, index).peekable();
++                let last = peers.peek().is_none();
++                if ack.load(Ordering::SeqCst) != current && peers.all(|a| a == current) {
++                    // This driver closed instead of returning the last ACK.
++                    unsafe { acknowledge(index as usize) };
++                }
++                if !last {
++                    return Ok(());
++                }
++            }
+             set_reserved(reservation.cpu_id, reservation.index, false);
+         }
+         Ok(())
+@@ -494,18 +554,36 @@ impl crate::scheme::KernelScheme for IrqScheme {
+         }
+         let ack = buffer.read_usize()?;
+ 
+-        match HANDLES.read(token.token()).get(file)? {
++        let handles = HANDLES.read(token.token());
++        match handles.get(file)? {
+             &Handle::Irq {
+                 irq: handle_irq,
+                 ack: ref handle_ack,
++                #[cfg(dtb)]
++                reservation,
+                 ..
+             } => {
+-                let current = COUNTS.lock()[handle_irq as usize];
++                // Serialize competing ACKs through the decision to unmask,
++                // so only one owner releases a given count.
++                let counts = COUNTS.lock();
++                let current = counts[handle_irq as usize];
+ 
+                 if ack != current {
+                     return Ok(0);
+                 }
+-                handle_ack.store(ack, Ordering::SeqCst);
++                #[cfg(dtb)]
++                if reservation.is_none() && handle_irq >= BASE_IRQ_COUNT {
++                    return Err(Error::new(EBADF));
++                }
++                let _previous = handle_ack.swap(ack, Ordering::SeqCst);
++                #[cfg(dtb)]
++                if reservation.is_some_and(|r| r.shared)
++                    && (_previous == current
++                        || shared_acks(&handles, handle_irq).any(|a| a != current))
++                {
++                    return Ok(size_of::<usize>());
++                }
++                drop(counts);
+                 unsafe {
+                     acknowledge(handle_irq as usize);
+                 }
