@@ -73,6 +73,12 @@ struct Connector {
 }
 
 impl Connector {
+    // Checking the token does not touch the PHY. A close from a
+    // retired generation cannot supersede the current owner's close.
+    fn owns(&self, token: &dp::Token) -> bool {
+        self.active.as_ref().and_then(|a| a.status(token)).is_some()
+    }
+
     fn release(&mut self) {
         if let Some(active) = self.active.take() {
             if let Err(err) = active.stop() {
@@ -108,12 +114,7 @@ impl Connector {
 
     fn service(&mut self, request: Option<Request>) {
         if let Some(Request::Close(token)) = request {
-            if self
-                .active
-                .as_ref()
-                .and_then(|a| a.status(&token))
-                .is_some()
-            {
+            if self.owns(&token) {
                 self.release();
             }
             return;
@@ -189,7 +190,11 @@ pub(super) fn start(power: std::sync::Arc<crate::xhci::Power>) {
                         Some(Request::Status(_, tx)) => {
                             let _ = tx.send(Err(Error::new(ENODEV)));
                         }
-                        Some(Request::Close(token)) => pending_close = Some(token),
+                        Some(Request::Close(token)) => {
+                            if port.owns(&token) {
+                                pending_close = Some(token);
+                            }
+                        }
                         None => {}
                     }
                     continue;

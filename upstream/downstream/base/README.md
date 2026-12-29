@@ -394,6 +394,7 @@ Base `9aa20b1a39cdbc55b7db23a798ef16e97ea1a198`. [Replay manifest](series.json).
 | [387](387-audio-resume.patch) | Restart audio without dropping a live DMA buffer (Codex) | a58dc4369 |
 | [388](388-bluetooth-resume.patch) | Serialize Bluetooth restore and retire the voice UART reader (Codex) | ee8f9a77a |
 | [389](389-dptx-hold.patch) | Keep the display domain awake while the transmitter is leased (Codex) | a5d0a6a87 |
+| [390](390-tcphy-close.patch) | Retain the correct pending USB-C display lease release (Codex) | 92e429b37 |
 
 ### Review note for 298
 
@@ -1150,3 +1151,7 @@ The background voice thread can outlive the controller while it owns an RX refer
 ### Review note for 389
 
 A DisplayPort client owns a mapped APB window while the power daemon owns its clocks. A direct system suspend can bypass the daemon's check. Tie a kernel hold to the clock lease. Eight fake-register tests check the hold on every access, including setup failures, rollback, a rejected hold and teardown. The Redox AArch64 build passes.
+
+### Review note for 390
+
+An old display client can outlive a PHY reset. With the current lease released while access is unavailable, a stale close must not overwrite the pending token. The extended worker test failed with EBUSY before the fix and passed 30 consecutive runs afterward. The four USB-C and DisplayPort suites pass 60 tests in total.

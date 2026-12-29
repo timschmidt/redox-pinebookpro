@@ -1,6 +1,6 @@
 {
   "base": "9aa20b1a39cdbc55b7db23a798ef16e97ea1a198",
-  "tree": "ec63e033652d63784353d9c637cea1193619cc61",
+  "tree": "292ffbe9766d201e67701f466460e5477ce75367",
   "patches": [
     {
       "file": "001-hwd-only-start-pcid-when-the-device-tree-has-an-ecam-pci-host.patch",
@@ -2366,6 +2366,12 @@
       "file": "389-dptx-hold.patch",
       "source": [
         "a5d0a6a8723f4fdd204a2ba736bf0341a1486cd5"
+      ]
+    },
+    {
+      "file": "390-tcphy-close.patch",
+      "source": [
+        "92e429b37c055adb55b3bf2286536fe1b6c613d2"
       ]
     }
   ]

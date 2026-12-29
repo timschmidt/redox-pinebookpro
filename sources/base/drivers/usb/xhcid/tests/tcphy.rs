@@ -207,7 +207,38 @@ impl Error {
 }
 pub type Result<T> = std::result::Result<T, Error>;
 
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+mod xhci {
+    use super::*;
+    #[derive(Default)]
+    pub struct Power {
+        pub offline: AtomicBool,
+        pub generation: AtomicU64,
+    }
+
+    pub struct Access(u64);
+    impl Access {
+        pub fn generation(&self) -> u64 {
+            self.0
+        }
+    }
+
+    impl Power {
+        pub fn access(&self) -> Result<Access> {
+            if self.offline.load(Ordering::Acquire) {
+                return Err(Error(ENODEV));
+            }
+            Ok(Access(self.generation.load(Ordering::Acquire)))
+        }
+    }
+}
+
+fn configured_orientation() -> Option<bool> {
+    Some(false)
+}
+
 static TEXT: Mutex<String> = Mutex::new(String::new());
 static EVENTS: Mutex<Vec<&str>> = Mutex::new(Vec::new());
 fn read_typec_status() -> String {
@@ -268,7 +299,8 @@ fn watcher_serializes_grants_release_and_orientation_across_clients() {
     use worker::DisplayPort;
     let post = |s: &str| *TEXT.lock().unwrap() = s.to_owned();
     assert_eq!(DisplayPort::open().unwrap_err(), Error(ENOENT));
-    worker::start(false);
+    let power = Arc::new(xhci::Power::default());
+    worker::start(power.clone());
     assert_eq!(DisplayPort::open().unwrap_err(), Error(ENODEV));
     post(STATUS);
     let mut first = DisplayPort::open().unwrap();
@@ -305,4 +337,27 @@ fn watcher_serializes_grants_release_and_orientation_across_clients() {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert_eq!(idle.read(&mut buf, 0), Err(Error(ENODEV)));
+    drop(idle);
+
+    // Resume resets the PHY even when the PD session and orientation
+    // look unchanged. Never apply the old lease's A2 to a new PHY.
+    EVENTS.lock().unwrap().clear();
+    post(STATUS);
+    let mut stale = DisplayPort::open().unwrap();
+    power.generation.fetch_add(1, Ordering::Release);
+    assert_eq!(stale.read(&mut buf, 0), Err(Error(ENODEV)));
+    let live = DisplayPort::open().unwrap();
+    assert_eq!(*EVENTS.lock().unwrap(), ["A0", "A0"]);
+
+    // Simulate a temporary error reading the resume counter. Both closes
+    // reach the worker before it has permission to touch the registers.
+    power.offline.store(true, Ordering::Release);
+    drop(live);
+    drop(stale);
+    assert_eq!(DisplayPort::open().unwrap_err(), Error(ENODEV));
+    assert_eq!(*EVENTS.lock().unwrap(), ["A0", "A0"]);
+    power.offline.store(false, Ordering::Release);
+    let next = DisplayPort::open().unwrap();
+    assert_eq!(*EVENTS.lock().unwrap(), ["A0", "A0", "A2", "A0"]);
+    drop(next);
 }
