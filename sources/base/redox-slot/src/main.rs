@@ -135,11 +135,14 @@ fn run() {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let mut disk = None;
     if let Some(i) = args.iter().position(|a| a == "--disk") {
-        if i + 1 >= args.len() {
+        if args.get(i + 1).is_none_or(|v| v.is_empty() || v.starts_with('-')) {
             die("--disk needs a path");
         }
         disk = Some(PathBuf::from(args.remove(i + 1)));
         args.remove(i);
+        if args.iter().any(|a| a == "--disk") {
+            die("duplicate option --disk");
+        }
     }
     let Some(cmd) = args.first().cloned() else {
         say!("{USAGE}");
@@ -147,10 +150,11 @@ fn run() {
     };
     let rest = &args[1..];
     let result = match cmd.as_str() {
-        "status" => status(disk),
+        "status" if rest.is_empty() => status(disk),
         "try" => try_slot(disk, rest),
         "set-default" => set_default(disk, rest),
-        "mark-good" => mark_good(disk),
+        "mark-good" if rest.is_empty() => mark_good(disk),
+        "status" | "mark-good" => Err(format!("{cmd} takes no arguments")),
         "install" => install(disk, rest),
         "migrate" => migrate(disk, rest),
         "put" => put(disk, rest),
@@ -172,6 +176,36 @@ fn run() {
 fn die(msg: &str) -> ! {
     eprintln!("redox-slot: {msg}");
     process::exit(1);
+}
+
+/// Parse all operands before opening a writable device. In particular, a
+/// misspelt --dry-run must never turn a migration into a real one.
+fn operands<'a>(
+    args: &'a [String],
+    options: &[&str],
+    flags: &[&str],
+) -> Result<Vec<&'a str>> {
+    let mut seen = Vec::new();
+    let mut positional = Vec::new();
+    let mut iter = args.iter().map(String::as_str);
+    while let Some(arg) = iter.next() {
+        if !arg.starts_with('-') {
+            positional.push(arg);
+            continue;
+        }
+        if seen.contains(&arg) {
+            return Err(format!("duplicate option {arg}"));
+        }
+        seen.push(arg);
+        if options.contains(&arg) {
+            if iter.next().is_none_or(|v| v.is_empty() || v.starts_with('-')) {
+                return Err(format!("{arg} needs a value"));
+            }
+        } else if !flags.contains(&arg) {
+            return Err(format!("unknown option {arg}"));
+        }
+    }
+    Ok(positional)
 }
 
 /// `--name VALUE` from `args`.
@@ -429,7 +463,11 @@ fn status(disk: Option<PathBuf>) -> Result<()> {
 }
 
 fn try_slot(disk: Option<PathBuf>, args: &[String]) -> Result<()> {
-    let slot = slot_arg(args)?;
+    let paths = operands(args, &["--tries"], &[])?;
+    let &[name] = paths.as_slice() else {
+        return Err("try needs one SLOT".into());
+    };
+    let slot = Slot::parse(name).ok_or("expected a slot: a or b")?;
     let tries = tries_arg(args)?;
     let sd = slot_disk(disk)?;
     let mut state = sd.state()?;
@@ -447,6 +485,9 @@ fn try_slot(disk: Option<PathBuf>, args: &[String]) -> Result<()> {
 }
 
 fn set_default(disk: Option<PathBuf>, args: &[String]) -> Result<()> {
+    if args.len() != 1 {
+        return Err("set-default needs one SLOT".into());
+    }
     let slot = slot_arg(args)?;
     let sd = slot_disk(disk)?;
     let mut state = sd.state()?;
@@ -598,14 +639,16 @@ fn clone_into<D: redoxfs::Disk>(src: &mut FileSystem<D>, dst: Part, what: &str) 
 }
 
 fn install(disk: Option<PathBuf>, args: &[String]) -> Result<()> {
+    let paths = operands(args, &["--keep-from", "--tries"], &["--no-keep"])?;
+    let &[image] = paths.as_slice() else {
+        return Err("install needs one image".into());
+    };
     let keep_from = opt_value(args, "--keep-from")?;
-    let tries_value = opt_value(args, "--tries")?;
-    let image = args
-        .iter()
-        .find(|a| !a.starts_with("--") && Some(a.as_str()) != tries_value && Some(a.as_str()) != keep_from)
-        .ok_or("install needs an image")?;
     let tries = tries_arg(args)?;
     let keep = !args.iter().any(|a| a == "--no-keep");
+    if !keep && keep_from.is_some() {
+        return Err("--keep-from conflicts with --no-keep".into());
+    }
     let running = running_slot().ok_or("not booted from a slot: cannot tell which one is free")?;
     let target = running.other();
     let sd = running_disk(disk)?;
@@ -804,6 +847,9 @@ fn part_at(whole: &Part, e: &gpt::Entry) -> Result<Part> {
 }
 
 fn migrate(disk: Option<PathBuf>, args: &[String]) -> Result<()> {
+    if !operands(args, &["--uuid"], &["--dry-run", "--if-requested"])?.is_empty() {
+        return Err("migrate takes no positional arguments".into());
+    }
     let mut dry = args.iter().any(|a| a == "--dry-run");
     if args.iter().any(|a| a == "--if-requested") {
         match std::env::var("REDOX_AB_MIGRATE").as_deref() {
@@ -950,6 +996,24 @@ fn migrate(disk: Option<PathBuf>, args: &[String]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reject_unknown_duplicate_and_incomplete_options_before_writing() {
+        let parse = |line: &str| {
+            let args = line.split_whitespace().map(String::from).collect::<Vec<_>>();
+            operands(&args, &["--tries", "--keep-from"], &["--no-keep"])
+                .map(|v| v.into_iter().map(String::from).collect::<Vec<_>>())
+        };
+        assert_eq!(parse("--tries 1 disk.img --keep-from /").unwrap(), ["disk.img"]);
+        assert_eq!(parse("disk.img --no-keep").unwrap(), ["disk.img"]);
+        for bad in ["--trise 1", "--tries", "--tries 1 --tries 2", "--no-keep --no-keep",
+                    "--keep-from --no-keep", "-n"] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+        let error = migrate(None, &["--dru-run".into()]).unwrap_err();
+        assert!(error.contains("unknown option"));
+        assert!(install(None, &["first".into(), "second".into()]).unwrap_err().contains("one image"));
+    }
 
     #[test]
     fn reused_slot_opens_as_the_new_filesystem() {

@@ -332,6 +332,7 @@ Base `9aa20b1a39cdbc55b7db23a798ef16e97ea1a198`. [Replay manifest](series.json).
 | [325](325-pcie-board.patch) | Check RK3399 PCIe device-tree resources (Codex) | 97fac7454 |
 | [326](326-cw2015-soc.patch) | Separate raw state of charge from trusted capacity (Codex) | a2be9ff89 |
 | [327](327-slot-readback.patch) | Compare regular files on an unmounted slot (Codex) | dbcbeb914 |
+| [328](328-slot-options.patch) | Reject unrecognised migration and install options (Codex) | b7c7c5a4c |
 
 ### Review note for 298
 
@@ -727,3 +728,11 @@ and an unchanged generation after comparison. A QEMU AArch64 guest
 read back a put before an install and compared the kept file afterwards.
 On the Pinebook, a temporary build detected matching and different
 files in slot A while running B. That check did not write the slot.
+
+### Review note for 328
+
+A parameter typo could turn a dry run into an actual migration.
+The standalone slot manager now checks the complete option list
+before looking for a disk. There are no new dependencies. All 13
+host tests passed, including the misspelt dry run and ambiguous
+image operands, and the AArch64 release build succeeded.
