@@ -371,6 +371,7 @@ Base `9aa20b1a39cdbc55b7db23a798ef16e97ea1a198`. [Replay manifest](series.json).
 | [364](364-pcid-try-config.patch) | Let driver clients handle failure when reading a PCI register (Codex) | c43ba36b7 |
 | [365](365-ring-dma-extent.patch) | Validate complete DMA requests in the shared disk ring (Codex) | a66bc44e6 |
 | [366](366-nvme-write-fua.patch) | Request persistent completion of NVMe writes without a flush API (Codex) | 1261945c2 |
+| [367](367-nvme-buffered-io.patch) | Keep one buffered NVMe transfer in flight per staging buffer (Codex) | f6cbe6e33 |
 
 ### Review note for 298
 
@@ -999,3 +1000,7 @@ The tests cover both sides of the partition and whole-disk limit, including the 
 ### Review note for 366
 
 This affects every nvmed client. There can be a throughput cost on drives with volatile caches. A future block flush API could permit batching. The command test, aarch64-unknown-redox build and six-CPU QEMU NVMe root boot with limited queues and mounted-access checks passed. Persistence through physical power loss was not tested.
+
+### Review note for 367
+
+The lock only covers buffered transfers. Nonblocking zero-copy clients keep their existing queue depth. Ten nvmed tests and an AArch64 NVMe boot with limited queues and the mounted-disk checks passed. A dedicated concurrent buffered-transfer stress test remains useful.

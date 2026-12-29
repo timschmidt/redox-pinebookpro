@@ -1,0 +1,46 @@
+diff --git a/drivers/storage/nvmed/src/nvme/mod.rs b/drivers/storage/nvmed/src/nvme/mod.rs
+index 42de2563367e0d12d037d7a0663acdf0094e5a33..feba4a1ba2cf2cad96dba186b0f786f4425d6d8c 100644
+--- a/drivers/storage/nvmed/src/nvme/mod.rs
++++ b/drivers/storage/nvmed/src/nvme/mod.rs
+@@ -99,6 +99,9 @@ pub struct Nvme {
+     /// in flight at once (each ring request is its own task), so each
+     /// command takes its own page.
+     prp_pool: Mutex<Vec<Dma<[u64; 512]>>>,
++    // Tasks on the local executor all run on one thread. The reentrant
++    // context mutex does not serialize their use of the bounce buffer.
++    buffered_io: futures::lock::Mutex<()>,
+ }
+ 
+ pub struct ThreadCtxt {
+@@ -210,6 +213,7 @@ impl Nvme {
+ 
+             max_transfer: AtomicUsize::new(MAX_TRANSFER_DEFAULT),
+             prp_pool: Mutex::new(Vec::new()),
++            buffered_io: futures::lock::Mutex::new(()),
+         })
+     }
+     /// # Locking
+@@ -496,6 +500,7 @@ impl Nvme {
+         mut lba: u64,
+         buf: &mut [u8],
+     ) -> Result<usize> {
++        let _buffer = self.buffered_io.lock().await;
+         let ctxt = self.cur_thread_ctxt();
+         let ctxt = ctxt.lock();
+ 
+@@ -524,11 +529,15 @@ impl Nvme {
+         mut lba: u64,
+         buf: &[u8],
+     ) -> Result<usize> {
++        let _buffer = self.buffered_io.lock().await;
+         let ctxt = self.cur_thread_ctxt();
+         let ctxt = ctxt.lock();
+ 
+         let block_size = namespace.block_size as usize;
+ 
++        if !buf.len().is_multiple_of(block_size) {
++            return Err(Error::new(syscall::EINVAL));
++        }
+         for chunk in buf.chunks(self.max_transfer_bytes(block_size)) {
+             let blocks = (chunk.len() + block_size - 1) / block_size;
+ 
