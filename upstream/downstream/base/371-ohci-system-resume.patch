@@ -1,0 +1,399 @@
+diff --git a/drivers/usb/ohcid/src/ehci.rs b/drivers/usb/ohcid/src/ehci.rs
+index 690085a795bc5bedee2f9f2b9f043554403d9802..fb4901abf143f2d43b0fa58bf9b616098b37d869 100644
+--- a/drivers/usb/ohcid/src/ehci.rs
++++ b/drivers/usb/ohcid/src/ehci.rs
+@@ -225,6 +225,8 @@ pub struct Hc {
+     int_load: [u32; INT_TREE_NODES as usize],
+     n_ports: u8,
+     stopped: bool,
++    // A confirmed halt permits unlinking without waiting for frame ticks.
++    quiesced: bool,
+     completion_irq: bool,
+     /// An isochronous stream is linked into the frame list (only one is supported).
+     iso_active: bool,
+@@ -353,6 +355,7 @@ impl Hc {
+             int_load: [0; INT_TREE_NODES as usize],
+             n_ports,
+             stopped: false,
++            quiesced: false,
+             completion_irq: false,
+             iso_active: false,
+         })
+@@ -499,6 +502,9 @@ impl Hc {
+ 
+     /// Waits until `n` frames (8n microframes) have passed.
+     fn wait_frames(&self, n: u32) {
++        if self.quiesced {
++            return;
++        }
+         let start = self.frame_index();
+         let deadline = Instant::now() + Duration::from_millis(u64::from(n) + 10);
+         while (self.frame_index().wrapping_sub(start) & 0x3FFF) < 8 * n {
+@@ -513,7 +519,7 @@ impl Hc {
+     /// Waits until the controller no longer caches anything from the async schedule
+     /// (Interrupt on Async Advance doorbell, EHCI 4.8.2).
+     fn async_advance(&self) {
+-        if self.op.read(USBSTS) & STS_ASS == 0 {
++        if self.quiesced || self.op.read(USBSTS) & STS_ASS == 0 {
+             return;
+         }
+         self.op.write(USBSTS, STS_IAA);
+@@ -1025,9 +1031,35 @@ impl HostController for Hc {
+         }
+     }
+ 
++    fn quiesce(&mut self) -> Result<()> {
++        let version = self.cap.read(CAPLENGTH) >> 16;
++        if version == 0 || version == 0xffff {
++            return Err(Error::new(ENODEV));
++        }
++        self.op.write(USBINTR, 0);
++        self.op.write(USBCMD, self.op.read(USBCMD) & !CMD_RS);
++        let start = Instant::now();
++        loop {
++            let status = self.op.read(USBSTS);
++            if status != u32::MAX && status & STS_HCHALTED != 0
++                && self.op.read(USBCMD) & CMD_RS == 0
++            {
++                dma_barrier();
++                self.quiesced = true;
++                return Ok(());
++            }
++            if start.elapsed() > Duration::from_millis(50) {
++                return Err(Error::new(ETIMEDOUT));
++            }
++            thread::yield_now();
++        }
++    }
++
+     fn restart(&mut self) -> Result<()> {
++        self.start()?;
++        self.quiesced = false;
+         self.stopped = false;
+-        self.start()
++        Ok(())
+     }
+ 
+     fn check_health(&mut self) -> bool {
+diff --git a/drivers/usb/ohcid/src/hc.rs b/drivers/usb/ohcid/src/hc.rs
+index 5b301cd378e1dcc1ca8e3379c15306af9d6df54a..ec0fc9ba2d05da3d1fc259de6a57526d5067d39b 100644
+--- a/drivers/usb/ohcid/src/hc.rs
++++ b/drivers/usb/ohcid/src/hc.rs
+@@ -92,6 +92,8 @@ pub struct Hc {
+     pub ndp: u8,
+     fm_interval: u32,
+     stopped: bool,
++    // A confirmed halt permits unlinking without waiting for frame ticks.
++    quiesced: bool,
+     /// Completions raise WDH (the controller has an IRQ line).
+     completion_irq: bool,
+ }
+@@ -135,6 +137,7 @@ impl Hc {
+             ndp: 0,
+             fm_interval: 0,
+             stopped: false,
++            quiesced: false,
+             completion_irq: false,
+         };
+ 
+@@ -700,17 +703,19 @@ impl Hc {
+ 
+         // The controller may still hold a pointer to the ED until the list it is on has been
+         // processed again; wait for frame boundaries and for the current-ED registers to move.
+-        self.wait_frames(2);
+-        let start = Instant::now();
+-        while [HC_CONTROL_CURRENT_ED, HC_BULK_CURRENT_ED, HC_PERIOD_CURRENT_ED]
+-            .iter()
+-            .any(|reg| self.regs.read(*reg) & ED_PTR_MASK == ed_phys)
+-        {
+-            if start.elapsed() > Duration::from_millis(20) {
+-                warn!("ED {} still referenced by controller after unlink", ep.ed);
+-                break;
++        if !self.quiesced {
++            self.wait_frames(2);
++            let start = Instant::now();
++            while [HC_CONTROL_CURRENT_ED, HC_BULK_CURRENT_ED, HC_PERIOD_CURRENT_ED]
++                .iter()
++                .any(|reg| self.regs.read(*reg) & ED_PTR_MASK == ed_phys)
++            {
++                if start.elapsed() > Duration::from_millis(20) {
++                    warn!("ED {} still referenced by controller after unlink", ep.ed);
++                    break;
++                }
++                thread::yield_now();
+             }
+-            thread::yield_now();
+         }
+ 
+         if let Some(pending) = pending {
+@@ -1115,9 +1120,40 @@ impl crate::hcd::HostController for Hc {
+         Hc::check_health(self)
+     }
+ 
++    fn quiesce(&mut self) -> Result<()> {
++        let rev = self.regs.read(HC_REVISION);
++        if rev == 0 || rev == u32::MAX {
++            return Err(Error::new(ENODEV));
++        }
++        self.regs.write(HC_INTERRUPT_DISABLE, INT_ALL | INT_MIE);
++        let rwc = self.regs.read(HC_CONTROL) & CTRL_RWC;
++        self.regs.write(HC_CONTROL, rwc | CTRL_HCFS_RESET);
++        let _ = self.regs.read(HC_CONTROL);
++        self.regs.write(HC_COMMAND_STATUS, CMD_HCR);
++        let start = Instant::now();
++        loop {
++            let control = self.regs.read(HC_CONTROL);
++            let idle = control & (CTRL_PLE | CTRL_IE | CTRL_CLE | CTRL_BLE) == 0;
++            let state = control & CTRL_HCFS_MASK;
++            if idle && matches!(state, CTRL_HCFS_RESET | CTRL_HCFS_SUSPEND)
++                && self.regs.read(HC_COMMAND_STATUS) & CMD_HCR == 0
++            {
++                dma_barrier();
++                self.quiesced = true;
++                return Ok(());
++            }
++            if start.elapsed() > Duration::from_millis(10) {
++                return Err(Error::new(ETIMEDOUT));
++            }
++            thread::yield_now();
++        }
++    }
++
+     fn restart(&mut self) -> Result<()> {
++        self.start()?;
++        self.quiesced = false;
+         self.stopped = false;
+-        self.start()
++        Ok(())
+     }
+ 
+     fn create_endpoint(
+diff --git a/drivers/usb/ohcid/src/hcd.rs b/drivers/usb/ohcid/src/hcd.rs
+index bb0568e17d51006b466dacdf54a57ecdf5c12b05..b1f74e56b0b18f2c6d8b6a083acdeaf0fef37bb8 100644
+--- a/drivers/usb/ohcid/src/hcd.rs
++++ b/drivers/usb/ohcid/src/hcd.rs
+@@ -161,6 +161,9 @@ pub trait HostController {
+     /// Logs (and acknowledges) controller error conditions. Returns false if the controller
+     /// stopped working.
+     fn check_health(&mut self) -> bool;
++    /// Stop DMA before releasing any endpoint storage on system wake.
++    /// A failed stop must keep the schedules and pending buffers alive.
++    fn quiesce(&mut self) -> Result<()>;
+     /// Resets and restarts the controller after its registers were lost (system suspend).
+     /// All endpoints must have been destroyed first.
+     fn restart(&mut self) -> Result<()>;
+diff --git a/drivers/usb/ohcid/src/main.rs b/drivers/usb/ohcid/src/main.rs
+index 3baedfbaf90952732d830975cfed176578afbe11..2e9ee98eaec49417659487a59a61efe4ff47a80e 100644
+--- a/drivers/usb/ohcid/src/main.rs
++++ b/drivers/usb/ohcid/src/main.rs
+@@ -24,6 +24,7 @@ use std::os::unix::fs::OpenOptionsExt;
+ use std::process;
+ use std::time::{Duration, Instant};
+ 
++use common::resume::{DeviceAccess, DevicePower};
+ use event::{user_data, EventQueue};
+ use fdt::Fdt;
+ use log::{error, info, warn};
+@@ -276,6 +277,14 @@ fn run(daemon: daemon::Daemon, controller: Controller) -> ! {
+         controller.size
+     );
+ 
++    let power = DevicePower::open().unwrap_or_else(|err| {
++        error!("cannot monitor controller power: {err}");
++        process::exit(1)
++    });
++    let startup = power.acquire().unwrap_or_else(|err| {
++        error!("cannot acquire controller: {err}");
++        process::exit(1)
++    });
+     if let Err(err) = controller.power_on() {
+         error!("cannot power the PHY before controller startup: {err}");
+         process::exit(1);
+@@ -307,7 +316,7 @@ fn run(daemon: daemon::Daemon, controller: Controller) -> ! {
+             if let Err(err) = hc.start() {
+                 fail("start controller", err);
+             }
+-            serve(daemon, &controller, name, hc)
++            serve(daemon, &controller, name, hc, power, startup)
+         }
+         Kind::Ehci => {
+             let mut hc = unsafe { ehci::Hc::new(base) }
+@@ -315,7 +324,7 @@ fn run(daemon: daemon::Daemon, controller: Controller) -> ! {
+             if let Err(err) = hc.start() {
+                 fail("start controller", err);
+             }
+-            serve(daemon, &controller, name, hc)
++            serve(daemon, &controller, name, hc, power, startup)
+         }
+     }
+ }
+@@ -325,6 +334,8 @@ fn serve<H: hcd::HostController>(
+     controller: &Controller,
+     name: String,
+     hc: H,
++    power: DevicePower,
++    startup: DeviceAccess,
+ ) -> ! {
+     let scheme_name = format!("usb.{}", name);
+     let drivers_config = drivers::DriversConfig::load();
+@@ -389,9 +400,10 @@ fn serve<H: hcd::HostController>(
+ 
+     daemon.ready();
+ 
+-    let mut resume = common::resume::ResumeWatch::open()
+-        .inspect_err(|err| info!("no resume notification: {err}"))
+-        .ok();
++    let mut generation = startup.generation();
++    drop(startup);
++    let mut pending_irq = None;
++    let mut retry_at = None;
+     let mut next_root_poll = Instant::now();
+     timer.arm(Duration::ZERO);
+     loop {
+@@ -404,30 +416,55 @@ fn serve<H: hcd::HostController>(
+                 if let Some(file) = irq_file.as_mut() {
+                     let mut count = [0u8; size_of::<usize>()];
+                     if file.read(&mut count).unwrap_or(0) == count.len() {
+-                        scheme.ohci.hc.clear_completion_interrupt();
+-                        let _ = file.write(&count);
++                        pending_irq = Some(count);
+                     }
+                 }
+             }
+             Source::Scheme => {}
+         }
++        // The first event on wake can be a transfer or IRQ, not just
++        // a root-port timer. Wait outside the inhibitor, then hold it
++        // through the entire batch, including deferred requests.
++        let access = loop {
++            match power.acquire() {
++                Ok(access) => break access,
++                Err(err) => {
++                    error!("cannot check controller power: {err}");
++                    std::thread::sleep(ROOT_POLL_INTERVAL);
++                }
++            }
++        };
++        let now = Instant::now();
++        if generation != access.generation() && retry_at.is_none_or(|t| now >= t) {
++            match scheme.restore(|| controller.power_on()) {
++                Ok(()) => {
++                    if irq_file.is_some() {
++                        scheme.ohci.hc.enable_completion_interrupt();
++                    }
++                    generation = access.generation();
++                    retry_at = None;
++                    next_root_poll = now;
++                    info!("host controller restored for resume {generation}");
++                }
++                Err(err) => {
++                    error!("controller offline after resume: {err}");
++                    retry_at = Some(Instant::now() + Duration::from_secs(1));
++                }
++            }
++        }
++        if retry_at.is_none() {
++            if let (Some(file), Some(count)) = (irq_file.as_mut(), pending_irq.take()) {
++                scheme.ohci.hc.clear_completion_interrupt();
++                let _ = file.write(&count);
++            }
++        }
+         // The socket is non-blocking; read on every wake-up in case requests were left over
+         // from an earlier batch.
+         readiness
+             .read_and_process_requests(&mut scheme)
+             .expect("ohcid: failed to process scheme requests");
+ 
+-        if Instant::now() >= next_root_poll {
+-            if resume.as_mut().is_some_and(|r| r.resumed() > 0) {
+-                match scheme.ohci.restart_after_resume() {
+-                    Ok(()) => {
+-                        if irq_file.is_some() {
+-                            scheme.ohci.hc.enable_completion_interrupt();
+-                        }
+-                    }
+-                    Err(err) => error!("restart after resume failed: {err}"),
+-                }
+-            }
++        if retry_at.is_none() && Instant::now() >= next_root_poll {
+             scheme.ohci.poll_root_ports();
+             scheme.ohci.reap_drivers();
+             next_root_poll = Instant::now() + ROOT_POLL_INTERVAL;
+@@ -443,6 +480,13 @@ fn serve<H: hcd::HostController>(
+             .write_responses()
+             .expect("ohcid: failed to write scheme responses");
+ 
++        if let Some(retry) = retry_at {
++            // The scheme can reject calls while offline. Do not advance
++            // the saved generation, inspect DMA or unmask a stale IRQ.
++            timer.arm(retry.saturating_duration_since(Instant::now()));
++            continue;
++        }
++
+         // Isochronous streams are collected on every wake-up (their completion interrupt
+         // comes every few frames) and at least every ISO_POLL_INTERVAL.
+         let iso = scheme.ohci.poll_iso();
+diff --git a/drivers/usb/ohcid/src/ohci.rs b/drivers/usb/ohcid/src/ohci.rs
+index d8f47b20ad9c4b91311ca9d1de07f36c2881f8db..b826f64b61c137da40221670a12b3b36c0ee248d 100644
+--- a/drivers/usb/ohcid/src/ohci.rs
++++ b/drivers/usb/ohcid/src/ohci.rs
+@@ -777,6 +777,9 @@ impl<H: HostController> Ohci<H> {
+     /// configuration: detach everything (killing the class drivers), restart the controller
+     /// and let root port polling enumerate the devices again.
+     pub fn restart_after_resume(&mut self) -> Result<()> {
++        // Firmware may have kept the schedule running. Do not free a
++        // single TD, isochronous ring or data buffer until DMA is idle.
++        self.hc.quiesce()?;
+         let roots: Vec<PortId> = self
+             .devices
+             .keys()
+diff --git a/drivers/usb/ohcid/src/scheme.rs b/drivers/usb/ohcid/src/scheme.rs
+index 2e865a397b0ec3dc4e7be806456d682524ceb0f6..3507da458ff8986d3b513c1cf13e2be131272109 100644
+--- a/drivers/usb/ohcid/src/scheme.rs
++++ b/drivers/usb/ohcid/src/scheme.rs
+@@ -144,6 +144,7 @@ pub struct OhciScheme<H: HostController> {
+     pub ohci: Ohci<H>,
+     handles: BTreeMap<usize, Handle>,
+     next_handle: usize,
++    offline: bool,
+ }
+ 
+ impl<H: HostController> OhciScheme<H> {
+@@ -152,9 +153,27 @@ impl<H: HostController> OhciScheme<H> {
+             ohci,
+             handles: BTreeMap::new(),
+             next_handle: 1,
++            offline: false,
+         }
+     }
+ 
++    /// A port number can identify an entirely different device on wake.
++    /// Retire all old descriptions, including deferred transfers. Keep
++    /// the scheme root and never recycle the discarded handle numbers.
++    pub fn restore(
++        &mut self,
++        power_on: impl FnOnce() -> std::result::Result<(), String>,
++    ) -> std::result::Result<(), String> {
++        self.offline = true;
++        self.handles.retain(|_, h| matches!(h, Handle::SchemeRoot));
++        power_on()?;
++        self.ohci
++            .restart_after_resume()
++            .map_err(|err| err.to_string())?;
++        self.offline = false;
++        Ok(())
++    }
++
+     fn open_path(&mut self, path: Path, flags: usize) -> Result<Handle> {
+         let is_dir_open = flags & O_DIRECTORY != 0 || flags & O_STAT != 0;
+         let reject_dir = flags & O_DIRECTORY != 0 && flags & O_STAT == 0;
+@@ -445,6 +464,9 @@ impl<H: HostController> SchemeSync for OhciScheme<H> {
+         fcntl_flags: u32,
+         ctx: &CallerCtx,
+     ) -> Result<OpenResult> {
++        if self.offline {
++            return Err(Error::new(syscall::ENODEV));
++        }
+         let full_path = match self.handles.get(&dirfd).ok_or(Error::new(EBADF))? {
+             Handle::SchemeRoot | Handle::TopLevel(_) => path.trim_start_matches('/').to_string(),
+             Handle::Port(port, _) => {

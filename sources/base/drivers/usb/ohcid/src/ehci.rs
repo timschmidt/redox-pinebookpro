@@ -225,6 +225,8 @@ pub struct Hc {
     int_load: [u32; INT_TREE_NODES as usize],
     n_ports: u8,
     stopped: bool,
+    // A confirmed halt permits unlinking without waiting for frame ticks.
+    quiesced: bool,
     completion_irq: bool,
     /// An isochronous stream is linked into the frame list (only one is supported).
     iso_active: bool,
@@ -353,6 +355,7 @@ impl Hc {
             int_load: [0; INT_TREE_NODES as usize],
             n_ports,
             stopped: false,
+            quiesced: false,
             completion_irq: false,
             iso_active: false,
         })
@@ -499,6 +502,9 @@ impl Hc {
 
     /// Waits until `n` frames (8n microframes) have passed.
     fn wait_frames(&self, n: u32) {
+        if self.quiesced {
+            return;
+        }
         let start = self.frame_index();
         let deadline = Instant::now() + Duration::from_millis(u64::from(n) + 10);
         while (self.frame_index().wrapping_sub(start) & 0x3FFF) < 8 * n {
@@ -513,7 +519,7 @@ impl Hc {
     /// Waits until the controller no longer caches anything from the async schedule
     /// (Interrupt on Async Advance doorbell, EHCI 4.8.2).
     fn async_advance(&self) {
-        if self.op.read(USBSTS) & STS_ASS == 0 {
+        if self.quiesced || self.op.read(USBSTS) & STS_ASS == 0 {
             return;
         }
         self.op.write(USBSTS, STS_IAA);
@@ -1025,9 +1031,35 @@ impl HostController for Hc {
         }
     }
 
+    fn quiesce(&mut self) -> Result<()> {
+        let version = self.cap.read(CAPLENGTH) >> 16;
+        if version == 0 || version == 0xffff {
+            return Err(Error::new(ENODEV));
+        }
+        self.op.write(USBINTR, 0);
+        self.op.write(USBCMD, self.op.read(USBCMD) & !CMD_RS);
+        let start = Instant::now();
+        loop {
+            let status = self.op.read(USBSTS);
+            if status != u32::MAX && status & STS_HCHALTED != 0
+                && self.op.read(USBCMD) & CMD_RS == 0
+            {
+                dma_barrier();
+                self.quiesced = true;
+                return Ok(());
+            }
+            if start.elapsed() > Duration::from_millis(50) {
+                return Err(Error::new(ETIMEDOUT));
+            }
+            thread::yield_now();
+        }
+    }
+
     fn restart(&mut self) -> Result<()> {
+        self.start()?;
+        self.quiesced = false;
         self.stopped = false;
-        self.start()
+        Ok(())
     }
 
     fn check_health(&mut self) -> bool {

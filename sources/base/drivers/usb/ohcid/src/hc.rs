@@ -92,6 +92,8 @@ pub struct Hc {
     pub ndp: u8,
     fm_interval: u32,
     stopped: bool,
+    // A confirmed halt permits unlinking without waiting for frame ticks.
+    quiesced: bool,
     /// Completions raise WDH (the controller has an IRQ line).
     completion_irq: bool,
 }
@@ -135,6 +137,7 @@ impl Hc {
             ndp: 0,
             fm_interval: 0,
             stopped: false,
+            quiesced: false,
             completion_irq: false,
         };
 
@@ -700,17 +703,19 @@ impl Hc {
 
         // The controller may still hold a pointer to the ED until the list it is on has been
         // processed again; wait for frame boundaries and for the current-ED registers to move.
-        self.wait_frames(2);
-        let start = Instant::now();
-        while [HC_CONTROL_CURRENT_ED, HC_BULK_CURRENT_ED, HC_PERIOD_CURRENT_ED]
-            .iter()
-            .any(|reg| self.regs.read(*reg) & ED_PTR_MASK == ed_phys)
-        {
-            if start.elapsed() > Duration::from_millis(20) {
-                warn!("ED {} still referenced by controller after unlink", ep.ed);
-                break;
+        if !self.quiesced {
+            self.wait_frames(2);
+            let start = Instant::now();
+            while [HC_CONTROL_CURRENT_ED, HC_BULK_CURRENT_ED, HC_PERIOD_CURRENT_ED]
+                .iter()
+                .any(|reg| self.regs.read(*reg) & ED_PTR_MASK == ed_phys)
+            {
+                if start.elapsed() > Duration::from_millis(20) {
+                    warn!("ED {} still referenced by controller after unlink", ep.ed);
+                    break;
+                }
+                thread::yield_now();
             }
-            thread::yield_now();
         }
 
         if let Some(pending) = pending {
@@ -1115,9 +1120,40 @@ impl crate::hcd::HostController for Hc {
         Hc::check_health(self)
     }
 
+    fn quiesce(&mut self) -> Result<()> {
+        let rev = self.regs.read(HC_REVISION);
+        if rev == 0 || rev == u32::MAX {
+            return Err(Error::new(ENODEV));
+        }
+        self.regs.write(HC_INTERRUPT_DISABLE, INT_ALL | INT_MIE);
+        let rwc = self.regs.read(HC_CONTROL) & CTRL_RWC;
+        self.regs.write(HC_CONTROL, rwc | CTRL_HCFS_RESET);
+        let _ = self.regs.read(HC_CONTROL);
+        self.regs.write(HC_COMMAND_STATUS, CMD_HCR);
+        let start = Instant::now();
+        loop {
+            let control = self.regs.read(HC_CONTROL);
+            let idle = control & (CTRL_PLE | CTRL_IE | CTRL_CLE | CTRL_BLE) == 0;
+            let state = control & CTRL_HCFS_MASK;
+            if idle && matches!(state, CTRL_HCFS_RESET | CTRL_HCFS_SUSPEND)
+                && self.regs.read(HC_COMMAND_STATUS) & CMD_HCR == 0
+            {
+                dma_barrier();
+                self.quiesced = true;
+                return Ok(());
+            }
+            if start.elapsed() > Duration::from_millis(10) {
+                return Err(Error::new(ETIMEDOUT));
+            }
+            thread::yield_now();
+        }
+    }
+
     fn restart(&mut self) -> Result<()> {
+        self.start()?;
+        self.quiesced = false;
         self.stopped = false;
-        self.start()
+        Ok(())
     }
 
     fn create_endpoint(

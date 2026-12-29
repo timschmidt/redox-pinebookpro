@@ -161,6 +161,9 @@ pub trait HostController {
     /// Logs (and acknowledges) controller error conditions. Returns false if the controller
     /// stopped working.
     fn check_health(&mut self) -> bool;
+    /// Stop DMA before releasing any endpoint storage on system wake.
+    /// A failed stop must keep the schedules and pending buffers alive.
+    fn quiesce(&mut self) -> Result<()>;
     /// Resets and restarts the controller after its registers were lost (system suspend).
     /// All endpoints must have been destroyed first.
     fn restart(&mut self) -> Result<()>;

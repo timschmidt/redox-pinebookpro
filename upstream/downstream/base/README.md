@@ -375,6 +375,7 @@ Base `9aa20b1a39cdbc55b7db23a798ef16e97ea1a198`. [Replay manifest](series.json).
 | [368](368-nvme-system-resume.patch) | Restore legacy INTx NVMe controllers after system suspend (Codex) | 377d36871 |
 | [369](369-mali-system-resume.patch) | Keep Mali render files usable across a system suspend (Codex) | 9f16f74fc |
 | [370](370-ohci-phy-clock.patch) | Check the RK3399 USB2 clock before reading the controller (Codex) | f72b577bb |
+| [371](371-ohci-system-resume.patch) | Restore OHCI and EHCI before handling the first event after wake (Codex) | b89d22a5c |
 
 ### Review note for 298
 
@@ -1031,3 +1032,11 @@ Please review the clock and port readbacks for both companion pairs.
 Requires the common MMIO window patch. Three host tests exercise the
 masked writes, companion controllers and failure paths. Cross-built
 for AArch64 Redox. A gated-clock test on physical hardware is pending.
+
+### Review note for 371
+
+Please check the ordering when an interrupt or a deferred transfer is
+the first event after resume. The driver waits for DMA to stop before
+dropping descriptors and invalidates old handles before port reuse.
+Requires the common suspend guard and RK3399 PHY checks. Cross-built
+for AArch64 Redox. The companion handoff needs a physical wake test.

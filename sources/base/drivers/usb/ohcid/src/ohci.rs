@@ -777,6 +777,9 @@ impl<H: HostController> Ohci<H> {
     /// configuration: detach everything (killing the class drivers), restart the controller
     /// and let root port polling enumerate the devices again.
     pub fn restart_after_resume(&mut self) -> Result<()> {
+        // Firmware may have kept the schedule running. Do not free a
+        // single TD, isochronous ring or data buffer until DMA is idle.
+        self.hc.quiesce()?;
         let roots: Vec<PortId> = self
             .devices
             .keys()

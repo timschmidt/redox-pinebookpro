@@ -60,6 +60,27 @@ scripts/test-redox-qemu.py --image "$work/inhibit.img" --cpus 6 \
     --park-test --inhibit-test --output "$work/inhibit-test"
 ```
 
+## USB 2 hosts
+
+The OHCI and EHCI drivers hold an inhibitor from startup through IRQ
+setup, then once per event batch. Pending interrupt transfers such as
+an idle keyboard read can span a sleep. On wake the first event may
+be an interrupt, a timer or a scheme request. The driver checks the
+generation before touching registers in all three cases.
+
+Both RK3399 companion controllers verify their shared USB2 PHY
+reference clock and host mode, then allow 2 ms for UTMI to settle.
+The driver invalidates old port and endpoint handles, stops the
+controller before freeing its DMA buffers, restarts the schedules and
+re-enumerates devices. An old transfer cannot address a replacement
+device at the same port. If the PHY or host fails to return, new opens
+fail while the driver retries once a second.
+
+Unmount removable USB filesystems before deep sleep. Class drivers
+are restarted and their open files do not survive. After an attended
+wake, look for `host controller restored for resume` in the host logs,
+try the keyboard and touchpad and open a fresh webcam stream.
+
 ## QEMU checks
 
 Start with a newly built [minimal image](../README.md#building-an-image)

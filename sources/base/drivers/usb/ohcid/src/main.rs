@@ -24,6 +24,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::process;
 use std::time::{Duration, Instant};
 
+use common::resume::{DeviceAccess, DevicePower};
 use event::{user_data, EventQueue};
 use fdt::Fdt;
 use log::{error, info, warn};
@@ -276,6 +277,14 @@ fn run(daemon: daemon::Daemon, controller: Controller) -> ! {
         controller.size
     );
 
+    let power = DevicePower::open().unwrap_or_else(|err| {
+        error!("cannot monitor controller power: {err}");
+        process::exit(1)
+    });
+    let startup = power.acquire().unwrap_or_else(|err| {
+        error!("cannot acquire controller: {err}");
+        process::exit(1)
+    });
     if let Err(err) = controller.power_on() {
         error!("cannot power the PHY before controller startup: {err}");
         process::exit(1);
@@ -307,7 +316,7 @@ fn run(daemon: daemon::Daemon, controller: Controller) -> ! {
             if let Err(err) = hc.start() {
                 fail("start controller", err);
             }
-            serve(daemon, &controller, name, hc)
+            serve(daemon, &controller, name, hc, power, startup)
         }
         Kind::Ehci => {
             let mut hc = unsafe { ehci::Hc::new(base) }
@@ -315,7 +324,7 @@ fn run(daemon: daemon::Daemon, controller: Controller) -> ! {
             if let Err(err) = hc.start() {
                 fail("start controller", err);
             }
-            serve(daemon, &controller, name, hc)
+            serve(daemon, &controller, name, hc, power, startup)
         }
     }
 }
@@ -325,6 +334,8 @@ fn serve<H: hcd::HostController>(
     controller: &Controller,
     name: String,
     hc: H,
+    power: DevicePower,
+    startup: DeviceAccess,
 ) -> ! {
     let scheme_name = format!("usb.{}", name);
     let drivers_config = drivers::DriversConfig::load();
@@ -389,9 +400,10 @@ fn serve<H: hcd::HostController>(
 
     daemon.ready();
 
-    let mut resume = common::resume::ResumeWatch::open()
-        .inspect_err(|err| info!("no resume notification: {err}"))
-        .ok();
+    let mut generation = startup.generation();
+    drop(startup);
+    let mut pending_irq = None;
+    let mut retry_at = None;
     let mut next_root_poll = Instant::now();
     timer.arm(Duration::ZERO);
     loop {
@@ -404,12 +416,47 @@ fn serve<H: hcd::HostController>(
                 if let Some(file) = irq_file.as_mut() {
                     let mut count = [0u8; size_of::<usize>()];
                     if file.read(&mut count).unwrap_or(0) == count.len() {
-                        scheme.ohci.hc.clear_completion_interrupt();
-                        let _ = file.write(&count);
+                        pending_irq = Some(count);
                     }
                 }
             }
             Source::Scheme => {}
+        }
+        // The first event on wake can be a transfer or IRQ, not just
+        // a root-port timer. Wait outside the inhibitor, then hold it
+        // through the entire batch, including deferred requests.
+        let access = loop {
+            match power.acquire() {
+                Ok(access) => break access,
+                Err(err) => {
+                    error!("cannot check controller power: {err}");
+                    std::thread::sleep(ROOT_POLL_INTERVAL);
+                }
+            }
+        };
+        let now = Instant::now();
+        if generation != access.generation() && retry_at.is_none_or(|t| now >= t) {
+            match scheme.restore(|| controller.power_on()) {
+                Ok(()) => {
+                    if irq_file.is_some() {
+                        scheme.ohci.hc.enable_completion_interrupt();
+                    }
+                    generation = access.generation();
+                    retry_at = None;
+                    next_root_poll = now;
+                    info!("host controller restored for resume {generation}");
+                }
+                Err(err) => {
+                    error!("controller offline after resume: {err}");
+                    retry_at = Some(Instant::now() + Duration::from_secs(1));
+                }
+            }
+        }
+        if retry_at.is_none() {
+            if let (Some(file), Some(count)) = (irq_file.as_mut(), pending_irq.take()) {
+                scheme.ohci.hc.clear_completion_interrupt();
+                let _ = file.write(&count);
+            }
         }
         // The socket is non-blocking; read on every wake-up in case requests were left over
         // from an earlier batch.
@@ -417,17 +464,7 @@ fn serve<H: hcd::HostController>(
             .read_and_process_requests(&mut scheme)
             .expect("ohcid: failed to process scheme requests");
 
-        if Instant::now() >= next_root_poll {
-            if resume.as_mut().is_some_and(|r| r.resumed() > 0) {
-                match scheme.ohci.restart_after_resume() {
-                    Ok(()) => {
-                        if irq_file.is_some() {
-                            scheme.ohci.hc.enable_completion_interrupt();
-                        }
-                    }
-                    Err(err) => error!("restart after resume failed: {err}"),
-                }
-            }
+        if retry_at.is_none() && Instant::now() >= next_root_poll {
             scheme.ohci.poll_root_ports();
             scheme.ohci.reap_drivers();
             next_root_poll = Instant::now() + ROOT_POLL_INTERVAL;
@@ -442,6 +479,13 @@ fn serve<H: hcd::HostController>(
         readiness
             .write_responses()
             .expect("ohcid: failed to write scheme responses");
+
+        if let Some(retry) = retry_at {
+            // The scheme can reject calls while offline. Do not advance
+            // the saved generation, inspect DMA or unmask a stale IRQ.
+            timer.arm(retry.saturating_duration_since(Instant::now()));
+            continue;
+        }
 
         // Isochronous streams are collected on every wake-up (their completion interrupt
         // comes every few frames) and at least every ISO_POLL_INTERVAL.

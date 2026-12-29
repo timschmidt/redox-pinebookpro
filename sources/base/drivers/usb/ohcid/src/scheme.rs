@@ -144,6 +144,7 @@ pub struct OhciScheme<H: HostController> {
     pub ohci: Ohci<H>,
     handles: BTreeMap<usize, Handle>,
     next_handle: usize,
+    offline: bool,
 }
 
 impl<H: HostController> OhciScheme<H> {
@@ -152,7 +153,25 @@ impl<H: HostController> OhciScheme<H> {
             ohci,
             handles: BTreeMap::new(),
             next_handle: 1,
+            offline: false,
         }
+    }
+
+    /// A port number can identify an entirely different device on wake.
+    /// Retire all old descriptions, including deferred transfers. Keep
+    /// the scheme root and never recycle the discarded handle numbers.
+    pub fn restore(
+        &mut self,
+        power_on: impl FnOnce() -> std::result::Result<(), String>,
+    ) -> std::result::Result<(), String> {
+        self.offline = true;
+        self.handles.retain(|_, h| matches!(h, Handle::SchemeRoot));
+        power_on()?;
+        self.ohci
+            .restart_after_resume()
+            .map_err(|err| err.to_string())?;
+        self.offline = false;
+        Ok(())
     }
 
     fn open_path(&mut self, path: Path, flags: usize) -> Result<Handle> {
@@ -445,6 +464,9 @@ impl<H: HostController> SchemeSync for OhciScheme<H> {
         fcntl_flags: u32,
         ctx: &CallerCtx,
     ) -> Result<OpenResult> {
+        if self.offline {
+            return Err(Error::new(syscall::ENODEV));
+        }
         let full_path = match self.handles.get(&dirfd).ok_or(Error::new(EBADF))? {
             Handle::SchemeRoot | Handle::TopLevel(_) => path.trim_start_matches('/').to_string(),
             Handle::Port(port, _) => {
