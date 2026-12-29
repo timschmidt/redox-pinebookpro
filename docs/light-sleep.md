@@ -1,7 +1,8 @@
 # Light sleep and CPU restart
 
 The port has separate paths for testing CPU restart, timed light sleep
-and suspend to RAM. The first two are covered by emulation. A real
+and suspend to RAM. The first two passed on the [Pinebook Pro
+desktop trial](board-checks.md#desktop-trial-on-emmc) and in QEMU. A real
 power-button wake and reliable deep sleep still require
 [an attended board session](board-checks.md#one-attended-session).
 No automatic lid or idle policy requests either sleep state.
@@ -38,7 +39,8 @@ for gic in 2 3; do
 done
 ```
 
-The test requires two full one-second waits and a shorter interrupt
+The test first checks that root can stat the three kernel controls
+and the live resume counter. It requires two full one-second waits and a shorter interrupt
 wake between them. It asserts SPI 287 on the virtual 288-line GIC through
 a private QEMU socket during the five-second wait. It requires the kernel
 to report the wake reason, wait count and return of every CPU. It also

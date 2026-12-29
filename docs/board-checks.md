@@ -24,7 +24,7 @@ or terminal output reached the serial log. SSH was off. See the
   profiled's readiness panic. A temporary run of the rebuilt profiled
   (SHA-256 `98e9aa70697a3a27ad57c7a10529985769155fbb1c92ccd57433477abace86e9`)
   returned status zero after reporting no CPUs with profiling enabled.
-  Neither slot was replaced. The new I²C code still needs a test boot.
+  These initial checks ran before the slot A trial below.
 * The three temporary runtime checks passed over the same connection.
   The static C program located its own load segment via `dl_iterate_phdr`
   with the updated relibc. The dynamic C program passed using the
@@ -40,6 +40,54 @@ or terminal output reached the serial log. SSH was off. See the
   Python 3.12, Bash and the slot confirmation unit in the unmounted A
   slot to B. The kernel, initfs and several drivers differed. No file
   contents were returned by the comparison.
+
+## Desktop trial on eMMC
+
+On December 29, 2026 UTC the [manual trial procedure](diagnostic-trial.md)
+ran on the same laptop. The desktop used the sources in repository
+commit `0204cce`. The test checkout reported kernel `c2f52df11531edc92b0006faba30283fb9b9aaca`.
+Its Git tree `99e61ded4216658da0d32d2b838035c5e1175e8b` matches
+kernel patch queue revision `a15bd485`. The base tree was
+`af19252278a21b1a4610e970a15291750d895114` at queue revision `4be32339`.
+Local build commits, paths, filesystem metadata and installed settings
+can differ between reproductions. These SHA-256 values identify this test.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| Desktop disk tested under QEMU and used to prepare the transfer | `e385ec390bc67cf65cca803151200a8942f254c2806396b7ad8619c7b124e94f` |
+| /usr/lib/boot/kernel | `285b03d89e867567d88ba96baaa35a594dd5dfc90404bd6bc59937c8938f91d5` |
+| /usr/lib/boot/initfs | `cfb8a9c2011e919693f1ca5875c30d5b3f27454435f44e6332c91e6d9711224f` |
+| /usr/lib/drivers/rk3399-powerd | `65de86c1a3f137c791c06ef19163b58216f6f789fc58c7c823781b2542ed89ad` |
+| /usr/bin/redox-slot | `bbd20d8ebfaabeb9388256f1fe7091501c05888d11add4b95e65524a76671d3b` |
+| /usr/bin/pbp-report | `e4d6b6b9466c2dd71b4fe1533ddcd025dd0f2fab0737680b25d9126b09f9db8d` |
+
+The bundled manager staged A from B and compared the boot files,
+slot manager, reporter, confirmation service and Wi-Fi settings before
+requesting one attempt. After `shutdown -r` at 10:19 UTC, Wi-Fi
+reassociated in about 25 seconds and ping replied after 33 seconds.
+The native report showed A running, B default and zero tries left.
+All five file hashes above matched on the running laptop. The serial
+console still accepted input without returning output.
+
+| Test on A | Result from /scheme/sys/log |
+| --- | --- |
+| Kernel freeze for 1 second | Timer after 1,000 ms, 148 waits, 5 of 5 CPUs restarted |
+| Park and restart twice | 5 of 5 CPUs restarted both times |
+| Power driver freeze for 3 seconds, twice | Timer after 3,000 ms, 299 waits, 5 of 5 CPUs restarted each time |
+
+The second power driver run restored a requested brightness of 57%.
+The check put it back at 100%. These were register and scheme checks.
+Panel appearance and key wake need an observer. The deep resume count
+remained zero. At 10:22 UTC `sys/trial_ok` cleared the kernel watchdog
+deadline without promoting the trial. B remained the fallback. No deep
+sleep or firmware update was attempted.
+
+The trial exposed a failed metadata lookup for `sys/freeze` despite
+successful writes. The corrected kernel passes the metadata and wake
+tests in QEMU. At 49.5 MHz the SD controller selected 180 degrees
+after CRC errors at phase zero. Its initial log showed a signature of
+`0000` while a direct read returned `55 aa`. The updated MMC driver
+reads the sector again at the selected phase before reporting success.
 
 ## CPU frequency scaling
 
@@ -79,6 +127,13 @@ been independently measured.
 | Disconnected, 09:30 UTC | 4,130,615 | Low | 100% |
 | Disconnected, 09:45 UTC | 4,101,640 | Low | 98% |
 | Disconnected, 09:55 UTC | 4,051,315 | Low | 94% |
+
+After reconnection and booting the trial, the driver reported
+`profile_loaded=0`, `gauge_soc=100`, `capacity=unknown` and
+`status=unknown`. At 10:30 UTC the reading immediately after a timed
+wake was 4,352,960 µV. The driver flagged it as above the design
+maximum. The next three samples were 4,284,335, 4,301,720 and
+4,294,705 µV. This does not resolve the earlier high readings.
 
 USB-C reported no attachment or VBUS. With the barrel supply disconnected,
 `GPIO4_SWPORTA_DDR` was `0x0c000000`, `GPIO4_EXT_PORTA` was `0x048f3f0f`

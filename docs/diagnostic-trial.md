@@ -7,6 +7,9 @@ image boots the desktop, leaves the fallback selected and adds one
 standalone Rust program, `/usr/bin/pbp-report`. There is no resident
 network service. Normal images retain automatic confirmation.
 
+See the [physical trial log](board-checks.md#desktop-trial-on-emmc)
+for the tested source trees, file hashes, slot state and wake results.
+
 ## Prepare and test on the host
 
 Build distinct roots for [the A/B install test](recovery.md#build-from-a-clean-checkout).
