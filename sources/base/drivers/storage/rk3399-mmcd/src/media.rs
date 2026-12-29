@@ -12,6 +12,39 @@ pub struct Card {
     pub sectors: bool,
 }
 
+impl Card {
+    /// These hosts send ordinary 32-bit CMD17/18/24/25 arguments. SDUC
+    /// capacities above 2 TiB require address extension commands as well.
+    pub fn check_capacity(&self) -> std::result::Result<(), String> {
+        if self.blocks == 0 || self.command_arg(self.blocks - 1, 1).is_none() {
+            return Err(format!(
+                "{} blocks cannot be addressed with 32-bit {} arguments",
+                self.blocks,
+                if self.sectors { "sector" } else { "byte" }
+            ));
+        }
+        Ok(())
+    }
+
+    /// Check the final block too, including a multiblock transfer whose
+    /// first address alone would fit.
+    pub fn command_arg(&self, block: u64, count: usize) -> Option<u32> {
+        let last = block.checked_add(count.checked_sub(1)? as u64)?;
+        if last >= self.blocks {
+            return None;
+        }
+        let stride = if self.sectors {
+            1
+        } else {
+            crate::card::BLOCK_SIZE as u64
+        };
+        if last > u64::from(u32::MAX) / stride {
+            return None;
+        }
+        Some((block * stride) as u32)
+    }
+}
+
 #[derive(Default, PartialEq, Eq)]
 enum State {
     #[default]

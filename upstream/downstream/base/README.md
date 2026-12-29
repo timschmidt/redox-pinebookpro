@@ -363,6 +363,7 @@ Base `9aa20b1a39cdbc55b7db23a798ef16e97ea1a198`. [Replay manifest](series.json).
 | [356](356-owned-mmio-region.patch) | Share bounded register windows across drivers (Codex) | 54a8be169 |
 | [357](357-spi-transfer-errors.patch) | Report SPI FIFO, busy and clock failures (Codex) | 553ed9dbd |
 | [358](358-spi-nor-resume.patch) | Recover SPI1 flash state on resume and guard erase through verification (Codex) | 996dc2b87 |
+| [359](359-mmc-block-range.patch) | Check the full byte or sector range before sending MMC commands (Codex) | 0e04a1848 |
 
 ### Review note for 298
 
@@ -959,3 +960,7 @@ This changes the polled SPI1 transport only. A stuck controller could stall the 
 ### Review note for 358
 
 Please review the write failure paths separately from the byte transport. The driver's suspend hold spans an entire request, including error cleanup. Reinitialization retries on the next request without repeating an unsuccessful write. The tests under drivers/storage/rk3399-spinord/tests run with rustc --edition=2021 --test. All 14 passed and the release driver cross-built. Physical deep sleep, programming and power interruption remain untested for this revision.
+
+### Review note for 359
+
+This keeps address extension out of the advertised capabilities. The test harness in drivers/storage/rk3399-mmcd/tests/dwmmc.rs uses the real insertion sequence and stops after CMD9 for an unaddressable card. All 15 host tests and an aarch64-unknown-redox release build passed. No large physical SDUC card was required.

@@ -1149,6 +1149,7 @@ impl Sdhci {
             self.card.blocks = csd_bytes / BLOCK_SIZE as u64;
         }
 
+        self.card.check_capacity()?;
         if !self.card.sectors {
             self.send_cmd(16, BLOCK_SIZE as u32, Resp::R1, None)
                 .map_err(|e| format!("CMD16 failed: {e:?}"))?;
@@ -1317,22 +1318,17 @@ impl Sdhci {
         ok
     }
 
-    fn block_arg(&self, block: u64) -> u32 {
-        if self.card.sectors {
-            block as u32
-        } else {
-            (block * BLOCK_SIZE as u64) as u32
-        }
-    }
-
     fn write_blocks(&mut self, block: u64, buf: &[u8]) -> CmdResult<()> {
         let count = buf.len() / BLOCK_SIZE;
         assert!(self.writable && count <= MAX_BLOCKS_PER_CMD);
+        let arg = self
+            .card
+            .command_arg(block, count)
+            .ok_or(CmdError::Hw("block range cannot be addressed"))?;
         assert!(
             block + count as u64 <= PROTECTED_BLOCKS.start || block >= PROTECTED_BLOCKS.end,
             "emmc: write into the protected boot loader area"
         );
-        let arg = self.block_arg(block);
         let idx = if count == 1 { 24 } else { 25 };
         self.adma.as_mut().expect("writes need ADMA2").buf[..buf.len()].copy_from_slice(buf);
         match self.data_dma(idx, arg, count, true) {
@@ -1352,7 +1348,10 @@ impl Sdhci {
 
     fn read_blocks(&mut self, block: u64, buf: &mut [u8]) -> CmdResult<()> {
         let count = buf.len() / BLOCK_SIZE;
-        let arg = self.block_arg(block);
+        let arg = self
+            .card
+            .command_arg(block, count)
+            .ok_or(CmdError::Hw("block range cannot be addressed"))?;
         let idx = if count == 1 { 17 } else { 18 };
         let result = if self.adma.is_some() {
             self.data_dma(idx, arg, count, false).inspect(|_| {

@@ -16,6 +16,13 @@ issues no block writes on insertion. The host simulation in
 initialisation code and checks the commands, including a false
 completion. Run it with `scripts/test-bringup.sh`.
 
+Both MMC hosts check the complete address range of the card before
+publishing a disk. Commands have 32-bit arguments, so 512-byte sector
+addressing can cover 2 TiB and byte addressing can cover 4 GiB.
+The last block of each multiblock command must fit too. The SD driver
+does not negotiate the [SDUC address extension](https://www.sdcard.org/cms/wp-content/themes/sdcard-org/dl.php?f=Part1_Physical_Layer_Simplified_Specification_Ver7.10.pdf#page=194)
+(CMD22). A larger geometry is rejected at identification.
+
 ## MMC recovery after deep sleep
 
 On a new kernel resume count the eMMC driver resets the host, powers

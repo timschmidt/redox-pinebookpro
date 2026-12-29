@@ -1071,6 +1071,7 @@ impl DwMmc {
         };
         self.card.blocks =
             card::sd_csd_blocks(&csd).ok_or_else(|| format!("unknown CSD structure {:?}", csd))?;
+        self.card.check_capacity()?;
         let ccc = card::csd_ccc(&csd);
         info!(
             "{name}: CSD {:08x}{:08x}{:08x}{:08x}: version {}, {} blocks ({}), CCC {ccc:#x}",
@@ -1190,17 +1191,12 @@ impl DwMmc {
         true
     }
 
-    fn block_arg(&self, block: u64) -> u32 {
-        if self.card.sectors {
-            block as u32
-        } else {
-            (block * BLOCK_SIZE as u64) as u32
-        }
-    }
-
     fn read_blocks(&mut self, block: u64, buf: &mut [u8]) -> CmdResult<()> {
         let count = buf.len() / BLOCK_SIZE;
-        let arg = self.block_arg(block);
+        let arg = self
+            .card
+            .command_arg(block, count)
+            .ok_or(CmdError::Hw("block range cannot be addressed"))?;
         let res = if self.idmac.is_some() && buf.len() <= BOUNCE_LEN {
             let idx = if count == 1 { 17 } else { 18 };
             let mut r = self.data_cmd_dma(idx, arg, count, false);
@@ -1242,7 +1238,10 @@ impl DwMmc {
 
     fn write_blocks(&mut self, block: u64, buf: &[u8]) -> CmdResult<()> {
         let count = buf.len() / BLOCK_SIZE;
-        let arg = self.block_arg(block);
+        let arg = self
+            .card
+            .command_arg(block, count)
+            .ok_or(CmdError::Hw("block range cannot be addressed"))?;
         let res = if self.idmac.is_some() && buf.len() <= BOUNCE_LEN {
             self.idmac.as_mut().expect("IDMAC").buf[..buf.len()].copy_from_slice(buf);
             let idx = if count == 1 { 24 } else { 25 };

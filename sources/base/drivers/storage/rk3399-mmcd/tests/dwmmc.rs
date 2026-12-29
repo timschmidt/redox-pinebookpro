@@ -170,6 +170,7 @@ mod hw {
         pub static COMMANDS: RefCell<Vec<(u32, u32, bool)>> = const { RefCell::new(Vec::new()) };
         pub static FAIL_ID: Cell<bool> = const { Cell::new(false) };
         pub static STALE: Cell<bool> = const { Cell::new(false) };
+        pub static SDUC: Cell<bool> = const { Cell::new(false) };
         pub static CID: Cell<u32> = const { Cell::new(0x1234_5601) };
     }
 
@@ -219,6 +220,13 @@ mod hw {
                         2 => CID.get(),
                         3 => 1 << 16,
                         8 => 0x1aa,
+                        9 if SDUC.get() => {
+                            // CSD v3 with C_SIZE = 2^22: one 512 KiB
+                            // unit beyond the 32-bit command range.
+                            regs[0x3c / 4] = 2 << 30;
+                            regs[0x38 / 4] = 1 << 6;
+                            0
+                        }
                         9 => {
                             regs[0x3c / 4] = 1 << 30;
                             0
@@ -453,4 +461,44 @@ fn a_failed_hold_never_reaches_the_card() {
     resume::DENY.set(false);
     assert_eq!(complete(disk.read(2, &mut [0; 512])), Ok(512));
     assert!(!resume::HELD.get());
+}
+
+#[test]
+fn address_limits_cover_the_whole_command_in_both_modes() {
+    for (sectors, stride) in [(true, 1u64), (false, 512)] {
+        let capacity = (1u64 << 32) / stride;
+        let mut card = media::Card {
+            sectors,
+            ..media::Card::default()
+        };
+        assert!(card.check_capacity().is_err());
+        card.blocks = capacity;
+        card.check_capacity().unwrap();
+        assert_eq!(
+            card.command_arg(capacity - 2, 2),
+            Some(((capacity - 2) * stride) as u32)
+        );
+        assert_eq!(card.command_arg(capacity - 1, 2), None);
+        assert_eq!(card.command_arg(0, 0), None);
+        assert_eq!(card.command_arg(u64::MAX, 2), None);
+        card.blocks += 1;
+        assert!(card.check_capacity().is_err());
+        assert_eq!(card.command_arg(capacity - 1, 2), None);
+        assert_eq!(card.command_arg(capacity, 1), None);
+        card.blocks = u64::MAX;
+        assert!(card.check_capacity().is_err());
+    }
+}
+
+#[test]
+fn sduc_beyond_two_tib_stops_before_selection_and_data_commands() {
+    hw::SDUC.set(true);
+    let mut disk = host();
+    assert!(disk.insert_card().unwrap_err().contains("32-bit sector"));
+    hw::COMMANDS.with_borrow(|cmds| {
+        assert_eq!(cmds.last().map(|cmd| cmd.0), Some(9));
+        assert!(cmds
+            .iter()
+            .all(|cmd| !matches!(cmd.0, 7 | 17 | 18 | 24 | 25)));
+    });
 }
