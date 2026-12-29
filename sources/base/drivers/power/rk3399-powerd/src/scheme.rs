@@ -711,11 +711,13 @@ impl SchemeSync for PowerScheme {
             return Ok(buf.len());
         }
         if h.kind == Kind::Typec {
-            use crate::typec::ModeError;
+            use crate::typec::{ModeError, PdMode};
             let typec = self.hw.typec.as_mut().ok_or(Error::new(ENODEV))?;
             match buf.trim_ascii() {
-                b"pd-sink" => typec.set_pd_sink(true),
-                b"pd-off" => typec.set_pd_sink(false),
+                b"pd-sink" => typec.set_pd(PdMode::Sink),
+                b"pd-source" => typec.set_pd(PdMode::Source),
+                b"pd-stop" => typec.stop_source(),
+                b"pd-off" => typec.set_pd(PdMode::Off),
                 b"replug" if typec.pd_enabled() => Err(ModeError::Busy),
                 b"replug" => typec.replug().map_err(ModeError::Io),
                 _ => return Err(Error::new(EINVAL)),

@@ -3,8 +3,10 @@
 //!
 //! The FUSB302 toggles between source and sink by itself (DRP). When it
 //! settles as a sink a charger or host is attached. The default policy
-//! leaves charging to the board hardware. An optional sink-only mode can
-//! negotiate a fixed 5 V supply with a PD source. When it settles as a
+//! leaves charging to the board hardware. The optional PD modes negotiate
+//! only fixed 5 V. The source-only mode also requires the board supply,
+//! stable Rd, an open opposite CC and a discharged VBUS (fusb_source).
+//! When the default DRP policy settles as a
 //! source, VBUS is switched on only if
 //!   - a measurement confirms a sink's Rd on that CC line (above the Ra
 //!     level of a cable or accessory, below the vRd limit), and
@@ -16,7 +18,7 @@
 
 use std::fmt::Write as _;
 use std::thread::sleep;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use log::{info, warn};
 
@@ -27,6 +29,15 @@ use crate::mmio::Mmio;
 mod pd;
 #[path = "fusb_pd.rs"]
 mod fusb_pd;
+#[path = "fusb_source.rs"]
+mod fusb_source;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PdMode {
+    Off,
+    Sink,
+    Source,
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum ModeError {
@@ -80,6 +91,12 @@ enum State {
     Recovering,
     /// Toggling between source and sink, nothing attached.
     Toggling,
+    /// Check a passive sink for the duration of tCCDebounce.
+    Checking { cc2: bool, since: Instant, last: Instant },
+    /// The switch is on but the rail has not been qualified yet.
+    Rising { cc2: bool, since: Instant },
+    /// PD sourcing is one-shot. A fault or removal requires pd-off.
+    Blocked(&'static str),
     /// Supplying VBUS to a sink on CC1 (false) or CC2 (true).
     Source { cc2: bool },
     /// A source (charger, host) is attached.
@@ -96,12 +113,13 @@ pub struct TypeC {
     rejects: u32,
     device_id: u8,
     sink: Option<pd::Sink>,
-    pd_sink: bool,
+    source: Option<pd::Source>,
+    mode: PdMode,
     link: Option<fusb_pd::Link>,
 }
 
 impl TypeC {
-    pub fn new(i2c: I2c, limits: Option<(u32, u32)>) -> Result<Self, String> {
+    pub fn new(i2c: I2c, limits: Option<(u32, u32)>, source: Option<u32>) -> Result<Self, String> {
         let device_id = i2c
             .read_reg(FUSB302_ADDR, DEVICE_ID)
             .map_err(|err| format!("FUSB302 not answering: {err}"))?;
@@ -112,7 +130,7 @@ impl TypeC {
         let sink = limits.and_then(|(pdo, uw)| pd::Sink::new(pdo, uw));
         let mut this = Self {
             i2c, gpio, state: State::Recovering, ticks: 0, rejects: 0, device_id, sink,
-            pd_sink: false, link: None,
+            source: source.and_then(pd::Source::new), mode: PdMode::Off, link: None,
         };
         this.vbus(false);
         this.configure()?;
@@ -149,7 +167,7 @@ impl TypeC {
     }
 
     fn vbus(&self, on: bool) {
-        let on = on && !self.pd_sink;
+        let on = on && self.mode != PdMode::Sink;
         let bit = 1 << VBUS_PIN;
         self.gpio
             .w32(GPIO_DR, if on { self.gpio.r32(GPIO_DR) | bit } else { self.gpio.r32(GPIO_DR) & !bit });
@@ -165,7 +183,11 @@ impl TypeC {
         self.w(CONTROL2, 0x00)?;
         // The toggle state machine drives the pulls itself.
         self.w(SWITCHES0, 0x00)?;
-        self.w(CONTROL2, if self.pd_sink { 0x05 } else { 0x03 })?;
+        self.w(CONTROL2, match self.mode {
+            PdMode::Off => 0x03,    // DRP
+            PdMode::Sink => 0x05,   // SNK only
+            PdMode::Source => 0x27, // SRC only, stop only on Rd
+        })?;
         self.state = State::Toggling;
         Ok(())
     }
@@ -179,11 +201,20 @@ impl TypeC {
     }
 
     pub fn tick(&mut self) {
+        self.tick_at(Instant::now());
+    }
+
+    pub(crate) fn tick_at(&mut self, now: Instant) {
         self.ticks = self.ticks.wrapping_add(1);
         if !self.fast_poll() && self.ticks % POLL_TICKS != 0 {
             return;
         }
-        if let Err(err) = self.poll() {
+        if let Err(err) = self.poll(now) {
+            if self.mode == PdMode::Source {
+                self.block_source("io_error");
+                warn!("USB-C: {err}, PD source disabled");
+                return;
+            }
             warn!("USB-C: {err}; VBUS off, restarting detection");
             self.vbus(false);
             let _ = self.end_pd();
@@ -194,41 +225,62 @@ impl TypeC {
     }
 
     pub fn fast_poll(&self) -> bool {
-        self.pd_sink && self.state != State::Recovering
+        self.pd_enabled() && !matches!(self.state, State::Recovering | State::Blocked(_))
             && !self.link.as_ref().is_some_and(|l| l.session.failed())
     }
 
     /// A role change must never cut power to a running device or restart
     /// negotiation with a charger attached. Also check hardware between ticks.
-    pub fn set_pd_sink(&mut self, enable: bool) -> Result<(), ModeError> {
-        if enable && self.sink.is_none() {
+    pub fn set_pd(&mut self, mode: PdMode) -> Result<(), ModeError> {
+        if (mode == PdMode::Sink && self.sink.is_none())
+            || (mode == PdMode::Source && self.source.is_none())
+        {
             return Err(ModeError::NoLimits);
         }
-        if self.pd_sink == enable {
+        if matches!(self.state, State::Blocked(_)) {
+            if mode != PdMode::Off || !self.source_empty().map_err(ModeError::Io)? {
+                return Err(ModeError::Busy);
+            }
+        } else if self.mode == mode {
             return Ok(());
-        }
-        if self.state != State::Toggling || self.vbus_on()
+        } else if self.state != State::Toggling || self.vbus_on()
             || self.r(STATUS0).map_err(ModeError::Io)? & STATUS0_VBUSOK != 0
             || self.r(STATUS1A).map_err(ModeError::Io)? & 0x38 != 0
         {
             return Err(ModeError::Busy);
         }
         self.vbus(false);
-        self.pd_sink = enable;
+        let previous = self.mode;
+        self.mode = mode;
         self.rejects = 0;
         if let Err(err) = self.configure() {
-            self.pd_sink = !enable;
+            self.mode = previous;
+            if self.mode == PdMode::Source {
+                self.block_source("io_error");
+            }
             return Err(ModeError::Io(err));
         }
         Ok(())
     }
 
     pub fn pd_enabled(&self) -> bool {
-        self.pd_sink
+        self.mode != PdMode::Off
     }
 
-    fn poll(&mut self) -> Result<(), String> {
+    /// Cut output immediately without waiting for the sink to detach.
+    pub fn stop_source(&mut self) -> Result<(), ModeError> {
+        if self.mode != PdMode::Source {
+            return Err(ModeError::Busy);
+        }
+        self.block_source("stopped");
+        Ok(())
+    }
+
+    fn poll(&mut self, now: Instant) -> Result<(), String> {
         match self.state {
+            State::Blocked(_) => Ok(()),
+            State::Checking { cc2, since, last } => self.debounce_source(cc2, since, last, now),
+            State::Rising { cc2, since } => self.check_supply(cc2, since, now),
             // Keep persistent I²C faults from resetting the chip on every poll.
             State::Recovering if self.ticks % (10 * POLL_TICKS) != 0 => Ok(()),
             State::Recovering => self.configure(),
@@ -238,26 +290,28 @@ impl TypeC {
                 }
                 let togss = (self.r(STATUS1A)? >> 3) & 7;
                 match togss {
-                    1 | 2 if !self.pd_sink => self.try_source(togss == 2),
-                    5 | 6 => {
+                    1 | 2 if self.mode == PdMode::Source => self.begin_source(togss == 2, now),
+                    1 | 2 if self.mode == PdMode::Off => self.try_source(togss == 2),
+                    5 | 6 if self.mode != PdMode::Source => {
                         let cc2 = togss == 6;
                         self.w(CONTROL2, 0x00)?;
                         self.w(SWITCHES0, Self::sink_switches(cc2))?;
                         info!("USB-C: power source attached (CC{})", if cc2 { 2 } else { 1 });
                         self.state = State::Sink { cc2, missing: 0 };
                         self.rejects = 0;
-                        if self.pd_sink && self.r(STATUS0)? & STATUS0_VBUSOK != 0 {
-                            self.start_pd(cc2)?;
+                        if self.mode == PdMode::Sink && self.r(STATUS0)? & STATUS0_VBUSOK != 0 {
+                            self.start_pd(cc2, now)?;
                         }
                         Ok(())
                     }
-                    1 | 2 | 7 => {
+                    1 | 2 | 5..=7 => {
                         self.rejects += 1;
                         self.start_toggling()
                     }
                     _ => Ok(()),
                 }
             }
+            State::Source { cc2 } if self.mode == PdMode::Source => self.service_source(cc2, now),
             State::Source { .. } => {
                 // A sink's Rd keeps the line below the vRd limit.
                 if self.above(MDAC_RD)? {
@@ -270,8 +324,8 @@ impl TypeC {
             State::Sink { cc2, missing } => {
                 if self.r(STATUS0)? & STATUS0_VBUSOK != 0 {
                     self.state = State::Sink { cc2, missing: 0 };
-                    if self.pd_sink {
-                        self.poll_pd(cc2)?;
+                    if self.mode == PdMode::Sink {
+                        self.poll_pd(cc2, now)?;
                     }
                 } else {
                     self.end_pd()?;
@@ -332,6 +386,10 @@ impl TypeC {
 
     /// Switch VBUS off (shutdown, suspend).
     pub fn stop(&mut self) {
+        if self.mode == PdMode::Source {
+            self.block_source("stopped");
+            return;
+        }
         if self.vbus_on() {
             info!("USB-C: VBUS off");
         }
@@ -348,6 +406,10 @@ impl TypeC {
     pub fn resume(&mut self) {
         self.vbus(false);
         self.rejects = 0;
+        if self.mode == PdMode::Source {
+            self.block_source("stopped");
+            return;
+        }
         if let State::Sink { cc2, .. } = self.state {
             if self.r(POWER) == Ok(0x07)
                 && self.r(SWITCHES0) == Ok(Self::sink_switches(cc2))
@@ -367,6 +429,9 @@ impl TypeC {
         let state = match self.state {
             State::Recovering => "restarting detection".to_string(),
             State::Toggling => "nothing attached".to_string(),
+            State::Blocked(_) => "source disabled".to_string(),
+            State::Checking { .. } => "checking sink".to_string(),
+            State::Rising { .. } => "checking supply".to_string(),
             State::Source { cc2 } => format!("device attached (CC{}), supplying VBUS", if cc2 { 2 } else { 1 }),
             State::Sink { cc2, .. } => format!("power source attached (CC{})", if cc2 { 2 } else { 1 }),
         };
@@ -376,10 +441,17 @@ impl TypeC {
             let _ = writeln!(s, "orientation={}", if cc2 { "reverse" } else { "normal" });
         }
         let _ = writeln!(s, "vbus_out={}", if self.vbus_on() { 1 } else { 0 });
-        let _ = writeln!(s, "pd_mode={}", if self.pd_sink { "sink" } else { "off" });
+        let _ = writeln!(s, "pd_mode={}", match self.mode {
+            PdMode::Off => "off",
+            PdMode::Sink => "sink",
+            PdMode::Source => "source",
+        });
+        if let State::Blocked(reason) = self.state {
+            let _ = writeln!(s, "pd_state={reason}");
+        }
         if let Ok(st) = self.r(STATUS0) {
             let _ = writeln!(s, "vbus_present={}", if st & STATUS0_VBUSOK != 0 { 1 } else { 0 });
-            if st & STATUS0_VBUSOK != 0 && !self.vbus_on() {
+            if st & STATUS0_VBUSOK != 0 && self.vbus_on() == (self.mode == PdMode::Source) {
                 if let Some(link) = &self.link {
                     let _ = writeln!(s, "pd_state={}", link.session.state());
                     if let Some(ma) = link.session.contract_ma() {
@@ -404,6 +476,9 @@ impl TypeC {
         if let Some(sink) = self.sink {
             let _ = writeln!(s, "sink_max_ma_at_5v={}", sink.max_ma());
             let _ = writeln!(s, "sink_operating_uw={}", sink.operating_uw);
+        }
+        if let Some(source) = self.source {
+            let _ = writeln!(s, "source_max_ma_at_5v={}", source.max_ma());
         }
         let _ = writeln!(s, "fusb302_id={:#04x}", self.device_id);
         s

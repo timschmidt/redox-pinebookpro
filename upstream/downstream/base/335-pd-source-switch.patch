@@ -1,0 +1,999 @@
+diff --git a/drivers/power/rk3399-powerd/src/fusb_pd.rs b/drivers/power/rk3399-powerd/src/fusb_pd.rs
+index 96f90bc856e9c15098985c2f0e6b3bf7e2589570..6e9db7f18968c39b4f92e2e0513836a9f8c12886 100644
+--- a/drivers/power/rk3399-powerd/src/fusb_pd.rs
++++ b/drivers/power/rk3399-powerd/src/fusb_pd.rs
+@@ -4,7 +4,8 @@
+ use std::time::Instant;
+ 
+ use super::{
+-    pd, TypeC, CONTROL0, FUSB302_ADDR, MASK, MASKA, MASKB, POWER, RESET, STATUS0, STATUS0_VBUSOK,
++    pd, PdMode, TypeC, CONTROL0, FUSB302_ADDR, MASK, MASKA, MASKB, POWER, RESET, STATUS0,
++    STATUS0_VBUSOK,
+ };
+ 
+ const SWITCHES1: u8 = 0x03;
+@@ -49,7 +50,7 @@ fn valid_crc(header: &[u8], data: &[u8], crc: &[u8]) -> bool {
+ impl TypeC {
+     fn quiet_pd(&self) -> Result<(), String> {
+         self.w(SWITCHES1, 0)?; // neither transmit driver, no automatic responses
+-        self.w(RESET, 0x02)?; // PD logic only, keep Rd
++        self.w(RESET, 0x02)?; // PD logic only, keep CC pulls
+         self.w(CONTROL1, 0x04)?; // RX_FLUSH
+         self.w(CONTROL0, 0x64)?; // TX_FLUSH, global interrupt mask
+         self.w(MASK, 0xff)?;
+@@ -65,9 +66,23 @@ impl TypeC {
+         Ok(())
+     }
+ 
+-    pub(super) fn start_pd(&mut self, cc2: bool) -> Result<(), String> {
+-        let Some(sink) = self.sink.filter(|_| self.pd_sink) else {
+-            return Ok(());
++    fn pd_power_valid(&self) -> Result<bool, String> {
++        Ok(self.pd_enabled()
++            && self.vbus_on() == (self.mode == PdMode::Source)
++            && self.r(STATUS0)? & STATUS0_VBUSOK != 0)
++    }
++
++    fn bmc(&self, cc2: bool) -> u8 {
++        // PD 2.0, AUTO_CRC, TXCC1/2, and the matching GoodCRC roles.
++        let roles = if self.mode == PdMode::Source { 0x90 } else { 0 };
++        roles | 0x24 | if cc2 { 2 } else { 1 }
++    }
++
++    pub(super) fn start_pd(&mut self, cc2: bool, now: Instant) -> Result<(), String> {
++        let session = match self.mode {
++            PdMode::Off => return Ok(()),
++            PdMode::Sink => pd::Session::new(self.sink.ok_or("missing sink PDO")?),
++            PdMode::Source => pd::Session::as_source(self.source.ok_or("missing source PDO")?),
+         };
+         self.quiet_pd()?;
+         self.w(POWER, 0x0f)?;
+@@ -80,22 +95,27 @@ impl TypeC {
+             !(OCP_TEMP | SOFT_FAILED | RETRY_FAILED | TX_SENT | HARD_RESET),
+         )?;
+         self.w(MASKB, 0)?;
+-        self.r(INTA)?;
++        let a = self.r(INTA)?;
+         self.r(INTB)?;
+-        self.r(INTERRUPT)?;
+-        if self.vbus_on() || self.r(STATUS0)? & STATUS0_VBUSOK == 0 {
++        let irq = self.r(INTERRUPT)?;
++        if self.mode == PdMode::Source && (a & (OCP_TEMP | HARD_RESET) != 0 || irq & ALERT != 0) {
++            return Err("FUSB302 fault before source start".into());
++        }
++        if !self.pd_power_valid()? {
++            if self.mode == PdMode::Source {
++                return Err("source VBUS lost".into());
++            }
+             return self.quiet_pd();
+         }
+         self.link = Some(Link {
+-            since: Instant::now(),
+-            session: pd::Session::new(sink),
++            since: now,
++            session,
+         });
+-        // Sink/UFP, revision 2.0, AUTO_CRC, TXCC1 or TXCC2.
+-        self.w(SWITCHES1, 0x24 | if cc2 { 2 } else { 1 })
++        self.w(SWITCHES1, self.bmc(cc2))
+     }
+ 
+     fn tx(&self, packet: pd::Tx) -> Result<(), String> {
+-        if self.vbus_on() || self.r(STATUS0)? & STATUS0_VBUSOK == 0 {
++        if !self.pd_power_valid()? {
+             return Err("VBUS lost before PD transmission".into());
+         }
+         // Register, SOP1 x 3, SOP2, PACKSYM, header, optional object,
+@@ -145,8 +165,8 @@ impl TypeC {
+         Ok(())
+     }
+ 
+-    fn service_pd(&self, link: &mut Link) -> Result<(), String> {
+-        let now = link.since.elapsed().as_millis() as u64;
++    fn service_pd(&self, link: &mut Link, now: Instant) -> Result<(), String> {
++        let now = now.saturating_duration_since(link.since).as_millis() as u64;
+         let a = self.r(INTA)?;
+         let b = self.r(INTB)?;
+         let irq = self.r(INTERRUPT)?;
+@@ -181,23 +201,26 @@ impl TypeC {
+         if let Some(retry) = link.session.poll(now) {
+             self.tx(retry)?;
+         }
+-        if link.session.failed() {
++        if link.session.failed() && self.mode == PdMode::Sink {
+             self.quiet_pd()?;
+         }
+         Ok(())
+     }
+ 
+-    pub(super) fn poll_pd(&mut self, cc2: bool) -> Result<(), String> {
++    pub(super) fn poll_pd(&mut self, cc2: bool, now: Instant) -> Result<(), String> {
++        if self.mode == PdMode::Source && self.r(SWITCHES1)? != self.bmc(cc2) {
++            return Err("source BMC configuration lost".into());
++        }
+         if let Some(mut link) = self.link.take() {
+             let result = if link.session.failed() {
+                 Ok(())
+             } else {
+-                self.service_pd(&mut link)
++                self.service_pd(&mut link, now)
+             };
+             self.link = Some(link);
+             result
+         } else {
+-            self.start_pd(cc2)
++            self.start_pd(cc2, now)
+         }
+     }
+ }
+diff --git a/drivers/power/rk3399-powerd/src/fusb_source.rs b/drivers/power/rk3399-powerd/src/fusb_source.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..016f179afeea65d1f0c35a28234b105c3d4d4547
+--- /dev/null
++++ b/drivers/power/rk3399-powerd/src/fusb_source.rs
+@@ -0,0 +1,179 @@
++//! One-shot, fixed 5 V source. The switch is independent of I2C.
++//! Drop it before attempting controller cleanup on every fault.
++use std::thread::sleep;
++use std::time::{Duration, Instant};
++
++use super::{
++    State, TypeC, CONTROL0, CONTROL2, MDAC_RA, MDAC_RD, MEASURE, POWER, RESET, STATUS0,
++    STATUS0_ACTIVITY, STATUS0_COMP, STATUS0_VBUSOK, SW0_MEAS_CC1, SW0_MEAS_CC2, SW0_PU_EN1,
++    SW0_PU_EN2, SWITCHES0,
++};
++
++const CC_DEBOUNCE: Duration = Duration::from_millis(120);
++const RISE_TIME: Duration = Duration::from_millis(10);
++const MEAS_VBUS: u8 = 1 << 6;
++
++fn switches(cc2: bool) -> u8 {
++    if cc2 {
++        SW0_PU_EN2 | SW0_MEAS_CC2
++    } else {
++        SW0_PU_EN1 | SW0_MEAS_CC1
++    }
++}
++
++impl TypeC {
++    pub(super) fn block_source(&mut self, reason: &'static str) {
++        self.vbus(false);
++        self.state = State::Blocked(reason);
++        if self.end_pd().is_err() {
++            let _ = self.w(RESET, 1);
++        }
++        let _ = self.w(CONTROL2, 0);
++        let _ = self.w(SWITCHES0, 0);
++    }
++
++    /// While switching out of a fault do not let normal DRP operation
++    /// automatically reapply power to the same device.
++    pub(super) fn source_empty(&self) -> Result<bool, String> {
++        if self.vbus_on() || self.r(STATUS0)? & STATUS0_VBUSOK != 0 {
++            return Ok(false);
++        }
++        self.w(RESET, 1)?;
++        self.w(POWER, 7)?;
++        self.w(CONTROL0, 0x24)?;
++        let result = (|| {
++            for cc2 in [false, true] {
++                self.w(SWITCHES0, switches(cc2))?;
++                if !self.above(MDAC_RD)? {
++                    return Ok(false);
++                }
++            }
++            self.w(SWITCHES0, 0)?;
++            Ok(!self.above(MEAS_VBUS)? && self.r(STATUS0)? & STATUS0_VBUSOK == 0)
++        })();
++        self.w(SWITCHES0, 0)?;
++        self.w(MEASURE, MDAC_RD)?;
++        result
++    }
++
++    fn selected_rd(&self, cc2: bool) -> Result<bool, String> {
++        let sw = switches(cc2);
++        self.w(SWITCHES0, sw)?;
++        Ok(self.r(SWITCHES0)? == sw && self.above(MDAC_RA)? && !self.above(MDAC_RD)?)
++    }
++
++    /// Table 20 of the FUSB302B data sheet. The VBUS comparator uses
++    /// 420 mV steps and must not share the measurement block with CC.
++    /// Keep Rp on the active pin while the mux is switched away.
++    fn check_vbus(&self, cc2: bool, powered: bool) -> Result<bool, String> {
++        let sw = switches(cc2);
++        self.w(SWITCHES0, sw & !(SW0_MEAS_CC1 | SW0_MEAS_CC2))?;
++        let valid = if powered {
++            // Coarse sanity check at 4.62 V and 5.46 V. This is not a
++            // calibrated voltage reading or overcurrent protection.
++            self.above(MEAS_VBUS | 10)? && !self.above(MEAS_VBUS | 12)?
++        } else {
++            // VBUSOK alone could still mean several volts on the line.
++            !self.above(MEAS_VBUS)?
++        };
++        self.w(MEASURE, MDAC_RD)?;
++        self.w(SWITCHES0, sw)?;
++        sleep(Duration::from_micros(500));
++        let status = self.r(STATUS0)?;
++        Ok(valid
++            && (status & STATUS0_VBUSOK != 0) == powered
++            && status & (STATUS0_COMP | STATUS0_ACTIVITY) == 0
++            && self.r(SWITCHES0)? == sw)
++    }
++
++    fn single_sink(&self, cc2: bool) -> Result<bool, String> {
++        // An Ra on the opposite pin would require VCONN. A second Rd
++        // could be a debug accessory. Do not power either configuration.
++        self.w(SWITCHES0, switches(!cc2))?;
++        Ok(self.above(MDAC_RD)? && self.selected_rd(cc2)? && self.check_vbus(cc2, false)?)
++    }
++
++    pub(super) fn begin_source(&mut self, cc2: bool, now: Instant) -> Result<(), String> {
++        self.w(CONTROL2, 0)?;
++        if self.vbus_on() || !self.single_sink(cc2)? {
++            self.block_source("unsafe_attach");
++        } else {
++            self.state = State::Checking {
++                cc2,
++                since: now,
++                last: now,
++            };
++        }
++        Ok(())
++    }
++
++    pub(super) fn debounce_source(
++        &mut self,
++        cc2: bool,
++        since: Instant,
++        last: Instant,
++        now: Instant,
++    ) -> Result<(), String> {
++        let elapsed = now.saturating_duration_since(since);
++        if now.saturating_duration_since(last) > Duration::from_millis(20)
++            || elapsed > Duration::from_millis(200)
++            || self.r(SWITCHES0)? != switches(cc2)
++            || self.r(POWER)? != 7
++            || self.r(STATUS0)? & (STATUS0_VBUSOK | STATUS0_ACTIVITY | STATUS0_COMP) != 0
++            || !self.selected_rd(cc2)?
++        {
++            self.block_source("unstable_cc");
++        } else if elapsed >= CC_DEBOUNCE {
++            if !self.single_sink(cc2)? {
++                self.block_source("unsafe_attach");
++            } else {
++                self.vbus(true);
++                self.state = State::Rising { cc2, since: now };
++            }
++        } else {
++            self.state = State::Checking {
++                cc2,
++                since,
++                last: now,
++            };
++        }
++        Ok(())
++    }
++
++    pub(super) fn check_supply(
++        &mut self,
++        cc2: bool,
++        since: Instant,
++        now: Instant,
++    ) -> Result<(), String> {
++        let elapsed = now.saturating_duration_since(since);
++        if !self.vbus_on() || self.r(SWITCHES0)? != switches(cc2) || !self.selected_rd(cc2)? {
++            self.block_source("detached");
++        } else if elapsed >= RISE_TIME {
++            if elapsed > Duration::from_millis(100) || !self.check_vbus(cc2, true)? {
++                self.block_source("invalid_supply");
++            } else {
++                self.start_pd(cc2, now)?;
++                self.state = State::Source { cc2 };
++            }
++        }
++        Ok(())
++    }
++
++    pub(super) fn service_source(&mut self, cc2: bool, now: Instant) -> Result<(), String> {
++        let status = self.r(STATUS0)?;
++        if !self.vbus_on() || status & STATUS0_VBUSOK == 0 {
++            self.block_source("supply_lost");
++        } else if status & STATUS0_COMP != 0 || self.r(SWITCHES0)? != switches(cc2) {
++            self.block_source("detached");
++        } else {
++            self.poll_pd(cc2, now)?;
++            if let Some(link) = &self.link {
++                if link.session.failed() {
++                    self.block_source(link.session.state());
++                }
++            }
++        }
++        Ok(())
++    }
++}
+diff --git a/drivers/power/rk3399-powerd/src/main.rs b/drivers/power/rk3399-powerd/src/main.rs
+index 89d8995a5818587e8db97d070ffd2f3f55a3dbba..a7d046eadb1d61b257083a449de620c44996c4ec 100644
+--- a/drivers/power/rk3399-powerd/src/main.rs
++++ b/drivers/power/rk3399-powerd/src/main.rs
+@@ -320,7 +320,8 @@ fn daemon_main(daemon: daemon::Daemon) -> ! {
+                 }
+                 let i2c = setup_bus(&soc, &bus)?;
+                 let sink = dt::typec_sink(&fdt, bus.base, addr);
+-                typec::TypeC::new(i2c, sink).inspect_err(|err| warn!("USB-C: {err}")).ok()
++                let source = dt::typec_source(&fdt, bus.base, addr);
++                typec::TypeC::new(i2c, sink, source).inspect_err(|err| warn!("USB-C: {err}")).ok()
+             })
+     } else {
+         None
+diff --git a/drivers/power/rk3399-powerd/src/scheme.rs b/drivers/power/rk3399-powerd/src/scheme.rs
+index 05ad16d8c70f5c6a67023152a933c39e6d7cc50e..ef7f57f057ba65df31cd575aaacffe277f2c6c1d 100644
+--- a/drivers/power/rk3399-powerd/src/scheme.rs
++++ b/drivers/power/rk3399-powerd/src/scheme.rs
+@@ -711,11 +711,13 @@ impl SchemeSync for PowerScheme {
+             return Ok(buf.len());
+         }
+         if h.kind == Kind::Typec {
+-            use crate::typec::ModeError;
++            use crate::typec::{ModeError, PdMode};
+             let typec = self.hw.typec.as_mut().ok_or(Error::new(ENODEV))?;
+             match buf.trim_ascii() {
+-                b"pd-sink" => typec.set_pd_sink(true),
+-                b"pd-off" => typec.set_pd_sink(false),
++                b"pd-sink" => typec.set_pd(PdMode::Sink),
++                b"pd-source" => typec.set_pd(PdMode::Source),
++                b"pd-stop" => typec.stop_source(),
++                b"pd-off" => typec.set_pd(PdMode::Off),
+                 b"replug" if typec.pd_enabled() => Err(ModeError::Busy),
+                 b"replug" => typec.replug().map_err(ModeError::Io),
+                 _ => return Err(Error::new(EINVAL)),
+diff --git a/drivers/power/rk3399-powerd/src/typec.rs b/drivers/power/rk3399-powerd/src/typec.rs
+index f4ace0bb7c31c7892aab0d3cdaad6c771c323100..1031214d6298d40843e4bb77f325b45f9f6d66bc 100644
+--- a/drivers/power/rk3399-powerd/src/typec.rs
++++ b/drivers/power/rk3399-powerd/src/typec.rs
+@@ -3,8 +3,10 @@
+ //!
+ //! The FUSB302 toggles between source and sink by itself (DRP). When it
+ //! settles as a sink a charger or host is attached. The default policy
+-//! leaves charging to the board hardware. An optional sink-only mode can
+-//! negotiate a fixed 5 V supply with a PD source. When it settles as a
++//! leaves charging to the board hardware. The optional PD modes negotiate
++//! only fixed 5 V. The source-only mode also requires the board supply,
++//! stable Rd, an open opposite CC and a discharged VBUS (fusb_source).
++//! When the default DRP policy settles as a
+ //! source, VBUS is switched on only if
+ //!   - a measurement confirms a sink's Rd on that CC line (above the Ra
+ //!     level of a cable or accessory, below the vRd limit), and
+@@ -16,7 +18,7 @@
+ 
+ use std::fmt::Write as _;
+ use std::thread::sleep;
+-use std::time::Duration;
++use std::time::{Duration, Instant};
+ 
+ use log::{info, warn};
+ 
+@@ -27,6 +29,15 @@ use crate::mmio::Mmio;
+ mod pd;
+ #[path = "fusb_pd.rs"]
+ mod fusb_pd;
++#[path = "fusb_source.rs"]
++mod fusb_source;
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum PdMode {
++    Off,
++    Sink,
++    Source,
++}
+ 
+ #[derive(Debug, PartialEq, Eq)]
+ pub enum ModeError {
+@@ -80,6 +91,12 @@ enum State {
+     Recovering,
+     /// Toggling between source and sink, nothing attached.
+     Toggling,
++    /// Check a passive sink for the duration of tCCDebounce.
++    Checking { cc2: bool, since: Instant, last: Instant },
++    /// The switch is on but the rail has not been qualified yet.
++    Rising { cc2: bool, since: Instant },
++    /// PD sourcing is one-shot. A fault or removal requires pd-off.
++    Blocked(&'static str),
+     /// Supplying VBUS to a sink on CC1 (false) or CC2 (true).
+     Source { cc2: bool },
+     /// A source (charger, host) is attached.
+@@ -96,12 +113,13 @@ pub struct TypeC {
+     rejects: u32,
+     device_id: u8,
+     sink: Option<pd::Sink>,
+-    pd_sink: bool,
++    source: Option<pd::Source>,
++    mode: PdMode,
+     link: Option<fusb_pd::Link>,
+ }
+ 
+ impl TypeC {
+-    pub fn new(i2c: I2c, limits: Option<(u32, u32)>) -> Result<Self, String> {
++    pub fn new(i2c: I2c, limits: Option<(u32, u32)>, source: Option<u32>) -> Result<Self, String> {
+         let device_id = i2c
+             .read_reg(FUSB302_ADDR, DEVICE_ID)
+             .map_err(|err| format!("FUSB302 not answering: {err}"))?;
+@@ -112,7 +130,7 @@ impl TypeC {
+         let sink = limits.and_then(|(pdo, uw)| pd::Sink::new(pdo, uw));
+         let mut this = Self {
+             i2c, gpio, state: State::Recovering, ticks: 0, rejects: 0, device_id, sink,
+-            pd_sink: false, link: None,
++            source: source.and_then(pd::Source::new), mode: PdMode::Off, link: None,
+         };
+         this.vbus(false);
+         this.configure()?;
+@@ -149,7 +167,7 @@ impl TypeC {
+     }
+ 
+     fn vbus(&self, on: bool) {
+-        let on = on && !self.pd_sink;
++        let on = on && self.mode != PdMode::Sink;
+         let bit = 1 << VBUS_PIN;
+         self.gpio
+             .w32(GPIO_DR, if on { self.gpio.r32(GPIO_DR) | bit } else { self.gpio.r32(GPIO_DR) & !bit });
+@@ -165,7 +183,11 @@ impl TypeC {
+         self.w(CONTROL2, 0x00)?;
+         // The toggle state machine drives the pulls itself.
+         self.w(SWITCHES0, 0x00)?;
+-        self.w(CONTROL2, if self.pd_sink { 0x05 } else { 0x03 })?;
++        self.w(CONTROL2, match self.mode {
++            PdMode::Off => 0x03,    // DRP
++            PdMode::Sink => 0x05,   // SNK only
++            PdMode::Source => 0x27, // SRC only, stop only on Rd
++        })?;
+         self.state = State::Toggling;
+         Ok(())
+     }
+@@ -179,11 +201,20 @@ impl TypeC {
+     }
+ 
+     pub fn tick(&mut self) {
++        self.tick_at(Instant::now());
++    }
++
++    pub(crate) fn tick_at(&mut self, now: Instant) {
+         self.ticks = self.ticks.wrapping_add(1);
+         if !self.fast_poll() && self.ticks % POLL_TICKS != 0 {
+             return;
+         }
+-        if let Err(err) = self.poll() {
++        if let Err(err) = self.poll(now) {
++            if self.mode == PdMode::Source {
++                self.block_source("io_error");
++                warn!("USB-C: {err}, PD source disabled");
++                return;
++            }
+             warn!("USB-C: {err}; VBUS off, restarting detection");
+             self.vbus(false);
+             let _ = self.end_pd();
+@@ -194,41 +225,62 @@ impl TypeC {
+     }
+ 
+     pub fn fast_poll(&self) -> bool {
+-        self.pd_sink && self.state != State::Recovering
++        self.pd_enabled() && !matches!(self.state, State::Recovering | State::Blocked(_))
+             && !self.link.as_ref().is_some_and(|l| l.session.failed())
+     }
+ 
+     /// A role change must never cut power to a running device or restart
+     /// negotiation with a charger attached. Also check hardware between ticks.
+-    pub fn set_pd_sink(&mut self, enable: bool) -> Result<(), ModeError> {
+-        if enable && self.sink.is_none() {
++    pub fn set_pd(&mut self, mode: PdMode) -> Result<(), ModeError> {
++        if (mode == PdMode::Sink && self.sink.is_none())
++            || (mode == PdMode::Source && self.source.is_none())
++        {
+             return Err(ModeError::NoLimits);
+         }
+-        if self.pd_sink == enable {
++        if matches!(self.state, State::Blocked(_)) {
++            if mode != PdMode::Off || !self.source_empty().map_err(ModeError::Io)? {
++                return Err(ModeError::Busy);
++            }
++        } else if self.mode == mode {
+             return Ok(());
+-        }
+-        if self.state != State::Toggling || self.vbus_on()
++        } else if self.state != State::Toggling || self.vbus_on()
+             || self.r(STATUS0).map_err(ModeError::Io)? & STATUS0_VBUSOK != 0
+             || self.r(STATUS1A).map_err(ModeError::Io)? & 0x38 != 0
+         {
+             return Err(ModeError::Busy);
+         }
+         self.vbus(false);
+-        self.pd_sink = enable;
++        let previous = self.mode;
++        self.mode = mode;
+         self.rejects = 0;
+         if let Err(err) = self.configure() {
+-            self.pd_sink = !enable;
++            self.mode = previous;
++            if self.mode == PdMode::Source {
++                self.block_source("io_error");
++            }
+             return Err(ModeError::Io(err));
+         }
+         Ok(())
+     }
+ 
+     pub fn pd_enabled(&self) -> bool {
+-        self.pd_sink
++        self.mode != PdMode::Off
+     }
+ 
+-    fn poll(&mut self) -> Result<(), String> {
++    /// Cut output immediately without waiting for the sink to detach.
++    pub fn stop_source(&mut self) -> Result<(), ModeError> {
++        if self.mode != PdMode::Source {
++            return Err(ModeError::Busy);
++        }
++        self.block_source("stopped");
++        Ok(())
++    }
++
++    fn poll(&mut self, now: Instant) -> Result<(), String> {
+         match self.state {
++            State::Blocked(_) => Ok(()),
++            State::Checking { cc2, since, last } => self.debounce_source(cc2, since, last, now),
++            State::Rising { cc2, since } => self.check_supply(cc2, since, now),
+             // Keep persistent I²C faults from resetting the chip on every poll.
+             State::Recovering if self.ticks % (10 * POLL_TICKS) != 0 => Ok(()),
+             State::Recovering => self.configure(),
+@@ -238,26 +290,28 @@ impl TypeC {
+                 }
+                 let togss = (self.r(STATUS1A)? >> 3) & 7;
+                 match togss {
+-                    1 | 2 if !self.pd_sink => self.try_source(togss == 2),
+-                    5 | 6 => {
++                    1 | 2 if self.mode == PdMode::Source => self.begin_source(togss == 2, now),
++                    1 | 2 if self.mode == PdMode::Off => self.try_source(togss == 2),
++                    5 | 6 if self.mode != PdMode::Source => {
+                         let cc2 = togss == 6;
+                         self.w(CONTROL2, 0x00)?;
+                         self.w(SWITCHES0, Self::sink_switches(cc2))?;
+                         info!("USB-C: power source attached (CC{})", if cc2 { 2 } else { 1 });
+                         self.state = State::Sink { cc2, missing: 0 };
+                         self.rejects = 0;
+-                        if self.pd_sink && self.r(STATUS0)? & STATUS0_VBUSOK != 0 {
+-                            self.start_pd(cc2)?;
++                        if self.mode == PdMode::Sink && self.r(STATUS0)? & STATUS0_VBUSOK != 0 {
++                            self.start_pd(cc2, now)?;
+                         }
+                         Ok(())
+                     }
+-                    1 | 2 | 7 => {
++                    1 | 2 | 5..=7 => {
+                         self.rejects += 1;
+                         self.start_toggling()
+                     }
+                     _ => Ok(()),
+                 }
+             }
++            State::Source { cc2 } if self.mode == PdMode::Source => self.service_source(cc2, now),
+             State::Source { .. } => {
+                 // A sink's Rd keeps the line below the vRd limit.
+                 if self.above(MDAC_RD)? {
+@@ -270,8 +324,8 @@ impl TypeC {
+             State::Sink { cc2, missing } => {
+                 if self.r(STATUS0)? & STATUS0_VBUSOK != 0 {
+                     self.state = State::Sink { cc2, missing: 0 };
+-                    if self.pd_sink {
+-                        self.poll_pd(cc2)?;
++                    if self.mode == PdMode::Sink {
++                        self.poll_pd(cc2, now)?;
+                     }
+                 } else {
+                     self.end_pd()?;
+@@ -332,6 +386,10 @@ impl TypeC {
+ 
+     /// Switch VBUS off (shutdown, suspend).
+     pub fn stop(&mut self) {
++        if self.mode == PdMode::Source {
++            self.block_source("stopped");
++            return;
++        }
+         if self.vbus_on() {
+             info!("USB-C: VBUS off");
+         }
+@@ -348,6 +406,10 @@ impl TypeC {
+     pub fn resume(&mut self) {
+         self.vbus(false);
+         self.rejects = 0;
++        if self.mode == PdMode::Source {
++            self.block_source("stopped");
++            return;
++        }
+         if let State::Sink { cc2, .. } = self.state {
+             if self.r(POWER) == Ok(0x07)
+                 && self.r(SWITCHES0) == Ok(Self::sink_switches(cc2))
+@@ -367,6 +429,9 @@ impl TypeC {
+         let state = match self.state {
+             State::Recovering => "restarting detection".to_string(),
+             State::Toggling => "nothing attached".to_string(),
++            State::Blocked(_) => "source disabled".to_string(),
++            State::Checking { .. } => "checking sink".to_string(),
++            State::Rising { .. } => "checking supply".to_string(),
+             State::Source { cc2 } => format!("device attached (CC{}), supplying VBUS", if cc2 { 2 } else { 1 }),
+             State::Sink { cc2, .. } => format!("power source attached (CC{})", if cc2 { 2 } else { 1 }),
+         };
+@@ -376,10 +441,17 @@ impl TypeC {
+             let _ = writeln!(s, "orientation={}", if cc2 { "reverse" } else { "normal" });
+         }
+         let _ = writeln!(s, "vbus_out={}", if self.vbus_on() { 1 } else { 0 });
+-        let _ = writeln!(s, "pd_mode={}", if self.pd_sink { "sink" } else { "off" });
++        let _ = writeln!(s, "pd_mode={}", match self.mode {
++            PdMode::Off => "off",
++            PdMode::Sink => "sink",
++            PdMode::Source => "source",
++        });
++        if let State::Blocked(reason) = self.state {
++            let _ = writeln!(s, "pd_state={reason}");
++        }
+         if let Ok(st) = self.r(STATUS0) {
+             let _ = writeln!(s, "vbus_present={}", if st & STATUS0_VBUSOK != 0 { 1 } else { 0 });
+-            if st & STATUS0_VBUSOK != 0 && !self.vbus_on() {
++            if st & STATUS0_VBUSOK != 0 && self.vbus_on() == (self.mode == PdMode::Source) {
+                 if let Some(link) = &self.link {
+                     let _ = writeln!(s, "pd_state={}", link.session.state());
+                     if let Some(ma) = link.session.contract_ma() {
+@@ -405,6 +477,9 @@ impl TypeC {
+             let _ = writeln!(s, "sink_max_ma_at_5v={}", sink.max_ma());
+             let _ = writeln!(s, "sink_operating_uw={}", sink.operating_uw);
+         }
++        if let Some(source) = self.source {
++            let _ = writeln!(s, "source_max_ma_at_5v={}", source.max_ma());
++        }
+         let _ = writeln!(s, "fusb302_id={:#04x}", self.device_id);
+         s
+     }
+diff --git a/drivers/power/rk3399-powerd/tests/typec.rs b/drivers/power/rk3399-powerd/tests/typec.rs
+index 377fe047b71d757a8609a84954299e2253f2b3a6..3897e0c87c0f97aacff8d82698042f523332f972 100644
+--- a/drivers/power/rk3399-powerd/tests/typec.rs
++++ b/drivers/power/rk3399-powerd/tests/typec.rs
+@@ -42,6 +42,8 @@ mod i2c {
+         pub status: Rc<Cell<u8>>,
+         pub mdac: Rc<Cell<u8>>,
+         pub cc: Rc<Cell<u8>>,
++        pub other: Rc<Cell<Option<(bool, u8)>>>,
++        pub vbus_level: Rc<Cell<u8>>,
+         pub power: Rc<Cell<u8>>,
+         pub switches: Rc<Cell<u8>>,
+         pub bmc: Rc<Cell<u8>>,
+@@ -86,12 +88,22 @@ mod i2c {
+             Ok(match reg {
+                 1 => 0x81,
+                 2 => self.switches.get(),
++                3 => self.bmc.get(),
+                 0x0b => self.power.get(),
+                 0x3d => self.togss.get() << 3,
+                 0x3e => self.inta.replace(0),
+                 0x3f => self.intb.replace(0),
+                 0x40 => {
+-                    (u8::from(self.cc.get() > self.mdac.get()) << 5)
++                    let sw = self.switches.get();
++                    let level = if self.mdac.get() & 0x40 != 0 {
++                        assert_eq!(sw & 0x0c, 0, "VBUS and CC share the comparator");
++                        self.vbus_level.get()
++                    } else if let Some((cc2, level)) = self.other.get() {
++                        if (sw & 8 != 0) == cc2 { level } else { self.cc.get() }
++                    } else {
++                        self.cc.get()
++                    };
++                    (u8::from(level > self.mdac.get() & 63) << 5)
+                         | (u8::from(self.vbus.get()) << 7)
+                         | self.status.get()
+                 }
+@@ -107,7 +119,9 @@ mod i2c {
+             }
+             if data[0] == 0x43 {
+                 assert!(self.vbus.get());
+-                assert!(matches!(self.bmc.get(), 0x25 | 0x26));
++                assert!(matches!(self.bmc.get(), 0x25 | 0x26 | 0xb5 | 0xb6));
++                assert_eq!(data[6] & 0x20 != 0, self.bmc.get() & 0x10 != 0);
++                assert_eq!(data[7] & 1 != 0, self.bmc.get() & 0x80 != 0);
+                 self.tx.borrow_mut().push(data.to_vec());
+                 return Ok(());
+             }
+@@ -136,7 +150,8 @@ mod i2c {
+     }
+ }
+ use i2c::I2c;
+-use typec::TypeC;
++use typec::{PdMode, TypeC};
++use std::time::{Duration, Instant};
+ 
+ fn tick(p: &mut TypeC, count: u32) {
+     for _ in 0..count {
+@@ -145,7 +160,7 @@ fn tick(p: &mut TypeC, count: u32) {
+ }
+ fn sourcing() -> (TypeC, I2c) {
+     let bus = I2c::default();
+-    let mut p = TypeC::new(bus.clone(), None).unwrap();
++    let mut p = TypeC::new(bus.clone(), None, None).unwrap();
+     bus.cc.set(15);
+     bus.togss.set(1);
+     tick(&mut p, 5);
+@@ -189,7 +204,7 @@ fn replacing_a_device_with_a_charger_or_accessory_keeps_vbus_off() {
+ fn charger_keeps_its_pulls_unless_configuration_was_lost() {
+     for toggling in [5, 6] {
+         let bus = I2c::default();
+-        let mut p = TypeC::new(bus.clone(), None).unwrap();
++        let mut p = TypeC::new(bus.clone(), None, None).unwrap();
+         bus.togss.set(toggling);
+         bus.vbus.set(true);
+         tick(&mut p, 5);
+@@ -229,7 +244,7 @@ fn failed_reinitialization_retries_before_claiming_an_attachment() {
+ #[test]
+ fn cc_level_and_board_limits_are_distinct() {
+     let bus = I2c::default();
+-    let mut p = TypeC::new(bus.clone(), Some((0x040190fa, 1_000_000))).unwrap();
++    let mut p = TypeC::new(bus.clone(), Some((0x040190fa, 1_000_000)), None).unwrap();
+     assert!(p.text().contains("sink_max_ma_at_5v=2500"));
+     assert!(!p.text().contains("cc_advertisement"));
+     bus.togss.set(6);
+@@ -249,10 +264,10 @@ fn cc_level_and_board_limits_are_distinct() {
+ 
+ fn pd_port() -> (TypeC, I2c) {
+     let bus = I2c::default();
+-    let mut p = TypeC::new(bus.clone(), Some((0x040190fa, 1_000_000))).unwrap();
++    let mut p = TypeC::new(bus.clone(), Some((0x040190fa, 1_000_000)), None).unwrap();
+     assert!(!p.pd_enabled());
+     assert_eq!(bus.toggle.get(), 3);
+-    p.set_pd_sink(true).unwrap();
++    p.set_pd(PdMode::Sink).unwrap();
+     assert_eq!(bus.toggle.get(), 5);
+     assert!(p.fast_poll());
+     (p, bus)
+@@ -278,28 +293,28 @@ fn pd_attached(cc: u8) -> (TypeC, I2c) {
+ fn pd_requires_board_limits_and_a_free_port_before_role_changes() {
+     use typec::ModeError;
+     for limits in [None, Some((0x040190fb, 1_000_000))] {
+-        let mut p = TypeC::new(I2c::default(), limits).unwrap();
+-        assert_eq!(p.set_pd_sink(true), Err(ModeError::NoLimits));
++        let mut p = TypeC::new(I2c::default(), limits, None).unwrap();
++        assert_eq!(p.set_pd(PdMode::Sink), Err(ModeError::NoLimits));
+         assert!(!p.pd_enabled());
+     }
+     let (mut p, bus) = pd_port();
+     bus.vbus.set(true);
+-    assert_eq!(p.set_pd_sink(false), Err(ModeError::Busy));
++    assert_eq!(p.set_pd(PdMode::Off), Err(ModeError::Busy));
+     bus.vbus.set(false);
+     bus.togss.set(1);
+-    assert_eq!(p.set_pd_sink(false), Err(ModeError::Busy));
++    assert_eq!(p.set_pd(PdMode::Off), Err(ModeError::Busy));
+     bus.cc.set(15);
+     p.tick();
+     assert!(p.text().contains("vbus_out=0"));
+     assert_eq!(bus.switches.get(), 0);
+     assert_eq!(bus.toggle.get(), 5);
+     bus.togss.set(0);
+-    p.set_pd_sink(false).unwrap();
++    p.set_pd(PdMode::Off).unwrap();
+     assert!(!p.fast_poll());
+     bus.togss.set(1);
+     tick(&mut p, 5);
+     assert!(p.text().contains("vbus_out=1"));
+-    assert_eq!(p.set_pd_sink(true), Err(ModeError::Busy));
++    assert_eq!(p.set_pd(PdMode::Sink), Err(ModeError::Busy));
+     assert!(p.text().contains("vbus_out=1"));
+ }
+ 
+@@ -307,7 +322,7 @@ fn pd_requires_board_limits_and_a_free_port_before_role_changes() {
+ fn pd_checked_wire_packets_and_lifetime_in_both_orientations() {
+     for cc in [1, 2] {
+         let (mut p, bus) = pd_attached(cc);
+-        assert_eq!(p.set_pd_sink(false), Err(typec::ModeError::Busy));
++        assert_eq!(p.set_pd(PdMode::Off), Err(typec::ModeError::Busy));
+         let pulls = bus.switches.get();
+         bus.packet(
+             0x7161,
+@@ -425,10 +440,203 @@ fn pd_checks_framing_limits_and_bus_errors_before_sending() {
+ fn pd_failed_mode_switch_keeps_previous_role_policy_on_recovery() {
+     let (mut p, bus) = pd_port();
+     bus.bad_write.set(Some(8));
+-    assert!(matches!(p.set_pd_sink(false), Err(typec::ModeError::Io(_))));
++    assert!(matches!(p.set_pd(PdMode::Off), Err(typec::ModeError::Io(_))));
+     bus.bad_write.set(None);
+     tick(&mut p, 50);
+     assert!(p.pd_enabled());
+     assert_eq!(bus.toggle.get(), 5);
+     assert!(p.text().contains("vbus_out=0"));
+ }
++
++fn source_port(cc2: bool) -> (TypeC, I2c, Instant) {
++    let bus = I2c::default();
++    let mut p = TypeC::new(bus.clone(), None, Some(0x0401908c)).unwrap();
++    assert!(p.text().contains("pd_mode=off"));
++    assert_eq!(p.stop_source(), Err(typec::ModeError::Busy));
++    assert!(p.text().contains("source_max_ma_at_5v=1400"));
++    p.set_pd(PdMode::Source).unwrap();
++    assert_eq!(bus.toggle.get(), 0x27);
++    assert!(p.fast_poll());
++    bus.other.set(Some((!cc2, 63)));
++    bus.cc.set(15);
++    bus.togss.set(if cc2 { 2 } else { 1 });
++    (p, bus, Instant::now())
++}
++
++fn ms(n: u64) -> Duration {
++    Duration::from_millis(n)
++}
++
++fn raise_vbus(p: &mut TypeC, start: Instant) {
++    for step in (0..120).step_by(4) {
++        p.tick_at(start + ms(step));
++        assert!(p.text().contains("vbus_out=0"));
++    }
++    p.tick_at(start + ms(120));
++    assert!(p.text().contains("vbus_out=1"), "{}", p.text());
++}
++
++fn attached_source(cc2: bool) -> (TypeC, I2c, Instant) {
++    let (mut p, bus, start) = source_port(cc2);
++    raise_vbus(&mut p, start);
++    assert_eq!(bus.bmc.get(), 0);
++    bus.vbus_level.set(11);
++    bus.vbus.set(true);
++    let time = start + ms(132);
++    p.tick_at(time);
++    assert_eq!(bus.switches.get(), if cc2 { 0x88 } else { 0x44 });
++    assert_eq!(bus.bmc.get(), if cc2 { 0xb6 } else { 0xb5 });
++    assert_eq!(bus.mdac.get(), 38);
++    assert!(p.text().contains("pd_mode=source"));
++    assert!(p.text().contains("pd_state=source_start"));
++    (p, bus, time)
++}
++
++#[test]
++fn pd_source_requires_limits_a_single_stable_sink_and_discharged_vbus() {
++    use typec::ModeError;
++    for limits in [None, Some(0x0401908d), Some(0x0402d08c)] {
++        let mut p = TypeC::new(I2c::default(), None, limits).unwrap();
++        assert_eq!(p.set_pd(PdMode::Source), Err(ModeError::NoLimits));
++    }
++    for cc2 in [false, true] {
++        for (active, other, level, present) in [
++            (3, 63, 0, false), (63, 63, 0, false), (15, 3, 0, false),
++            (15, 15, 0, false), (15, 63, 1, false), (15, 63, 0, true),
++        ] {
++            let (mut p, bus, time) = source_port(cc2);
++            bus.other.set(Some((!cc2, other)));
++            bus.cc.set(active);
++            bus.vbus_level.set(level);
++            bus.vbus.set(present);
++            p.tick_at(time);
++            assert!(p.text().contains("pd_state=unsafe_attach"), "{}", p.text());
++            assert!(!p.fast_poll());
++            assert!(p.text().contains("vbus_out=0"));
++            assert_eq!(bus.bmc.get(), 0);
++            assert!(bus.tx.borrow().is_empty());
++        }
++        for scenario in ["lost_rd", "late_voltage", "second_rd", "delay", "bus"] {
++            let (mut p, bus, time) = source_port(cc2);
++            p.tick_at(time);
++            assert!(p.text().contains("checking sink"));
++            assert_eq!(p.set_pd(PdMode::Off), Err(ModeError::Busy));
++            for step in (4..120).step_by(4) {
++                p.tick_at(time + ms(step));
++            }
++            match scenario {
++                "lost_rd" => bus.cc.set(3),
++                "late_voltage" => bus.vbus_level.set(4),
++                "second_rd" => bus.other.set(Some((!cc2, 15))),
++                "delay" => (),
++                _ => bus.bad_write.set(Some(4)),
++            }
++            p.tick_at(time + ms(if scenario == "delay" { 201 } else { 120 }));
++            assert!(!p.fast_poll());
++            assert!(p.text().contains("vbus_out=0"));
++        }
++    }
++}
++
++#[test]
++fn pd_source_rejects_bad_rails_before_advertising() {
++    for (level, vbus) in [(0, false), (10, true), (13, true), (11, false)] {
++        let (mut p, bus, time) = source_port(false);
++        raise_vbus(&mut p, time);
++        bus.vbus.set(vbus);
++        bus.vbus_level.set(level);
++        p.tick_at(time + ms(132));
++        assert!(p.text().contains("pd_state=invalid_supply"));
++        assert!(p.text().contains("vbus_out=0"));
++        assert_eq!(bus.bmc.get(), 0);
++        assert!(bus.tx.borrow().is_empty());
++    }
++}
++
++#[test]
++fn pd_source_wire_contract_and_one_shot_lifetime() {
++    use typec::ModeError;
++    for cc2 in [false, true] {
++        let (mut p, bus, time) = attached_source(cc2);
++        p.tick_at(time + ms(99));
++        assert!(bus.tx.borrow().is_empty());
++        p.tick_at(time + ms(100));
++        assert_eq!(bus.tx.borrow()[0],
++            [0x43, 0x12, 0x12, 0x12, 0x13, 0x86, 0x61, 0x11,
++             0x8c, 0x90, 0x01, 0x04, 0xff, 0x14, 0xfe, 0xa1]);
++        bus.packet(0x41, &[], 0xa8bb6cbb);
++        bus.packet(0x1042, &[0x1301908c], 0x548b5caa);
++        p.tick_at(time + ms(104));
++        assert_eq!(&bus.tx.borrow()[1][5..8], &[0x82, 0x63, 3]);
++        bus.packet(0x241, &[], 0x46b50d97);
++        p.tick_at(time + ms(108));
++        p.tick_at(time + ms(142));
++        assert_eq!(bus.tx.borrow().len(), 2);
++        p.tick_at(time + ms(144));
++        assert_eq!(&bus.tx.borrow()[2][5..8], &[0x82, 0x66, 5]);
++        assert!(!p.text().contains("pd_contract"));
++        bus.packet(0x441, &[], 0xafd6a8a2);
++        p.tick_at(time + ms(148));
++        assert!(p.text().contains("pd_contract_mv=5000\npd_contract_ma=1000"));
++        assert_eq!(p.set_pd(PdMode::Off), Err(ModeError::Busy));
++        bus.cc.set(63);
++        p.tick_at(time + ms(152));
++        assert!(p.text().contains("pd_state=detached"));
++        assert!(p.text().contains("vbus_out=0"));
++        assert!(!p.text().contains("pd_contract"));
++        assert_eq!(bus.bmc.get(), 0);
++        assert_eq!(p.set_pd(PdMode::Source), Err(ModeError::Busy));
++        assert_eq!(p.set_pd(PdMode::Off), Err(ModeError::Busy));
++        bus.vbus.set(false);
++        assert_eq!(p.set_pd(PdMode::Off), Err(ModeError::Busy));
++        bus.vbus_level.set(0);
++        bus.cc.set(15);
++        assert_eq!(p.set_pd(PdMode::Off), Err(ModeError::Busy));
++        bus.cc.set(63);
++        p.set_pd(PdMode::Off).unwrap();
++        assert!(!p.pd_enabled());
++        assert_eq!(bus.toggle.get(), 3);
++    }
++}
++
++#[test]
++fn pd_source_faults_drop_the_switch_and_cannot_auto_restart() {
++    for scenario in [
++        "lost_supply", "vbus_changed", "reset", "tx_failed", "collision", "bad_crc",
++        "controller_fault", "no_ack", "lost_bmc", "lost_pulls", "bus", "suspend", "stop",
++    ] {
++        let (mut p, bus, t) = attached_source(false);
++        p.tick_at(t + ms(100));
++        match scenario {
++            "lost_supply" => bus.vbus.set(false),
++            "vbus_changed" => bus.irq.set(0x80),
++            "reset" => bus.inta.set(1),
++            "tx_failed" => bus.inta.set(0x10),
++            "collision" => bus.irq.set(2),
++            "bad_crc" => bus.packet(0x41, &[], 0xa8bb6cba),
++            "controller_fault" => bus.inta.set(0x80),
++            "no_ack" => p.tick_at(t + ms(131)),
++            "lost_bmc" => bus.bmc.set(0),
++            "lost_pulls" => bus.switches.set(0),
++            "stop" => p.stop_source().unwrap(),
++            "bus" => {
++                bus.bad_write.set(Some(3));
++                bus.inta.set(1);
++            }
++            _ => {
++                p.stop();
++                p.resume();
++            }
++        }
++        p.tick_at(t + ms(135));
++        assert!(p.text().contains("vbus_out=0"), "{scenario}");
++        assert!(!p.fast_poll(), "{scenario}");
++        assert!(!p.text().contains("pd_contract"), "{scenario}");
++        bus.vbus.set(false);
++        bus.vbus_level.set(0);
++        bus.bad_write.set(None);
++        tick(&mut p, 100);
++        assert!(p.text().contains("vbus_out=0"), "{scenario}");
++        assert_eq!(bus.tx.borrow().len(), 1, "{scenario}");
++    }
++}

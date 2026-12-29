@@ -4,7 +4,8 @@
 use std::time::Instant;
 
 use super::{
-    pd, TypeC, CONTROL0, FUSB302_ADDR, MASK, MASKA, MASKB, POWER, RESET, STATUS0, STATUS0_VBUSOK,
+    pd, PdMode, TypeC, CONTROL0, FUSB302_ADDR, MASK, MASKA, MASKB, POWER, RESET, STATUS0,
+    STATUS0_VBUSOK,
 };
 
 const SWITCHES1: u8 = 0x03;
@@ -49,7 +50,7 @@ fn valid_crc(header: &[u8], data: &[u8], crc: &[u8]) -> bool {
 impl TypeC {
     fn quiet_pd(&self) -> Result<(), String> {
         self.w(SWITCHES1, 0)?; // neither transmit driver, no automatic responses
-        self.w(RESET, 0x02)?; // PD logic only, keep Rd
+        self.w(RESET, 0x02)?; // PD logic only, keep CC pulls
         self.w(CONTROL1, 0x04)?; // RX_FLUSH
         self.w(CONTROL0, 0x64)?; // TX_FLUSH, global interrupt mask
         self.w(MASK, 0xff)?;
@@ -65,9 +66,23 @@ impl TypeC {
         Ok(())
     }
 
-    pub(super) fn start_pd(&mut self, cc2: bool) -> Result<(), String> {
-        let Some(sink) = self.sink.filter(|_| self.pd_sink) else {
-            return Ok(());
+    fn pd_power_valid(&self) -> Result<bool, String> {
+        Ok(self.pd_enabled()
+            && self.vbus_on() == (self.mode == PdMode::Source)
+            && self.r(STATUS0)? & STATUS0_VBUSOK != 0)
+    }
+
+    fn bmc(&self, cc2: bool) -> u8 {
+        // PD 2.0, AUTO_CRC, TXCC1/2, and the matching GoodCRC roles.
+        let roles = if self.mode == PdMode::Source { 0x90 } else { 0 };
+        roles | 0x24 | if cc2 { 2 } else { 1 }
+    }
+
+    pub(super) fn start_pd(&mut self, cc2: bool, now: Instant) -> Result<(), String> {
+        let session = match self.mode {
+            PdMode::Off => return Ok(()),
+            PdMode::Sink => pd::Session::new(self.sink.ok_or("missing sink PDO")?),
+            PdMode::Source => pd::Session::as_source(self.source.ok_or("missing source PDO")?),
         };
         self.quiet_pd()?;
         self.w(POWER, 0x0f)?;
@@ -80,22 +95,27 @@ impl TypeC {
             !(OCP_TEMP | SOFT_FAILED | RETRY_FAILED | TX_SENT | HARD_RESET),
         )?;
         self.w(MASKB, 0)?;
-        self.r(INTA)?;
+        let a = self.r(INTA)?;
         self.r(INTB)?;
-        self.r(INTERRUPT)?;
-        if self.vbus_on() || self.r(STATUS0)? & STATUS0_VBUSOK == 0 {
+        let irq = self.r(INTERRUPT)?;
+        if self.mode == PdMode::Source && (a & (OCP_TEMP | HARD_RESET) != 0 || irq & ALERT != 0) {
+            return Err("FUSB302 fault before source start".into());
+        }
+        if !self.pd_power_valid()? {
+            if self.mode == PdMode::Source {
+                return Err("source VBUS lost".into());
+            }
             return self.quiet_pd();
         }
         self.link = Some(Link {
-            since: Instant::now(),
-            session: pd::Session::new(sink),
+            since: now,
+            session,
         });
-        // Sink/UFP, revision 2.0, AUTO_CRC, TXCC1 or TXCC2.
-        self.w(SWITCHES1, 0x24 | if cc2 { 2 } else { 1 })
+        self.w(SWITCHES1, self.bmc(cc2))
     }
 
     fn tx(&self, packet: pd::Tx) -> Result<(), String> {
-        if self.vbus_on() || self.r(STATUS0)? & STATUS0_VBUSOK == 0 {
+        if !self.pd_power_valid()? {
             return Err("VBUS lost before PD transmission".into());
         }
         // Register, SOP1 x 3, SOP2, PACKSYM, header, optional object,
@@ -145,8 +165,8 @@ impl TypeC {
         Ok(())
     }
 
-    fn service_pd(&self, link: &mut Link) -> Result<(), String> {
-        let now = link.since.elapsed().as_millis() as u64;
+    fn service_pd(&self, link: &mut Link, now: Instant) -> Result<(), String> {
+        let now = now.saturating_duration_since(link.since).as_millis() as u64;
         let a = self.r(INTA)?;
         let b = self.r(INTB)?;
         let irq = self.r(INTERRUPT)?;
@@ -181,23 +201,26 @@ impl TypeC {
         if let Some(retry) = link.session.poll(now) {
             self.tx(retry)?;
         }
-        if link.session.failed() {
+        if link.session.failed() && self.mode == PdMode::Sink {
             self.quiet_pd()?;
         }
         Ok(())
     }
 
-    pub(super) fn poll_pd(&mut self, cc2: bool) -> Result<(), String> {
+    pub(super) fn poll_pd(&mut self, cc2: bool, now: Instant) -> Result<(), String> {
+        if self.mode == PdMode::Source && self.r(SWITCHES1)? != self.bmc(cc2) {
+            return Err("source BMC configuration lost".into());
+        }
         if let Some(mut link) = self.link.take() {
             let result = if link.session.failed() {
                 Ok(())
             } else {
-                self.service_pd(&mut link)
+                self.service_pd(&mut link, now)
             };
             self.link = Some(link);
             result
         } else {
-            self.start_pd(cc2)
+            self.start_pd(cc2, now)
         }
     }
 }

@@ -320,7 +320,8 @@ fn daemon_main(daemon: daemon::Daemon) -> ! {
                 }
                 let i2c = setup_bus(&soc, &bus)?;
                 let sink = dt::typec_sink(&fdt, bus.base, addr);
-                typec::TypeC::new(i2c, sink).inspect_err(|err| warn!("USB-C: {err}")).ok()
+                let source = dt::typec_source(&fdt, bus.base, addr);
+                typec::TypeC::new(i2c, sink, source).inspect_err(|err| warn!("USB-C: {err}")).ok()
             })
     } else {
         None

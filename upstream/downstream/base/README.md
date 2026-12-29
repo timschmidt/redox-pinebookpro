@@ -339,6 +339,7 @@ Base `9aa20b1a39cdbc55b7db23a798ef16e97ea1a198`. [Replay manifest](series.json).
 | [332](332-ring-access.patch) | Keep exclusive disk access while a ring owns the file (Codex) | 969310499 |
 | [333](333-ring-eof.patch) | Use the common block driver for ordinary NVMe partition I/O (Codex) | a45cca9d4 |
 | [334](334-fixed-pd-source.patch) | Bound fixed USB PD source requests to the board supply (Codex) | 42981c550 |
+| [335](335-pd-source-switch.patch) | Gate one-shot source negotiation and cut VBUS before I²C cleanup (Codex) | 910ccb562 |
 
 ### Review note for 298
 
@@ -817,3 +818,17 @@ field. It cannot authorize a larger operating current.
 I ran the host policy tests and the power FDT tests using both the
 Linux and U-Boot board trees. This patch does not arm the hardware.
 A separate change connects the policy to the FUSB302 driver.
+
+### Review note for 335
+
+Please review the new root-only pd-source and pd-stop operations,
+especially the FUSB302 measurement mux sequence and the switch-off
+ordering. The 5 V source policy depends on the preceding profile
+checks. The default port behavior stays unchanged. This is an
+experimental, single-attachment mode for a passive cable and PD sink.
+
+The host tests check the wire packets, both CC orientations, residual
+VBUS, Ra, double Rd, rail faults, removal and I²C errors. The driver
+cross-builds in the six-CPU AArch64 image. QEMU covers boot and timer
+and interrupt wake, with no FUSB302 emulation. Physical electrical and
+timing verification with an analyzer remains outstanding.

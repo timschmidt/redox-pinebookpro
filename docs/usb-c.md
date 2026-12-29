@@ -20,7 +20,9 @@ Read `/scheme/power/typec` to distinguish three different quantities.
   connector under this controller. The driver omits both fields for
   missing, ambiguous or unsupported limits. It accepts one fixed 5 V
   sink PDO, up to the board's limit of 2,500 mA, and a positive
-  operating power within that envelope.
+  operating power within that envelope. For sourcing,
+  `source_max_ma_at_5v` requires a single fixed 5 V source PDO up
+  to 1,400 mA and the correct active-high, switchable 5 V regulator.
 
 These fields do not measure actual current. A Type-C charger advertising
 3 A does not increase the board's limit.
@@ -74,8 +76,55 @@ Wait retries. The [transport](../sources/base/drivers/power/rk3399-powerd/src/fu
 uses the FUSB302B's automatic GoodCRC and retransmission logic, a 4 ms
 service interval and an 80-byte receive FIFO. See the
 [controller registers and FIFO tokens](https://www.onsemi.com/download/data-sheet/pdf/fusb302b-d.pdf#page=20).
-PD source mode, alternate modes and programmable supplies remain outside
-this implementation.
+Alternate modes and programmable supplies remain outside this implementation.
+
+## Experimental 5 V source
+
+**Bench use only.** The [one-shot source](../sources/base/drivers/power/rk3399-powerd/src/fusb_source.rs)
+has passed register simulations. Neither the electrical behavior nor the
+timing has been verified on the laptop. Leave the port in its default
+mode for ordinary USB devices. A non-PD device will lose power if it
+does not acknowledge the offer.
+
+After resolving the [battery and supply readings](board-checks.md#battery-and-external-power),
+use an attended bench with an inline analyzer and a protected, current-limited
+PD test sink. Use an unmarked passive cable. Keep the receptacle empty
+when selecting the role. As root on an image containing the source driver,
+check for `source_max_ma_at_5v=1400`, then run
+
+```sh
+printf pd-source > /scheme/power/typec
+cat /scheme/power/typec
+```
+
+Require `pd_mode=source`, `vbus_out=0` and no external VBUS before
+connecting the test sink. The port uses default-current Rp. The driver
+looks for one Rd, an open opposite pin and a discharged rail. It
+samples CC over 120 ms and checks both pins and the rail again
+before enabling the switch. It checks VBUSOK and the
+[FUSB302B comparator, table 20](https://www.onsemi.com/download/data-sheet/pdf/fusb302b-d.pdf#page=21)
+with nominal thresholds of 0.42 V before switch-on and 4.62 and 5.46 V
+afterwards. These are coarse checks. The driver cannot enforce a current
+limit, measure load current or switch the rail off if the daemon stalls.
+
+On the analyzer, verify one fixed 5 V Source_Capabilities object, the
+Request, Accept, the supply transition and PS_RDY, including each
+GoodCRC. Compare the reported contract with the requested operating
+current. The driver waits 35 ms after Accept is acknowledged and
+reports the contract only after the PS_RDY acknowledgement. Compare
+[the Linux TCPM source sequence](https://codebrowser.dev/linux/linux/drivers/usb/typec/tcpm/tcpm.c.html#4960)
+and [PD timers](https://codebrowser.dev/linux/linux/include/linux/usb/pd.h.html#544).
+No VCONN, role swaps, variable voltage or hard-reset recovery are
+implemented. The source has one attempt with hardware retransmissions.
+
+Test `printf pd-stop > /scheme/power/typec` while attached. Check the
+rail at the analyzer and verify `vbus_out=0` and `pd_state=stopped`.
+Removal, a controller fault, lost VBUS, timeout or suspend also leaves
+the source disabled. Record the state before clearing it. Unplug the
+sink and wait for discharge, then use `pd-off` to return to DRP. The
+driver checks for an empty port before leaving this state. Repeat in the
+other orientation and check ordinary removal. A daemon restart or reboot
+restores the default USB policy, so remove the test load first.
 
 ## Tests
 
@@ -89,7 +138,10 @@ scripts/test-powerd.sh
 
 The simulated controller tests exercise both CC orientations, a charger
 replacing a peripheral, VBUS gating, I²C errors, suspend recovery,
-coalesced replies, CRCs, message IDs, timeouts and resets.
+coalesced replies, CRCs, message IDs, timeouts and resets. The source
+tests also exercise low residual voltage with VBUSOK clear, double Rd,
+Ra, interrupted debounce, bad rails, excess requests and output shutdown
+even during an I²C failure.
 The device-tree suite checks the pinned values and rejects an unrelated,
 disabled or malformed connector. See [board checks](board-checks.md)
 for pending physical tests, including the battery and bypass wiring.
