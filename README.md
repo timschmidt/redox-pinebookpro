@@ -522,6 +522,13 @@ dynamic probe exercises the laptop's installed loader and libc. Each
 successful check prints the SHA-256 of the program it ran. The same
 UART digest check and temporary-directory cleanup apply.
 
+After building full or `make r.host:go CONFIG_NAME=full`, run
+`scripts/pbp-status.py --test-go`. The host's Redox Go compiler builds
+a small AArch64 program that exchanges data between goroutines through
+a pipe and checks timer delivery. Use `--test-slots` to run only
+`status` with the staged slot manager. Both support `--redox` and
+leave the installed programs and boot selection alone.
+
 To exercise the power-key and optional timer wake registers while the
 board stays awake, build the standalone driver and run the
 [foreground checks](docs/board-checks.md#power-key-wake) separately.

@@ -10,6 +10,21 @@ PROBES = ("static", "dynamic", "unwind")
 QEMU_PROBES = ("irq",)
 
 
+def build_go_probe(redox, directory):
+    """Use Cookbook's host compiler with the Redox port, never the system Go."""
+    goroot = (redox / "recipes/wip/dev/lang/go/target/x86_64-unknown-linux-gnu"
+              / "stage/usr/lib/golang")
+    compiler = goroot / "bin/go"
+    if not compiler.is_file():
+        raise ValueError("Build the full profile or make r.host:go CONFIG_NAME=full first")
+    env = dict(os.environ, GOENV="off", GOFLAGS="", GOTOOLCHAIN="local", CGO_ENABLED="0",
+               GOOS="redox", GOARCH="arm64", GOROOT=str(goroot), GOCACHE=str(directory / "cache"))
+    binary = directory / "go-probe"
+    subprocess.run([compiler, "build", "-trimpath", "-ldflags=-s -w", "-o", binary,
+                    ROOT / "tests/aarch64-go-probe.go"], env=env, check=True)
+    return binary
+
+
 def build_probe(redox, kind, directory):
     if kind not in PROBES + QEMU_PROBES:
         raise ValueError(f"Unknown runtime probe {kind}")

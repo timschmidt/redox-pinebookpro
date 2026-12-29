@@ -24,6 +24,8 @@ EXPECTED = {
     "unwind": b"0:PBP_UNWIND_OK",
     "wake": b"0:PBP_WAKE_OK PMU_WAKEUP_CFG1 ",
     "timeout": b"0:PBP_TIMEOUT_OK PMU_WAKEUP_CFG4,TIMEOUT_CNT ",
+    "go": b"0:PBP_GO_OK redox arm64 ",
+    "slots": b"0:disk: /scheme/disk.",
 }
 
 CHECKS = """uname -a; uptime; lscpu | head -12; lsusb; redox-slot status; redox-slot boot-ls redox; lsblk;
@@ -56,6 +58,8 @@ def test_command(board, host, port, marker, data, name):
         raise ValueError("Expected a known, nonempty diagnostic")
     digest = hashlib.sha256(data).hexdigest()
     argv = "[p,p+'.data']" if name == "profiled" else "[p]"
+    if name == "slots":
+        argv = "[p,'status']"
     # Older daemons ignore unrecognised options and enter normal startup.
     if name in ("wake", "timeout"):
         option = f"--check-{name}"
@@ -140,6 +144,10 @@ if __name__ == "__main__":
                         help="test staged profiled in a temporary directory on a non-profiling kernel")
     tests.add_argument("--test-runtime", action="store_true",
                        help="build and run temporary program header and unwinding tests")
+    tests.add_argument("--test-go", action="store_true",
+                       help="use host:go for the AArch64 timer and pipe test")
+    tests.add_argument("--test-slots", action="store_true",
+                       help="run the staged redox-slot status in a temporary directory")
     tests.add_argument("--test-wake", action="store_true",
                        help="arm, read back and restore the power-key wake bit without sleeping")
     tests.add_argument("--test-timeout", action="store_true",
@@ -147,7 +155,19 @@ if __name__ == "__main__":
     args = parser.parse_args()
     endpoint = args.board, args.host, args.fifo
     try:
-        if args.test_runtime:
+        if args.test_go:
+            from runtime_probes import build_go_probe
+
+            with tempfile.TemporaryDirectory() as directory:
+                data = build_go_probe(args.redox.resolve(), Path(directory)).read_bytes()
+                print(query(*endpoint, "go", data), end="")
+                print("go-probe", hashlib.sha256(data).hexdigest())
+        elif args.test_slots:
+            path = args.redox / "recipes/core/base/target/aarch64-unknown-redox/stage/usr/bin/redox-slot"
+            data = path.read_bytes()
+            print(query(*endpoint, "slots", data), end="")
+            print("redox-slot", hashlib.sha256(data).hexdigest())
+        elif args.test_runtime:
             from runtime_probes import PROBES, build_probe
 
             with tempfile.TemporaryDirectory() as directory:

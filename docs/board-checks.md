@@ -30,6 +30,12 @@ or terminal output reached the serial log. SSH was off. See the
   with the updated relibc. The dynamic C program passed using the
   installed loader. The static Rust test captured backtraces and caught
   panics on two threads. Repeat with `scripts/pbp-status.py --test-runtime`.
+* With the charger disconnected, a temporary program built by the
+  updated host Go compiler printed `PBP_GO_OK redox arm64 go1.27.3`.
+  The newly built `redox-slot status` recognized eMMC, slot B running
+  and default, and the inactive RedoxFS in slot A. Use `--test-go`
+  and `--test-slots` separately. These checks left the boot selection
+  unchanged and did not install any packages.
 
 ## Battery and external power
 

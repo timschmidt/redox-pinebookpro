@@ -46,6 +46,8 @@ class BoardStatus(unittest.TestCase):
             self.assertIn(hashlib.sha256(staged).hexdigest().encode(), test)
             if name in ("wake", "timeout"):
                 self.assertIn(f"run([p,'--check-{name}']".encode(), test)
+            elif name == "slots":
+                self.assertIn(b"run([p,'status']", test)
             cases.append(test)
         with self.assertRaises(ValueError):
             STATUS["test_command"](*args, b"staged", "unknown")
