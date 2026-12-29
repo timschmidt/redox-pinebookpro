@@ -2,12 +2,13 @@
 
 [Build a bootable board image](docs/recovery.md) · [Image verification and build inputs](docs/verification/README.md) · [Hardware checks still needed](docs/board-checks.md) · [Patch queue](upstream/README.md)
 
-A Redox OS port to the PINE64 Pinebook Pro (Rockchip RK3399). On the physical
-laptop it is installed on the eMMC and boots to the Orbital desktop with the
-full set of Redox applications; the SD card slot is user storage. All six
-CPUs run at full speed, the root filesystem is persistent, and the built-in
-keyboard, touchpad, battery, backlight, audio, Wi-Fi, Bluetooth and USB
-ports work.
+This port of Redox OS runs on the PINE64 Pinebook Pro (Rockchip RK3399).
+The laptop boots from eMMC to the Orbital desktop with all six CPUs,
+a persistent RedoxFS root, keyboard, touchpad, backlight, audio, Wi-Fi,
+Bluetooth and USB. The SD card holds user data. The full system in
+slot B remains the default during [diagnostic trials](docs/diagnostic-trial.md).
+Read the [battery and supply observations](docs/board-checks.md#battery-and-external-power)
+before relying on the charge indicator or testing on external power.
 
 Boot chain: the laptop's existing U-Boot (eMMC sectors 64–65535; its
 `u-boot.itb` now carries TF-A v2.16.0, see [Firmware](#firmware)) → UEFI → Redox bootloader on the eMMC's EFI partition → Redox

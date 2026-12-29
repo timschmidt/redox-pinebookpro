@@ -39,6 +39,8 @@ class BoardStatus(unittest.TestCase):
     def test_board_commands_are_single_lines(self):
         args = ("10.42.0.139", "10.42.0.1", 24000, "tag")
         cases = [STATUS["command"](*args)]
+        self.assertIn(b"/scheme/sys/log", cases[0])
+        self.assertNotIn(b"dmesg", cases[0])
         for name in STATUS["EXPECTED"].keys() - {"status", "native"}:
             staged = (f"--check-{name} PBP_{name.upper()}_OK".encode()
                       if name in ("wake", "timeout") else b"staged")
@@ -66,6 +68,26 @@ class BoardStatus(unittest.TestCase):
             STATUS["test_command"](*args, b"staged", "native")
         data = b"Redox redox\n[power/thermal]\n"
         self.assertEqual(STATUS["receive"](io.BytesIO(report(data)), "tag", "native"), data.decode())
+
+    def test_light_verification_requires_a_new_complete_cycle(self):
+        def sample(cycles, tick):
+            cpus = "".join(f"cpu{i} 1 2 3 {tick} 0 4\n" for i in range(6))
+            return ("Redox redox\n[sys/resume_count]\n0\n[power/backlight]\nbrightness=57\n"
+                    f"[sys/stat]\n{cpus}[sys/log]\nfreezes={cycles} parks=2\n"
+                    "last_freeze=timer elapsed_ms=3000 waits=299 restarted=5 total=5\n")
+
+        before = STATUS["light_snapshot"](sample(2, 100))
+        after = sample(3, 102)
+        verify = STATUS["verify_light"]
+        verify(before, after)
+        for old, new in (("freezes=3", "freezes=2"), ("parks=2", "parks=3"),
+                         ("count]\n0", "count]\n1"), ("57", "100"), ("cpu5", "cpu4"),
+                         ("cpu2 1 2 3 102", "cpu2 1 2 3 100"), ("timer", "interrupt"),
+                         ("3000", "900"), ("299", "0"), ("restarted=5", "restarted=4")):
+            with self.subTest(old=old), self.assertRaises(ValueError):
+                verify(before, after.replace(old, new))
+        with self.assertRaises(ValueError):
+            STATUS["light_snapshot"]("Redox redox\n[sys/resume_count]\n0\n")
 
     def test_older_daemons_cannot_start_during_wake_check(self):
         for name in ("wake", "timeout"):

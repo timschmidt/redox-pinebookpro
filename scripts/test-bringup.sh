@@ -10,3 +10,5 @@ rustc --edition=2024 --test tests/slots.rs -o .build/slot-tests
 .build/slot-tests "$@"
 rustc --edition=2024 --test tests/storage.rs -o .build/storage-tests
 .build/storage-tests "$@"
+rustc --edition=2024 --test tools/pbp-report.rs -o .build/pbp-report-test
+.build/pbp-report-test "$@"

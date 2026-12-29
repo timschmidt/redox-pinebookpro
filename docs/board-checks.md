@@ -109,6 +109,13 @@ registers, including failed verification and throttling after recovery.
 For a longer board run, record the elapsed time, read retries, transition
 count and any `cpufreq=disabled` line along with the USB-C errors below.
 
+On the desktop trial at 10:50 UTC the ondemand governor reported
+4,812 transitions, 620 checks, 48.75 °C and frequencies of 1,416 and
+1,800 MHz. A temporary copy of the extended Rust reporter saw counters
+advance on all six CPUs and counted the three freezes and two park
+tests recorded above. The copy was removed. The trial had run for
+about 31 minutes at that point, much less than the earlier boot.
+
 ## Battery and external power
 
 On December 29 the installed image reported AC online, 100% charge

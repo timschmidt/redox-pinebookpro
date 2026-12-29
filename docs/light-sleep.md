@@ -49,6 +49,28 @@ sleep. Repeat with `--cpus 1` to exercise the path without an AP trampoline.
 See the [parking tests](../README.md#boot-test-an-image-without-the-board)
 for separate interrupt loss and late shutdown fixtures.
 
+## Checking a trial over Wi-Fi
+
+Use the [current diagnostic trial](diagnostic-trial.md) with the
+backlight on, the power key released and an idle serial login. Check
+[external power](board-checks.md#battery-and-external-power) and save
+work first. Only the second command below requests sleep.
+
+```sh
+scripts/pbp-status.py --native
+scripts/pbp-status.py --test-light
+```
+
+The test reads the initial counters, then asks Ion over UART to
+write `timeout=3` to `/scheme/power/freeze`. It never writes to a
+suspend file. A new report after wake must show one additional freeze,
+a timer wake after at least three seconds, five restarted secondary
+CPUs, progress on all six CPUs, and unchanged brightness, park-test
+count and deep resume count. Success prints `PBP_LIGHT_OK`. The tool
+rejects missing counters before requesting sleep. A log wrap, concurrent
+test, key press or network interruption can prevent verification. Check
+the console before retrying. Test visual restoration separately.
+
 ## Power key and timing
 
 Use the new power driver on spare media after the

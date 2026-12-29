@@ -9,6 +9,7 @@ import hashlib
 import ipaddress
 import os
 from pathlib import Path
+import re
 import secrets
 import socket
 import stat
@@ -33,7 +34,7 @@ CHECKS = """uname -a; uptime; lscpu | head -12; lsusb; redox-slot status; redox-
 echo resume_count; cat /scheme/sys/resume_count /scheme/power/{ac,battery,thermal,typec};
 cat /scheme/camera/info /scheme/spinor/info; ls /scheme | grep -E "^(mali|spinor|wifi|network.wifi|audio|audiohw|bluetooth)$";
 sha256sum /usr/lib/boot/{kernel,initfs} /usr/lib/drivers/rk3399-{powerd,audiod,mmcd,wifid} /usr/bin/{profiled,redoxfs,redox-slot};
-dmesg | grep -Ei "panicked at|FUSB302 .*timeout|profiling enabled" | tail -12"""
+grep -Ei "panicked at|FUSB302 .*timeout|profiling enabled|cpufreq: .*timeout|suspend: freeze ended|suspend: park-test:" /scheme/sys/log | tail -12"""
 
 
 def command(board, host, port, marker):
@@ -54,6 +55,37 @@ def command(board, host, port, marker):
 
 def native_command(board, host, port, marker):
     return f"/usr/bin/pbp-report {board}:{port} {host} {marker}\r".encode()
+
+
+def light_snapshot(report):
+    """Require counters from all six CPUs before asking the board to sleep."""
+    def fields(pattern):
+        values = re.findall(pattern, report, re.MULTILINE)
+        if len(values) != 1:
+            raise ValueError("Missing or ambiguous light sleep data. Check the trial reporter version.")
+        return values[0]
+
+    cpus = re.findall(r"^cpu(\d+) (\d+(?: \d+){3,})$", report, re.MULTILINE)
+    ticks = {int(i): sum(map(int, counters.split()[:4])) for i, counters in cpus}
+    if len(cpus) != 6 or ticks.keys() != set(range(6)):
+        raise ValueError("Expected one CPU status line for each of the six cores")
+    resumes = int(fields(r"^\[sys/resume_count\]\n(\d+)$"))
+    brightness = int(fields(r"^\[power/backlight\]\nbrightness=(\d+)$"))
+    freezes, parks = fields(r"^\[sys/log\]\nfreezes=(\d+) parks=(\d+)$")
+    return resumes, brightness, int(freezes), int(parks), ticks
+
+
+def verify_light(before, report):
+    resumes, brightness, freezes, parks, ticks = before
+    current = light_snapshot(report)
+    if current[:4] != (resumes, brightness, freezes + 1, parks):
+        raise ValueError("Expected one new freeze, unchanged backlight and no deep resume or park test")
+    if any(current[4][i] <= count for i, count in ticks.items()):
+        raise ValueError("One or more CPU counters failed to advance")
+    wakes = re.findall(r"^last_freeze=timer elapsed_ms=(\d+) waits=(\d+) restarted=5 total=5$",
+                       report, re.MULTILINE)
+    if len(wakes) != 1 or int(wakes[0][0]) < 3000 or int(wakes[0][1]) == 0:
+        raise ValueError("Missing three-second timer wake with five restarted CPUs")
 
 
 def test_command(board, host, port, marker, data, name):
@@ -104,11 +136,15 @@ def receive(stream, marker, name="status"):
     return data.decode(errors="replace")
 
 
-def query(board, host, fifo, name="status", data=None):
+def query(board, host, fifo, name="status", data=None, *, freeze=False):
     port = 20000 + secrets.randbelow(30000)
     marker = secrets.token_hex(12)
     if name == "native":
         line = native_command(board, host, port, marker)
+        if freeze:
+            # Never write to either suspend file. Old kernels can interpret
+            # unknown requests there as deep suspend.
+            line = b"printf timeout=3 | cat > /scheme/power/freeze && " + line
     elif name == "status":
         line = command(board, host, port, marker)
     else:
@@ -149,6 +185,8 @@ if __name__ == "__main__":
     tests = parser.add_mutually_exclusive_group()
     tests.add_argument("--native", action="store_true",
                        help="request a read-only report using the optional standalone pbp-report")
+    tests.add_argument("--test-light", action="store_true",
+                       help="use the trial reporter to verify one three-second power/freeze cycle")
     tests.add_argument("--test-profiled", action="store_true",
                         help="test staged profiled in a temporary directory on a non-profiling kernel")
     tests.add_argument("--test-runtime", action="store_true",
@@ -166,6 +204,12 @@ if __name__ == "__main__":
     try:
         if args.native:
             print(query(*endpoint, "native"), end="")
+        elif args.test_light:
+            before = light_snapshot(query(*endpoint, "native"))
+            report = query(*endpoint, "native", freeze=True)
+            print(report, end="")
+            verify_light(before, report)
+            print("PBP_LIGHT_OK")
         elif args.test_go:
             from runtime_probes import build_go_probe
 

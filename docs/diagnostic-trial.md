@@ -80,6 +80,11 @@ scripts/pbp-status.py --native
 The reporter accepts the specified host, sends one bounded report and
 exits. Only the UART can request it. It never reads commands from the
 network. The report can contain device names and UUIDs. Store it privately.
+Use `pbp-report --local` at the laptop for the same report without a
+socket. The current reporter includes CPU ticks, backlight setting
+and the number and last outcome of completed park tests and freezes
+still in the kernel log. It returns no raw kernel log text. The original
+December 29 trial image predates these extra fields.
 
 Expect slot A running unconfirmed, B default and zero attempts left.
 The trial watchdog on this board allows 420 seconds to confirm. Use
@@ -90,3 +95,7 @@ the trial good. For a longer diagnostic session on a healthy trial,
 The EFI record still selects B on the next boot. The kernel watchdog
 cannot recover every firmware or early boot failure. Keep a working
 [recovery path](recovery.md) available.
+
+After checking power and the recovery path, the [optional light sleep
+check](light-sleep.md#checking-a-trial-over-wi-fi) can verify a single
+timer cycle on a newly built trial.
