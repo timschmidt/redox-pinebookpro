@@ -136,6 +136,7 @@ Base `f71658dfca2b978bee55a4c19d95ab926a948c21`. [Replay manifest](series.json).
 | [129](129-use-board-pkgar.patch) | Use the board package reader in the host build (Codex) | 9c26debd1 |
 | [130](130-gitoxide-target-zlib.patch) | Find the target zlib in the Gitoxide link probe (Codex) | 5b9536fe8 |
 | [131](131-shared-prepared-git.patch) | Remember patch state on the shared Git checkout (Codex) | 0982fc23e |
+| [132](132-prboom-sdl.patch) | Use the target SDL paths when configuring PrBoom (Codex) | b1f241db7 |
 
 ### Review note for 119
 
@@ -291,3 +292,13 @@ The host unit test covers legacy metadata, differing target state,
 new commits and patches, and interrupted preparation. A fresh Go
 checkout in the full build applied the series once. Both go and
 host:go built. This does not clean arbitrary untracked source files.
+
+### Review note for 132
+
+Please try this on a clean host without SDL development packages.
+The release ships AM_PATH_SDL in aclocal.m4. Regenerating it failed
+before the target sysroot was available. The release configure also
+used a different variable for flags than for the SDL version check.
+
+Checked both SDL paths in the generated Makefile. The AArch64 Redox
+build produced the client and server. Gameplay was not tested.

@@ -1,6 +1,6 @@
 {
   "base": "f71658dfca2b978bee55a4c19d95ab926a948c21",
-  "tree": "cc76741c5de95196cb394fe499b718050a44097a",
+  "tree": "90ce291e13ad42c1c97e95a3064eb982ddd26ef3",
   "patches": [
     {
       "file": "001-src-cook-script-rs.patch",
@@ -945,6 +945,12 @@
       "file": "131-shared-prepared-git.patch",
       "source": [
         "0982fc23e66684328c5e109ca5689d4eb1e375c6"
+      ]
+    },
+    {
+      "file": "132-prboom-sdl.patch",
+      "source": [
+        "b1f241db727b57a01fd874ac279b36f25368808a"
       ]
     }
   ]
