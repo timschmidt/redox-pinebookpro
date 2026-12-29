@@ -435,13 +435,7 @@ impl GicCpuIf {
     }
 
     unsafe fn irq_ack(&mut self) -> u32 {
-        unsafe {
-            let irq = self.read(GICC_IAR);
-            if irq & 0x3ff == 1023 {
-                panic!("irq_ack: got ID 1023!!!");
-            }
-            irq
-        }
+        unsafe { self.read(GICC_IAR) }
     }
 
     unsafe fn irq_eoi(&mut self, irq: u32) {

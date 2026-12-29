@@ -1,6 +1,6 @@
 {
   "base": "8f0e965e99856fc6215294663fa1a9d1018a7eb2",
-  "tree": "aab4d1cf721e4c77065101309624636d4965672d",
+  "tree": "34518ce5a3ea2a34d89c8439c33b422bae6daaa1",
   "patches": [
     {
       "file": "001-cpu-discovery-boot-interrupts-and-time.patch",
@@ -595,6 +595,12 @@
       "file": "099-proc-a-context-killed-before-it-started-exits-at-its-first-instruc.patch",
       "source": [
         "db9e0ba427f5a31ede5d53e08b287f110962b43e"
+      ]
+    },
+    {
+      "file": "100-spurious-gic-ids.patch",
+      "source": [
+        "9149f027fdaf1d75cca56a171d831a9e7c4c813e"
       ]
     }
   ]

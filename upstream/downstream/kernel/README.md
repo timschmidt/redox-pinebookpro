@@ -104,3 +104,13 @@ Base `8f0e965e99856fc6215294663fa1a9d1018a7eb2`. [Replay manifest](series.json).
 | [97](097-context-a-context-is-in-at-most-one-run-queue.patch) | context: a context is in at most one run queue | bb024b6e2 |
 | [98](098-scheme-keep-the-detach-notification-once-a-scheme-asks-for-it.patch) | scheme: keep the detach notification once a scheme asks for it | ec8905b0b |
 | [99](099-proc-a-context-killed-before-it-started-exits-at-its-first-instruc.patch) | proc: a context killed before it started exits at its first instruction | db9e0ba42 |
+| [100](100-spurious-gic-ids.patch) | Skip special GIC IDs before dispatch (Codex) | 9149f027f |
+
+### Review note for 100
+
+A six-CPU QEMU virt boot printed 47 unexpected IRQ 1023 messages before
+the shell test completed. Please check that returning from the spurious
+path skips EOI, accounting and handler dispatch. The early return is
+specific to 1020–1023, preserving unexpected interrupt reports for
+unmapped sources. Boot with GICv3 and repeat the SGI and timer tests
+to catch a lost real interrupt.

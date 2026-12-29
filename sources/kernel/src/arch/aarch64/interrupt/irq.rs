@@ -11,15 +11,18 @@ use crate::percpu::PercpuBlock;
 
 unsafe fn dispatch() {
     let (raw_iar, hwirq, virq) = irqchip::acknowledge_root();
+    // A pending interrupt can disappear before we read IAR. The special
+    // GIC IDs do not acknowledge an interrupt. Do not dispatch or EOI
+    // them, or print to the console from this normal race.
+    if matches!(hwirq, 1020..=1023) {
+        return;
+    }
     // Count it (/scheme/sys/stat "IRQs", the per-CPU irq field; vmstat's
     // "in"), as x86 does: by the number drivers use (the virq) where it has
-    // one below 256, else the GIC ID (timer, IPIs). IDs 1020..1023 are
-    // spurious, nothing was acknowledged.
-    if hwirq < 1020 {
-        let index = virq.filter(|v| *v < 256).unwrap_or(hwirq as usize);
-        if let Ok(index) = u8::try_from(index) {
-            PercpuBlock::current().stats.add_irq(index);
-        }
+    // one below 256, else the GIC ID (timer, IPIs).
+    let index = virq.filter(|v| *v < 256).unwrap_or(hwirq as usize);
+    if let Ok(index) = u8::try_from(index) {
+        PercpuBlock::current().stats.add_irq(index);
     }
     if ipi::handle(hwirq, raw_iar) {
         return;
@@ -36,8 +39,6 @@ unsafe fn dispatch() {
         unsafe { IRQ_CHIP.trigger_virq(virq as u32, &mut token) };
     } else {
         println!("unexpected irq num {}", hwirq);
-        // IDs 1020..1023 are special/spurious GIC values and must not be
-        // written to EOIR because no interrupt was acknowledged.
         if hwirq < 1020 {
             irqchip::end_root(raw_iar);
         }
