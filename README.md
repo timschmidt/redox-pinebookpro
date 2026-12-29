@@ -164,6 +164,16 @@ make cr.base CONFIG_NAME=full
 make build/aarch64/full/harddrive.img CONFIG_NAME=full
 ```
 
+The image target checks the package index for changes. An older build
+checkout can report an existing image as current even immediately after
+`make cr.base`. To force package selection and assembly for a profile,
+use `make -W config/aarch64/pinebookpro/full.toml build/aarch64/full/harddrive.img CONFIG_NAME=full`.
+This replaces that profile's build image. Save any changes made in a
+booted copy first. Rebuild the prefix after changes to relibc and
+relink the affected static binaries. When changing Cookbook's Rust
+sources, rebuild the host tools with `cargo build --release --locked`
+in `redox/` before using Make.
+
 ## Booting from SD
 
 To run an image from an SD card instead, write it to the card (e.g. `dd`),

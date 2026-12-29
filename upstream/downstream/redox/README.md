@@ -126,6 +126,7 @@ Base `f71658dfca2b978bee55a4c19d95ab926a948c21`. [Replay manifest](series.json).
 | [119](119-archive-checksums.patch) | Pin full-profile archive inputs (Codex) | f07cbfe9c |
 | [120](120-profiled-readiness.patch) | profiled startup without profiling (Codex) | fa180f233 |
 | [121](121-aarch64-libgcc.patch) | Link the AArch64 unwind helpers (Codex) | 65597dd22 |
+| [122](122-published-repository.patch) | Refresh images after package publication (Codex) | dc80507a9 |
 
 ### Review note for 119
 
@@ -157,3 +158,13 @@ Please check this ordering for GCC and Clang as well as dynamic
 recipes. The Rust target specification or compiler distribution could
 supply this dependency directly in a future prefix. This workaround
 targets Cargo builds for aarch64-unknown-redox only.
+
+### Review note for 122
+
+The image stayed unchanged after a successful standalone kernel build.
+Have the profile tag depend on the shared target repository index if
+present. The Make test covers a new checkout, a no-op rebuild and
+publication after a build. Please check profile switching, where a
+source-built package and a downloaded binary may have the same name.
+The change intentionally re-evaluates selection after other profiles
+publish packages. It does not watch uncommitted source edits.

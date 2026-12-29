@@ -1,6 +1,9 @@
 # Configuration file for recipe commands
 
-$(REPO_TAG): prefix $(FILESYSTEM_CONFIG) | $(FSTOOLS) $(FSTOOLS_TAG) $(CONTAINER_TAG)
+# Publishing a package (e.g. make r.base) changes the shared repository
+# independently of the per-profile tags. Recheck the profile on its next
+# image build. On a fresh checkout the index does not exist yet.
+$(REPO_TAG): prefix $(FILESYSTEM_CONFIG) $(wildcard repo/$(TARGET)/repo.toml) | $(FSTOOLS) $(FSTOOLS_TAG) $(CONTAINER_TAG)
 	$(MAKE) cook
 
 # Internal command for rebuild (this is PHONY; use make rebuild if possible)

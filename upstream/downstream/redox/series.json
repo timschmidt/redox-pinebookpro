@@ -1,6 +1,6 @@
 {
   "base": "f71658dfca2b978bee55a4c19d95ab926a948c21",
-  "tree": "2bfe61c992ab4520f5fc6d60ef8fd6c2133136de",
+  "tree": "8fd5acea820c8c1376ee691f2c42845210fa8a7a",
   "patches": [
     {
       "file": "001-src-cook-script-rs.patch",
@@ -885,6 +885,12 @@
       "file": "121-aarch64-libgcc.patch",
       "source": [
         "65597dd22b19c6e5ed7b01cb027ea42e30ebaf7b"
+      ]
+    },
+    {
+      "file": "122-published-repository.patch",
+      "source": [
+        "dc80507a96f52c090923d5424591ba97639910fd"
       ]
     }
   ]

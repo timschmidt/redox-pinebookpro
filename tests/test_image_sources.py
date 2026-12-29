@@ -17,6 +17,41 @@ def git(path, *args):
 
 
 class ImageSources(unittest.TestCase):
+    def test_publishing_invalidates_image_inputs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repo = root / "repo/aarch64-unknown-redox"
+            repo.mkdir(parents=True)
+            (root / "prefix").mkdir()
+            (root / "profile.toml").touch()
+            (root / "Makefile").write_text(f"""TARGET = aarch64-unknown-redox
+BUILD = build/minimal
+REPO_TAG = $(BUILD)/repo.tag
+FILESYSTEM_CONFIG = profile.toml
+REPO_BIN = true
+include {ROOT}/sources/redox/mk/repo.mk
+image: $(REPO_TAG)
+	@echo rebuilt >> builds
+	@touch image
+""")
+
+            def build():
+                subprocess.run(["make", "-s", "image"], cwd=root, check=True)
+                return (root / "builds").read_text().splitlines()
+
+            self.assertEqual(build(), ["rebuilt"])  # no index yet
+            self.assertEqual(build(), ["rebuilt"])
+            tag = root / "build/minimal/repo.tag"
+            for file in (tag, root / "image"):
+                os.utime(file, (10, 10))
+            # Prefix and configuration predate both builds.
+            for file in (root / "prefix", root / "profile.toml"):
+                os.utime(file, (5, 5))
+            self.assertEqual(build(), ["rebuilt"])
+            (repo / "repo.toml").touch()
+            self.assertEqual(build(), ["rebuilt", "rebuilt"])
+            self.assertEqual(build(), ["rebuilt", "rebuilt"])
+
     def test_standalone_cargo_flags(self):
         # Exercise the actual make rule. Cargo ignores target flags whenever
         # RUSTFLAGS is set, including when the latter is an empty string.
