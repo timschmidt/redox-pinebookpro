@@ -1657,6 +1657,7 @@ dependencies = [
  "fdt",
  "libredox 0.2.0",
  "log",
+ "pcid",
  "redox-scheme",
  "redox_event",
  "redox_syscall 0.9.5",

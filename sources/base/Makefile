@@ -192,6 +192,9 @@ install-base: base $(SYSROOT)/bin/redoxfs
 		driver=$$(basename "$$(dirname "$$conf")"); \
 		cp -v "$$conf" "$(DESTDIR)/usr/lib/pcid.d/$$driver.toml"; \
 	done
+ifneq (,$(filter ohcid,$(DRIVERS_BINS)))
+	@cp -v "$(SRC_DIR)/drivers/usb/ohcid/pci.toml" "$(DESTDIR)/usr/lib/pcid.d/ohcid.toml"
+endif
 	@cp -v "$(SRC_DIR)/drivers/usb/xhcid/drivers.toml" "$(DESTDIR)/usr/lib/xhcid.d/"
 
 	rm -rf "$(BUILD_DIR)/initfs"

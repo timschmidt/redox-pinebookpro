@@ -81,6 +81,13 @@ re-enumerates devices. An old transfer cannot address a replacement
 device at the same port. If the PHY or host fails to return, new opens
 fail while the driver retries once a second.
 
+On AArch64 the root filesystem also includes a PCI binding for
+the OHCI and EHCI controllers emulated on QEMU virt. The matches are
+limited to Apple 106b:003f and Intel 8086:24cd with the corresponding
+USB interfaces. The PCI path checks BAR0 through `pcid` and uses
+legacy INTx when available. Both paths use the same controller,
+scheme and class drivers. DMA buffers must fit below 4 GiB.
+
 Unmount removable USB filesystems before deep sleep. Class drivers
 are restarted and their open files do not survive. After an attended
 wake, look for `host controller restored for resume` in the host logs,

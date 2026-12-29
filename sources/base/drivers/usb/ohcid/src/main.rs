@@ -1,7 +1,6 @@
-//! ohcid: OHCI (USB 1.1) and EHCI (USB 2.0) host controller driver for device tree platforms
-//! (e.g. RK3399).
+//! ohcid: OHCI (USB 1.1) and EHCI (USB 2.0) host controllers on device tree and PCI.
 //!
-//! Usage: `ohcid [<controller physical address in hex>]`
+//! Usage: `ohcid [<controller physical address in hex>]`, or `ohcid --pci` via pcid.
 //!
 //! Controllers are found in `/scheme/kernel.dtb` as nodes compatible with "generic-ohci" or
 //! "generic-ehci" whose status is okay (or absent). With an address argument only that
@@ -28,6 +27,7 @@ use common::resume::{DeviceAccess, DevicePower};
 use event::{user_data, EventQueue};
 use fdt::Fdt;
 use log::{error, info, warn};
+use pcid_interface::{PciBar, PciFunctionHandle};
 use redox_scheme::scheme::register_sync_scheme;
 use redox_scheme::Socket;
 use scheme_utils::ReadinessBased;
@@ -79,7 +79,10 @@ struct Controller {
 }
 
 impl Controller {
-    fn power_on(&self) -> Result<(), String> {
+    fn power_on(&self, pci: &mut Option<PciFunctionHandle>) -> Result<(), String> {
+        if let Some(handle) = pci {
+            return handle.verify_dma_bar(0).map_err(|err| err.to_string());
+        }
         self.phy.map_or(Ok(()), phy::HostPhy::power_on)
     }
 }
@@ -186,7 +189,46 @@ fn irq_path<'a>(
 }
 
 fn main() {
+    if env::args().nth(1).as_deref() == Some("--pci") {
+        pcid_interface::pci_daemon(pci_main);
+    }
     daemon::Daemon::new(daemon_main);
+}
+
+fn pci_main(daemon: daemon::Daemon, handle: PciFunctionHandle) -> ! {
+    let func = handle.config().func;
+    let id = func.full_device_id;
+    let kind = match (id.class, id.subclass, id.interface) {
+        (0x0c, 3, 0x10) => Kind::Ohci,
+        (0x0c, 3, 0x20) => Kind::Ehci,
+        _ => {
+            eprintln!("ohcid: unsupported PCI function {}", func.display());
+            process::exit(1);
+        }
+    };
+    if common::driver_disabled("ohcid") || (kind == Kind::Ehci && common::driver_disabled("ehcid")) {
+        daemon.ready();
+        process::exit(0);
+    }
+    let (phys, size) = match func.bars[0] {
+        bar @ (PciBar::Memory32 { .. } | PciBar::Memory64 { .. }) => bar.expect_mem(),
+        _ => {
+            eprintln!("ohcid: missing memory BAR0");
+            process::exit(1);
+        }
+    };
+    if phys == 0 || size < 0x100 {
+        eprintln!("ohcid: unusable BAR0 {phys:#x}+{size:#x}");
+        process::exit(1);
+    }
+    let controller = Controller {
+        kind,
+        phys,
+        size,
+        phy: None,
+        irq: None,
+    };
+    run(daemon, controller, Some(handle))
 }
 
 fn daemon_main(daemon: daemon::Daemon) -> ! {
@@ -258,11 +300,15 @@ fn daemon_main(daemon: daemon::Daemon) -> ! {
         }
     };
 
-    run(daemon, controller)
+    run(daemon, controller, None)
 }
 
-fn run(daemon: daemon::Daemon, controller: Controller) -> ! {
-    let name = format!("{:x}_{}", controller.phys, controller.kind.name());
+fn run(daemon: daemon::Daemon, controller: Controller, mut pci: Option<PciFunctionHandle>) -> ! {
+    let prefix = match pci.as_ref() {
+        Some(handle) => handle.config().func.name(),
+        None => format!("{:x}", controller.phys),
+    };
+    let name = format!("{prefix}_{}", controller.kind.name());
     common::setup_logging(
         "usb",
         "host",
@@ -285,25 +331,33 @@ fn run(daemon: daemon::Daemon, controller: Controller) -> ! {
         error!("cannot acquire controller: {err}");
         process::exit(1)
     });
-    if let Err(err) = controller.power_on() {
-        error!("cannot power the PHY before controller startup: {err}");
+    if let Err(err) = controller.power_on(&mut pci) {
+        error!("cannot prepare the controller: {err}");
         process::exit(1);
     }
 
-    let map_size = controller.size.clamp(0x100, MMIO_MAP_SIZE);
-    let registers = match common::PhysBorrowed::map(
-        controller.phys,
-        map_size,
-        common::Prot::RW,
-        common::MemoryType::DeviceMemory,
-    ) {
-        Ok(regs) => regs,
-        Err(err) => {
+    // Retain the pcid channel or physical mapping through the controller
+    // loop, including every reset. Both transports use device memory.
+    let registers;
+    let base = if let Some(handle) = &mut pci {
+        // SAFETY: the driver owns this function and checked BAR0 above.
+        unsafe { handle.map_bar(0, common::MemoryType::DeviceMemory) }
+            .ptr
+            .as_ptr()
+    } else {
+        let map_size = controller.size.clamp(0x100, MMIO_MAP_SIZE);
+        registers = common::PhysBorrowed::map(
+            controller.phys,
+            map_size,
+            common::Prot::RW,
+            common::MemoryType::DeviceMemory,
+        )
+        .unwrap_or_else(|err| {
             error!("failed to map registers at {:#x}: {}", controller.phys, err);
-            process::exit(1);
-        }
+            process::exit(1)
+        });
+        registers.as_ptr().cast::<u8>()
     };
-    let base = registers.as_ptr().cast::<u8>();
     let fail = |what: &str, err: syscall::Error| -> ! {
         error!("failed to {}: {}", what, err);
         process::exit(1);
@@ -316,7 +370,7 @@ fn run(daemon: daemon::Daemon, controller: Controller) -> ! {
             if let Err(err) = hc.start() {
                 fail("start controller", err);
             }
-            serve(daemon, &controller, name, hc, power, startup)
+            serve(daemon, &controller, name, hc, power, startup, pci)
         }
         Kind::Ehci => {
             let mut hc = unsafe { ehci::Hc::new(base) }
@@ -324,7 +378,7 @@ fn run(daemon: daemon::Daemon, controller: Controller) -> ! {
             if let Err(err) = hc.start() {
                 fail("start controller", err);
             }
-            serve(daemon, &controller, name, hc, power, startup)
+            serve(daemon, &controller, name, hc, power, startup, pci)
         }
     }
 }
@@ -336,6 +390,7 @@ fn serve<H: hcd::HostController>(
     hc: H,
     power: DevicePower,
     startup: DeviceAccess,
+    mut pci: Option<PciFunctionHandle>,
 ) -> ! {
     let scheme_name = format!("usb.{}", name);
     let drivers_config = drivers::DriversConfig::load();
@@ -360,6 +415,10 @@ fn serve<H: hcd::HostController>(
             .inspect_err(|err| warn!("cannot open interrupt {path}: {err}; polling"))
             .ok()
     });
+    if let Some(line) = pci.as_ref().and_then(|h| h.config().func.legacy_interrupt_line) {
+        info!("using PCI interrupt {line}");
+        irq_file = Some(line.irq_handle("ohcid"));
+    }
     if irq_file.is_some() {
         scheme.ohci.hc.enable_completion_interrupt();
     }
@@ -436,7 +495,7 @@ fn serve<H: hcd::HostController>(
         };
         let now = Instant::now();
         if generation != access.generation() && retry_at.is_none_or(|t| now >= t) {
-            match scheme.restore(|| controller.power_on()) {
+            match scheme.restore(|| controller.power_on(&mut pci)) {
                 Ok(()) => {
                     if irq_file.is_some() {
                         scheme.ohci.hc.enable_completion_interrupt();
@@ -444,7 +503,7 @@ fn serve<H: hcd::HostController>(
                     generation = access.generation();
                     retry_at = None;
                     next_root_poll = now;
-                    info!("host controller restored for resume {generation}");
+                    info!("{scheme_name}: host controller restored for resume {generation}");
                 }
                 Err(err) => {
                     error!("controller offline after resume: {err}");

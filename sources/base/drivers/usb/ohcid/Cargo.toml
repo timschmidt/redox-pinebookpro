@@ -1,6 +1,6 @@
 [package]
 name = "ohcid"
-description = "OHCI (USB 1.1) and EHCI (USB 2.0) host controller driver for device tree platforms"
+description = "OHCI (USB 1.1) and EHCI (USB 2.0) host controllers on device tree and PCI"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
@@ -20,6 +20,7 @@ common = { path = "../../common" }
 config = { path = "../../../config" }
 daemon = { path = "../../../daemon" }
 scheme-utils = { path = "../../../scheme-utils" }
+pcid = { path = "../../pcid" }
 xhcid = { path = "../xhcid" }
 
 [lints]

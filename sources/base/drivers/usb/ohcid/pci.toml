@@ -1,0 +1,21 @@
+# AArch64 virt USB 1.1/2.0. Restrict PCI probing to the tested
+# controllers until the driver handles other chipsets and 64-bit DMA.
+[[drivers]]
+name = "Apple USB OHCI"
+class = 0x0c
+subclass = 0x03
+interface = 0x10
+vendor = 0x106b
+device = 0x003f
+command = ["ohcid", "--pci"]
+use_channel = true
+
+[[drivers]]
+name = "Intel USB EHCI"
+class = 0x0c
+subclass = 0x03
+interface = 0x20
+vendor = 0x8086
+device = 0x24cd
+command = ["ohcid", "--pci"]
+use_channel = true

@@ -378,6 +378,7 @@ Base `9aa20b1a39cdbc55b7db23a798ef16e97ea1a198`. [Replay manifest](series.json).
 | [371](371-ohci-system-resume.patch) | Restore OHCI and EHCI before handling the first event after wake (Codex) | b89d22a5c |
 | [372](372-pci-dma-window.patch) | Reject stale PCI BAR mappings following a device power transition (Codex) | 86fd0eaf4 |
 | [373](373-pcid-device-memory.patch) | Preserve device memory attributes on PCI mappings (Codex) | f0dfe3900 |
+| [374](374-ohci-pci-hosts.patch) | Exercise OHCI and EHCI via pcid on AArch64 (Codex) | 7fa4cf442 |
 
 ### Review note for 298
 
@@ -1056,3 +1057,12 @@ and post-wake I/O.
 Please review the matching of the map_bar offset to the physmap memory
 type. This changes only explicit DeviceMemory requests. All 17 pcid
 tests passed and the AArch64 Redox daemon cross-compiled.
+
+### Review note for 374
+
+Please review the PCI mapping lifetime, IRQ routing and resume checks.
+Depends on the DMA window and device memory patches. On a six-core
+QEMU virt guest, an OHCI keyboard completed Caps Lock LED requests
+and an EHCI USB disk returned the expected first sector before sleep
+and after two SYSTEM_SUSPEND calls. The IDs are deliberately narrow
+until other controllers and DMA arrangements are tested.

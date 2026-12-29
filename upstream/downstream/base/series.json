@@ -1,6 +1,6 @@
 {
   "base": "9aa20b1a39cdbc55b7db23a798ef16e97ea1a198",
-  "tree": "07b0c1e57792147d5be7b4b1be180446af3d187f",
+  "tree": "79daa4645edd0a158eb0e106e13c113d4149ddc0",
   "patches": [
     {
       "file": "001-hwd-only-start-pcid-when-the-device-tree-has-an-ecam-pci-host.patch",
@@ -2270,6 +2270,12 @@
       "file": "373-pcid-device-memory.patch",
       "source": [
         "f0dfe3900cb33d95f3789f9a7ee386b7920d41bd"
+      ]
+    },
+    {
+      "file": "374-ohci-pci-hosts.patch",
+      "source": [
+        "7fa4cf442f401d893b57335000d6ae782a14704a"
       ]
     }
   ]
