@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import select
 import stat
+import termios
 import time
 
 import serial
@@ -24,7 +25,7 @@ def record(state, name, value):
     temp.replace(path)
 
 
-def transmit(s, pending, log, state):
+def transmit(s, pending, log, args):
     baud = b"\x00BAUD "
     while pending:
         if pending.startswith(baud):
@@ -33,8 +34,14 @@ def transmit(s, pending, log, state):
                     return pending
                 raise ValueError("Unterminated baud control")
             line, pending = pending.split(b"\n", 1)
-            s.baudrate = int(line[len(baud):])
-            record(state, "baud", s.baudrate)
+            try:
+                s.baudrate = int(line[len(baud):])
+            except (OSError, termios.error) as exc:
+                raise serial.SerialException("UART speed change failed") from exc
+            # PySerial may update its cached baud before configuring
+            # the tty. Remember only successfully applied changes.
+            args.baud = s.baudrate
+            record(args.log.parent, "baud", s.baudrate)
             log.write(b"\n[serial-daemon: baud %d]\n" % s.baudrate)
             continue
         if baud.startswith(pending):
@@ -45,14 +52,16 @@ def transmit(s, pending, log, state):
         try:
             s.write(pending[:count])
             s.flush()
-        except OSError as exc:
+        except (OSError, termios.error) as exc:
+            # tcdrain raises termios.error if the adapter disappears
+            # after write. On Linux this is independent of OSError.
             raise serial.SerialException("UART write failed") from exc
         pending = pending[count:]
         time.sleep(0.004)
     return b""
 
 
-def exchange(args, s, log):
+def exchange(args, s, log, retry):
     state = args.log.parent
     fd = os.open(args.fifo, os.O_RDWR | os.O_NONBLOCK)
     try:
@@ -61,6 +70,8 @@ def exchange(args, s, log):
         record(state, "port", os.path.abspath(args.port))
         record(state, "baud", s.baudrate)
         record(state, "daemon.pid", os.getpid())
+        if retry:
+            log.write(b"\n[serial-daemon: reconnected]\n")
         pending = b""
         while True:
             ready, _, _ = select.select([s.fileno(), fd], [], [])
@@ -69,10 +80,9 @@ def exchange(args, s, log):
                 if block:
                     log.write(block)
             if fd in ready:
-                pending = transmit(s, pending + os.read(fd, 65536), log, state)
+                pending = transmit(s, pending + os.read(fd, 65536), log, args)
     finally:
         os.close(fd)
-        args.baud = s.baudrate
 
 
 def main():
@@ -92,16 +102,14 @@ def main():
         while True:
             try:
                 s = serial.Serial(args.port, args.baud, timeout=0, exclusive=True)
-            except serial.SerialException:
+            except (serial.SerialException, termios.error):
                 if not retry:
                     raise
                 time.sleep(1)
                 continue
             with s:
                 try:
-                    if retry:
-                        log.write(b"\n[serial-daemon: reconnected]\n")
-                    exchange(args, s, log)
+                    exchange(args, s, log, retry)
                 except serial.SerialException:
                     # Close the command FIFO while unplugged. Discard any
                     # partial control or transfer rather than replaying it.

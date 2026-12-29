@@ -1,5 +1,6 @@
 """Exercise the physical-board logger using disposable Linux pseudo terminals."""
 import importlib.util
+import io
 import os
 from pathlib import Path
 import pty
@@ -87,6 +88,37 @@ class SerialLogger(unittest.TestCase):
             self.assertIn(b"hello\r\n", self.log.read_bytes())
         finally:
             os.close(new)
+
+    def test_unplug_after_write_during_tty_drain_is_a_disconnect(self):
+        import serial
+        driver = runpy.run_path(str(SCRIPTS / "serial-daemon.py"))
+        master = self.connect()
+        with serial.Serial(self.device.as_posix(), timeout=0) as port:
+            write = port.write
+
+            def unplug(data):
+                n = write(data)
+                os.close(master)
+                return n
+
+            with patch.object(port, "write", unplug):
+                with self.assertRaisesRegex(serial.SerialException, "UART write failed"):
+                    driver["transmit"](port, b"echo hello\r", io.BytesIO(), None)
+
+    def test_failed_baud_change_keeps_last_confirmed_rate(self):
+        import argparse
+        import serial
+        import termios
+        driver = runpy.run_path(str(SCRIPTS / "serial-daemon.py"))
+        args = argparse.Namespace(log=self.log, baud=1500000)
+        master = self.connect()
+        self.addCleanup(os.close, master)
+        with serial.Serial(self.device.as_posix(), args.baud, timeout=0) as port:
+            with patch.object(port, "_reconfigure_port", side_effect=termios.error(5, "unplug")):
+                with self.assertRaisesRegex(serial.SerialException, "UART speed change failed"):
+                    driver["transmit"](port, b"\0BAUD 115200\n", io.BytesIO(), args)
+        self.assertEqual(args.baud, 1500000)
+        self.assertFalse((self.state / "baud").exists())
 
     def test_unrelated_pid_and_absent_device(self):
         (self.state / "daemon.pid").write_text(str(os.getpid()))
