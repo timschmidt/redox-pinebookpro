@@ -186,6 +186,9 @@ and Configure (UFP_D, DisplayPort signalling, assignment D, VDO
 acknowledged configuration exposes `dp_state=configured`, `dp_pin=D`,
 `dp_hpd` and `dp_irq_count`. Toggle HPD on the emulator and check
 both fields. The counter tracks IRQ requests while HPD is high.
+A nonzero `dp_session` identifies this configuration for its lifetime.
+Check that it stays constant across Attention messages, disappears on
+exit and changes on the next Configure ACK, even with the same plug.
 The negotiation alone does not train a link or establish video output.
 
 Use `printf dp-exit > /scheme/power/typec` while configured. Look for
@@ -196,6 +199,12 @@ VDMs after GoodCRC. If it cannot confirm an exit, or receives a soft
 reset during the mode, it disarms the source. Follow the one-shot
 source procedure above before reconnecting. All results to date are
 from a simulated partner.
+
+The power scheme refuses light sleep with `EBUSY` while PD is enabled.
+A running source or sink needs its packet handler even with the lid
+closed. It also refuses suspend to RAM from Enter Mode through Exit
+Mode. Close the display client, exit the mode and disarm PD before
+sleeping. Direct kernel sleep requests bypass the device checks.
 
 ## Tests
 

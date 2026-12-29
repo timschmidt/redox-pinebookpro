@@ -243,6 +243,10 @@ impl Hw {
     /// Briefly idle with a dark backlight. GPIO and the generic timer
     /// remain powered. Leave USB, panel registers and the RTC alone.
     fn freeze(&mut self, request: crate::wake::Freeze) -> Result<()> {
+        // Light sleep leaves VBUS on but stops servicing PD deadlines.
+        if self.typec.as_ref().is_some_and(|port| port.pd_enabled()) {
+            return Err(Error::new(EBUSY));
+        }
         let file = crate::FREEZE.get().ok_or(Error::new(ENODEV))?;
         let wake = self.wake.as_mut().ok_or(Error::new(ENODEV))?;
         let (armed, command) = wake.freeze(request).map_err(|err| {
@@ -277,6 +281,10 @@ impl Hw {
     /// system clock from the RTC afterwards (the CPU counters stop while
     /// suspended).
     fn suspend(&mut self, arg: &[u8]) -> Result<()> {
+        // Wait for Exit Mode before saving the VOP and removing PHY power.
+        if self.typec.as_ref().is_some_and(|port| port.display_active()) {
+            return Err(Error::new(EBUSY));
+        }
         let file = crate::SUSPEND.get().ok_or(Error::new(ENODEV))?;
         let request = crate::wake::Request::parse(arg).ok_or(Error::new(EINVAL))?;
         let pmic = self.pmic.as_ref().ok_or(Error::new(ENODEV))?;

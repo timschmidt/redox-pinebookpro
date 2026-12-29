@@ -769,6 +769,10 @@ fn two_lane_configuration_attention_and_exit_share_the_pd_fifo() {
         bus.packet(0x41, &[], 0xa8bb6cbb);
         bus.packet(0x1c4f, &[0xff018251], 0x4fc51a7c);
         p.tick_at(t + ms(16));
+        assert!(p.display_active());
+        let session = p.text().lines()
+            .find_map(|s| s.strip_prefix("dp_session=").map(str::to_owned)).unwrap();
+        assert_ne!(session.parse::<u64>().unwrap(), 0);
         assert!(p.text().contains("dp_state=configured\ndp_pin=D\ndp_hpd=1\ndp_irq_count=0"));
         for dt in [20, 24] {
             bus.packet(0x2e4f, &[0xff018206, 0x182], 0x58449f98);
@@ -778,9 +782,12 @@ fn two_lane_configuration_attention_and_exit_share_the_pd_fifo() {
         bus.packet(0x204f, &[0xff018206, 2], 0x7c1d9806);
         p.tick_at(t + ms(28));
         assert!(p.text().contains("dp_hpd=0\ndp_irq_count=1"));
+        assert!(p.text().contains(&format!("dp_session={session}\n")));
         assert_eq!(bus.tx.borrow().len(), 9);
         p.display_request(DisplayRequest::Exit).unwrap();
         assert!(!p.text().contains("dp_pin="));
+        assert!(!p.text().contains("dp_session="));
+        assert!(p.display_active());
         p.tick_at(t + ms(32));
         assert_eq!(&bus.tx.borrow()[9][5..16],
             &[0x8a, 0x6f, 0x23, 0x11, 0x82, 1, 0xff, 0, 0, 0, 0]);
@@ -792,6 +799,7 @@ fn two_lane_configuration_attention_and_exit_share_the_pd_fifo() {
         bus.packet(0x144f, &[0xff018245], 0xa0ce9175);
         p.tick_at(t + ms(40));
         assert!(p.text().contains("dp_state=exited"));
+        assert!(!p.display_active());
         assert!(p.text().contains("pd_contract_ma=1000"));
         assert!(p.display_request(DisplayRequest::Enter).is_ok());
     }

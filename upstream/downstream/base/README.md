@@ -343,6 +343,7 @@ Base `9aa20b1a39cdbc55b7db23a798ef16e97ea1a198`. [Replay manifest](series.json).
 | [336](336-xhci-publish.patch) | Publish xHCI commands and transfers after registration (Codex) | 662fc853d |
 | [337](337-dp-discover.patch) | Query DisplayPort capabilities on a 5 V PD source contract (Codex) | 65e868765 |
 | [338](338-dp-mode.patch) | Negotiate DP assignment D and track Attention (Codex) | d773594a8 |
+| [339](339-typec-display-session.patch) | Identify DisplayPort sessions and guard power transitions (Codex) | cb06799e8 |
 
 ### Review note for 298
 
@@ -859,3 +860,7 @@ indicates an acknowledged VDM exchange and says nothing about training.
 This is root-only and opt-in after a valid source contract. The driver
 cross-compiled and all 34 host tests passed, including both orientations
 and rollover of the three-bit message ID. Analyzer validation is open.
+
+### Review note for 339
+
+Please review the power scheme ABI and sleep interlocks. A client observing the same CC polarity after a cable change needs an independent indication that the previous configuration expired. The identifier is local to the running power service. All 35 host tests pass including the emulated FUSB302 exchange. Cross-built for AArch64 Redox. No physical PD or display test yet.

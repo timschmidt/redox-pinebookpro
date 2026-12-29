@@ -274,6 +274,10 @@ impl TypeC {
         self.mode != PdMode::Off
     }
 
+    pub fn display_active(&self) -> bool {
+        self.link.as_ref().is_some_and(|link| link.session.display_active())
+    }
+
     /// Queue a DisplayPort request on the active DFP contract. The regular service
     /// tick rechecks CC and VBUS before any packet reaches the FIFO.
     pub fn display_request(&mut self, request: DisplayRequest) -> Result<(), ModeError> {

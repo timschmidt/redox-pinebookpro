@@ -232,6 +232,10 @@ impl Session {
         }
     }
 
+    pub(super) fn display_active(&self) -> bool {
+        self.display.active()
+    }
+
     pub(super) fn report_display(&self, text: &mut String) {
         if self.phase == Phase::Ready {
             self.display.report(text);

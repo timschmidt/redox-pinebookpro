@@ -1,6 +1,11 @@
 //! Structured VDM 1.0 discovery and two-lane DisplayPort for a PD 2.0 DFP. The power contract,
 //! GoodCRC and MessageID counters belong to the parent PD session.
 use std::fmt::Write;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+// A new PD session (or another Enter on the same contract) can reuse
+// the same partner ID, pin assignment and orientation between polls.
+static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
 
 const PD: u32 = 0xff00_8000;
 const DP: u32 = 0xff01_8000;
@@ -105,6 +110,7 @@ pub(super) struct DisplayPort {
     mode: Option<Mode>,
     status: u32,
     irqs: u32,
+    session: u64,
     exit_result: &'static str,
 }
 
@@ -119,6 +125,7 @@ impl Default for DisplayPort {
             mode: None,
             status: 0,
             irqs: 0,
+            session: 0,
             exit_result: "exited",
         }
     }
@@ -342,6 +349,7 @@ impl DisplayPort {
                 self.apply_status(pos);
             }
             Command::Configure(pos) if body.is_empty() => {
+                self.session = NEXT_SESSION.fetch_add(1, Ordering::Relaxed);
                 self.state = State::Configured;
                 self.apply_status(pos);
             }
@@ -377,6 +385,7 @@ impl DisplayPort {
                 u8::from(self.status & HPD != 0),
                 self.irqs
             );
+            let _ = writeln!(text, "dp_session={}", self.session);
         }
         if let Some((vid, pid)) = self.partner {
             let _ = writeln!(text, "partner_vid={vid:04x}\npartner_pid={pid:04x}");
@@ -542,6 +551,26 @@ mod tests {
         d.good_crc(25);
         d.receive(26, &[0xff018151]);
         assert_eq!(d.poll(26), Some((0xff018105, None)));
+    }
+
+    #[test]
+    fn each_acknowledged_configuration_has_a_distinct_session() {
+        let configure = || {
+            let mut d = entering();
+            d.receive(15, &[0xff018150, 0x82]);
+            assert_eq!(d.poll(16), Some((0xff018111, Some(0x806))));
+            d.good_crc(17);
+            let mut text = String::new();
+            d.report(&mut text);
+            assert!(!text.contains("dp_session="));
+            d.receive(18, &[0xff018151]);
+            text.clear();
+            d.report(&mut text);
+            assert_ne!(d.session, 0);
+            assert!(text.contains(&format!("dp_session={}\n", d.session)));
+            d.session
+        };
+        assert_ne!(configure(), configure());
     }
 
     #[test]

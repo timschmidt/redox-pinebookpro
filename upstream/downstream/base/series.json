@@ -1,6 +1,6 @@
 {
   "base": "9aa20b1a39cdbc55b7db23a798ef16e97ea1a198",
-  "tree": "54e889858b312a1846b1b116f389fd7e054d25a9",
+  "tree": "c73404f95d644f09bba0890d03c213aee92ef97d",
   "patches": [
     {
       "file": "001-hwd-only-start-pcid-when-the-device-tree-has-an-ecam-pci-host.patch",
@@ -2060,6 +2060,12 @@
       "file": "338-dp-mode.patch",
       "source": [
         "d773594a830ba40aec3514e8efef68f6c15ae03a"
+      ]
+    },
+    {
+      "file": "339-typec-display-session.patch",
+      "source": [
+        "cb06799e8cc3b5732b04715cb48679400d63c1f6"
       ]
     }
   ]
