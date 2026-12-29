@@ -19,6 +19,7 @@ const INTEN: usize = 0x30;
 const INTMASK: usize = 0x34;
 const INTTYPE_LEVEL: usize = 0x38;
 const INT_POLARITY: usize = 0x3c;
+const INT_RAWSTATUS: usize = 0x44;
 const DEBOUNCE: usize = 0x48;
 const PORTA_EOI: usize = 0x4c;
 
@@ -29,6 +30,9 @@ const PMU_BASE: usize = 0xff31_0000;
 // This is an ordinary RW register, not a GRF hiword-mask register.
 const WAKEUP_CFG1: usize = 0x04;
 const WAKEUP_CFG4: usize = 0x10;
+const PMU_INT_ST: usize = 0x2c;
+const GPIO0_NEG_INT_ST: usize = 0x44;
+const WAKEUP_STATUS: usize = 0x58;
 const TIMEOUT_EN: u32 = 1 << 10;
 const TIMEOUT_CNT: usize = 0xbc;
 const COUNT_MASK: u32 = (1 << 20) - 1;
@@ -254,6 +258,7 @@ pub struct Wake {
 const KEY_REGS: [usize; 5] = [INTMASK, INTTYPE_LEVEL, INT_POLARITY, DEBOUNCE, INTEN];
 
 pub struct Armed<'a> {
+    pmu: &'a Mmio,
     gpio0: &'a Mmio,
     irq: Option<&'a mut File>,
     _edge: Option<PmuEdge<'a>>,
@@ -312,6 +317,7 @@ impl Wake {
             return Err("GPIO0_A5 must be a released active-low input");
         }
         let mut armed = Armed {
+            pmu: &self.pmu,
             gpio0: g,
             irq: self.irq.as_mut(),
             _edge: deep.then(|| PmuEdge::arm(&self.pmu, g)).transpose()?,
@@ -344,7 +350,72 @@ impl Wake {
     }
 }
 
+// TF-A v2.16.0 clears PMU_WAKEUP_STATUS and WAKEUP_CFG4 before
+// returning to the OS. Capture both sides of the call, including the
+// separate GPIO edge latches. Never clear a latch just to diagnose it.
+#[derive(Clone, Copy)]
+struct Sample {
+    released: bool,
+    pending: bool,
+    falling: bool,
+    status: u32,
+    int_status: u32,
+    cfg4: u32,
+}
+
+impl std::fmt::Display for Sample {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "released={} gpio_raw={} pmu_falling={} status={:#x} int_status={:#x} cfg4={:#x}",
+            self.released as u8, self.pending as u8, self.falling as u8,
+            self.status, self.int_status, self.cfg4)
+    }
+}
+
+pub struct Attempt {
+    before: Sample,
+    after: Sample,
+    pub result: std::io::Result<()>,
+}
+
+impl Attempt {
+    pub fn report(&self, request: &Request, resumed: bool, rtc: (Option<i64>, Option<i64>)) -> String {
+        let elapsed = rtc.0.zip(rtc.1)
+            .and_then(|(start, end)| end.checked_sub(start))
+            .filter(|_| resumed)
+            .filter(|seconds| *seconds >= 0)
+            .map_or_else(|| "unknown".into(), |delta| delta.to_string());
+        let errno = self.result.as_ref().err().map_or(0, |e| e.raw_os_error().unwrap_or(libc::EIO));
+        let requested = self.before.released && !self.before.pending;
+        format!(
+            "mode={:?} timeout_s={} rails_off={} requested={} resumed={} errno={errno} rtc_elapsed_s={elapsed}\n\
+             before {}\nafter {}\n",
+            request.mode, request.timeout.map_or(0, |t| t.0 / LF_HZ), request.rails_off as u8,
+            requested as u8, resumed as u8, self.before, self.after,
+        )
+    }
+}
+
 impl Armed<'_> {
+    /// Sample before the GPIO guard acknowledges the interrupt and
+    /// restores the pin. An edge during preparation can outlive the press.
+    pub fn attempt(&self, suspend: impl FnOnce() -> std::io::Result<()>) -> Attempt {
+        let sample = || Sample {
+            released: self.released(),
+            pending: self.gpio0.r32(INT_RAWSTATUS) & POWER_KEY != 0,
+            falling: self.pmu.r32(GPIO0_NEG_INT_ST) & POWER_KEY != 0,
+            status: self.pmu.r32(WAKEUP_STATUS),
+            int_status: self.pmu.r32(PMU_INT_ST),
+            cfg4: self.pmu.r32(WAKEUP_CFG4),
+        };
+        let before = sample();
+        let result = if before.released && !before.pending {
+            suspend()
+        } else {
+            Err(std::io::Error::from_raw_os_error(libc::EBUSY))
+        };
+        Attempt { before, after: sample(), result }
+    }
+
     pub fn released(&self) -> bool {
         released(self.gpio0)
     }

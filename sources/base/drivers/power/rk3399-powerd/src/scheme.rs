@@ -84,6 +84,8 @@ pub struct Hw {
     display: Option<crate::display::Display>,
     wake: Option<crate::wake::Wake>,
     resume: Option<common::resume::ResumeWatch>,
+    wake_attempts: u64,
+    wake_report: String,
     /// Lid switch state (`None` without a lid switch) and the brightness
     /// to restore when the lid opens.
     lid_closed: Option<bool>,
@@ -114,6 +116,8 @@ impl Hw {
             display: None,
             wake: None,
             resume: None,
+            wake_attempts: 0,
+            wake_report: String::new(),
             lid_closed: None,
             saved_brightness: None,
             overheat_count: 0,
@@ -319,12 +323,10 @@ impl Hw {
         if let Some(watch) = self.resume.as_mut() {
             watch.resumed();
         }
-        let result = if armed.released() {
-            info!("suspending");
-            crate::kernel_suspend(file, request.kernel)
-        } else {
-            Err(std::io::Error::from_raw_os_error(EBUSY))
-        };
+        // CPU counters can stop. The always-on RTC provides an independent
+        // whole-second estimate including the entry and return overhead.
+        let start = pmic.chip.read_time(&pmic.i2c).ok().map(|(_, epoch)| epoch);
+        let attempt = armed.attempt(|| crate::kernel_suspend(file, request.kernel));
         drop(armed);
         if let Some(typec) = self.typec.as_mut() {
             typec.resume();
@@ -333,9 +335,9 @@ impl Hw {
         // example if a secondary CPU did not restart. Still restore
         // the display and clock, and propagate the original error.
         let changed = self.resume.as_mut().is_some_and(|watch| watch.resumed() != 0);
-        let resumed = result.is_ok() || changed;
+        let resumed = attempt.result.is_ok() || changed;
+        let mut end = None;
         if resumed {
-            crate::note_resume();
             if let Some(display) = self.display.as_ref() {
                 display.restore();
             }
@@ -346,6 +348,7 @@ impl Hw {
         if resumed {
             match pmic.chip.read_time(&pmic.i2c) {
                 Ok((dt, epoch)) => {
+                    end = Some(epoch);
                     info!("resumed; RTC {dt}");
                     crate::set_system_time(epoch);
                 }
@@ -354,7 +357,12 @@ impl Hw {
             self.rtc.invalidate();
             self.battery.invalidate();
         }
-        result.map_err(|err| {
+        // Also consume a wake press which aborted entry. It should not
+        // turn into a shutdown when the key poller gets its next turn.
+        crate::note_resume();
+        self.wake_attempts = self.wake_attempts.saturating_add(1);
+        self.wake_report = attempt.report(&request, resumed, (start, end));
+        attempt.result.map_err(|err| {
             error!("suspend failed: {err}");
             Error::new(err.raw_os_error().unwrap_or(EIO))
         })
@@ -416,6 +424,7 @@ enum Kind {
     Pmic,
     Poweroff,
     Suspend,
+    Wake,
     Freeze,
     Typec,
     DisplayPort,
@@ -430,6 +439,7 @@ const FILES: &[(&str, Kind)] = &[
     ("poweroff", Kind::Poweroff),
     ("rtc", Kind::Rtc),
     ("suspend", Kind::Suspend),
+    ("wake", Kind::Wake),
     ("freeze", Kind::Freeze),
     ("thermal", Kind::Thermal),
     ("typec", Kind::Typec),
@@ -482,6 +492,12 @@ impl PowerScheme {
                 Some(closed) => format!("state={}\n", if closed { "closed" } else { "open" }),
                 None => return Err(Error::new(ENODEV)),
             },
+            Kind::Wake => {
+                if self.hw.wake.is_none() {
+                    return Err(Error::new(ENODEV));
+                }
+                format!("attempts={}\n{}", self.hw.wake_attempts, self.hw.wake_report)
+            }
             Kind::Pmic => {
                 let pmic = self.hw.pmic.as_ref().ok_or(Error::new(ENODEV))?;
                 pmic.chip.dump(&pmic.i2c).map_err(|_| Error::new(EIO))?

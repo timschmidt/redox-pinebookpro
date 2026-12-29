@@ -351,6 +351,7 @@ Base `9aa20b1a39cdbc55b7db23a798ef16e97ea1a198`. [Replay manifest](series.json).
 | [344](344-rk3399-display-probe.patch) | Probe the RK3399 transmitter and train the USB-C display link (Codex) | 72309ee75 |
 | [345](345-powerd-vopl-mirror.patch) | Borrow VOP Lite scanout for a connected DP client (Codex) | f329e29a3 |
 | [346](346-rk3399-dp-mirror.patch) | Drive an RGB8 mirror with the Cadence transmitter (Codex) | c48ebe6be |
+| [347](347-rk3399-wake-observations.patch) | rk3399-powerd: preserve wake observations across suspend cleanup (Codex) | 1d81e92fc |
 
 ### Review note for 298
 
@@ -899,3 +900,7 @@ Please review the VOPL output masks and clock decoder. The service already owns 
 ### Review note for 346
 
 Please review transfer unit sizing and timing matching. Mirror mode is explicit, requires both exclusive leases and a running 1080p60 panel, and checks EDID and sink alignment. I cross-built for AArch64 Redox. The simulated tests cover packet bytes, both sync polarities, inadequate bandwidth and bounded EDID parsing. The live panel, external picture and USB coexistence still need testing on a protected connection.
+
+### Review note for 347
+
+Please review the ordering of the last key check, register reads and interrupt acknowledgement. Reading power/wake does not access hardware. A simulated key arriving during setup aborts the request and a post-resume EIO preserves evidence of the transition. AArch64 Redox builds and host register tests pass. The board still needs an attended deep-sleep test.

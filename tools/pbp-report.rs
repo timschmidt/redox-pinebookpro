@@ -98,6 +98,7 @@ fn report() -> io::Result<String> {
         "power/thermal",
         "power/typec",
         "power/lid",
+        "power/wake",
         "camera/info",
         "spinor/info",
     ] {

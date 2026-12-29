@@ -4,6 +4,8 @@
 extern crate self as libc;
 extern crate self as log;
 pub const O_NONBLOCK: i32 = 0;
+pub const EIO: i32 = 5;
+pub const EBUSY: i32 = 16;
 #[macro_export]
 macro_rules! info { ($($arg:tt)*) => { eprintln!($($arg)*) } }
 #[macro_export]
@@ -321,4 +323,69 @@ fn timeout_readback_failure_unwinds_edge_and_never_changes_gpio() {
         assert_eq!(pmu().get(CNT), 3);
         assert!(gpio().writes.borrow().is_empty());
     }
+}
+
+#[test]
+fn wake_report_survives_firmware_status_clear_and_gpio_ack() {
+    let req = Request::parse(b"mem edge timeout=10").unwrap();
+    let mut wake = Wake::new(None).unwrap();
+    gpio().set(0x50, KEY);
+    gpio().set(0x44, PEER);
+    pmu().set(0x44, PEER);
+    let armed = wake.arm(req.mode, req.timeout).unwrap();
+    let writes = (gpio().writes.borrow().len(), pmu().writes.borrow().len());
+    let attempt = armed.attempt(|| {
+        // As in TF-A, clear WAKEUP_STATUS and CFG4 before the OS sees them.
+        pmu().set(0x58, 0);
+        pmu().set(0x10, 0);
+        pmu().set(0x44, KEY | PEER);
+        pmu().set(0x2c, 6);
+        gpio().set(0x50, 0);
+        gpio().set(0x44, KEY);
+        Ok(())
+    });
+    assert!(attempt.result.is_ok());
+    assert_eq!(writes, (gpio().writes.borrow().len(), pmu().writes.borrow().len()));
+    drop(armed);
+    gpio().set(0x44, 0);
+    pmu().set(0x44, 0);
+    assert_eq!(attempt.report(&req, true, (Some(99), Some(101))), concat!(
+        "mode=Edge timeout_s=10 rails_off=0 requested=1 resumed=1 errno=0 rtc_elapsed_s=2\n",
+        "before released=1 gpio_raw=0 pmu_falling=0 status=0x0 int_status=0x0 cfg4=0x400\n",
+        "after released=0 gpio_raw=1 pmu_falling=1 status=0x0 int_status=0x6 cfg4=0x0\n",
+    ));
+    for rtc in [(None, Some(20)), (Some(20), None), (Some(20), Some(19))] {
+        assert!(attempt.report(&req, true, rtc).contains("rtc_elapsed_s=unknown"));
+    }
+}
+
+#[test]
+fn a_press_during_setup_cancels_entry_even_after_release() {
+    let req = Request::parse(b"mem edge").unwrap();
+    let mut wake = Wake::new(None).unwrap();
+    for (ext, raw) in [(0, 0), (KEY, KEY)] {
+        gpio().set(0x50, KEY);
+        let armed = wake.arm(req.mode, req.timeout).unwrap();
+        gpio().set(0x50, ext);
+        gpio().set(0x44, raw);
+        let attempt = armed.attempt(|| panic!("must not enter PSCI"));
+        let text = attempt.report(&req, false, (Some(1), Some(2)));
+        assert!(text.contains("requested=0 resumed=0 errno=16 rtc_elapsed_s=unknown"));
+    }
+}
+
+#[test]
+fn report_keeps_kernel_error_separate_from_actual_resume() {
+    let req = Request::parse(b"mem").unwrap();
+    let mut wake = Wake::new(None).unwrap();
+    gpio().set(0x50, KEY);
+    // A stale PMU edge is evidence, not a pending GPIO bank interrupt.
+    pmu().set(0x44, KEY);
+    let armed = wake.arm(req.mode, req.timeout).unwrap();
+    let attempt = armed.attempt(|| Err(std::io::Error::from_raw_os_error(EIO)));
+    let report = attempt.report(&req, true, (Some(1), Some(11)));
+    assert!(report.contains("requested=1 resumed=1 errno=5 rtc_elapsed_s=10"));
+    assert_eq!(report.matches("pmu_falling=1").count(), 2);
+    let report = attempt.report(&req, false, (Some(1), Some(11)));
+    assert!(report.contains("requested=1 resumed=0 errno=5 rtc_elapsed_s=unknown"));
 }

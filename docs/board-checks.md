@@ -288,6 +288,42 @@ rk3399-powerd 29376c36a3918dd62664fcc18214853a751db48fc0baa62ba665de947a3972c7
 This verifies register access only. Neither wake from sleep nor the
 elapsed time has been established on the board.
 
+## Reading wake observations
+
+The [Pinebook Pro schematic, sheets 2 and 11](https://files.pine64.org/doc/PinebookPro/pinebookpro_schematic_v21a_20220419.pdf#page=3)
+connects RK808 CLK32KOUT1 to GPIO0_A0 via R1 (`RTC_CLKO_SOC`).
+TF-A selects the external low-frequency clock and the clock input mux
+when it configures sleep. These observations establish the intended
+source. A running signal in sleep still needs measurement.
+
+Read `/scheme/power/wake` after an attended test. Reading this file
+retrieves a saved report without touching any registers. The attempt
+count starts at zero in each daemon and advances when deep sleep gets
+as far as the final key check. Light sleep, earlier setup errors and
+direct kernel requests leave the report alone. The report is lost on
+power-off. Both Wi-Fi status reports include it on updated images.
+
+* `requested=0` means the key was held or already pending. The daemon
+  skipped the kernel call. `resumed=1` means the call succeeded or the
+  kernel counted a new resume. Check `errno` too. For instance a CPU
+  restart can fail after wake. Compare with `/scheme/sys/resume_count`.
+* `rtc_elapsed_s` uses two RK808 readings. It includes time spent
+  entering sleep and restoring devices, has one-second resolution and
+  can be unknown. Compare with an independent clock.
+* The before and after lines capture GPIO0_A5 input release, raw GPIO
+  interrupt, PMU falling-edge latch, PMU wake status, PMU interrupt
+  status and wake configuration 4. The GPIO guard acknowledges the
+  interrupt **after** the second sample. A bit present in both samples
+  may be stale. No key or timeout cause is inferred.
+* [TF-A clears wake status and CFG4](https://github.com/ARM-software/arm-trusted-firmware/blob/v2.16.0/plat/rockchip/rk3399/drivers/pmu/pmu.c#L1456)
+  before Redox runs. Expect zeros there on return even on a successful
+  wake. See the [optional UART trace](firmware.md#optional-wake-trace)
+  for the firmware-side values. The [TRM, part 1](https://rockchip.fr/Rockchip%20RK3399%20TRM%20V1.4%20Part1.pdf#page=511)
+  describes PMU_INT_ST, GPIO0_NEG_INT_ST and WAKEUP_STATUS.
+
+The readout has been exercised with simulated MMIO. Actual latch
+retention and RTC timing still need the checks below.
+
 ## One attended session
 
 1. Verify the power setup first. [PINE64's hardware guide](https://pine64.org/documentation/Pinebook_Pro/Guides/Caring/)
@@ -350,7 +386,8 @@ elapsed time has been established on the board.
    try `printf 'mem timeout=10' | cat > /scheme/power/suspend` first and
    wait without touching the key.
    If the timer works, repeat and press the key early. Record elapsed
-   time, key response and `/scheme/sys/resume_count` for each cycle.
+   time, key response, `/scheme/sys/resume_count` and the
+   [wake report](#reading-wake-observations) for each cycle.
    If resume works, leave the Ethernet adapter attached for a cycle.
    Check that `/scheme/power/typec` reports the correct orientation
    and `vbus_out=1` again, then verify a transfer. In a separate cycle

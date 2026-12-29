@@ -1,6 +1,6 @@
 {
   "base": "9aa20b1a39cdbc55b7db23a798ef16e97ea1a198",
-  "tree": "26f4a2b834f6d0fc99a0e06ab900235ef99da1d8",
+  "tree": "691170c0f3381df29696d8183285c0d5dc928b68",
   "patches": [
     {
       "file": "001-hwd-only-start-pcid-when-the-device-tree-has-an-ecam-pci-host.patch",
@@ -2108,6 +2108,12 @@
       "file": "346-rk3399-dp-mirror.patch",
       "source": [
         "c48ebe6be62498ced3eadecf4951fe61de70d7a1"
+      ]
+    },
+    {
+      "file": "347-rk3399-wake-observations.patch",
+      "source": [
+        "1d81e92fc674e84356fe594e968d0de5c63b6369"
       ]
     }
   ]

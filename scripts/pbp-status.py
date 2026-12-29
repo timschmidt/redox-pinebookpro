@@ -32,7 +32,7 @@ EXPECTED = {
 }
 
 CHECKS = """uname -a; uptime; lscpu | head -12; lsusb; redox-slot status; redox-slot boot-ls redox; lsblk;
-echo resume_count; cat /scheme/sys/resume_count /scheme/power/{ac,battery,thermal,typec};
+echo resume_count; cat /scheme/sys/resume_count /scheme/power/{ac,battery,thermal,typec,wake};
 cat /scheme/camera/info /scheme/spinor/info; ls /scheme | grep -E "^(mali|spinor|wifi|network.wifi|audio|audiohw|bluetooth)$";
 sha256sum /usr/lib/boot/{kernel,initfs} /usr/lib/drivers/rk3399-{powerd,audiod,mmcd,wifid} /usr/bin/{profiled,redoxfs,redox-slot};
 grep -Ei "panicked at|FUSB302 .*timeout|profiling enabled|cpufreq: .*timeout|suspend: freeze ended|suspend: park-test:" /scheme/sys/log | tail -12"""
