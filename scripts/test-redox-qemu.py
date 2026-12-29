@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Boot the port's disk image in QEMU and verify serial login and timer wakeup."""
 import argparse
+from contextlib import ExitStack
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -9,12 +10,86 @@ from pathlib import Path
 import re
 import selectors
 import shutil
+import socket
 import stat
 import subprocess
 import time
 
 ROOT = Path(__file__).resolve().parent.parent
 PARK_CYCLES = 2
+
+
+class IrqProbe:
+    """Drive a dedicated diagnostic guest through QEMU's private qtest channel."""
+
+    # On virt the distributor starts at 0x08000000. Trigger interrupts via
+    # GICD_ISPENDR and independently observe masking via GICD_ISENABLER.
+    GICD = 0x08000000
+    BARRIER = 286
+    IDS = (223, 224, 255, 256, 287)
+    PHASES = ("ARM", "HELD", "READY", "CLOSED")
+
+    def __init__(self, channel, gic_version, cpus):
+        self.channel = channel
+        self.split_eoi = gic_version == "3"
+        self.gic = f"/machine/unattached/device[{cpus}]"
+        phases = self.PHASES if self.split_eoi else ("ARM", "HELD", "LOW", "READY", "END", "CLOSED")
+        self.steps = [(phase, irq) for irq in self.IDS for phase in phases]
+        self.index = 0
+
+    def command(self, request):
+        self.channel.write(request.encode() + b"\n")
+        self.channel.flush()
+        reply = self.channel.readline(128).split()
+        if reply[:1] != [b"OK"]:
+            raise ValueError(f"qtest {request} failed with {reply}")
+        return int(reply[1], 0) if len(reply) == 2 else None
+
+    def check_state(self, irq, enabled, active):
+        for offset, name, expected in [(0x100, "enabled", enabled), (0x300, "active", active)]:
+            word = self.command(f"readl {self.GICD + offset + 4 * (irq // 32):#x}")
+            if word is None or bool(word & (1 << (irq % 32))) != expected:
+                raise ValueError(f"IRQ {irq} expected {name}={expected}, got register {word}")
+
+    def pend(self, irq):
+        reg = self.GICD + 0x200 + 4 * (irq // 32)
+        self.command(f"writel {reg:#x} {1 << (irq % 32):#x}")
+
+    def service(self, serial, send):
+        if self.index == len(self.steps):
+            return
+        phase, irq = self.steps[self.index]
+        if f"\nPBP_IRQ_{phase} {irq}\n".encode() not in serial:
+            return
+        if not self.split_eoi:
+            # GICv2 has CPU-banked distributor access. Use the external
+            # SPI pins instead of issuing CPU-less qtest MMIO requests.
+            if phase in ("ARM", "READY", "LOW", "END"):
+                level = int(phase in ("ARM", "READY"))
+                self.command(f"set_irq_in {self.gic} unnamed-gpio-in {irq - 32} {level}")
+            if phase not in ("ARM", "READY"):
+                send(b"go\r")
+            self.index += 1
+            return
+        if self.index == 0:
+            typer = self.command(f"readl {self.GICD + 4:#x}")
+            if typer is None or ((typer & 31) + 1) * 32 != 288:
+                raise ValueError("IRQ test requires a 288-line virt GIC")
+        # GICv3 drops priority and keeps the SPI active until the final
+        # ACK. GICv2 masks it and completes EOI on the interrupting CPU.
+        active = phase == "HELD"
+        self.check_state(irq, phase in ("ARM", "READY") or active, active)
+        if phase != "CLOSED":
+            self.pend(irq)
+        if phase in ("HELD", "CLOSED"):
+            self.check_state(self.BARRIER, True, False)
+            self.pend(self.BARRIER)
+        self.index += 1
+
+    def verified(self, serial):
+        markers = re.findall(rb"^PBP_IRQ_([A-Z]+) (\d+)$", serial, re.MULTILINE)
+        return (self.index == len(self.steps) and serial.count(b"\nPBP_IRQ_OK\n") == 1
+                and [(p.decode(), int(i)) for p, i in markers] == self.steps)
 
 
 def package_inventory(serial):
@@ -125,6 +200,8 @@ def main():
                        help="park and restart all secondary CPUs twice without suspending the system")
     probe.add_argument("--package-test", action="store_true",
                        help="read the installed package inventory using the guest's pkg command")
+    probe.add_argument("--irq-test", action="store_true",
+                       help="inject high shared SPIs into a copy made with check-image.py --irq-copy")
     args = parser.parse_args()
     if not args.image.is_file() or not args.firmware.is_file():
         parser.error("image and firmware must exist")
@@ -178,13 +255,25 @@ def main():
     command_time = None
     queries = 0
     success = False
+    irq = None
+    irq_error = None
     started = time.monotonic()
     ansi = re.compile(rb"\x1b\[[0-?]*[ -/]*[@-~]")
-    with (args.output / "qemu.log").open("wb") as stderr, (args.output / "serial.log").open("wb") as serial:
+    with (args.output / "qemu.log").open("wb") as stderr, \
+            (args.output / "serial.log").open("wb") as serial, ExitStack() as channels:
         environment = os.environ.copy()
         environment["TMPDIR"] = str(args.output.resolve())
+        fds = ()
+        if args.irq_test:
+            parent, child = (channels.enter_context(s) for s in socket.socketpair())
+            parent.settimeout(5)
+            irq = IrqProbe(channels.enter_context(parent.makefile("rwb")), args.gic_version, args.cpus)
+            fds = (child.fileno(),)
+            command += ["-chardev", f"socket,id=qt,fd={fds[0]}", "-qtest", "chardev:qt"]
         process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr,
-                                   env=environment)
+                                   env=environment, pass_fds=fds)
+        if args.irq_test:
+            child.close()
         selector = selectors.DefaultSelector()
         selector.register(process.stdout, selectors.EVENT_READ)
 
@@ -209,6 +298,8 @@ def main():
                         if args.package_test:
                             prefix = (b"printf '%s_%s\\n' PBP PACKAGES && pkg --yes list && "
                                       b"printf '%s_%s\\n' PBP PACKAGES_END && ")
+                        if args.irq_test:
+                            prefix = f"port-check-irq --qemu-v{args.gic_version} && ".encode()
                         send(early + prefix + b"uname -a && sleep 2 && printf '%s_%s\\n' PBP SHELL_OK\r")
                     command_time = time.monotonic()
                     stage = "shell-command"
@@ -227,6 +318,14 @@ def main():
                     send(b"\x1b[24;1R")
                 queries = total_queries
                 clean = ansi.sub(b"", data).replace(b"\r", b"")
+                if irq is not None and command_time is not None:
+                    try:
+                        irq.service(clean, send)
+                    except (ValueError, OSError) as err:
+                        irq_error = str(err)
+                        break
+                    if b"panicked at " in clean or b"NAME /usr/bin/port-check-irq" in clean:
+                        break
                 if not entered and b"Press e to edit boot environment" in clean:
                     send(b"\r")
                     entered = True
@@ -276,6 +375,8 @@ def main():
         limitations.append("Missing device-tree hardware discovery.")
     if args.park_test and not park_verified(clean, args.cpus):
         limitations.append("Incomplete CPU parking or an unexpected system suspend.")
+    if irq is not None and not irq.verified(clean):
+        limitations.append(irq_error or f"IRQ probe stopped after {irq.index} of {len(irq.steps)} steps.")
     packages = package_inventory(clean) if args.package_test else None
     if args.package_test and packages is None:
         limitations.append("Missing or incomplete guest package inventory.")
@@ -310,6 +411,7 @@ def main():
         "ap_sgi_timer_self_tests": ap_self_tests,
         "status": "passed" if success else "failed",
         "test": ("static userspace yield/register probe" if args.yield_probe else
+                 "shared high interrupt delivery and mask checks" if args.irq_test else
                  "two CPU park/restart cycles, resume count, uname and timed sleep" if args.park_test else
                  "installed package list, uname and timed sleep" if args.package_test else
                  "static and dynamic headers, unwinding, uname and timed sleep" if args.runtime_probe else
@@ -319,6 +421,7 @@ def main():
         "serial_login_and_sleep_verified": success and not args.yield_probe,
         "userspace_yield_probe_verified": success and args.yield_probe,
         "runtime_probe_verified": success and args.runtime_probe,
+        "shared_irqs_verified": list(irq.IDS) if success and irq is not None else [],
         "installed_packages": packages,
         "cpu_park_cycles_verified": PARK_CYCLES if success and args.park_test else 0,
         "gicv3_initialized": gic_initialized,

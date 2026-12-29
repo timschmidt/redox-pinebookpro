@@ -110,6 +110,7 @@ Base `8f0e965e99856fc6215294663fa1a9d1018a7eb2`. [Replay manifest](series.json).
 | [103](103-guard-suspend-requests.patch) | Require explicit sleep and test CPU parking independently (Codex) | 530f4522e |
 | [104](104-soft-float-context.patch) | Keep the soft-float ABI while switching AArch64 FP state (Codex) | c97447bf6 |
 | [105](105-shared-phandle-irq.patch) | Share phandle IRQs and wait for each participating driver (Codex) | fc6d41e55 |
+| [106](106-dt-irq-index.patch) | Keep high virtual IRQs distinct through dispatch and shared ACKs (Codex) | aceaaa048 |
 
 ### Review note for 100
 
@@ -188,3 +189,19 @@ shared IRQ 37 with DT on GICv2 and GICv3. The storage, display,
 DHCP and serial checks completed. Closing a driver mid-interrupt
 was not induced. A driver must service the line even when it was
 another device that raised it.
+
+### Review note for 106
+
+A 288-line QEMU virt GIC exposes real IRQs beyond the previous 224
+scheme slots. Index the counters and handles by virtual IRQ all the
+way through registration, notification, ACK and close. The raw x86
+vector APIs still use eight bits. Check the GICv2 translation bounds
+before enabling a line.
+
+On six AArch64 CPUs, injected IRQs 223, 224, 255, 256 and 287 were
+delivered to two owners, held until the last outstanding owner closed,
+then delivered again to the remaining driver. A new driver received
+only subsequent counts. Invalid PPI and SPI values were rejected.
+Both GIC versions passed with device-tree and ACPI discovery. The
+GICv3 test also observed the active and enable bits independently.
+No high interrupt was injected on physical hardware.

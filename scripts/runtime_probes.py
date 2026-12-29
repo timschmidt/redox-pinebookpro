@@ -6,21 +6,24 @@ import subprocess
 ROOT = Path(__file__).resolve().parents[1]
 TARGET = "aarch64-unknown-redox"
 PROBES = ("static", "dynamic", "unwind")
+# Always separate from the diagnostics accepted by pbp-status on a board.
+QEMU_PROBES = ("irq",)
 
 
 def build_probe(redox, kind, directory):
-    if kind not in PROBES:
+    if kind not in PROBES + QEMU_PROBES:
         raise ValueError(f"Unknown runtime probe {kind}")
     env = os.environ.copy()
     prefix = redox / "prefix" / TARGET / "sysroot/bin"
     env["PATH"] = str(prefix) + os.pathsep + env["PATH"]
     cc = prefix / (TARGET + "-gcc")
     binary = directory / kind
-    if kind == "unwind":
+    if kind in ("unwind", "irq"):
+        panic = "unwind" if kind == "unwind" else "abort"
         command = [prefix / "rustc", "--edition=2024", "--target", TARGET,
-                   "-Ctarget-feature=+crt-static", "-Cpanic=unwind", "-Copt-level=2",
+                   "-Ctarget-feature=+crt-static", f"-Cpanic={panic}", "-Copt-level=2",
                    "-Cforce-frame-pointers=yes", f"-Clinker={cc}", "-Clink-arg=-lgcc",
-                   ROOT / "tests/aarch64-unwind-probe.rs"]
+                   ROOT / f"tests/aarch64-{kind}-probe.rs"]
     else:
         command = [cc, "-Wall", "-Wextra", "-Werror"]
         if kind == "static":

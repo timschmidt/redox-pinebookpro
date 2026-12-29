@@ -1,0 +1,270 @@
+diff --git a/src/arch/aarch64/device/generic_timer.rs b/src/arch/aarch64/device/generic_timer.rs
+index 6504e6d9a7582047dd8b0aad900accae5317045a..32687c4eaf731ef144f1fe60335249e2045b93f7 100644
+--- a/src/arch/aarch64/device/generic_timer.rs
++++ b/src/arch/aarch64/device/generic_timer.rs
+@@ -332,7 +332,7 @@ pub(crate) fn handle(hwirq: u32, raw_iar: u32, token: &mut CleanLockToken) -> bo
+         timeout::trigger(token);
+         context::loadavg::sample(token);
+ 
+-        if let Ok(irq) = u8::try_from(config.virq) {
++        if let Ok(irq) = u16::try_from(config.virq) {
+             irq_trigger(irq, token);
+         }
+     }
+diff --git a/src/arch/aarch64/device/irqchip/gic.rs b/src/arch/aarch64/device/irqchip/gic.rs
+index 0b65e863c6f48395fcc4625e17ad5fbac74110e9..5d733a4310179b219074f5bf33cbac85ac84b5c6 100644
+--- a/src/arch/aarch64/device/irqchip/gic.rs
++++ b/src/arch/aarch64/device/irqchip/gic.rs
+@@ -238,14 +238,15 @@ impl InterruptController for GenericInterruptController {
+             }
+         }
+         let idx = *irq_idx;
+-        let cnt = if self.gic_dist_if.nirqs > 1024 {
+-            1024
+-        } else {
+-            self.gic_dist_if.nirqs as usize
+-        };
++        // IDs 1020..1023 are special acknowledge values, never SPIs.
++        let cnt = self.gic_dist_if.nirqs.min(1020) as usize;
++        let end = idx
++            .checked_add(cnt)
++            .filter(|&end| end <= irq_desc.len())
++            .ok_or(Error::new(EINVAL))?;
+         let mut i: usize = 0;
+         //only support linear irq map now.
+-        while i < cnt && (idx + i < 1024) {
++        while i < cnt {
+             irq_desc[idx + i].basic.ic_idx = ic_idx;
+             irq_desc[idx + i].basic.ic_irq = i as u32;
+             irq_desc[idx + i].basic.used = true;
+@@ -253,10 +254,10 @@ impl InterruptController for GenericInterruptController {
+             i += 1;
+         }
+ 
+-        info!("gic irq_range = ({}, {})", idx, idx + cnt);
+-        self.irq_range = (idx, idx + cnt);
++        info!("gic irq_range = ({}, {})", idx, end);
++        self.irq_range = (idx, end);
+         GIC_IRQ_BASE.store(idx, Ordering::Release);
+-        *irq_idx = idx + cnt;
++        *irq_idx = end;
+         init_current_cpu()?;
+         Ok(())
+     }
+@@ -301,16 +302,16 @@ impl InterruptController for GenericInterruptController {
+         unsafe { self.gic_dist_if.irq_configure(hwirq, flags) }
+     }
+     fn irq_xlate(&self, irq_data: IrqCell) -> Result<usize> {
+-        let off = match irq_data {
+-            IrqCell::L3(0, irq, _flags) => irq as usize + 32, // SPI
+-            IrqCell::L3(1, irq, _flags) => irq as usize + 16, // PPI
++        let hwirq = match irq_data {
++            IrqCell::L3(0, irq, _) if irq < 988 => irq + 32, // SPI
++            IrqCell::L3(1, irq, _) if irq < 16 => irq + 16, // PPI
+             _ => return Err(Error::new(EINVAL)),
+         };
+-        return Ok(off + self.irq_range.0);
++        self.irq_to_virq(hwirq).ok_or(Error::new(EINVAL))
+     }
+     fn irq_to_virq(&self, hwirq: u32) -> Option<usize> {
+         let hwirq = hwirq & 0x3ff;
+-        if hwirq >= self.gic_dist_if.nirqs {
++        if hwirq >= self.gic_dist_if.nirqs.min(1020) {
+             None
+         } else {
+             Some(self.irq_range.0 + hwirq as usize)
+diff --git a/src/dtb/irqchip.rs b/src/dtb/irqchip.rs
+index da6f2e97fc38cc635f4e0e50f284e01a42740a81..e32fd8ab4318d95ade580fe9b0a32bcd11cf7bcf 100644
+--- a/src/dtb/irqchip.rs
++++ b/src/dtb/irqchip.rs
+@@ -233,10 +233,12 @@ impl IrqChipList {
+     }
+ }
+ 
++pub const MAX_VIRQS: usize = 1024;
++
+ pub struct IrqChipCore {
+     //TODO: support multi level interrupt constrollers
+     pub irq_chip_list: IrqChipList,
+-    pub irq_desc: [IrqDesc; 1024],
++    pub irq_desc: [IrqDesc; MAX_VIRQS],
+ }
+ 
+ impl IrqChipCore {
+@@ -285,8 +287,7 @@ impl IrqChipCore {
+     }
+ 
+     pub fn trigger_virq(&mut self, virq: u32, token: &mut CleanLockToken) {
+-        if virq < 1024 {
+-            let desc = &mut self.irq_desc[virq as usize];
++        if let Some(desc) = self.irq_desc.get_mut(virq as usize) {
+             match &mut desc.handler {
+                 Some(handler) => {
+                     handler.irq_handler(virq, token);
+@@ -298,7 +299,7 @@ impl IrqChipCore {
+                         let ic_idx = desc.basic.ic_idx;
+                         let hwirq = desc.basic.ic_irq;
+                         self.irq_chip_list.chips[ic_idx].ic.irq_priority_drop(hwirq);
+-                        irq_trigger(virq as u8, token);
++                        irq_trigger(virq as u16, token);
+                     }
+                 }
+             }
+@@ -356,7 +357,7 @@ const INIT_IRQ_DESC: IrqDesc = IrqDesc {
+ };
+ pub static mut IRQ_CHIP: IrqChipCore = IrqChipCore {
+     irq_chip_list: IrqChipList { chips: Vec::new() },
+-    irq_desc: [INIT_IRQ_DESC; 1024],
++    irq_desc: [INIT_IRQ_DESC; MAX_VIRQS],
+ };
+ 
+ pub fn init(fdt: &Fdt) {
+@@ -367,8 +368,8 @@ pub fn init(fdt: &Fdt) {
+ }
+ 
+ pub fn register_irq(virq: u32, handler: Box<dyn InterruptHandler>) {
+-    if virq >= 1024 {
+-        error!("irq {} exceed 1024!!!", virq);
++    if virq as usize >= MAX_VIRQS {
++        error!("irq {} exceeds descriptor table", virq);
+         return;
+     }
+ 
+@@ -383,12 +384,12 @@ pub fn register_irq(virq: u32, handler: Box<dyn InterruptHandler>) {
+ }
+ 
+ #[inline]
+-pub fn is_reserved(_cpu_id: LogicalCpuId, index: u8) -> bool {
++pub fn is_reserved(_cpu_id: LogicalCpuId, index: u16) -> bool {
+     unsafe { IRQ_CHIP.irq_desc[index as usize].basic.reserved }
+ }
+ 
+ #[inline]
+-pub fn set_reserved(_cpu_id: LogicalCpuId, index: u8, reserved: bool) {
++pub fn set_reserved(_cpu_id: LogicalCpuId, index: u16, reserved: bool) {
+     unsafe {
+         IRQ_CHIP.irq_desc[index as usize].basic.reserved = reserved;
+         if reserved {
+diff --git a/src/scheme/irq.rs b/src/scheme/irq.rs
+index b232b2112fbffe4f15b9e4eb91b80e78608dffa5..e7dc91f2af5a1e03ac6203163cd222047a99aad3 100644
+--- a/src/scheme/irq.rs
++++ b/src/scheme/irq.rs
+@@ -36,9 +36,18 @@ use crate::{
+     },
+ };
+ 
+-///
+-/// IRQ queues
+-pub(super) static COUNTS: Mutex<[usize; 224]> = Mutex::new([0; 224]);
++// Device-tree IRQs index the controller descriptor table directly. Their
++// range is independent of the legacy x86 IRQ-to-IDT vector offset.
++#[cfg(dtb)]
++type IrqNumber = u16;
++#[cfg(not(dtb))]
++type IrqNumber = u8;
++#[cfg(dtb)]
++const IRQ_SLOTS: usize = crate::dtb::irqchip::MAX_VIRQS;
++#[cfg(not(dtb))]
++const IRQ_SLOTS: usize = TOTAL_IRQ_COUNT as usize;
++
++pub(super) static COUNTS: Mutex<[usize; IRQ_SLOTS]> = Mutex::new([0; IRQ_SLOTS]);
+ static HANDLES: RwLock<L1, HandleMap<Handle>> = RwLock::new(HandleMap::new());
+ 
+ /// These are IRQs 0..=15 (corresponding to interrupt vectors 32..=47). They are opened without the
+@@ -59,7 +68,10 @@ const INO_BSP: u64 = 0x8001_0000_0000_0000;
+ const INO_PHANDLE: u64 = 0x8003_0000_0000_0000;
+ 
+ /// Add to the input queue
+-pub fn irq_trigger(irq: u8, token: &mut CleanLockToken) {
++pub fn irq_trigger(irq: IrqNumber, token: &mut CleanLockToken) {
++    if irq as usize >= IRQ_SLOTS {
++        return;
++    }
+     let fds: SmallVec<[usize; 8]> = {
+         // Publish the count to the same set of owners that we will wake.
+         let handles = HANDLES.read(token.token());
+@@ -82,7 +94,7 @@ enum Handle {
+     SchemeRoot,
+     Irq {
+         ack: AtomicUsize,
+-        irq: u8,
++        irq: IrqNumber,
+         reservation: Option<IrqReservation>,
+     },
+     Avail(LogicalCpuId),
+@@ -94,7 +106,7 @@ enum Handle {
+ #[derive(Clone, Copy)]
+ struct IrqReservation {
+     cpu_id: LogicalCpuId,
+-    index: u8,
++    index: IrqNumber,
+     #[cfg(dtb)]
+     shared: bool,
+ }
+@@ -102,7 +114,7 @@ struct IrqReservation {
+ /// Only actual owners participate. In particular, stat handles must
+ /// neither delay an interrupt nor be mistaken for a shared reservation.
+ #[cfg(dtb)]
+-fn shared_acks(handles: &HandleMap<Handle>, index: u8) -> impl Iterator<Item = usize> + '_ {
++fn shared_acks(handles: &HandleMap<Handle>, index: IrqNumber) -> impl Iterator<Item = usize> + '_ {
+     handles.iter().filter_map(move |(_, handle)| match handle {
+         Handle::Irq {
+             ack,
+@@ -114,7 +126,7 @@ fn shared_acks(handles: &HandleMap<Handle>, index: u8) -> impl Iterator<Item = u
+ }
+ 
+ impl Handle {
+-    fn as_irq_handle(&self) -> Option<(&AtomicUsize, u8)> {
++    fn as_irq_handle(&self) -> Option<(&AtomicUsize, IrqNumber)> {
+         match self {
+             &Self::Irq { ref ack, irq, .. } => Some((ack, irq)),
+             _ => None,
+@@ -169,7 +181,7 @@ impl IrqScheme {
+                 (
+                     Handle::Irq {
+                         ack: AtomicUsize::new(0),
+-                        irq: irq_number,
++                        irq: irq_number.into(),
+                         reservation: None,
+                     },
+                     InternalFlags::empty(),
+@@ -196,7 +208,7 @@ impl IrqScheme {
+                 (
+                     Handle::Irq {
+                         ack: AtomicUsize::new(0),
+-                        irq: irq_number,
++                        irq: irq_number.into(),
+                         reservation,
+                     },
+                     InternalFlags::empty(),
+@@ -231,10 +243,10 @@ impl IrqScheme {
+                 let irq_number = IRQ_CHIP
+                     .irq_xlate(ic_idx, addr.as_slice())
+                     .or(Err(Error::new(ENOENT)))?;
+-                let irq_number = u8::try_from(irq_number).or(Err(Error::new(ENOENT)))?;
+-                if irq_number >= TOTAL_IRQ_COUNT {
++                if irq_number >= IRQ_SLOTS || IRQ_CHIP.irq_desc[irq_number].basic.ic_idx != ic_idx {
+                     return Err(Error::new(ENOENT));
+                 }
++                let irq_number = irq_number as IrqNumber;
+                 debug!("open_phandle_irq  virq={}", irq_number);
+                 let reservation = if flags & O_STAT == 0 {
+                     if shared {
+@@ -370,7 +382,7 @@ impl crate::scheme::KernelScheme for IrqScheme {
+                 (
+                     Handle::Irq {
+                         ack: AtomicUsize::new(0),
+-                        irq: plain_irq_number,
++                        irq: plain_irq_number.into(),
+                         reservation: None,
+                     },
+                     InternalFlags::empty(),
+@@ -572,7 +584,7 @@ impl crate::scheme::KernelScheme for IrqScheme {
+                     return Ok(0);
+                 }
+                 #[cfg(dtb)]
+-                if reservation.is_none() && handle_irq >= BASE_IRQ_COUNT {
++                if reservation.is_none() && handle_irq >= IrqNumber::from(BASE_IRQ_COUNT) {
+                     return Err(Error::new(EBADF));
+                 }
+                 let _previous = handle_ack.swap(ack, Ordering::SeqCst);

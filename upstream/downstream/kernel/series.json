@@ -1,6 +1,6 @@
 {
   "base": "8f0e965e99856fc6215294663fa1a9d1018a7eb2",
-  "tree": "e3102c63c48171419ef692089ab9bf28ad4460ed",
+  "tree": "125635f2b1ce56563eead596b9806614535e7c0a",
   "patches": [
     {
       "file": "001-cpu-discovery-boot-interrupts-and-time.patch",
@@ -631,6 +631,12 @@
       "file": "105-shared-phandle-irq.patch",
       "source": [
         "fc6d41e557397034db848a19d5bfc39dea37074b"
+      ]
+    },
+    {
+      "file": "106-dt-irq-index.patch",
+      "source": [
+        "aceaaa0486c599438d31013db5f71b46da80f31a"
       ]
     }
   ]

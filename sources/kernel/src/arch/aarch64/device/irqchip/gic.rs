@@ -238,14 +238,15 @@ impl InterruptController for GenericInterruptController {
             }
         }
         let idx = *irq_idx;
-        let cnt = if self.gic_dist_if.nirqs > 1024 {
-            1024
-        } else {
-            self.gic_dist_if.nirqs as usize
-        };
+        // IDs 1020..1023 are special acknowledge values, never SPIs.
+        let cnt = self.gic_dist_if.nirqs.min(1020) as usize;
+        let end = idx
+            .checked_add(cnt)
+            .filter(|&end| end <= irq_desc.len())
+            .ok_or(Error::new(EINVAL))?;
         let mut i: usize = 0;
         //only support linear irq map now.
-        while i < cnt && (idx + i < 1024) {
+        while i < cnt {
             irq_desc[idx + i].basic.ic_idx = ic_idx;
             irq_desc[idx + i].basic.ic_irq = i as u32;
             irq_desc[idx + i].basic.used = true;
@@ -253,10 +254,10 @@ impl InterruptController for GenericInterruptController {
             i += 1;
         }
 
-        info!("gic irq_range = ({}, {})", idx, idx + cnt);
-        self.irq_range = (idx, idx + cnt);
+        info!("gic irq_range = ({}, {})", idx, end);
+        self.irq_range = (idx, end);
         GIC_IRQ_BASE.store(idx, Ordering::Release);
-        *irq_idx = idx + cnt;
+        *irq_idx = end;
         init_current_cpu()?;
         Ok(())
     }
@@ -301,16 +302,16 @@ impl InterruptController for GenericInterruptController {
         unsafe { self.gic_dist_if.irq_configure(hwirq, flags) }
     }
     fn irq_xlate(&self, irq_data: IrqCell) -> Result<usize> {
-        let off = match irq_data {
-            IrqCell::L3(0, irq, _flags) => irq as usize + 32, // SPI
-            IrqCell::L3(1, irq, _flags) => irq as usize + 16, // PPI
+        let hwirq = match irq_data {
+            IrqCell::L3(0, irq, _) if irq < 988 => irq + 32, // SPI
+            IrqCell::L3(1, irq, _) if irq < 16 => irq + 16, // PPI
             _ => return Err(Error::new(EINVAL)),
         };
-        return Ok(off + self.irq_range.0);
+        self.irq_to_virq(hwirq).ok_or(Error::new(EINVAL))
     }
     fn irq_to_virq(&self, hwirq: u32) -> Option<usize> {
         let hwirq = hwirq & 0x3ff;
-        if hwirq >= self.gic_dist_if.nirqs {
+        if hwirq >= self.gic_dist_if.nirqs.min(1020) {
             None
         } else {
             Some(self.irq_range.0 + hwirq as usize)

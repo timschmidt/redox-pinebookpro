@@ -233,10 +233,12 @@ impl IrqChipList {
     }
 }
 
+pub const MAX_VIRQS: usize = 1024;
+
 pub struct IrqChipCore {
     //TODO: support multi level interrupt constrollers
     pub irq_chip_list: IrqChipList,
-    pub irq_desc: [IrqDesc; 1024],
+    pub irq_desc: [IrqDesc; MAX_VIRQS],
 }
 
 impl IrqChipCore {
@@ -285,8 +287,7 @@ impl IrqChipCore {
     }
 
     pub fn trigger_virq(&mut self, virq: u32, token: &mut CleanLockToken) {
-        if virq < 1024 {
-            let desc = &mut self.irq_desc[virq as usize];
+        if let Some(desc) = self.irq_desc.get_mut(virq as usize) {
             match &mut desc.handler {
                 Some(handler) => {
                     handler.irq_handler(virq, token);
@@ -298,7 +299,7 @@ impl IrqChipCore {
                         let ic_idx = desc.basic.ic_idx;
                         let hwirq = desc.basic.ic_irq;
                         self.irq_chip_list.chips[ic_idx].ic.irq_priority_drop(hwirq);
-                        irq_trigger(virq as u8, token);
+                        irq_trigger(virq as u16, token);
                     }
                 }
             }
@@ -356,7 +357,7 @@ const INIT_IRQ_DESC: IrqDesc = IrqDesc {
 };
 pub static mut IRQ_CHIP: IrqChipCore = IrqChipCore {
     irq_chip_list: IrqChipList { chips: Vec::new() },
-    irq_desc: [INIT_IRQ_DESC; 1024],
+    irq_desc: [INIT_IRQ_DESC; MAX_VIRQS],
 };
 
 pub fn init(fdt: &Fdt) {
@@ -367,8 +368,8 @@ pub fn init(fdt: &Fdt) {
 }
 
 pub fn register_irq(virq: u32, handler: Box<dyn InterruptHandler>) {
-    if virq >= 1024 {
-        error!("irq {} exceed 1024!!!", virq);
+    if virq as usize >= MAX_VIRQS {
+        error!("irq {} exceeds descriptor table", virq);
         return;
     }
 
@@ -383,12 +384,12 @@ pub fn register_irq(virq: u32, handler: Box<dyn InterruptHandler>) {
 }
 
 #[inline]
-pub fn is_reserved(_cpu_id: LogicalCpuId, index: u8) -> bool {
+pub fn is_reserved(_cpu_id: LogicalCpuId, index: u16) -> bool {
     unsafe { IRQ_CHIP.irq_desc[index as usize].basic.reserved }
 }
 
 #[inline]
-pub fn set_reserved(_cpu_id: LogicalCpuId, index: u8, reserved: bool) {
+pub fn set_reserved(_cpu_id: LogicalCpuId, index: u16, reserved: bool) {
     unsafe {
         IRQ_CHIP.irq_desc[index as usize].basic.reserved = reserved;
         if reserved {

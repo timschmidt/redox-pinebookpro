@@ -36,9 +36,18 @@ use crate::{
     },
 };
 
-///
-/// IRQ queues
-pub(super) static COUNTS: Mutex<[usize; 224]> = Mutex::new([0; 224]);
+// Device-tree IRQs index the controller descriptor table directly. Their
+// range is independent of the legacy x86 IRQ-to-IDT vector offset.
+#[cfg(dtb)]
+type IrqNumber = u16;
+#[cfg(not(dtb))]
+type IrqNumber = u8;
+#[cfg(dtb)]
+const IRQ_SLOTS: usize = crate::dtb::irqchip::MAX_VIRQS;
+#[cfg(not(dtb))]
+const IRQ_SLOTS: usize = TOTAL_IRQ_COUNT as usize;
+
+pub(super) static COUNTS: Mutex<[usize; IRQ_SLOTS]> = Mutex::new([0; IRQ_SLOTS]);
 static HANDLES: RwLock<L1, HandleMap<Handle>> = RwLock::new(HandleMap::new());
 
 /// These are IRQs 0..=15 (corresponding to interrupt vectors 32..=47). They are opened without the
@@ -59,7 +68,10 @@ const INO_BSP: u64 = 0x8001_0000_0000_0000;
 const INO_PHANDLE: u64 = 0x8003_0000_0000_0000;
 
 /// Add to the input queue
-pub fn irq_trigger(irq: u8, token: &mut CleanLockToken) {
+pub fn irq_trigger(irq: IrqNumber, token: &mut CleanLockToken) {
+    if irq as usize >= IRQ_SLOTS {
+        return;
+    }
     let fds: SmallVec<[usize; 8]> = {
         // Publish the count to the same set of owners that we will wake.
         let handles = HANDLES.read(token.token());
@@ -82,7 +94,7 @@ enum Handle {
     SchemeRoot,
     Irq {
         ack: AtomicUsize,
-        irq: u8,
+        irq: IrqNumber,
         reservation: Option<IrqReservation>,
     },
     Avail(LogicalCpuId),
@@ -94,7 +106,7 @@ enum Handle {
 #[derive(Clone, Copy)]
 struct IrqReservation {
     cpu_id: LogicalCpuId,
-    index: u8,
+    index: IrqNumber,
     #[cfg(dtb)]
     shared: bool,
 }
@@ -102,7 +114,7 @@ struct IrqReservation {
 /// Only actual owners participate. In particular, stat handles must
 /// neither delay an interrupt nor be mistaken for a shared reservation.
 #[cfg(dtb)]
-fn shared_acks(handles: &HandleMap<Handle>, index: u8) -> impl Iterator<Item = usize> + '_ {
+fn shared_acks(handles: &HandleMap<Handle>, index: IrqNumber) -> impl Iterator<Item = usize> + '_ {
     handles.iter().filter_map(move |(_, handle)| match handle {
         Handle::Irq {
             ack,
@@ -114,7 +126,7 @@ fn shared_acks(handles: &HandleMap<Handle>, index: u8) -> impl Iterator<Item = u
 }
 
 impl Handle {
-    fn as_irq_handle(&self) -> Option<(&AtomicUsize, u8)> {
+    fn as_irq_handle(&self) -> Option<(&AtomicUsize, IrqNumber)> {
         match self {
             &Self::Irq { ref ack, irq, .. } => Some((ack, irq)),
             _ => None,
@@ -169,7 +181,7 @@ impl IrqScheme {
                 (
                     Handle::Irq {
                         ack: AtomicUsize::new(0),
-                        irq: irq_number,
+                        irq: irq_number.into(),
                         reservation: None,
                     },
                     InternalFlags::empty(),
@@ -196,7 +208,7 @@ impl IrqScheme {
                 (
                     Handle::Irq {
                         ack: AtomicUsize::new(0),
-                        irq: irq_number,
+                        irq: irq_number.into(),
                         reservation,
                     },
                     InternalFlags::empty(),
@@ -231,10 +243,10 @@ impl IrqScheme {
                 let irq_number = IRQ_CHIP
                     .irq_xlate(ic_idx, addr.as_slice())
                     .or(Err(Error::new(ENOENT)))?;
-                let irq_number = u8::try_from(irq_number).or(Err(Error::new(ENOENT)))?;
-                if irq_number >= TOTAL_IRQ_COUNT {
+                if irq_number >= IRQ_SLOTS || IRQ_CHIP.irq_desc[irq_number].basic.ic_idx != ic_idx {
                     return Err(Error::new(ENOENT));
                 }
+                let irq_number = irq_number as IrqNumber;
                 debug!("open_phandle_irq  virq={}", irq_number);
                 let reservation = if flags & O_STAT == 0 {
                     if shared {
@@ -370,7 +382,7 @@ impl crate::scheme::KernelScheme for IrqScheme {
                 (
                     Handle::Irq {
                         ack: AtomicUsize::new(0),
-                        irq: plain_irq_number,
+                        irq: plain_irq_number.into(),
                         reservation: None,
                     },
                     InternalFlags::empty(),
@@ -572,7 +584,7 @@ impl crate::scheme::KernelScheme for IrqScheme {
                     return Ok(0);
                 }
                 #[cfg(dtb)]
-                if reservation.is_none() && handle_irq >= BASE_IRQ_COUNT {
+                if reservation.is_none() && handle_irq >= IrqNumber::from(BASE_IRQ_COUNT) {
                     return Err(Error::new(EBADF));
                 }
                 let _previous = handle_ack.swap(ack, Ordering::SeqCst);

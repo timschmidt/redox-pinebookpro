@@ -3,6 +3,7 @@ from pathlib import Path
 import runpy
 import tempfile
 import unittest
+from unittest.mock import Mock
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 runner = runpy.run_path(str(SCRIPTS / "test-redox-qemu.py"))
@@ -13,6 +14,40 @@ selected_packages = recorder["selected_packages"]
 
 
 class BootReports(unittest.TestCase):
+    def test_irq_probe_holds_gicv2_pin_until_guest_close(self):
+        channel, send = Mock(), Mock()
+        channel.readline.return_value = b"OK\n"
+        probe = runner["IrqProbe"](channel, "2", 6)
+        serial = b"\n"
+        probe.service(serial + b"PBP_IRQ_ARM 22", send)
+        self.assertEqual(probe.index, 0)
+        for phase, number in probe.steps:
+            serial += f"PBP_IRQ_{phase} {number}\n".encode()
+            probe.service(serial, send)
+            probe.service(serial, send)
+        commands = [args.args[0] for args in channel.write.call_args_list]
+        self.assertEqual(len(commands), 4 * len(probe.IDS))
+        self.assertEqual(commands[-4:], [
+            f"set_irq_in /machine/unattached/device[6] unnamed-gpio-in 255 {level}\n".encode()
+            for level in (1, 0, 1, 0)])
+        self.assertFalse(probe.verified(serial))
+        serial += b"PBP_IRQ_OK\n"
+        self.assertTrue(probe.verified(serial))
+        self.assertFalse(probe.verified(serial.replace(b"LOW 287", b"LOW 31")))
+        self.assertFalse(probe.verified(serial * 2))
+
+    def test_irq_probe_detects_early_gicv3_deactivation(self):
+        channel = Mock()
+        channel.readline.side_effect = [b"OK 8", b"OK 0x80000000", b"OK 0", b"OK",
+                                        b"OK 0x80000000", b"OK 0"]
+        probe = runner["IrqProbe"](channel, "3", 6)
+        serial = b"\nPBP_IRQ_ARM 223\n"
+        probe.service(serial, None)
+        channel.write.assert_called_with(b"writel 0x8000218 0x80000000\n")
+        with self.assertRaisesRegex(ValueError, "active=True"):
+            probe.service(serial + b"PBP_IRQ_HELD 223\n", None)
+        self.assertFalse(probe.verified(serial))
+
     def test_package_inventory_requires_bounded_contiguous_unique_rows(self):
         inventory = runner["package_inventory"]
         serial = (b"1: echoed\nPBP_PACKAGES\n1: base\n2: kernel\n3: pkgutils\n"

@@ -102,19 +102,19 @@ def check(redox, image, offsets, tool, full=False):
     return hashes
 
 
-def prepare_runtime(redox, image, offset, tool, output):
-    """Add three small runtime checks to a separate image and read each back."""
+def prepare_runtime(redox, image, offset, tool, output, *, irq=False):
+    """Add the selected checks to a separate image and read each back."""
     output = output.absolute()
     if output.exists() or output.is_symlink() or output.resolve() == image.resolve():
         raise ValueError("Choose an unused regular-file path for the probe image")
     output.parent.mkdir(parents=True, exist_ok=True)
-    from runtime_probes import PROBES, build_probe
+    from runtime_probes import PROBES, QEMU_PROBES, build_probe
 
     with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
         directory = Path(tmp)
         candidate = directory / "probe.img"
         shutil.copyfile(image, candidate)
-        for kind in PROBES:
+        for kind in (QEMU_PROBES if irq else PROBES):
             binary = build_probe(redox, kind, directory)
             guest = f"/usr/bin/port-check-{kind}"
             redoxfs(tool, candidate, offset, "create-exec", guest, binary)
@@ -130,7 +130,9 @@ def main():
     parser.add_argument("--redox", type=Path, default=ROOT / "redox")
     parser.add_argument("--profile", choices=PROFILES, default="minimal")
     parser.add_argument("--image", type=Path, help="defaults to this profile's harddrive.img")
-    parser.add_argument("--runtime-copy", type=Path, help="create a diagnostic copy at this new path")
+    probe = parser.add_mutually_exclusive_group()
+    probe.add_argument("--runtime-copy", type=Path, help="create a diagnostic copy at this new path")
+    probe.add_argument("--irq-copy", type=Path, help="create a QEMU-only interrupt test copy")
     args = parser.parse_args()
     redox = args.redox.resolve()
     image = args.image or redox / "build/aarch64" / args.profile / "harddrive.img"
@@ -142,6 +144,8 @@ def main():
     hashes = check(redox, image, offsets, tool, args.profile == "full")
     if args.runtime_copy:
         prepare_runtime(redox, image, offsets["REDOX"], tool, args.runtime_copy)
+    if args.irq_copy:
+        prepare_runtime(redox, image, offsets["REDOX"], tool, args.irq_copy, irq=True)
     print(json.dumps(hashes, indent=2, sort_keys=True))
 
 

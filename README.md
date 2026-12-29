@@ -189,6 +189,27 @@ open `/scheme/irq/phandle-<controller>/<cells>/shared`. All participating
 drivers must acknowledge every interrupt, including those raised by
 another device. Without the suffix, the reservation remains exclusive.
 
+For a direct check of shared interrupts above the old 224-entry limit,
+create a **QEMU-only** copy at an unused path. The test uses a private
+qtest socket pair. The emulated `virt` controller must have 288 lines.
+
+```sh
+python3 scripts/check-image.py --irq-copy .build/irq-test.img
+for version in 2 3; do
+    python3 scripts/test-redox-qemu.py --cpus 6 --irq-test \
+        --gic-version "$version" --image .build/irq-test.img \
+        --firmware /usr/share/edk2/aarch64/QEMU_EFI.silent.fd \
+        --output ".build/qemu-irq-$version"
+done
+```
+
+The guest verifies IRQs 223, 224, 255, 256 and 287. It checks that two
+owners see the same count, the second interrupt waits for the last owner
+to close or acknowledge, and a new owner starts with the next delivery.
+GICv2 uses an asserted input pin. On GICv3 the host inspects active and
+enabled bits, sets a second pending interrupt and signals the guest on
+IRQ 286. This test never installs the helper on the laptop.
+
 Add `--park-test` to run two CPU parking cycles on a fresh guest.
 The test calls PSCI CPU_OFF on each secondary CPU, restarts it with
 CPU_ON and checks the kernel log and a zero system resume count. The
@@ -205,7 +226,7 @@ from the default slot to `--pci-slot 7` changed the global system
 interrupt from 36 to 38 in QEMU. Redox uses the firmware's
 [`_PRT` table](https://uefi.org/sites/default/files/resources/ACPI_Spec_6_5_Aug29.pdf#page=436)
 for PCI root-bus devices. Interrupt pin routing through secondary
-bridges and sharing a single interrupt across drivers remain untested.
+bridges remains untested.
 The Pinebook Pro uses the device-tree path.
 
 ### Check the installed files and runtime
