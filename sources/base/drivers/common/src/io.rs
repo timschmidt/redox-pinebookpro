@@ -3,11 +3,13 @@ use core::ops::{BitAnd, BitOr, Not};
 
 mod mmio;
 mod mmio_ptr;
+mod mmio_region;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 mod pio;
 
 pub use mmio::*;
 pub use mmio_ptr::*;
+pub use mmio_region::MmioRegion;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 pub use pio::*;
 

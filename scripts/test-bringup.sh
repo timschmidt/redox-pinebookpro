@@ -9,6 +9,7 @@ for test in tests/{bringup,aarch64_suspend,slots,storage}.rs tools/pbp-report.rs
     "$scratch/check" "$@"
 done
 for test in tests/rk3399_{i2c,wake,battery}.rs \
+    sources/base/drivers/common/tests/mmio_region.rs \
     sources/base/drivers/storage/rk3399-mmcd/tests/dwmmc.rs \
     sources/base/drivers/power/rk3399-powerd/tests/{cpufreq,rk808}.rs; do
     rustc --edition=2021 --test "$test" -o "$scratch/check"

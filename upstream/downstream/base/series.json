@@ -1,6 +1,6 @@
 {
   "base": "9aa20b1a39cdbc55b7db23a798ef16e97ea1a198",
-  "tree": "1dd792c6ec0817dd913a08d74c472e74b73e4a3e",
+  "tree": "55287b47eab2fe46297360ba18e46f45927ab5c0",
   "patches": [
     {
       "file": "001-hwd-only-start-pcid-when-the-device-tree-has-an-ecam-pci-host.patch",
@@ -2162,6 +2162,12 @@
       "file": "355-mmc-suspend-holds.patch",
       "source": [
         "e8b18c1adc9a408e01dbe4d8ce291fa22dae10c1"
+      ]
+    },
+    {
+      "file": "356-owned-mmio-region.patch",
+      "source": [
+        "54a8be16977d7b00460e2aaa5971b50f50ff02d4"
       ]
     }
   ]

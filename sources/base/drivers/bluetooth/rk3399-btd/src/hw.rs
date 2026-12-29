@@ -1,68 +1,9 @@
-//! MMIO and timing helpers (copied from rk3399-wifid).
+//! MMIO and timing helpers.
 
 use std::time::Duration;
-use std::{ptr, thread};
+use std::thread;
 
-const PAGE_SIZE: usize = 4096;
-
-/// A physically mapped register window.
-///
-/// All accesses are volatile and bounds checked. The window is mapped as
-/// device memory (nGnRE on aarch64), so accesses are neither merged nor
-/// reordered with respect to each other.
-pub struct Mmio {
-    base: *mut u8,
-    len: usize,
-}
-
-// SAFETY: the mapping is process-wide device memory; owners serialize
-// access (the controller lives behind a mutex).
-unsafe impl Send for Mmio {}
-
-impl Mmio {
-    /// Map `len` bytes of physical address space starting at `phys`.
-    ///
-    /// `phys` does not need to be page aligned; the mapping is extended to
-    /// page boundaries internally.
-    pub fn map(phys: usize, len: usize, writable: bool) -> Result<Self, String> {
-        let page_base = phys & !(PAGE_SIZE - 1);
-        let offset = phys - page_base;
-        let map_len = (offset + len).next_multiple_of(PAGE_SIZE);
-        let prot = if writable {
-            common::Prot::RW
-        } else {
-            common::Prot::RO
-        };
-        let virt =
-            unsafe { common::physmap(page_base, map_len, prot, common::MemoryType::DeviceMemory) }
-                .map_err(|err| format!("failed to map {phys:#x}+{len:#x}: {err}"))?;
-        Ok(Self {
-            base: unsafe { (virt as *mut u8).add(offset) },
-            len,
-        })
-    }
-
-    #[inline]
-    fn check(&self, off: usize, size: usize) {
-        assert!(
-            off.is_multiple_of(size) && off + size <= self.len,
-            "MMIO access out of range: {off:#x} (size {size}) in window of {:#x}",
-            self.len
-        );
-    }
-
-    #[inline]
-    pub fn r32(&self, off: usize) -> u32 {
-        self.check(off, 4);
-        unsafe { ptr::read_volatile(self.base.add(off) as *const u32) }
-    }
-
-    #[inline]
-    pub fn w32(&self, off: usize, val: u32) {
-        self.check(off, 4);
-        unsafe { ptr::write_volatile(self.base.add(off) as *mut u32, val) }
-    }
-}
+pub use common::io::MmioRegion as Mmio;
 
 /// Sleep for at least `ms` milliseconds.
 pub fn sleep_ms(ms: u64) {
