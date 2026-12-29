@@ -1,11 +1,15 @@
-"""Synthetic RK3399 ELF fixtures. No boot-area backup is required."""
+"""Synthetic RK3399 boot inputs. No boot-area backup or downloads are required."""
+import hashlib
+import lzma
 from pathlib import Path
 import runpy
 import shutil
 import tempfile
 import unittest
+from unittest.mock import patch
 
 FW = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/rebuild-uboot-itb.py"))
+PUBLIC = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/board_firmware.py"))
 ELF, PHDR = FW["ELF64"], FW["PHDR"]
 load = FW["load_segments"]
 BANNER = b"v2.16.0(release)"
@@ -26,6 +30,38 @@ def elf(segments=SEGMENTS, machine=183, entry=0x40000):
 
 
 class BoardFirmware(unittest.TestCase):
+    def test_public_prefix_checks_input_and_each_extent(self):
+        def digest(b):
+            return hashlib.sha256(b).hexdigest()
+
+        stream = lzma.compress(b"gptloaderfitunrelated")[:-8]
+        extract = PUBLIC["extract"]
+        files = {"loader.bin": (6, digest(b"loader")), "factory.itb": (3, digest(b"fit"))}
+        fixture = dict(LOADER_START=3, FIT_START=9, FIT_SIZE=3, FILES=files,
+                       PREFIX_SIZE=len(stream), PREFIX_SHA=digest(stream))
+        with patch.dict(extract.__globals__, fixture):
+            self.assertEqual(extract(stream), (b"loader", b"fit"))
+            for bad in (stream[:-1], bytes(len(stream)), stream + b"x"):
+                with self.assertRaisesRegex(ValueError, "release prefix"):
+                    extract(bad)
+            for name in files:
+                with patch.dict(files, {name: (files[name][0], digest(b"other"))}):
+                    with self.assertRaisesRegex(ValueError, name):
+                        extract(stream)
+
+    def test_public_firmware_rejects_drift_and_missing_inputs(self):
+        self.assertEqual(PUBLIC["FIT_START"], FW["ITB_SECTOR"] * 512)
+        self.assertEqual(PUBLIC["FILES"]["u-boot.itb"], (FW["FIT_BYTES"], FW["REFERENCE_SHA256"]))
+        self.assertIn(PUBLIC["FILES"]["factory.itb"][1], FW["KNOWN_FITS"])
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            with self.assertRaisesRegex(ValueError, "Incomplete firmware"):
+                PUBLIC["source_inputs"](folder, True)
+            (folder / "u-boot.itb").write_bytes(bytes(FW["FIT_BYTES"]))
+            (folder / "firmware.json").write_text("{}")
+            with self.assertRaisesRegex(ValueError, "reference"):
+                PUBLIC["read_firmware"](folder, "u-boot.itb")
+
     def test_physical_placement_not_file_order(self):
         main, pmu, m0 = load(elf(list(reversed(SEGMENTS))))
         self.assertEqual(main, BANNER.ljust(32, b"\0") + b"data")
