@@ -7,7 +7,7 @@
 //!   the system clock (kept when it is already in that second)
 //! - `/scheme/power/thermal`  `cpu_milli_c=N`, `critical_milli_c=N`, `guard_checks=N`
 //! - `/scheme/power/backlight` `brightness=0..100`; root may write a percentage
-//! - `/scheme/power/typec`    root may write `replug`, `pd-sink` or `pd-off`
+//! - `/scheme/power/typec`    root controls port detection, PD roles and DP discovery
 //! - `/scheme/power/freeze` write `timeout=N` for 1–10 seconds of light sleep (root only)
 //! - `/scheme/power/poweroff` write `1` (root only) to power the board off
 //!
@@ -716,6 +716,7 @@ impl SchemeSync for PowerScheme {
             match buf.trim_ascii() {
                 b"pd-sink" => typec.set_pd(PdMode::Sink),
                 b"pd-source" => typec.set_pd(PdMode::Source),
+                b"dp-discover" => typec.discover_display(),
                 b"pd-stop" => typec.stop_source(),
                 b"pd-off" => typec.set_pd(PdMode::Off),
                 b"replug" if typec.pd_enabled() => Err(ModeError::Busy),

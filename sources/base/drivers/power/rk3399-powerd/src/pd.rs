@@ -1,5 +1,8 @@
 //! Pinebook Pro fixed-voltage USB Power Delivery policies.
 
+#[path = "dp_vdm.rs"]
+mod dp_vdm;
+
 const FIXED_5V: u32 = (5000 / 50) << 10;
 const CURRENT: u32 = 0x3ff;
 const USB_COMM: u32 = 1 << 26;
@@ -84,6 +87,7 @@ const SOFT_RESET: u16 = 13;
 const SOURCE_CAP: u16 = 1;
 const REQUEST: u16 = 2;
 const SINK_CAP: u16 = 4;
+const VENDOR_DEFINED: u16 = 15;
 const REV20: u16 = 1 << 6;
 const SOURCE_DFP: u16 = (1 << 8) | (1 << 5);
 const ACK_MS: u64 = 30;
@@ -156,6 +160,7 @@ pub(super) struct Session {
     retries: u8,
     rdo: u32,
     requested_ma: u32,
+    display: dp_vdm::DisplayPort,
 }
 
 impl Session {
@@ -182,6 +187,7 @@ impl Session {
             retries: 0,
             rdo: 0,
             requested_ma: 0,
+            display: dp_vdm::DisplayPort::default(),
         }
     }
 
@@ -204,6 +210,19 @@ impl Session {
 
     pub(super) fn contract_ma(&self) -> Option<u32> {
         (self.phase == Phase::Ready).then_some(self.requested_ma)
+    }
+
+    pub(super) fn discover_display(&mut self) -> bool {
+        matches!(self.role, Role::Source(_))
+            && self.phase == Phase::Ready
+            && self.ack_deadline.is_none()
+            && self.display.discover()
+    }
+
+    pub(super) fn report_display(&self, text: &mut String) {
+        if self.phase == Phase::Ready {
+            self.display.report(text);
+        }
     }
 
     pub(super) fn failed(&self) -> bool {
@@ -259,6 +278,7 @@ impl Session {
                         self.deadline = now + SRC_TRANSITION_MS;
                     }
                     Phase::PowerReady => self.phase = Phase::Ready,
+                    Phase::Ready => self.display.good_crc(now),
                     _ => {}
                 }
             }
@@ -317,6 +337,7 @@ impl Session {
         match (kind, data) {
             (REQUEST, [rdo, ..]) => {
                 if let (1, Some(ma)) = (data.len(), source.requested_ma(*rdo)) {
+                    self.display = dp_vdm::DisplayPort::default();
                     self.requested_ma = ma;
                     self.phase = Phase::Accepting;
                     return self.send(now, ACCEPT, None);
@@ -325,6 +346,10 @@ impl Session {
                     self.phase = Phase::Rejected;
                 }
                 self.send(now, REJECT, None)
+            }
+            (VENDOR_DEFINED, [_, ..]) if self.phase == Phase::Ready => {
+                self.display.receive(now, data);
+                None
             }
             (GET_SOURCE_CAP, []) => self.send(now, SOURCE_CAP, Some(source.0)),
             (GET_SINK_CAP | DR_SWAP | PR_SWAP | VCONN_SWAP, []) => self.send(now, REJECT, None),
@@ -359,6 +384,11 @@ impl Session {
                     return self.send(now, PS_RDY, None);
                 }
                 _ => {}
+            }
+        }
+        if self.phase == Phase::Ready && self.ack_deadline.is_none() {
+            if let Some(header) = self.display.poll(now) {
+                return self.send(now, VENDOR_DEFINED, Some(header));
             }
         }
         None

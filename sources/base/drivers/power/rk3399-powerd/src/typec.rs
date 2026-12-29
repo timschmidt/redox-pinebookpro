@@ -267,6 +267,18 @@ impl TypeC {
         self.mode != PdMode::Off
     }
 
+    /// Queue discovery on the active DFP contract. The regular service
+    /// tick rechecks CC and VBUS before any packet reaches the FIFO.
+    pub fn discover_display(&mut self) -> Result<(), ModeError> {
+        if self.mode == PdMode::Source && matches!(self.state, State::Source { .. })
+            && self.link.as_mut().is_some_and(|l| l.session.discover_display())
+        {
+            Ok(())
+        } else {
+            Err(ModeError::Busy)
+        }
+    }
+
     /// Cut output immediately without waiting for the sink to detach.
     pub fn stop_source(&mut self) -> Result<(), ModeError> {
         if self.mode != PdMode::Source {
@@ -456,6 +468,7 @@ impl TypeC {
                     let _ = writeln!(s, "pd_state={}", link.session.state());
                     if let Some(ma) = link.session.contract_ma() {
                         let _ = writeln!(s, "pd_contract_mv=5000\npd_contract_ma={ma}");
+                        link.session.report_display(&mut s);
                     }
                 }
             }

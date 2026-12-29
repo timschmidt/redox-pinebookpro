@@ -126,6 +126,46 @@ driver checks for an empty port before leaving this state. Repeat in the
 other orientation and check ordinary removal. A daemon restart or reboot
 restores the default USB policy, so remove the test load first.
 
+## DisplayPort discovery
+
+The [discovery code](../sources/base/drivers/power/rk3399-powerd/src/dp_vdm.rs)
+runs only on request over an established 5 V source contract. Under
+the same bench conditions as above, use a PD test sink emulating a
+DisplayPort receiver. After `pd_state=contract`, root can run
+
+```sh
+printf dp-discover > /scheme/power/typec
+cat /scheme/power/typec
+```
+
+Read the file again after a second. Check the analyzer for Discover
+Identity and, for a modal partner, Discover SVIDs. Discover Modes
+follows only when the partner advertises the DisplayPort SVID FF01.
+A sample response from the simulated receiver is
+
+```text
+dp_state=available
+partner_vid=1234
+partner_pid=5678
+dp_mode=2
+dp_sink_pins=CD
+```
+
+The mode number is one-based. The driver decodes the plug and
+receptacle fields separately, prefers assignment D (two DP lanes with
+USB 3) and also reports C and E (four DP lanes). Compare the
+[structured messages and timers](https://github.com/torvalds/linux/blob/666539eecdf4db623f5e3c3e55cf9f2dfad24aa4/include/linux/usb/pd_vdo.h),
+[assignment fields](https://github.com/torvalds/linux/blob/666539eecdf4db623f5e3c3e55cf9f2dfad24aa4/include/linux/usb/typec_dp.h)
+and [mode selection](https://github.com/torvalds/linux/blob/666539eecdf4db623f5e3c3e55cf9f2dfad24aa4/drivers/usb/typec/altmodes/displayport.c#L103-L154).
+
+`dp-discover` leaves lane routing untouched and stops before Enter Mode.
+A missing VDM reply after GoodCRC ends discovery with `no_response`.
+The source still drops power on a missing GoodCRC or a fault. Discovery
+allows two 100 ms retries on Busy and at most four SVID pages. Detach,
+reset and renegotiation invalidate the result. The driver rejects
+discovery on the default DRP port, a sink, or a pending exchange.
+This path has only been tested with a simulated FUSB302.
+
 ## Tests
 
 Run from the checkout root with dtc, a host Rust toolchain and Cargo.

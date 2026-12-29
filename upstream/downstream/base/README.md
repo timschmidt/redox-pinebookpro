@@ -341,6 +341,7 @@ Base `9aa20b1a39cdbc55b7db23a798ef16e97ea1a198`. [Replay manifest](series.json).
 | [334](334-fixed-pd-source.patch) | Bound fixed USB PD source requests to the board supply (Codex) | 42981c550 |
 | [335](335-pd-source-switch.patch) | Gate one-shot source negotiation and cut VBUS before I²C cleanup (Codex) | 910ccb562 |
 | [336](336-xhci-publish.patch) | Publish xHCI commands and transfers after registration (Codex) | 662fc853d |
+| [337](337-dp-discover.patch) | Query DisplayPort capabilities on a 5 V PD source contract (Codex) | 65e868765 |
 
 ### Review note for 298
 
@@ -837,3 +838,13 @@ timing verification with an analyzer remains outstanding.
 ### Review note for 336
 
 The first keyboard and mouse events could reach the reactor before the pending transfer was registered. On AArch64 QEMU I saw lost type 32 events, code 1. Please review the first-TRB ownership and waiter ordering, especially the AArch64 outer-shareable barriers. Two six-CPU PCI boots now passed graphical login, a mouse click and a 142-character terminal command verified independently from the serial console. The reproduction is in docs/verification of the port repository. Testing on a physical DWC3 controller remains open.
+
+### Review note for 337
+
+This adds a root-only dp-discover to the experimental source path. It
+sends structured discovery messages through the existing FUSB302
+session, with bounded retries and no automatic Enter Mode. Please check
+the plug versus receptacle pin selection and invalidation on a new
+contract. The daemon cross-built for AArch64. All 29 USB-C tests passed
+on the host, including controller traces in both orientations. Physical
+USB PD and display tests with a protocol analyzer are still needed.

@@ -640,3 +640,101 @@ fn pd_source_faults_drop_the_switch_and_cannot_auto_restart() {
         assert_eq!(bus.tx.borrow().len(), 1, "{scenario}");
     }
 }
+
+fn source_contract(cc2: bool) -> (TypeC, I2c, Instant) {
+    let (mut p, bus, time) = attached_source(cc2);
+    assert_eq!(p.discover_display(), Err(typec::ModeError::Busy));
+    p.tick_at(time + ms(100));
+    bus.packet(0x41, &[], 0xa8bb6cbb);
+    bus.packet(0x1042, &[0x1301908c], 0x548b5caa);
+    p.tick_at(time + ms(104));
+    bus.packet(0x241, &[], 0x46b50d97);
+    p.tick_at(time + ms(108));
+    p.tick_at(time + ms(144));
+    bus.packet(0x441, &[], 0xafd6a8a2);
+    p.tick_at(time + ms(148));
+    assert!(p.text().contains("pd_contract_mv=5000\npd_contract_ma=1000"));
+    assert!(!p.text().contains("dp_state="));
+    (p, bus, time + ms(148))
+}
+
+#[test]
+fn discover_display_uses_existing_dfp_contract_and_message_ids() {
+    for cc2 in [false, true] {
+        let (mut p, bus, t) = source_contract(cc2);
+        let sent = |index: usize, header: u16, object: u32| {
+            let tx = bus.tx.borrow();
+            let packet = &tx[index];
+            assert_eq!(&packet[..6], &[0x43, 0x12, 0x12, 0x12, 0x13, 0x86]);
+            assert_eq!(packet[6..8], header.to_le_bytes());
+            assert_eq!(packet[8..12], object.to_le_bytes());
+            assert_eq!(&packet[12..], &[0xff, 0x14, 0xfe, 0xa1]);
+        };
+        p.discover_display().unwrap();
+        assert_eq!(p.discover_display(), Err(typec::ModeError::Busy));
+        assert_eq!(bus.tx.borrow().len(), 3);
+        p.tick_at(t + ms(4));
+        sent(3, 0x176f, 0xff008001);
+        bus.packet(0x641, &[], 0x41d8c98e);
+        bus.packet(0x424f, &[0xff008041, 0x54001234, 0, 0x56780001], 0x42b5f551);
+        p.tick_at(t + ms(8));
+        assert!(p.text().contains("partner_vid=1234\npartner_pid=5678"));
+        sent(4, 0x196f, 0xff008002);
+        bus.packet(0x841, &[], 0xa660e489);
+        bus.packet(0x244f, &[0xff008042, 0x1234ff01], 0x345bde2d);
+        p.tick_at(t + ms(12));
+        sent(5, 0x1b6f, 0xff018003);
+        bus.packet(0xa41, &[], 0x486e85a5);
+        bus.packet(0x364f, &[0xff018043, 0x000c0046, 0x000c0045], 0x6fd4d3ca);
+        p.tick_at(t + ms(16));
+        assert!(p.text().contains("dp_state=available"));
+        assert!(p.text().contains("dp_mode=2\ndp_sink_pins=CD"), "{}", p.text());
+        p.tick_at(t + ms(60));
+        assert_eq!(bus.tx.borrow().len(), 6); // no Enter Mode
+        assert!(p.text().contains("pd_contract_ma=1000"));
+        bus.cc.set(63);
+        p.tick_at(t + ms(64));
+        assert!(!p.text().contains("dp_state="));
+        assert_eq!(p.discover_display(), Err(typec::ModeError::Busy));
+    }
+}
+
+#[test]
+fn discovery_does_not_energize_the_port_or_survive_a_change_of_partner() {
+    let (mut sink, bus) = pd_attached(1);
+    assert_eq!(sink.discover_display(), Err(typec::ModeError::Busy));
+    assert!(bus.tx.borrow().is_empty());
+    for fault in ["detach", "soft_reset", "timeout", "no_ack"] {
+        let (mut p, bus, t) = source_contract(false);
+        p.discover_display().unwrap();
+        if fault == "detach" {
+            bus.cc.set(63);
+        }
+        p.tick_at(t + ms(4));
+        if fault == "detach" {
+            assert_eq!(bus.tx.borrow().len(), 3);
+            assert!(p.text().contains("vbus_out=0"));
+            continue;
+        }
+        if fault != "no_ack" {
+            bus.packet(0x641, &[], 0x41d8c98e);
+        }
+        if fault == "soft_reset" {
+            bus.packet(0x24d, &[], 0xea00429b);
+        }
+        p.tick_at(t + ms(8));
+        if fault == "soft_reset" {
+            assert!(!p.text().contains("dp_state="));
+            assert!(!p.text().contains("pd_contract"));
+            continue;
+        }
+        p.tick_at(t + ms(40));
+        if fault == "timeout" {
+            assert!(p.text().contains("dp_state=no_response"));
+            assert!(p.text().contains("pd_contract_ma=1000"));
+        } else {
+            assert!(p.text().contains("pd_state=no_goodcrc"));
+            assert!(p.text().contains("vbus_out=0"));
+        }
+    }
+}

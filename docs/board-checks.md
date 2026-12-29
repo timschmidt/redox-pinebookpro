@@ -378,7 +378,7 @@ the daemon checks the controller again before it can supply VBUS.
 ## Remaining development
 
 Power-key wake from deep suspend remains unresolved. The 5 V USB PD
-sink and source are experimental. DisplayPort alt mode is unimplemented. Test USB-C
+sink and source are experimental. [DisplayPort discovery](usb-c.md#displayport-discovery) has host tests only. Video output remains open. Test USB-C
 separately from the I²C regression. Physical NVMe reliability also needs
 repeat cold boots on a known-good drive. QEMU uses a different controller
 and cannot settle those questions.

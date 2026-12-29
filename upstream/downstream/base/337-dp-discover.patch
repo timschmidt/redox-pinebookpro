@@ -1,0 +1,581 @@
+diff --git a/drivers/power/rk3399-powerd/src/dp_vdm.rs b/drivers/power/rk3399-powerd/src/dp_vdm.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..2f2465595e077aa4c754318dc021a9f8588b648f
+--- /dev/null
++++ b/drivers/power/rk3399-powerd/src/dp_vdm.rs
+@@ -0,0 +1,321 @@
++//! Structured VDM 1.0 discovery for a PD 2.0 DFP. The power contract,
++//! GoodCRC and MessageID counters belong to the parent PD session.
++use std::fmt::Write;
++
++const PD: u32 = 0xff00_8000;
++const DP: u32 = 0xff01_8000;
++const MODAL: u32 = 1 << 26;
++const UFP_D: u32 = 1;
++const DP_SIGNAL: u32 = 1 << 2;
++const RECEPTACLE: u32 = 1 << 6;
++const C: u8 = 1 << 2;
++const D: u8 = 1 << 3;
++const E: u8 = 1 << 4;
++const REPLY_MS: u64 = 30;
++const BUSY_MS: u64 = 100;
++
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++enum Command {
++    Identity,
++    Svids,
++    Modes,
++}
++
++impl Command {
++    fn header(self) -> u32 {
++        match self {
++            Self::Identity => PD | 1,
++            Self::Svids => PD | 2,
++            Self::Modes => DP | 3,
++        }
++    }
++}
++
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++enum State {
++    Idle,
++    Queued(u64),
++    Sent,
++    Waiting(u64),
++    Finished(&'static str),
++}
++
++#[derive(Clone, Copy, Debug)]
++struct Mode {
++    position: u8,
++    pins: u8,
++}
++
++impl Mode {
++    fn sink(index: usize, vdo: u32) -> Option<Self> {
++        if vdo & (UFP_D | DP_SIGNAL) != UFP_D | DP_SIGNAL {
++            return None;
++        }
++        // A captive plug describes assignments from the receptacle's
++        // perspective. It uses the opposite pin field to a receptacle.
++        let field = if vdo & RECEPTACLE != 0 { 16 } else { 8 };
++        let pins = (vdo >> field) as u8 & (C | D | E);
++        (pins != 0).then_some(Self {
++            position: index as u8 + 1,
++            pins,
++        })
++    }
++}
++
++pub(super) struct DisplayPort {
++    state: State,
++    command: Command,
++    retries: u8,
++    pages: u8,
++    partner: Option<(u16, u16)>,
++    mode: Option<Mode>,
++}
++
++impl Default for DisplayPort {
++    fn default() -> Self {
++        Self {
++            state: State::Idle,
++            command: Command::Identity,
++            retries: 0,
++            pages: 0,
++            partner: None,
++            mode: None,
++        }
++    }
++}
++
++impl DisplayPort {
++    pub(super) fn discover(&mut self) -> bool {
++        if !matches!(self.state, State::Idle | State::Finished(_)) {
++            return false;
++        }
++        *self = Self::default();
++        self.queue(Command::Identity);
++        true
++    }
++
++    fn queue(&mut self, command: Command) {
++        self.command = command;
++        self.retries = 0;
++        self.state = State::Queued(0);
++    }
++
++    pub(super) fn poll(&mut self, now: u64) -> Option<u32> {
++        match self.state {
++            State::Queued(at) if now >= at => {
++                self.state = State::Sent;
++                return Some(self.command.header());
++            }
++            State::Waiting(deadline) if now >= deadline => {
++                self.state = State::Finished("no_response");
++            }
++            _ => {}
++        }
++        None
++    }
++
++    pub(super) fn good_crc(&mut self, now: u64) {
++        if self.state == State::Sent {
++            self.state = State::Waiting(now + REPLY_MS);
++        }
++    }
++
++    pub(super) fn receive(&mut self, now: u64, data: &[u32]) {
++        let Some((&header, body)) = data.split_first() else {
++            return;
++        };
++        // Match SVID, structured version, object position and command.
++        // Never treat an unsolicited request or Attention as the reply.
++        if !matches!(self.state, State::Waiting(_)) || header & !(3 << 6) != self.command.header() {
++            return;
++        }
++        match (header >> 6) & 3 {
++            0 => return,
++            1 => self.accept(body),
++            2 => self.state = State::Finished("nak"),
++            _ if body.is_empty() && self.retries < 2 => {
++                self.retries += 1;
++                self.state = State::Queued(now + BUSY_MS);
++            }
++            _ => self.state = State::Finished("busy"),
++        }
++    }
++
++    fn accept(&mut self, body: &[u32]) {
++        match self.command {
++            Command::Identity => {
++                let [id, _, product, ..] = body else {
++                    self.state = State::Finished("invalid_identity");
++                    return;
++                };
++                self.partner = Some((*id as u16, (*product >> 16) as u16));
++                if id & MODAL == 0 {
++                    self.state = State::Finished("no_alt_modes");
++                } else {
++                    self.queue(Command::Svids);
++                }
++            }
++            Command::Svids => {
++                // SVIDs are listed high half first. Zero terminates the
++                // list. Only a full page can be continued, and never loop
++                // indefinitely on a device returning the same page.
++                self.pages += 1;
++                for pair in body {
++                    for svid in [pair >> 16, pair & 0xffff] {
++                        if svid == 0 {
++                            self.state = State::Finished("no_displayport");
++                            return;
++                        }
++                        if svid == DP >> 16 {
++                            self.queue(Command::Modes);
++                            return;
++                        }
++                    }
++                }
++                if body.len() != 6 {
++                    self.state = State::Finished("no_displayport");
++                } else if self.pages >= 4 {
++                    self.state = State::Finished("svid_limit");
++                } else {
++                    self.queue(Command::Svids);
++                }
++            }
++            Command::Modes => {
++                // Prefer two-lane assignment D so that USB 3 remains
++                // available. Expose C/E capabilities for four-lane sinks.
++                for (index, &vdo) in body.iter().enumerate() {
++                    if let Some(mode) = Mode::sink(index, vdo) {
++                        if self.mode.is_none() || mode.pins & D != 0 {
++                            self.mode = Some(mode);
++                        }
++                        if mode.pins & D != 0 {
++                            break;
++                        }
++                    }
++                }
++                self.state = State::Finished(if self.mode.is_some() {
++                    "available"
++                } else {
++                    "no_compatible_mode"
++                });
++            }
++        }
++    }
++
++    pub(super) fn report(&self, text: &mut String) {
++        let status = match self.state {
++            State::Idle => return,
++            State::Finished(status) => status,
++            _ => match self.command {
++                Command::Identity => "discover_identity",
++                Command::Svids => "discover_svids",
++                Command::Modes => "discover_modes",
++            },
++        };
++        let _ = writeln!(text, "dp_state={status}");
++        if let Some((vid, pid)) = self.partner {
++            let _ = writeln!(text, "partner_vid={vid:04x}\npartner_pid={pid:04x}");
++        }
++        if let Some(mode) = self.mode {
++            let _ = writeln!(text, "dp_mode={}", mode.position);
++            text.push_str("dp_sink_pins=");
++            for (pin, name) in [(C, 'C'), (D, 'D'), (E, 'E')] {
++                if mode.pins & pin != 0 {
++                    text.push(name);
++                }
++            }
++            text.push('\n');
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn waiting(command: Command) -> DisplayPort {
++        let mut d = DisplayPort::default();
++        d.queue(command);
++        assert_eq!(d.poll(0), Some(command.header()));
++        d.good_crc(2);
++        d
++    }
++
++    #[test]
++    fn ignore_wrong_vendor_position_version_direction_and_early_reply() {
++        let mut d = DisplayPort::default();
++        assert!(d.discover());
++        let ack = [PD | 0x41, MODAL | 1, 0, 0];
++        d.receive(0, &ack);
++        assert_eq!(d.poll(1), Some(PD | 1));
++        d.receive(2, &ack);
++        assert_eq!(d.state, State::Sent);
++        d.good_crc(3);
++        for wrong in [
++            DP | 0x41,
++            PD | 0x141,
++            PD | 0x2041,
++            PD | 1,
++            PD | 0x42,
++            0xff000041,
++        ] {
++            d.receive(4, &[wrong, MODAL | 1, 0, 0]);
++            assert_eq!(d.state, State::Waiting(33));
++        }
++        d.receive(5, &ack);
++        assert_eq!(d.poll(5), Some(PD | 2));
++    }
++
++    #[test]
++    fn bound_busy_retries_and_full_svid_pages() {
++        let mut d = waiting(Command::Identity);
++        for now in [5, 110] {
++            d.receive(now, &[PD | 0xc1]);
++            assert_eq!(d.poll(now + 99), None);
++            assert_eq!(d.poll(now + 100), Some(PD | 1));
++            d.good_crc(now + 102);
++        }
++        d.receive(215, &[PD | 0xc1]);
++        assert_eq!(d.state, State::Finished("busy"));
++        let mut page = [0x12345678; 7];
++        page[0] = PD | 0x42;
++        let mut d = waiting(Command::Svids);
++        for now in 3..6 {
++            d.receive(now, &page);
++            assert_eq!(d.poll(now), Some(PD | 2));
++            d.good_crc(now);
++        }
++        d.receive(6, &page);
++        assert_eq!(d.state, State::Finished("svid_limit"));
++    }
++
++    #[test]
++    fn reject_malformed_identity_nonmodal_and_terminated_svids() {
++        let mut d = waiting(Command::Identity);
++        d.receive(3, &[PD | 0x41, MODAL]);
++        assert_eq!(d.state, State::Finished("invalid_identity"));
++        let mut d = waiting(Command::Identity);
++        d.receive(3, &[PD | 0x41, 0x40001234, 0, 0x12345678]);
++        assert_eq!(d.state, State::Finished("no_alt_modes"));
++        let mut d = waiting(Command::Svids);
++        d.receive(3, &[PD | 0x42, 0x0000ff01]);
++        assert_eq!(d.state, State::Finished("no_displayport"));
++        let mut d = waiting(Command::Modes);
++        d.receive(3, &[DP | 0x83]);
++        assert_eq!(d.state, State::Finished("nak"));
++    }
++
++    #[test]
++    fn require_dp_signalling_sink_role_and_correct_pin_field() {
++        for vdo in [0x000c0041, 0x000c0046, 0x00230045, 0x00000c45, 0x000c0005] {
++            assert!(Mode::sink(0, vdo).is_none());
++        }
++        let mut d = waiting(Command::Modes);
++        d.receive(3, &[DP | 0x43, 0x00140045, 0x00000805, 0x001c0045]);
++        let mode = d.mode.unwrap();
++        assert_eq!(mode.position, 2);
++        assert_eq!(mode.pins, D);
++        assert!(d.discover());
++        assert!(d.mode.is_none());
++    }
++}
+diff --git a/drivers/power/rk3399-powerd/src/pd.rs b/drivers/power/rk3399-powerd/src/pd.rs
+index 98c98dc0be570baa334f3ef2cbfe57f8e908062d..7a71e32d960c1cd67816fc92282025ef2695dd58 100644
+--- a/drivers/power/rk3399-powerd/src/pd.rs
++++ b/drivers/power/rk3399-powerd/src/pd.rs
+@@ -1,5 +1,8 @@
+ //! Pinebook Pro fixed-voltage USB Power Delivery policies.
+ 
++#[path = "dp_vdm.rs"]
++mod dp_vdm;
++
+ const FIXED_5V: u32 = (5000 / 50) << 10;
+ const CURRENT: u32 = 0x3ff;
+ const USB_COMM: u32 = 1 << 26;
+@@ -84,6 +87,7 @@ const SOFT_RESET: u16 = 13;
+ const SOURCE_CAP: u16 = 1;
+ const REQUEST: u16 = 2;
+ const SINK_CAP: u16 = 4;
++const VENDOR_DEFINED: u16 = 15;
+ const REV20: u16 = 1 << 6;
+ const SOURCE_DFP: u16 = (1 << 8) | (1 << 5);
+ const ACK_MS: u64 = 30;
+@@ -156,6 +160,7 @@ pub(super) struct Session {
+     retries: u8,
+     rdo: u32,
+     requested_ma: u32,
++    display: dp_vdm::DisplayPort,
+ }
+ 
+ impl Session {
+@@ -182,6 +187,7 @@ impl Session {
+             retries: 0,
+             rdo: 0,
+             requested_ma: 0,
++            display: dp_vdm::DisplayPort::default(),
+         }
+     }
+ 
+@@ -206,6 +212,19 @@ impl Session {
+         (self.phase == Phase::Ready).then_some(self.requested_ma)
+     }
+ 
++    pub(super) fn discover_display(&mut self) -> bool {
++        matches!(self.role, Role::Source(_))
++            && self.phase == Phase::Ready
++            && self.ack_deadline.is_none()
++            && self.display.discover()
++    }
++
++    pub(super) fn report_display(&self, text: &mut String) {
++        if self.phase == Phase::Ready {
++            self.display.report(text);
++        }
++    }
++
+     pub(super) fn failed(&self) -> bool {
+         matches!(self.phase, Phase::Failed(_))
+     }
+@@ -259,6 +278,7 @@ impl Session {
+                         self.deadline = now + SRC_TRANSITION_MS;
+                     }
+                     Phase::PowerReady => self.phase = Phase::Ready,
++                    Phase::Ready => self.display.good_crc(now),
+                     _ => {}
+                 }
+             }
+@@ -317,6 +337,7 @@ impl Session {
+         match (kind, data) {
+             (REQUEST, [rdo, ..]) => {
+                 if let (1, Some(ma)) = (data.len(), source.requested_ma(*rdo)) {
++                    self.display = dp_vdm::DisplayPort::default();
+                     self.requested_ma = ma;
+                     self.phase = Phase::Accepting;
+                     return self.send(now, ACCEPT, None);
+@@ -326,6 +347,10 @@ impl Session {
+                 }
+                 self.send(now, REJECT, None)
+             }
++            (VENDOR_DEFINED, [_, ..]) if self.phase == Phase::Ready => {
++                self.display.receive(now, data);
++                None
++            }
+             (GET_SOURCE_CAP, []) => self.send(now, SOURCE_CAP, Some(source.0)),
+             (GET_SINK_CAP | DR_SWAP | PR_SWAP | VCONN_SWAP, []) => self.send(now, REJECT, None),
+             _ => None,
+@@ -361,6 +386,11 @@ impl Session {
+                 _ => {}
+             }
+         }
++        if self.phase == Phase::Ready && self.ack_deadline.is_none() {
++            if let Some(header) = self.display.poll(now) {
++                return self.send(now, VENDOR_DEFINED, Some(header));
++            }
++        }
+         None
+     }
+ }
+diff --git a/drivers/power/rk3399-powerd/src/scheme.rs b/drivers/power/rk3399-powerd/src/scheme.rs
+index ef7f57f057ba65df31cd575aaacffe277f2c6c1d..31d8ff04fe81953ed6e91aad896175c7f0a4b975 100644
+--- a/drivers/power/rk3399-powerd/src/scheme.rs
++++ b/drivers/power/rk3399-powerd/src/scheme.rs
+@@ -7,7 +7,7 @@
+ //!   the system clock (kept when it is already in that second)
+ //! - `/scheme/power/thermal`  `cpu_milli_c=N`, `critical_milli_c=N`, `guard_checks=N`
+ //! - `/scheme/power/backlight` `brightness=0..100`; root may write a percentage
+-//! - `/scheme/power/typec`    root may write `replug`, `pd-sink` or `pd-off`
++//! - `/scheme/power/typec`    root controls port detection, PD roles and DP discovery
+ //! - `/scheme/power/freeze` write `timeout=N` for 1–10 seconds of light sleep (root only)
+ //! - `/scheme/power/poweroff` write `1` (root only) to power the board off
+ //!
+@@ -716,6 +716,7 @@ impl SchemeSync for PowerScheme {
+             match buf.trim_ascii() {
+                 b"pd-sink" => typec.set_pd(PdMode::Sink),
+                 b"pd-source" => typec.set_pd(PdMode::Source),
++                b"dp-discover" => typec.discover_display(),
+                 b"pd-stop" => typec.stop_source(),
+                 b"pd-off" => typec.set_pd(PdMode::Off),
+                 b"replug" if typec.pd_enabled() => Err(ModeError::Busy),
+diff --git a/drivers/power/rk3399-powerd/src/typec.rs b/drivers/power/rk3399-powerd/src/typec.rs
+index 1031214d6298d40843e4bb77f325b45f9f6d66bc..dd18ecc5641f9a29b61756d882cdd9c0a219be5f 100644
+--- a/drivers/power/rk3399-powerd/src/typec.rs
++++ b/drivers/power/rk3399-powerd/src/typec.rs
+@@ -267,6 +267,18 @@ impl TypeC {
+         self.mode != PdMode::Off
+     }
+ 
++    /// Queue discovery on the active DFP contract. The regular service
++    /// tick rechecks CC and VBUS before any packet reaches the FIFO.
++    pub fn discover_display(&mut self) -> Result<(), ModeError> {
++        if self.mode == PdMode::Source && matches!(self.state, State::Source { .. })
++            && self.link.as_mut().is_some_and(|l| l.session.discover_display())
++        {
++            Ok(())
++        } else {
++            Err(ModeError::Busy)
++        }
++    }
++
+     /// Cut output immediately without waiting for the sink to detach.
+     pub fn stop_source(&mut self) -> Result<(), ModeError> {
+         if self.mode != PdMode::Source {
+@@ -456,6 +468,7 @@ impl TypeC {
+                     let _ = writeln!(s, "pd_state={}", link.session.state());
+                     if let Some(ma) = link.session.contract_ma() {
+                         let _ = writeln!(s, "pd_contract_mv=5000\npd_contract_ma={ma}");
++                        link.session.report_display(&mut s);
+                     }
+                 }
+             }
+diff --git a/drivers/power/rk3399-powerd/tests/typec.rs b/drivers/power/rk3399-powerd/tests/typec.rs
+index 3897e0c87c0f97aacff8d82698042f523332f972..28c9ecb4b89055ac4b5f7094409abdf94ae3e0e5 100644
+--- a/drivers/power/rk3399-powerd/tests/typec.rs
++++ b/drivers/power/rk3399-powerd/tests/typec.rs
+@@ -640,3 +640,101 @@ fn pd_source_faults_drop_the_switch_and_cannot_auto_restart() {
+         assert_eq!(bus.tx.borrow().len(), 1, "{scenario}");
+     }
+ }
++
++fn source_contract(cc2: bool) -> (TypeC, I2c, Instant) {
++    let (mut p, bus, time) = attached_source(cc2);
++    assert_eq!(p.discover_display(), Err(typec::ModeError::Busy));
++    p.tick_at(time + ms(100));
++    bus.packet(0x41, &[], 0xa8bb6cbb);
++    bus.packet(0x1042, &[0x1301908c], 0x548b5caa);
++    p.tick_at(time + ms(104));
++    bus.packet(0x241, &[], 0x46b50d97);
++    p.tick_at(time + ms(108));
++    p.tick_at(time + ms(144));
++    bus.packet(0x441, &[], 0xafd6a8a2);
++    p.tick_at(time + ms(148));
++    assert!(p.text().contains("pd_contract_mv=5000\npd_contract_ma=1000"));
++    assert!(!p.text().contains("dp_state="));
++    (p, bus, time + ms(148))
++}
++
++#[test]
++fn discover_display_uses_existing_dfp_contract_and_message_ids() {
++    for cc2 in [false, true] {
++        let (mut p, bus, t) = source_contract(cc2);
++        let sent = |index: usize, header: u16, object: u32| {
++            let tx = bus.tx.borrow();
++            let packet = &tx[index];
++            assert_eq!(&packet[..6], &[0x43, 0x12, 0x12, 0x12, 0x13, 0x86]);
++            assert_eq!(packet[6..8], header.to_le_bytes());
++            assert_eq!(packet[8..12], object.to_le_bytes());
++            assert_eq!(&packet[12..], &[0xff, 0x14, 0xfe, 0xa1]);
++        };
++        p.discover_display().unwrap();
++        assert_eq!(p.discover_display(), Err(typec::ModeError::Busy));
++        assert_eq!(bus.tx.borrow().len(), 3);
++        p.tick_at(t + ms(4));
++        sent(3, 0x176f, 0xff008001);
++        bus.packet(0x641, &[], 0x41d8c98e);
++        bus.packet(0x424f, &[0xff008041, 0x54001234, 0, 0x56780001], 0x42b5f551);
++        p.tick_at(t + ms(8));
++        assert!(p.text().contains("partner_vid=1234\npartner_pid=5678"));
++        sent(4, 0x196f, 0xff008002);
++        bus.packet(0x841, &[], 0xa660e489);
++        bus.packet(0x244f, &[0xff008042, 0x1234ff01], 0x345bde2d);
++        p.tick_at(t + ms(12));
++        sent(5, 0x1b6f, 0xff018003);
++        bus.packet(0xa41, &[], 0x486e85a5);
++        bus.packet(0x364f, &[0xff018043, 0x000c0046, 0x000c0045], 0x6fd4d3ca);
++        p.tick_at(t + ms(16));
++        assert!(p.text().contains("dp_state=available"));
++        assert!(p.text().contains("dp_mode=2\ndp_sink_pins=CD"), "{}", p.text());
++        p.tick_at(t + ms(60));
++        assert_eq!(bus.tx.borrow().len(), 6); // no Enter Mode
++        assert!(p.text().contains("pd_contract_ma=1000"));
++        bus.cc.set(63);
++        p.tick_at(t + ms(64));
++        assert!(!p.text().contains("dp_state="));
++        assert_eq!(p.discover_display(), Err(typec::ModeError::Busy));
++    }
++}
++
++#[test]
++fn discovery_does_not_energize_the_port_or_survive_a_change_of_partner() {
++    let (mut sink, bus) = pd_attached(1);
++    assert_eq!(sink.discover_display(), Err(typec::ModeError::Busy));
++    assert!(bus.tx.borrow().is_empty());
++    for fault in ["detach", "soft_reset", "timeout", "no_ack"] {
++        let (mut p, bus, t) = source_contract(false);
++        p.discover_display().unwrap();
++        if fault == "detach" {
++            bus.cc.set(63);
++        }
++        p.tick_at(t + ms(4));
++        if fault == "detach" {
++            assert_eq!(bus.tx.borrow().len(), 3);
++            assert!(p.text().contains("vbus_out=0"));
++            continue;
++        }
++        if fault != "no_ack" {
++            bus.packet(0x641, &[], 0x41d8c98e);
++        }
++        if fault == "soft_reset" {
++            bus.packet(0x24d, &[], 0xea00429b);
++        }
++        p.tick_at(t + ms(8));
++        if fault == "soft_reset" {
++            assert!(!p.text().contains("dp_state="));
++            assert!(!p.text().contains("pd_contract"));
++            continue;
++        }
++        p.tick_at(t + ms(40));
++        if fault == "timeout" {
++            assert!(p.text().contains("dp_state=no_response"));
++            assert!(p.text().contains("pd_contract_ma=1000"));
++        } else {
++            assert!(p.text().contains("pd_state=no_goodcrc"));
++            assert!(p.text().contains("vbus_out=0"));
++        }
++    }
++}
