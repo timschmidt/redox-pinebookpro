@@ -1,0 +1,62 @@
+# Maintainer review notes
+
+Unsent technical notes for the [external queue](README.md). Read the
+[eligibility and provenance record](../README.md) before using them.
+The patches carry their own commit messages. A human contributor must
+write any uutils correspondence. No maintainer has agreed to a proposal.
+
+## Timestamp handling
+
+[**filetime**](filetime/) · Can the Redox backend use relibc's
+`futimens` and `utimensat` until Rust supports setting times on this
+target? The failure affects archive extraction and preserving metadata
+during copies. Please check the one-field update against relibc's
+`UTIME_OMIT` and verify that setting a symlink's times leaves the target
+untouched. The Linux tests do not exercise these paths.
+
+[**filetime 0.2.24**](filetime-0.2.24/) · The extrautils dependency
+uses the older fork. This backport opens the link itself with `O_PATH`.
+It needs a separate symlink test on that branch. Retire it if the
+consumer can move to the newer line.
+
+## Process data
+
+[**sysinfo**](sysinfo/) · The Redox backend needs to distinguish
+interrupt counts from CPU time. The six patches also cover process names,
+states, virtual memory, user records, load and per-core identification.
+Please check a mixed A53/A72 system and a process launched by relative
+path. This series targets the Redox fork. A released backend would let
+procps consume these fixes without a private dependency.
+
+[**procps**](uutils-procps/) · Review the context parser and sysinfo
+dependency before the consumers. Compare top's second batch sample and
+vmstat against the same interval of kernel counters. Treat killall as a
+separate utility proposal. Test it only on disposable processes.
+
+## Smaller target ports
+
+[**findutils**](uutils-findutils/) · Check name lookup with missing
+users and groups and numeric IDs. The target lacks the nix user and
+group interfaces used by the existing implementation.
+
+[**hostname**](uutils-hostname/) · Check valid, empty and invalid
+hostnames on Redox. Review the dependency update independently for
+compatibility with the project's supported Rust versions.
+
+## Command behavior
+
+[**sed**](uutils-sed/) · The record delimiter and replacement case
+conversion changes have separate tests. Check unterminated records and
+embedded newlines for the first, then capture expansion and literal
+escapes for the second.
+
+[**diffutils**](uutils-diffutils/) · Start with cmp's byte limit.
+Keep side-by-side layout and sdiff together for review. The diff3
+command and format extensions each need a scope decision. Check exit
+codes as well as output bytes.
+
+[**util-linux**](uutils-util-linux/) · Review the two dmesg changes
+together against the Redox log service. Check lscpu on heterogeneous
+cores and last against login records. Each additional utility needs
+its own scope decision and focused tests. The existing test run used
+the feature subset recorded in the queue.

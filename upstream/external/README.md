@@ -1,5 +1,7 @@
 # External component review
 
+See the [unsent maintainer review notes](review-notes.md) for each series.
+
 All queues are pending human review under the [staging rules](../README.md).
 Each uutils series targets the named repository's main branch at the
 commit in its manifest. Changes retain the original authors and Claude
