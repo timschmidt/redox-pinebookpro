@@ -1,0 +1,170 @@
+diff --git a/src/cook/fetch.rs b/src/cook/fetch.rs
+index c1ca2dd9f6aae615ca4df980801695d8066d4a7b..21ef778c2d20540424c5a96643f1b1ddd83d0d73 100644
+--- a/src/cook/fetch.rs
++++ b/src/cook/fetch.rs
+@@ -123,7 +123,14 @@ pub fn fetch_offline(recipe: &CookRecipe, logger: &PtyOut) -> Result<FetchResult
+                         }
+                         create_dir(&source_dir)?;
+                         fetch_extract_tar(source_tar, &source_dir, logger)?;
+-                        fetch_apply_patches(recipe_dir, patches, script, &source_dir, logger)?;
++                        fetch_apply_patches(
++                            recipe_dir,
++                            patches,
++                            script,
++                            &source_dir,
++                            false,
++                            logger,
++                        )?;
+                     } else {
+                         // need to trust this tar file
+                         bail_other_err!(
+@@ -215,6 +222,7 @@ pub fn fetch(recipe: &CookRecipe, check_source: bool, logger: &PtyOut) -> Result
+             // Target-specific package metadata alone cannot tell us whether
+             // this checkout already contains the patch series.
+             let prepared = source_dir.join(".git/cookbook-prepared.toml");
++            let cached_info = git_prepared_info(&prepared, cached_info);
+             let cached = if !source_dir.is_dir() {
+                 // Create source.tmp
+                 let source_dir_tmp = recipe_dir.join("source.tmp");
+@@ -264,8 +272,7 @@ pub fn fetch(recipe: &CookRecipe, check_source: bool, logger: &PtyOut) -> Result
+                 }
+ 
+                 let (head_rev, detached_rev) = get_git_head_rev(&source_dir)?;
+-                let cached_info = git_prepared_info(&prepared, cached_info);
+-                match (cached_info, rev, detached_rev) {
++                match (cached_info.as_ref(), rev, detached_rev) {
+                     (None, _, _) => false,
+                     (Some(s), _, _) if !s.is_updated(&head_rev, &patches_ident) => false,
+                     (_, Some(rev), true) => get_git_tag_rev(&source_dir, rev, logger)
+@@ -307,7 +314,13 @@ pub fn fetch(recipe: &CookRecipe, check_source: bool, logger: &PtyOut) -> Result
+                     // git fetch upstream
+                 }
+ 
+-                if !patches.is_empty() || script.is_some() {
++                // Also reset the old series when the last patch is dropped.
++                if !patches.is_empty()
++                    || script.is_some()
++                    || cached_info
++                        .as_ref()
++                        .is_some_and(|s| !s.patch_identifier.is_empty())
++                {
+                     // A failed re-prepare must not leave the old stamp valid.
+                     serialize_and_write(&prepared, &SourceIdentifier::default())?;
+                     // Hard reset
+@@ -376,7 +389,7 @@ pub fn fetch(recipe: &CookRecipe, check_source: bool, logger: &PtyOut) -> Result
+                     manual_git_recursive_submodule(logger, &source_dir, cmds)?;
+                 }
+ 
+-                fetch_apply_patches(recipe_dir, patches, script, &source_dir, logger)?;
++                fetch_apply_patches(recipe_dir, patches, script, &source_dir, true, logger)?;
+             }
+ 
+             let (head_rev, _) = get_git_head_rev(&source_dir)?;
+@@ -474,7 +487,7 @@ pub fn fetch(recipe: &CookRecipe, check_source: bool, logger: &PtyOut) -> Result
+                 let source_dir_tmp = recipe_dir.join("source.tmp");
+                 create_dir_clean(&source_dir_tmp)?;
+                 fetch_extract_tar(source_tar, &source_dir_tmp, logger)?;
+-                fetch_apply_patches(recipe_dir, patches, script, &source_dir_tmp, logger)?;
++                fetch_apply_patches(recipe_dir, patches, script, &source_dir_tmp, false, logger)?;
+ 
+                 // Move source.tmp to source atomically
+                 rename(&source_dir_tmp, &source_dir)?;
+@@ -832,6 +845,7 @@ pub(crate) fn fetch_apply_patches(
+     patches: &Vec<String>,
+     script: &Option<String>,
+     source_dir_tmp: &PathBuf,
++    git: bool,
+     logger: &PtyOut,
+ ) -> Result<()> {
+     for patch_name in patches {
+@@ -849,9 +863,36 @@ pub(crate) fn fetch_apply_patches(
+             )
+         })?;
+ 
+-        let mut command = Command::new("patch");
+-        command.arg("--directory").arg(source_dir_tmp);
+-        command.arg("--strip=1");
++        // A subsequent git reset removes tracked edits, but leaves files
++        // created by patch(1) untracked. Intent-to-add lets the same reset
++        // undo those additions without cleaning unrelated local files.
++        let git_apply = || {
++            let mut cmd = Command::new("git");
++            cmd.arg("-C").arg(source_dir_tmp).args([
++                "apply",
++                "--intent-to-add",
++                "--whitespace=nowarn",
++            ]);
++            cmd
++        };
++        let command = if git
++            && git_apply()
++                .arg("--check")
++                .arg(
++                    patch_file
++                        .canonicalize()
++                        .map_err(wrap_io_err!(&patch_file, "Resolving patch"))?,
++                )
++                .output()
++                .is_ok_and(|output| output.status.success())
++        {
++            git_apply()
++        } else {
++            // Keep support for tar sources and patches that need fuzz.
++            let mut cmd = Command::new("patch");
++            cmd.arg("--directory").arg(source_dir_tmp).arg("--strip=1");
++            cmd
++        };
+         run_command_stdin(command, patch.as_bytes(), logger)?;
+     }
+     let _: () = if let Some(script) = script {
+@@ -914,6 +955,50 @@ fn git_prepared_info(path: &Path, legacy: Option<SourceIdentifier>) -> Option<So
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn git_patch_additions_can_be_replaced_without_cleaning_user_files() {
++        let recipe = std::env::temp_dir().join(format!("cookbook-patch-{}", std::process::id()));
++        let source = recipe.join("source");
++        fs::create_dir(&recipe).unwrap();
++        fs::create_dir(&source).unwrap();
++        let git = |args: &[&str]| {
++            assert!(
++                Command::new("git")
++                    .arg("-C")
++                    .arg(&source)
++                    .args(args)
++                    .status()
++                    .unwrap()
++                    .success()
++            );
++        };
++        git(&["init", "--quiet"]);
++        fs::write(source.join("notes"), "keep").unwrap();
++        for version in ["first", "second"] {
++            let patch = format!(
++                "diff --git a/tool b/tool\nnew file mode 100644\n--- /dev/null\n+++ b/tool\n@@ -0,0 +1 @@\n+{version}\n"
++            );
++            fs::write(recipe.join("tool.patch"), patch).unwrap();
++            fetch_apply_patches(
++                &recipe,
++                &vec!["tool.patch".into()],
++                &None,
++                &source,
++                true,
++                &None,
++            )
++            .unwrap();
++            assert_eq!(
++                fs::read_to_string(source.join("tool")).unwrap().trim(),
++                version
++            );
++            git(&["reset", "--hard", "--quiet"]);
++            assert!(!source.join("tool").exists());
++            assert_eq!(fs::read_to_string(source.join("notes")).unwrap(), "keep");
++        }
++        fs::remove_dir_all(recipe).unwrap();
++    }
++
+     #[test]
+     fn shared_git_source_is_independent_of_the_build_target() {
+         let path = std::env::temp_dir().join(format!("cookbook-prepared-{}", std::process::id()));

@@ -1,6 +1,6 @@
 {
   "base": "f71658dfca2b978bee55a4c19d95ab926a948c21",
-  "tree": "7a732e57f99c9fe4f093c981694a6f8198b193cd",
+  "tree": "b867d45858e31c3267b308fe08eda92bfc927149",
   "patches": [
     {
       "file": "001-src-cook-script-rs.patch",
@@ -1023,6 +1023,12 @@
       "file": "144-openssl-auxv.patch",
       "source": [
         "88a1ec61c781a104db9cd3842e9890b80a128679"
+      ]
+    },
+    {
+      "file": "145-git-patch-additions.patch",
+      "source": [
+        "de64ab960375218a0e0835af9370e37fb0713ae5"
       ]
     }
   ]

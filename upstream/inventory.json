@@ -74,8 +74,8 @@
   "redox": {
     "snapshot": "redox",
     "base": "f71658dfca2b978bee55a4c19d95ab926a948c21",
-    "tip": "88a1ec61c781a104db9cd3842e9890b80a128679",
-    "changes": 221,
+    "tip": "de64ab960375218a0e0835af9370e37fb0713ae5",
+    "changes": 222,
     "claude_trailers": 194,
     "group": "downstream"
   },

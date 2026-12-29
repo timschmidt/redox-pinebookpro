@@ -149,6 +149,7 @@ Base `f71658dfca2b978bee55a4c19d95ab926a948c21`. [Replay manifest](series.json).
 | [142](142-shared-cxx-unwind.patch) | Use the cross toolchain unwinder in every Pinebook Pro profile (Codex) | b7bbf3fae |
 | [143](143-launcher-battery.patch) | Display power scheme measurements without blocking Orbital (Codex) | b6527f54c |
 | [144](144-openssl-auxv.patch) | Use the AArch64 CPU features already exported by relibc (Codex) | 88a1ec61c |
+| [145](145-git-patch-additions.patch) | Reset Git recipe patch additions on reprepare (Codex) | de64ab960 |
 
 ### Review note for 119
 
@@ -441,3 +442,7 @@ Cargo starts in a six-CPU QEMU guest. The revised libcrypto imports
 getauxval and the exceptions disappeared in three repeat boots.
 This depends on the kernel hwcap scheme entry and the corresponding
 relibc implementation. The minimal upstream delta is auxv.patch.
+
+### Review note for 145
+
+When a Git recipe adds a file, changing the patch series left that file in the shared checkout and the next prepare failed. I saw this with the Orbutils Wi-Fi chooser. Please review using git apply --intent-to-add after a successful check and resetting when the last patch is dropped. Archive and legacy patch(1) inputs retain their existing path. All 19 library tests passed. In a second fixture I applied and reset all four Orbutils patches twice with an unrelated untracked file present. Existing untracked files from older builds are deliberately left alone.
