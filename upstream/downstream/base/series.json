@@ -1,6 +1,6 @@
 {
   "base": "9aa20b1a39cdbc55b7db23a798ef16e97ea1a198",
-  "tree": "b4a5b5cee5919d79066ddab324de57b29a59d0af",
+  "tree": "daaedbf16f027579241408cd9fefa77b3435c4be",
   "patches": [
     {
       "file": "001-hwd-only-start-pcid-when-the-device-tree-has-an-ecam-pci-host.patch",
@@ -2186,6 +2186,12 @@
       "file": "359-mmc-block-range.patch",
       "source": [
         "0e04a1848ff64b7166a726c9100f4a2666d0d58d"
+      ]
+    },
+    {
+      "file": "360-partition-device-size.patch",
+      "source": [
+        "f632522a06d08825097d6ad7d96bde024c0f2609"
       ]
     }
   ]

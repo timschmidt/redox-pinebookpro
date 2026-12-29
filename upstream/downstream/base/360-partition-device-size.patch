@@ -1,0 +1,212 @@
+diff --git a/drivers/storage/partitionlib/src/mbr.rs b/drivers/storage/partitionlib/src/mbr.rs
+index d70b2f191c3eb51c007ff1623a004698e37d4afa..9d2b5169e0f2d41eee8d817f5d518893cf6198d5 100644
+--- a/drivers/storage/partitionlib/src/mbr.rs
++++ b/drivers/storage/partitionlib/src/mbr.rs
+@@ -53,6 +53,6 @@ impl Header {
+ }
+ impl Entry {
+     fn is_valid(&self) -> bool {
+-        (self.drive_attrs == 0 || self.drive_attrs == 0x80) && self.len != 0
++        self.sys_id != 0 && (self.drive_attrs == 0 || self.drive_attrs == 0x80) && self.len != 0
+     }
+ }
+diff --git a/drivers/storage/partitionlib/src/partition.rs b/drivers/storage/partitionlib/src/partition.rs
+index ad02c2c0eadbfee664624adbe12873cff27a9627..676ae361b73798c7871561ea76d41283c07b67d7 100644
+--- a/drivers/storage/partitionlib/src/partition.rs
++++ b/drivers/storage/partitionlib/src/partition.rs
+@@ -27,33 +27,74 @@ pub struct PartitionTable {
+     pub kind: PartitionTableKind,
+ }
+ 
++fn invalid(reason: &'static str) -> io::Error {
++    io::Error::new(io::ErrorKind::InvalidData, reason)
++}
++
+ fn get_gpt_partitions<D: Read + Seek>(
+     device: &mut D,
+     sector_size: LogicalBlockSize,
++    blocks: u64,
++    header: &gpt::header::Header,
+ ) -> io::Result<PartitionTable> {
+-    let header = gpt::header::read_header_from_arbitrary_device(device, sector_size)?;
++    // gpt 3.1's file_read_partitions scans records in 128-byte steps.
++    // Don't let a different stride or an array extending into the data
++    // region give partitions different boundaries from the on-disk ones.
++    let bytes = u64::from(header.num_parts) * u64::from(header.part_size);
++    let sectors = bytes.div_ceil(sector_size.into());
++    if header.part_size != 128
++        || header.num_parts == 0
++        || header.part_start < 2
++        || header
++            .part_start
++            .checked_add(sectors)
++            .is_none_or(|end| end > header.first_usable)
++        || header.first_usable > header.last_usable
++        || header.last_usable >= blocks
++    {
++        return Err(invalid(
++            "GPT entry array or usable range does not fit the device",
++        ));
++    }
++
++    let entries = gpt::partition::file_read_partitions(device, header, sector_size)?;
++    let mut partitions = Vec::with_capacity(entries.len());
++    for part in entries.into_values() {
++        if part.first_lba < header.first_usable
++            || part.last_lba > header.last_usable
++            || part.first_lba > part.last_lba
++        {
++            return Err(invalid("partition outside the GPT usable range"));
++        }
++        partitions.push(Partition {
++            flags: Some(part.flags),
++            size: part.last_lba - part.first_lba + 1,
++            name: Some(part.name),
++            uuid: Some(part.part_guid),
++            start_lba: part.first_lba,
++        });
++    }
+     Ok(PartitionTable {
+-        partitions: gpt::partition::file_read_partitions(device, &header, sector_size).map(
+-            |btree| {
+-                btree
+-                    .into_values()
+-                    .map(|part| Partition {
+-                        flags: Some(part.flags),
+-                        size: part.last_lba - part.first_lba + 1,
+-                        name: Some(part.name.clone()),
+-                        uuid: Some(part.part_guid),
+-                        start_lba: part.first_lba,
+-                    })
+-                    .collect()
+-            },
+-        )?,
++        partitions,
+         kind: PartitionTableKind::Gpt,
+     })
+ }
+-fn get_mbr_partitions<D: Read + Seek>(device: &mut D) -> io::Result<Option<PartitionTable>> {
++
++fn get_mbr_partitions<D: Read + Seek>(
++    device: &mut D,
++    blocks: u64,
++) -> io::Result<Option<PartitionTable>> {
+     let Some(header) = crate::mbr::read_header(device)? else {
+         return Ok(None);
+     };
++    for part in header.partitions() {
++        if part.sys_id == 0xee {
++            return Err(invalid("protective MBR without a readable GPT"));
++        }
++        if u64::from(part.rel_sector) + u64::from(part.len) > blocks {
++            return Err(invalid("MBR partition extends beyond the device"));
++        }
++    }
+     Ok(Some(PartitionTable {
+         kind: PartitionTableKind::Mbr,
+         partitions: header
+@@ -68,13 +109,17 @@ fn get_mbr_partitions<D: Read + Seek>(device: &mut D) -> io::Result<Option<Parti
+             .collect(),
+     }))
+ }
++/// Read a table on a seekable device with a known length. Reject an
++/// invalid table as a unit to preserve device numbering.
+ pub fn get_partitions<D: Read + Seek>(
+     device: &mut D,
+     sector_size: LogicalBlockSize,
+ ) -> io::Result<Option<PartitionTable>> {
+-    get_gpt_partitions(device, sector_size)
+-        .map(Some)
+-        .or_else(|_| get_mbr_partitions(device))
++    let blocks = device.seek(io::SeekFrom::End(0))? / u64::from(sector_size);
++    match gpt::header::read_header_from_arbitrary_device(device, sector_size) {
++        Ok(header) => get_gpt_partitions(device, sector_size, blocks, &header).map(Some),
++        Err(_) => get_mbr_partitions(device, blocks),
++    }
+ }
+ 
+ impl Partition {
+@@ -83,3 +128,28 @@ impl Partition {
+         self.start_lba * blksize
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn gpt_records_must_fit_the_declared_usable_range() {
++        let mut file = std::fs::File::open("resources/disk.img").unwrap();
++        let bs = LogicalBlockSize::Lb512;
++        let mut h = gpt::header::read_header_from_arbitrary_device(&mut file, bs).unwrap();
++        let blocks = file.metadata().unwrap().len() / u64::from(bs);
++        for (first, last, stride) in [
++            (35, 990, 128),
++            (34, 989, 128),
++            (33, 990, 128),
++            (34, 990, 256),
++        ] {
++            h.first_usable = first;
++            h.last_usable = last;
++            h.part_size = stride;
++            let err = get_gpt_partitions(&mut file, bs, blocks, &h).unwrap_err();
++            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
++        }
++    }
++}
+diff --git a/drivers/storage/partitionlib/tests/test.rs b/drivers/storage/partitionlib/tests/test.rs
+index c4ef93220ee0a9fa5a7dfc94bf651ad454ac297c..9c83ac10ab240b988425f4cd4c5986786281aa23 100644
+--- a/drivers/storage/partitionlib/tests/test.rs
++++ b/drivers/storage/partitionlib/tests/test.rs
+@@ -43,3 +43,50 @@ fn mbr() {
+         }]
+     );
+ }
++
++fn check_invalid(data: &[u8]) {
++    let err = get_partitions(&mut std::io::Cursor::new(data), LogicalBlockSize::Lb512).unwrap_err();
++    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
++}
++
++#[test]
++fn truncated_devices_do_not_publish_partial_partitions() {
++    for name in ["disk.img", "disk_mbr.img"] {
++        let mut data = std::fs::read(format!("./resources/{name}")).unwrap();
++        data.truncate(data.len() / 2);
++        check_invalid(&data);
++    }
++}
++
++#[test]
++fn protective_mbr_is_never_a_data_partition() {
++    let mut data = std::fs::read("./resources/disk.img").unwrap();
++    // Bad array CRC with an intact GPT header.
++    data[2 * 512] ^= 1;
++    // gpt 3.1 returns its own CRC error with ErrorKind::Other.
++    assert!(get_partitions(&mut std::io::Cursor::new(&data), LogicalBlockSize::Lb512).is_err());
++    // A broken header cannot turn type 0xee into a usable volume either.
++    data[446 + 4] = 0xee;
++    data[512] ^= 1;
++    check_invalid(&data);
++}
++
++#[test]
++fn mbr_uses_the_logical_block_size_and_ignores_unused_entries() {
++    let mut data = std::fs::read("./resources/disk_mbr.img").unwrap();
++    data.resize(4 * 4096, 0);
++    // Unused MBR record with stale starting LBA and length.
++    data[462 + 8..462 + 16].fill(0xff);
++    let parse =
++        |bytes: &[u8]| get_partitions(&mut std::io::Cursor::new(bytes), LogicalBlockSize::Lb4096);
++    assert_eq!(parse(&data).unwrap().unwrap().partitions.len(), 1);
++    assert_eq!(
++        parse(&data[..data.len() - 1]).unwrap_err().kind(),
++        std::io::ErrorKind::InvalidData
++    );
++    data[462 + 4] = 0x83;
++    assert_eq!(
++        parse(&data).unwrap_err().kind(),
++        std::io::ErrorKind::InvalidData
++    );
++}

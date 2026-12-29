@@ -53,6 +53,6 @@ impl Header {
 }
 impl Entry {
     fn is_valid(&self) -> bool {
-        (self.drive_attrs == 0 || self.drive_attrs == 0x80) && self.len != 0
+        self.sys_id != 0 && (self.drive_attrs == 0 || self.drive_attrs == 0x80) && self.len != 0
     }
 }

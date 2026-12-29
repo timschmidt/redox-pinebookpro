@@ -364,6 +364,7 @@ Base `9aa20b1a39cdbc55b7db23a798ef16e97ea1a198`. [Replay manifest](series.json).
 | [357](357-spi-transfer-errors.patch) | Report SPI FIFO, busy and clock failures (Codex) | 553ed9dbd |
 | [358](358-spi-nor-resume.patch) | Recover SPI1 flash state on resume and guard erase through verification (Codex) | 996dc2b87 |
 | [359](359-mmc-block-range.patch) | Check the full byte or sector range before sending MMC commands (Codex) | 0e04a1848 |
+| [360](360-partition-device-size.patch) | Check GPT and MBR partitions against the current disk length (Codex) | f632522a0 |
 
 ### Review note for 298
 
@@ -964,3 +965,7 @@ Please review the write failure paths separately from the byte transport. The dr
 ### Review note for 359
 
 This keeps address extension out of the advertised capabilities. The test harness in drivers/storage/rk3399-mmcd/tests/dwmmc.rs uses the real insertion sequence and stops after CMD9 for an unaddressable card. All 15 host tests and an aarch64-unknown-redox release build passed. No large physical SDUC card was required.
+
+### Review note for 360
+
+The change applies to all partitionlib users and requires SeekFrom::End(0). The driver-block adapter already implements it. Please review whether to expose a dedicated unsupported-entry-size error for GPT layouts other than the 128 bytes decoded by gpt 3.1. cargo test --locked -p partitionlib -p driver-block passed 12 tests. Also checked four Redox disk images and an A/B board image with the host library.

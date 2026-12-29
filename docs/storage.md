@@ -23,6 +23,21 @@ The last block of each multiblock command must fit too. The SD driver
 does not negotiate the [SDUC address extension](https://www.sdcard.org/cms/wp-content/themes/sdcard-org/dl.php?f=Part1_Physical_Layer_Simplified_Specification_Ver7.10.pdf#page=194)
 (CMD22). A larger geometry is rejected at identification.
 
+## Partition bounds
+
+The block drivers use `partitionlib` before opening any partition.
+A GPT entry must fit the usable range on the current device. The
+reader supports the 128-byte entry layout decoded by its pinned
+`gpt` library. It rejects a broken table as a whole so a later
+partition cannot silently acquire another number. A protective MBR
+alone never becomes a data volume. For an ordinary MBR, every partition
+must fit in the number of complete logical sectors on the device.
+
+To exercise the shared reader and partition I/O after source setup,
+run `cargo test --locked -p partitionlib -p driver-block` in `base/`.
+The fixtures include GPT and MBR images, truncated copies, a failed
+array checksum, adjacent partitions and 4 KiB logical sectors.
+
 ## MMC recovery after deep sleep
 
 On a new kernel resume count the eMMC driver resets the host, powers
