@@ -1,0 +1,747 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 6b4d48bb0761096d9b75bfb485fd0ec61ccf0b6a..a81ca9f465651118659fde1ca6812c8ad3803774 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -2226,6 +2226,14 @@ dependencies = [
+  "scheme-utils",
+ ]
+ 
++[[package]]
++name = "rk3399-dpd"
++version = "0.1.0"
++dependencies = [
++ "common",
++ "sha2",
++]
++
+ [[package]]
+ name = "rk3399-gpud"
+ version = "0.1.0"
+diff --git a/Cargo.toml b/Cargo.toml
+index c7b4ee11711121aa939516c11c7a1343d114407b..5d17a5544ee250dc516753c8a687596d449e365e 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -64,6 +64,7 @@ members = [
+     "drivers/net/rk3399-wifid",
+     "drivers/bluetooth/rk3399-btd",
+     "drivers/storage/rk3399-spinord",
++    "drivers/graphics/rk3399-dpd",
+     "drivers/graphics/rk3399-gpud",
+ 
+     "drivers/redoxerd",
+diff --git a/Makefile b/Makefile
+index 6b804e53234477df4c646380ed1f1ae05f475d98..8ebea5abad3708825624643f472dc3321f05429a 100644
+--- a/Makefile
++++ b/Makefile
+@@ -63,6 +63,8 @@ ifeq ($(TARGET),aarch64-unknown-redox)
+ 	DRIVERS_BINS += rk3399-spinord
+ # RK3399 Mali-T860 GPU bring-up; init.d/12_rk3399-gpud.service parks it.
+ 	DRIVERS_BINS += rk3399-gpud
++# On-demand USB-C display driver. No automatic PD negotiation at boot.
++	DRIVERS_BINS += rk3399-dpd
+ endif
+ 
+ # For testing/benchmarking only
+diff --git a/drivers/graphics/rk3399-dpd/Cargo.toml b/drivers/graphics/rk3399-dpd/Cargo.toml
+new file mode 100644
+index 0000000000000000000000000000000000000000..af3d5b0462c0c7786743b397e7027ed523a4eef9
+--- /dev/null
++++ b/drivers/graphics/rk3399-dpd/Cargo.toml
+@@ -0,0 +1,9 @@
++[package]
++name = "rk3399-dpd"
++description = "Pinebook Pro Cadence DisplayPort transmitter driver"
++version = "0.1.0"
++edition = "2021"
++
++[dependencies]
++common = { path = "../../common" }
++sha2 = "0.8"
+diff --git a/drivers/graphics/rk3399-dpd/src/controller.rs b/drivers/graphics/rk3399-dpd/src/controller.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..78ed934bcd038b775dfa624d4bd0b520edb9cccd
+--- /dev/null
++++ b/drivers/graphics/rk3399-dpd/src/controller.rs
+@@ -0,0 +1,267 @@
++//! Cadence MHDP (RK3399 firmware 3.1). The APB mailbox uses big-endian
++//! lengths and addresses, while the Xtensa memory windows take LE words.
++//! Register and wire-format reference: Rockchip cdn-dp-reg.h.
++
++const APB_CTRL: usize = 0;
++const FULL: usize = 8;
++const EMPTY: usize = 12;
++const TX: usize = 16;
++const RX: usize = 20;
++const ALIVE: usize = 24;
++const RESET: u32 = 1;
++const RAM_ACCESS: u32 = 6;
++const IMEM: usize = 0x10000;
++const DMEM: usize = 0x20000;
++const INSTRUCTIONS: usize = 65536;
++const DATA: usize = 32768;
++pub const FIRMWARE_SIZE: usize = 16 + INSTRUCTIONS + DATA;
++const GENERAL: u8 = 10;
++const DP: u8 = 1;
++const MAILBOX_US: u64 = 500_000;
++
++pub type Result<T> = std::result::Result<T, String>;
++
++pub trait Bus {
++    fn read(&self, reg: usize) -> u32;
++    fn write(&self, reg: usize, value: u32);
++    fn micros(&self) -> u64;
++    fn delay(&self, us: u64);
++}
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub struct Link {
++    /// 8b/10b link symbol clock in kHz.
++    pub symbol_khz: u32,
++    pub lanes: u8,
++}
++
++pub struct Controller<B: Bus> {
++    bus: B,
++    // A short or mismatched reply leaves the byte stream out of sync.
++    // Only a controller reset is safe after a transport error.
++    synchronized: bool,
++}
++
++pub fn validate_layout(data: &[u8]) -> Result<()> {
++    if data.len() != FIRMWARE_SIZE {
++        return Err(format!("unexpected dptx.bin length {}", data.len()));
++    }
++    for (word, expected) in data[..16]
++        .chunks_exact(4)
++        .zip([FIRMWARE_SIZE, 16, INSTRUCTIONS, DATA])
++    {
++        if word != (expected as u32).to_le_bytes() {
++            return Err("invalid dptx.bin memory layout".into());
++        }
++    }
++    Ok(())
++}
++
++impl<B: Bus> Controller<B> {
++    pub fn boot(bus: B, image: &[u8]) -> Result<(Self, u32)> {
++        validate_layout(image)?;
++        let mut tx = Self {
++            bus,
++            synchronized: false,
++        };
++        tx.bus.write(0x40, 100); // SW_CLK_H in MHz
++                                 // Local clock and reset enables for the source, PHY and packet
++                                 // engines. The external audio clocks and content protection stay off.
++        for (reg, value) in [
++            (0x904, 0xfff),
++            (0x908, 3),
++            (0x918, 15),
++            (0x91c, 63),
++            (0x920, 15),
++            (0x924, 3),
++            (0x6c, 3), // poll, mask APB interrupts
++        ] {
++            tx.bus.write(reg, value);
++        }
++        tx.bus.write(APB_CTRL, RESET | RAM_ACCESS);
++        let (code, data) = image[16..].split_at(INSTRUCTIONS);
++        for (base, region) in [(IMEM, code), (DMEM, data)] {
++            for (i, word) in region.chunks_exact(4).enumerate() {
++                tx.bus
++                    .write(base + 4 * i, u32::from_le_bytes(word.try_into().unwrap()));
++            }
++        }
++        tx.bus.write(APB_CTRL, 0);
++        let deadline = tx.bus.micros() + 1_000_000;
++        while tx.bus.read(ALIVE) == 0 {
++            if tx.bus.micros() >= deadline {
++                return Err("transmitter firmware did not start".into());
++            }
++            tx.bus.delay(2000);
++        }
++        let version =
++            u32::from_le_bytes([0x1c, 0x20, 0x24, 0x28].map(|reg| tx.bus.read(reg) as u8));
++        tx.synchronized = true;
++        tx.active(true)?;
++        tx.send(5, &[3, 0, 0, 0, 0])?; // HPD and training events
++        Ok((tx, version))
++    }
++
++    fn wait_fifo(&self, reg: usize, deadline: u64) -> Result<()> {
++        while self.bus.read(reg) != 0 {
++            if self.bus.micros() >= deadline {
++                return Err(format!("mailbox timeout at {reg:#x}"));
++            }
++            self.bus.delay(100);
++        }
++        Ok(())
++    }
++
++    // Bound an entire exchange, including its payload. Never drain a
++    // firmware-supplied count or allocate based on the response header.
++    fn exchange(&mut self, module: u8, op: u8, request: &[u8], reply: &mut [u8]) -> Result<()> {
++        if !self.synchronized {
++            return Err("mailbox needs reset".into());
++        }
++        let len = u16::try_from(request.len()).map_err(|_| "request too long")?;
++        self.synchronized = false;
++        let deadline = self.bus.micros() + MAILBOX_US;
++        let [hi, lo] = len.to_be_bytes();
++        for byte in [op, module, hi, lo]
++            .into_iter()
++            .chain(request.iter().copied())
++        {
++            self.wait_fifo(FULL, deadline)?;
++            self.bus.write(TX, byte.into());
++        }
++        if !reply.is_empty() {
++            let mut header = [0; 4];
++            for byte in &mut header {
++                self.wait_fifo(EMPTY, deadline)?;
++                *byte = self.bus.read(RX) as u8;
++            }
++            let count = u16::from_be_bytes([header[2], header[3]]) as usize;
++            if header[..2] != [op, module] || count != reply.len() {
++                return Err(format!(
++                    "unexpected mailbox reply {header:02x?} for module {module} op {op}"
++                ));
++            }
++            for byte in reply {
++                self.wait_fifo(EMPTY, deadline)?;
++                *byte = self.bus.read(RX) as u8;
++            }
++        }
++        self.synchronized = true;
++        Ok(())
++    }
++
++    fn active(&mut self, enabled: bool) -> Result<()> {
++        let mut state = [0];
++        self.exchange(GENERAL, 1, &[enabled as u8], &mut state)?;
++        if state[0] != enabled as u8 {
++            return Err(format!("unexpected firmware state {}", state[0]));
++        }
++        Ok(())
++    }
++
++    pub fn standby(&mut self) -> Result<()> {
++        self.active(false)
++    }
++
++    pub fn send(&mut self, op: u8, data: &[u8]) -> Result<()> {
++        self.exchange(DP, op, data, &mut [])
++    }
++
++    pub fn write_reg(&mut self, address: u16, value: u32) -> Result<()> {
++        let mut payload = [0; 6];
++        payload[..2].copy_from_slice(&address.to_be_bytes());
++        payload[2..].copy_from_slice(&value.to_be_bytes());
++        self.send(6, &payload)
++    }
++
++    pub fn host(&mut self, reverse: bool) -> Result<()> {
++        let mut hpd = [0];
++        self.exchange(DP, 0x11, &[], &mut hpd)?;
++        if hpd != [1] {
++            return Err("transmitter sees no HPD".into());
++        }
++        // HBR2, two scrambled lanes, swing 2 / pre-emphasis 3, TPS1–4,
++        // no fast training, orientation-dependent lane map, enhanced framing.
++        let lanes = if reverse { 0xe4 } else { 0x1b };
++        self.send(1, &[0x14, 0x12, 2, 3, 15, 0, lanes, 1])?;
++        self.write_reg(0x280c, 3) // AUX host inversion
++    }
++
++    pub fn dpcd<const N: usize>(&mut self, address: u32) -> Result<[u8; N]> {
++        if N == 0 || N > 16 || address > 0x100000 - N as u32 {
++            return Err("DPCD read out of range".into());
++        }
++        let [_, hi, mid, lo] = address.to_be_bytes();
++        let request = [0, N as u8, hi, mid, lo];
++        let mut bytes = [0; 5 + 16];
++        self.exchange(DP, 3, &request, &mut bytes[..5 + N])?;
++        if bytes[..5] != request {
++            return Err(format!("unexpected DPCD reply for {address:#x}"));
++        }
++        Ok(bytes[5..5 + N].try_into().unwrap())
++    }
++
++    pub fn edid(&mut self, block: u8) -> Result<[u8; 128]> {
++        let segment = block / 2;
++        let mut bytes = [0; 130];
++        self.exchange(DP, 2, &[segment, block % 2], &mut bytes)?;
++        let data = &bytes[2..];
++        if bytes[..2] != [128, segment]
++            || data.iter().copied().fold(0u8, u8::wrapping_add) != 0
++            || (block == 0 && data[..8] != [0, 255, 255, 255, 255, 255, 255, 0])
++        {
++            return Err(format!("invalid EDID block {block}"));
++        }
++        Ok(data.try_into().unwrap())
++    }
++
++    pub fn train(&mut self, mut connected: impl FnMut() -> Result<()>) -> Result<Link> {
++        connected()?;
++        self.send(9, &[1])?;
++        let deadline = self.bus.micros() + 500_000;
++        loop {
++            self.bus.delay(20_000);
++            connected()?;
++            let mut event = [0; 2];
++            self.exchange(DP, 10, &[], &mut event)?;
++            if event[1] & 0xe0 != 0 {
++                return Err(format!("link training failed {event:02x?}"));
++            }
++            if event[1] & 8 != 0 {
++                break;
++            }
++            if self.bus.micros() >= deadline {
++                return Err("link training timed out".into());
++            }
++        }
++        let mut status = [0; 10];
++        self.exchange(DP, 11, &[], &mut status)?;
++        if !matches!(status[0], 6 | 10 | 20) || !matches!(status[1], 1 | 2) {
++            return Err(format!("invalid two-lane training result {status:02x?}"));
++        }
++        let link = Link {
++            symbol_khz: 27_000 * u32::from(status[0]),
++            lanes: status[1],
++        };
++        connected()?;
++        self.check_link(link)?;
++        Ok(link)
++    }
++
++    pub fn check_link(&mut self, link: Link) -> Result<()> {
++        let [lanes, _, align] = self.dpcd::<3>(0x202)?;
++        let bits = if link.lanes == 1 { 7 } else { 0x77 };
++        if lanes & bits != bits || align & 1 == 0 {
++            return Err(format!(
++                "sink lost lane lock, status {lanes:#x} alignment {align:#x}"
++            ));
++        }
++        Ok(())
++    }
++}
++
++impl<B: Bus> Drop for Controller<B> {
++    fn drop(&mut self) {
++        self.bus.write(APB_CTRL, RESET);
++    }
++}
+diff --git a/drivers/graphics/rk3399-dpd/src/main.rs b/drivers/graphics/rk3399-dpd/src/main.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..3fcd478d747b316eeab955f6c5de0afad2e2ad33
+--- /dev/null
++++ b/drivers/graphics/rk3399-dpd/src/main.rs
+@@ -0,0 +1,181 @@
++//! On-demand Pinebook Pro USB-C display transmitter. The power and USB
++//! services own the clocks and the shared PHY respectively. This process
++//! maps only the Cadence transmitter, after a successful power lease.
++
++mod controller;
++
++use common::{MemoryType, PhysBorrowed, Prot};
++use controller::{Bus, Controller, FIRMWARE_SIZE};
++use sha2::{Digest, Sha256};
++use std::fs::{File, OpenOptions};
++use std::io::{Read, Write};
++use std::os::unix::fs::FileExt;
++use std::time::{Duration, Instant};
++
++const FIRMWARE: &str = "/usr/lib/firmware/rockchip/dptx.bin";
++const DIGEST: &str = "203c5f061fb5075e4ca5398f8becc74e7cc450b494af857da5400788a7eae20b";
++const POWER: &str = "/scheme/power/displayport";
++const PHY: &str = "/scheme/usb.fe800000_xhci/dp";
++type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
++
++struct Apb {
++    pages: PhysBorrowed,
++    start: Instant,
++}
++
++impl Apb {
++    fn map() -> Result<Self> {
++        let pages = PhysBorrowed::map(0xfec0_0000, 0x28000, Prot::RW, MemoryType::DeviceMemory)
++            .map_err(|e| format!("map Cadence APB: {e}"))?;
++        Ok(Self {
++            pages,
++            start: Instant::now(),
++        })
++    }
++
++    fn reg(&self, offset: usize) -> *mut u32 {
++        assert!(offset % 4 == 0 && offset <= self.pages.mapped_len() - 4);
++        self.pages.as_ptr().cast::<u8>().wrapping_add(offset).cast()
++    }
++}
++
++impl Bus for Apb {
++    fn read(&self, reg: usize) -> u32 {
++        unsafe { self.reg(reg).read_volatile() }
++    }
++    fn write(&self, reg: usize, value: u32) {
++        unsafe { self.reg(reg).write_volatile(value) }
++    }
++    fn micros(&self) -> u64 {
++        self.start.elapsed().as_micros() as u64
++    }
++    fn delay(&self, us: u64) {
++        std::thread::sleep(Duration::from_micros(us));
++    }
++}
++
++fn firmware() -> Result<Vec<u8>> {
++    let mut image = Vec::with_capacity(FIRMWARE_SIZE + 1);
++    File::open(FIRMWARE)
++        .map_err(|e| format!("{FIRMWARE}: {e}"))?
++        .take(FIRMWARE_SIZE as u64 + 1)
++        .read_to_end(&mut image)?;
++    controller::validate_layout(&image)?;
++    if format!("{:x}", Sha256::digest(&image)) != DIGEST {
++        return Err("dptx.bin differs from the pinned Rockchip 3.1 image".into());
++    }
++    Ok(image)
++}
++
++fn acquire(path: &str) -> Result<File> {
++    OpenOptions::new()
++        .read(true)
++        .write(true)
++        .open(path)
++        .map_err(|e| format!("open {path}: {e}").into())
++}
++
++fn snapshot(file: &File) -> Result<String> {
++    let mut bytes = [0; 256];
++    let n = file.read_at(&mut bytes, 0)?;
++    if n == bytes.len() || !bytes[..n].ends_with(b"\n") {
++        return Err("incomplete display status".into());
++    }
++    Ok(std::str::from_utf8(&bytes[..n])?.to_owned())
++}
++
++fn field<'a>(text: &'a str, name: &str) -> Result<&'a str> {
++    let mut values = text.lines().filter_map(|line| line.strip_prefix(name));
++    let value = values.next().ok_or_else(|| format!("missing {name}"))?;
++    if values.next().is_some() {
++        return Err(format!("ambiguous {name}").into());
++    }
++    Ok(value)
++}
++
++fn connection(phy: &File, power: &File, session: u64) -> Result<(bool, u32)> {
++    let state = snapshot(phy)?;
++    let reverse = match field(&state, "orientation=")? {
++        "normal" => false,
++        "reverse" => true,
++        _ => return Err("unknown USB-C orientation".into()),
++    };
++    if field(&state, "dp_pin=")? != "D"
++        || field(&state, "dp_hpd=")? != "1"
++        || field(&state, "dp_session=")?.parse::<u64>()? != session
++        || field(&snapshot(power)?, "dp_session=")?.parse::<u64>()? != session
++    {
++        return Err("USB-C display connection changed".into());
++    }
++    Ok((reverse, field(&state, "dp_irq_count=")?.parse()?))
++}
++
++fn run(train: bool, image: &[u8]) -> Result<()> {
++    let mut power = acquire(POWER)?;
++    let ready = snapshot(&power)?;
++    let session = field(&ready, "dp_session=")?.parse::<u64>()?;
++    if session == 0 || field(&ready, "core_mhz=")? != "100" {
++        return Err("invalid transmitter clock or USB-C session".into());
++    }
++    common::init();
++    let (mut controller, version) = Controller::boot(Apb::map()?, image)?;
++    println!("firmware_version={version:08x}");
++    let phy = acquire(PHY)?;
++    let result = (|| -> Result<()> {
++        let (reverse, _) = connection(&phy, &power, session)?;
++        power.write_all(b"hpd")?;
++        controller.host(reverse)?;
++        let caps = controller.dpcd::<16>(0)?;
++        let edid = controller.edid(0)?;
++        connection(&phy, &power, session)?;
++        println!(
++            "dpcd_rev={:02x} max_rate_code={:02x} max_lanes={}",
++            caps[0],
++            caps[1],
++            caps[2] & 31
++        );
++        // Keep monitor and adapter serial numbers out of boot logs.
++        println!("edid={}.{} extensions={}", edid[18], edid[19], edid[126]);
++        if train {
++            let link = controller.train(|| {
++                connection(&phy, &power, session)
++                    .map(|_| ())
++                    .map_err(|e| e.to_string())
++            })?;
++            println!(
++                "trained_lanes={} symbol_khz={}",
++                link.lanes, link.symbol_khz
++            );
++        }
++        Ok(())
++    })();
++    let off = power.write_all(b"off");
++    drop(phy);
++    let standby = controller.standby();
++    result?;
++    off?;
++    standby?;
++    Ok(())
++}
++
++fn main() -> std::process::ExitCode {
++    let args: Vec<_> = std::env::args().skip(1).collect();
++    let result = (|| -> Result<()> {
++        match args.as_slice() {
++            [arg] if arg == "--check-firmware" => {
++                firmware()?;
++                println!("RK3399 DPTX firmware 3.1 verified");
++                Ok(())
++            }
++            [arg] if arg == "--probe" || arg == "--train" => run(arg == "--train", &firmware()?),
++            _ => Err("usage: rk3399-dpd --check-firmware | --probe | --train".into()),
++        }
++    })();
++    match result {
++        Ok(()) => std::process::ExitCode::SUCCESS,
++        Err(e) => {
++            eprintln!("rk3399-dpd: {e}");
++            std::process::ExitCode::FAILURE
++        }
++    }
++}
+diff --git a/drivers/graphics/rk3399-dpd/tests/cadence.rs b/drivers/graphics/rk3399-dpd/tests/cadence.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..4546d2d415db3424f0fe09ff75304e8c00a62bcb
+--- /dev/null
++++ b/drivers/graphics/rk3399-dpd/tests/cadence.rs
+@@ -0,0 +1,222 @@
++//! rustc --edition=2021 --test tests/cadence.rs -o /tmp/dpd && /tmp/dpd
++#[path = "../src/controller.rs"]
++mod controller;
++
++use controller::{Bus, Controller, Link, FIRMWARE_SIZE};
++use std::cell::{Cell, RefCell};
++use std::collections::VecDeque;
++
++#[derive(Default)]
++struct Device {
++    tx: RefCell<Vec<u8>>,
++    rx: RefCell<VecDeque<u8>>,
++    writes: RefCell<Vec<(usize, u32)>>,
++    time: Cell<u64>,
++    busy: Cell<bool>,
++    alive: Cell<bool>,
++}
++
++impl Bus for &Device {
++    fn read(&self, reg: usize) -> u32 {
++        match reg {
++            8 => self.busy.get() as u32,
++            12 => self.rx.borrow().is_empty() as u32,
++            20 => self.rx.borrow_mut().pop_front().unwrap().into(),
++            24 => self.alive.get() as u32,
++            28 => 1,
++            32 => 3,
++            36 => 0x22,
++            40 => 0x33,
++            _ => panic!("unexpected read {reg:x}"),
++        }
++    }
++    fn write(&self, reg: usize, value: u32) {
++        if reg == 16 {
++            self.tx.borrow_mut().push(value.try_into().unwrap());
++        } else {
++            self.writes.borrow_mut().push((reg, value));
++        }
++    }
++    fn micros(&self) -> u64 {
++        self.time.get()
++    }
++    fn delay(&self, us: u64) {
++        self.time.set(self.time.get() + us);
++    }
++}
++
++fn image() -> Vec<u8> {
++    let mut data = vec![0; FIRMWARE_SIZE];
++    for (i, n) in [98320u32, 16, 65536, 32768].into_iter().enumerate() {
++        data[4 * i..4 * (i + 1)].copy_from_slice(&n.to_le_bytes());
++    }
++    data[16..20].copy_from_slice(&[1, 2, 3, 4]);
++    data[65552] = 9;
++    data[FIRMWARE_SIZE - 1] = 8;
++    data
++}
++
++impl Device {
++    fn reply(&self, op: u8, module: u8, data: &[u8]) {
++        let mut queue = self.rx.borrow_mut();
++        queue.extend([op, module]);
++        queue.extend((data.len() as u16).to_be_bytes());
++        queue.extend(data);
++    }
++    fn start(&self) -> Controller<&Self> {
++        self.alive.set(true);
++        self.reply(1, 10, &[1]);
++        let (tx, version) = Controller::boot(self, &image()).unwrap();
++        assert_eq!(version, 0x33220301);
++        assert_eq!(self.tx.take(), [1, 10, 0, 1, 1, 5, 1, 0, 5, 3, 0, 0, 0, 0]);
++        tx
++    }
++}
++
++#[test]
++fn validate_all_lengths_before_any_mmio() {
++    let bus = Device::default();
++    for index in [0, 4, 8, 12] {
++        let mut corrupt = image();
++        corrupt[index] ^= 0x80;
++        assert!(Controller::boot(&bus, &corrupt).is_err());
++    }
++    for len in [0, 15, 16, FIRMWARE_SIZE - 1] {
++        assert!(Controller::boot(&bus, &image()[..len]).is_err());
++    }
++    assert!(bus.writes.borrow().is_empty());
++}
++
++#[test]
++fn firmware_loading_and_standby_use_the_correct_memory_windows() {
++    let bus = Device::default();
++    let mut tx = bus.start();
++    let writes = bus.writes.take();
++    let reset = writes.iter().position(|w| *w == (0, 7)).unwrap();
++    assert_eq!(writes[reset + 1], (0x10000, 0x04030201));
++    assert_eq!(writes[reset + 16385], (0x20000, 9));
++    assert_eq!(writes[reset + 24576], (0x27ffc, 8 << 24));
++    assert_eq!(writes[reset + 24577], (0, 0));
++    bus.reply(1, 10, &[0]);
++    tx.standby().unwrap();
++    assert_eq!(bus.tx.take(), [1, 10, 0, 1, 0]);
++    drop(tx);
++    assert_eq!(bus.writes.take(), [(0, 1)]);
++}
++
++#[test]
++fn watchdog_fifo_and_partial_replies_are_bounded() {
++    let bus = Device::default();
++    assert!(Controller::boot(&bus, &image()).is_err());
++    assert_eq!(bus.time.get(), 1_000_000);
++    assert_eq!(bus.writes.take().last(), Some(&(0, 1)));
++    for full in [false, true] {
++        let bus = Device::default();
++        let mut tx = bus.start();
++        bus.busy.set(full);
++        bus.rx.borrow_mut().extend([17, 1, 0, 1]);
++        assert!(tx.host(false).is_err());
++        assert_eq!(bus.time.get(), 500_000);
++        let sent = bus.tx.take();
++        assert_eq!(sent.is_empty(), full);
++        assert!(tx.standby().is_err());
++        assert!(bus.tx.take().is_empty());
++    }
++}
++
++#[test]
++fn configure_only_two_lanes_and_swap_the_correct_pair() {
++    for reverse in [false, true] {
++        let bus = Device::default();
++        let mut tx = bus.start();
++        bus.reply(17, 1, &[1]);
++        tx.host(reverse).unwrap();
++        let mapping = if reverse { 0xe4 } else { 0x1b };
++        assert_eq!(
++            bus.tx.take(),
++            [
++                17, 1, 0, 0, 1, 1, 0, 8, 20, 18, 2, 3, 15, 0, mapping, 1, 6, 1, 0, 6, 0x28, 0x0c,
++                0, 0, 0, 3,
++            ]
++        );
++    }
++    let bus = Device::default();
++    let mut tx = bus.start();
++    bus.reply(17, 1, &[0]);
++    assert!(tx.host(false).is_err());
++    assert_eq!(bus.tx.take(), [17, 1, 0, 0]);
++}
++
++#[test]
++fn discard_malformed_headers_without_trusting_the_response_size() {
++    for header in [[3, 10, 0, 6], [17, 1, 0, 6], [3, 1, 255, 255]] {
++        let bus = Device::default();
++        let mut tx = bus.start();
++        bus.rx.borrow_mut().extend(header);
++        assert!(tx.dpcd::<1>(0).is_err());
++        assert_eq!(bus.time.get(), 0);
++        assert!(tx.standby().is_err());
++    }
++}
++
++#[test]
++fn aux_reply_must_match_address_length_edid_segment_and_checksum() {
++    let bus = Device::default();
++    let mut tx = bus.start();
++    assert!(tx.dpcd::<17>(0).is_err());
++    assert!(tx.dpcd::<2>(0xfffff).is_err());
++    assert!(bus.tx.take().is_empty());
++    bus.reply(3, 1, &[0, 1, 0, 2, 0, 1]);
++    assert_eq!(tx.dpcd::<1>(0x200).unwrap(), [1]);
++    assert_eq!(bus.tx.take(), [3, 1, 0, 5, 0, 1, 0, 2, 0]);
++    bus.reply(3, 1, &[0, 1, 0, 2, 1, 9]);
++    assert!(tx.dpcd::<1>(0x200).is_err());
++    let mut reply = [0u8; 130];
++    reply[0] = 128;
++    reply[3..9].fill(255);
++    reply[129] = 6;
++    bus.reply(2, 1, &reply);
++    assert!(tx.edid(0).is_ok());
++    bus.reply(2, 1, &reply);
++    assert!(tx.edid(2).is_err());
++    reply[129] = 0;
++    bus.reply(2, 1, &reply);
++    assert!(tx.edid(0).is_err());
++    assert!(bus.rx.borrow().is_empty());
++}
++
++#[test]
++fn training_requires_sink_alignment_and_an_intact_lease() {
++    for lanes in [1, 2, 4] {
++        let bus = Device::default();
++        let mut tx = bus.start();
++        bus.reply(10, 1, &[0, 4]);
++        bus.reply(10, 1, &[0, 8]);
++        bus.reply(11, 1, &[20, lanes, 0, 0, 0, 0, 0, 0, 0, 0]);
++        bus.reply(3, 1, &[0, 3, 0, 2, 2, 0x77, 0, 1]);
++        let result = tx.train(|| Ok(()));
++        if lanes == 4 {
++            assert!(result.is_err());
++        } else {
++            let link = Link {
++                symbol_khz: 540_000,
++                lanes,
++            };
++            assert_eq!(result.unwrap(), link);
++            bus.reply(3, 1, &[0, 3, 0, 2, 2, 7, 0, 0]);
++            assert!(tx.check_link(link).is_err());
++        }
++        assert_eq!(bus.time.get(), 40_000);
++    }
++    let bus = Device::default();
++    let mut tx = bus.start();
++    assert!(tx.train(|| Err("revoked".into())).is_err());
++    assert!(bus.tx.take().is_empty());
++    bus.reply(10, 1, &[0, 0x28]);
++    assert!(tx.train(|| Ok(())).is_err());
++    for _ in 0..25 {
++        bus.reply(10, 1, &[0, 0]);
++    }
++    assert!(tx.train(|| Ok(())).is_err());
++    assert_eq!(bus.time.get(), 520_000);
++}

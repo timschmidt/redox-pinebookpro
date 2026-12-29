@@ -2227,6 +2227,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rk3399-dpd"
+version = "0.1.0"
+dependencies = [
+ "common",
+ "sha2",
+]
+
+[[package]]
 name = "rk3399-gpud"
 version = "0.1.0"
 dependencies = [

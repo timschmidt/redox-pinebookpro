@@ -64,6 +64,7 @@ members = [
     "drivers/net/rk3399-wifid",
     "drivers/bluetooth/rk3399-btd",
     "drivers/storage/rk3399-spinord",
+    "drivers/graphics/rk3399-dpd",
     "drivers/graphics/rk3399-gpud",
 
     "drivers/redoxerd",

@@ -1,0 +1,9 @@
+[package]
+name = "rk3399-dpd"
+description = "Pinebook Pro Cadence DisplayPort transmitter driver"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+common = { path = "../../common" }
+sha2 = "0.8"

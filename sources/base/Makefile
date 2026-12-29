@@ -63,6 +63,8 @@ ifeq ($(TARGET),aarch64-unknown-redox)
 	DRIVERS_BINS += rk3399-spinord
 # RK3399 Mali-T860 GPU bring-up; init.d/12_rk3399-gpud.service parks it.
 	DRIVERS_BINS += rk3399-gpud
+# On-demand USB-C display driver. No automatic PD negotiation at boot.
+	DRIVERS_BINS += rk3399-dpd
 endif
 
 # For testing/benchmarking only

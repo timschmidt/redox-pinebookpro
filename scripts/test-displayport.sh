@@ -11,3 +11,5 @@ rustc --edition=2021 --test "$drivers/power/rk3399-powerd/tests/dptx.rs" -o "$sc
 "$scratch/dptx" "$@"
 rustc --edition=2018 --test "$drivers/usb/xhcid/tests/tcphy.rs" -o "$scratch/tcphy"
 "$scratch/tcphy" "$@"
+rustc --edition=2021 --test "$drivers/graphics/rk3399-dpd/tests/cadence.rs" -o "$scratch/cadence"
+"$scratch/cadence" "$@"

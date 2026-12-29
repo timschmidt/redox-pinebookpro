@@ -1,6 +1,6 @@
 {
   "base": "9aa20b1a39cdbc55b7db23a798ef16e97ea1a198",
-  "tree": "ac492bab04df505b0665031d8035c58016fad74a",
+  "tree": "18a86d078968dd15034d5b33b3b539d7522dc808",
   "patches": [
     {
       "file": "001-hwd-only-start-pcid-when-the-device-tree-has-an-ecam-pci-host.patch",
@@ -2090,6 +2090,12 @@
       "file": "343-powerd-dptx.patch",
       "source": [
         "1a681936c26bf14715d6aef15ae7ed6fd2b0b322"
+      ]
+    },
+    {
+      "file": "344-rk3399-display-probe.patch",
+      "source": [
+        "72309ee75e6ddf37fcfde23ecadaf99ab956465a"
       ]
     }
   ]

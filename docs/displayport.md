@@ -68,3 +68,46 @@ specifies the clocks, resets, domain and PHY references.
 
 The clock and HPD tests use simulated registers. Neither a live sink nor
 physical display output has been verified.
+
+## Probe a connected sink
+
+`rk3399-dpd` is a foreground Redox driver. The board does not start it
+at boot. Use the [protected source and assignment D procedure](usb-c.md#two-lane-mode-negotiation)
+first. Wait for `dp_state=configured`, `dp_pin=D` and `dp_hpd=1`.
+With the transmitter package installed, run one command at a time.
+
+```sh
+/usr/lib/drivers/rk3399-dpd --check-firmware
+/usr/lib/drivers/rk3399-dpd --probe
+/usr/lib/drivers/rk3399-dpd --train
+```
+
+The first command checks length, layout and SHA-256 without opening a
+device. Probe repeats those checks, acquires the power lease, loads the
+two memories, waits up to one second for firmware startup, then acquires
+the PHY. It reads the DPCD capabilities and checks the base EDID header
+and checksum. The log omits sink serial numbers. Training also requests
+clock recovery and channel equalization, accepts one or two lanes at RBR,
+HBR or HBR2 and checks the sink's lane status and interlane alignment.
+All three commands exit without changing panel output.
+
+A mailbox exchange uses a fixed reply buffer and a shared 500 ms deadline.
+A short or unexpected response ends the session. The client drops HPD,
+releases the PHY, puts responsive firmware into standby and resets the
+controller before releasing clocks. The
+[register definitions](https://github.com/torvalds/linux/blob/666539eecdf4db623f5e3c3e55cf9f2dfad24aa4/drivers/gpu/drm/rockchip/cdn-dp-reg.h)
+and [controller sequence](https://github.com/torvalds/linux/blob/666539eecdf4db623f5e3c3e55cf9f2dfad24aa4/drivers/gpu/drm/rockchip/cdn-dp-reg.c)
+describe the firmware interface.
+
+## Verification boundary
+
+```sh
+python3 scripts/test-redox-qemu.py --image "$IMAGE" --cpus 6 \
+  --displayport-test --output .build/dp-check
+```
+
+On QEMU virt this checks the real AArch64 binary and installed firmware,
+then requires `ENODEV` at the missing power service. A disposable copy
+of the clean minimal system with the driver and firmware passed. The
+host tests exercise the mailbox and lane logic using simulated replies.
+Neither test runs the firmware on an RK3399.

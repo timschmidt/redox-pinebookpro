@@ -16,6 +16,22 @@ selected_packages = recorder["selected_packages"]
 
 
 class BootReports(unittest.TestCase):
+    def test_transmitter_check_requires_firmware_and_absent_board_guard_in_order(self):
+        verified = runner["displayport_verified"]
+        success = [b"RK3399 DPTX firmware 3.1 verified",
+                   b"rk3399-dpd: open /scheme/power/displayport: No such device (os error 19)",
+                   b"PBP_NO_DPTX", b"PBP_SHELL_OK"]
+        def log(items):
+            return b"\n" + b"\n".join(items) + b"\n"
+
+        self.assertTrue(verified(log(success)))
+        self.assertFalse(verified(log(success).replace(b"No such device", b"Permission denied")))
+        for i in range(len(success)):
+            self.assertFalse(verified(log(success[:i] + success[i + 1:])))
+        self.assertFalse(verified(log(success[::-1])))
+        self.assertFalse(verified(log(success + [b"firmware_version=00000301"])))
+        self.assertFalse(verified(log(success + [b"UNHANDLED EXCEPTION"])))
+
     def test_split_package_uses_its_own_stage_in_the_parent_recipe(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

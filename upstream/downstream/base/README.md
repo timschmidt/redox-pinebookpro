@@ -348,6 +348,7 @@ Base `9aa20b1a39cdbc55b7db23a798ef16e97ea1a198`. [Replay manifest](series.json).
 | [341](341-xhcid-display-lease.patch) | Share Type-C PHY 0 with one display client (Codex) | 018b75e8a |
 | [342](342-powerd-register-mappings.patch) | Bound the lifetime of RK3399 register windows (Codex) | 144764260 |
 | [343](343-powerd-dptx.patch) | Control Cadence DisplayPort clocks through the power scheme (Codex) | 1a681936c |
+| [344](344-rk3399-display-probe.patch) | Probe the RK3399 transmitter and train the USB-C display link (Codex) | 72309ee75 |
 
 ### Review note for 298
 
@@ -884,3 +885,7 @@ Please review the page offset handling in the power driver. It can now acquire t
 ### Review note for 343
 
 Please review power/displayport and its ownership of CRU and GRF fields. The transmitter client is separate and does not run at boot. A powered-down or idle HDCP domain prevents access. No shared PLL is reprogrammed. The AArch64 driver builds and the simulated clock, HPD, PD and rollback tests pass. The real U-Boot DTB and a Linux tree with only the DP node enabled pass the provider checks. Physical clock and display operation remain unverified.
+
+### Review note for 344
+
+Please review the firmware ABI checks and separation from USB-C power policy. The driver is installed on AArch64 and runs only on explicit request. It needs the two preceding scheme interfaces and the separate rk3399-dptx-firmware recipe. Host register tests pass. The AArch64 binary validated the packaged firmware and stopped at the absent power service on six-CPU QEMU virt. Real hardware EDID and link training remain unverified.

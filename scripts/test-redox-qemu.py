@@ -297,6 +297,20 @@ def boot_failures(serial, yield_probe=False):
     return list(dict.fromkeys(errors))
 
 
+def displayport_verified(log):
+    """Require real guest output in order, before any transmitter access."""
+    markers = (b"\nRK3399 DPTX firmware 3.1 verified\n",
+               b"\nrk3399-dpd: open /scheme/power/displayport: No such device (os error 19)\n",
+               b"\nPBP_NO_DPTX\n", b"\nPBP_SHELL_OK\n")
+    start = 0
+    for marker in markers:
+        index = log.find(marker, start)
+        if index < 0:
+            return False
+        start = index + len(marker) - 1
+    return b"firmware_version=" not in log and b"UNHANDLED EXCEPTION" not in log
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--image", type=Path, default=ROOT / "redox/build/aarch64/minimal/harddrive.img")
@@ -347,6 +361,8 @@ def main():
                             help="first expect recovery on a test-only delayed-cpu-off kernel")
     probe.add_argument("--package-test", action="store_true",
                        help="read the installed package inventory using the guest's pkg command")
+    probe.add_argument("--displayport-test", action="store_true",
+                       help="verify the installed transmitter firmware and the missing-board guard")
     probe.add_argument("--compiler-test", action="store_true",
                        help="build and run C, C++ and offline Rust/C programs on the full system")
     probe.add_argument("--irq-test", action="store_true",
@@ -610,6 +626,10 @@ def boot(args, *, change=None):
                         if args.package_test:
                             prefix = (b"printf '%s_%s\\n' PBP PACKAGES && pkg --yes list && "
                                       b"printf '%s_%s\\n' PBP PACKAGES_END && ")
+                        if args.displayport_test:
+                            driver = b"/usr/lib/drivers/rk3399-dpd"
+                            prefix = (driver + b" --check-firmware && " + driver
+                                      + b" --probe || printf '%s_%s\\n' PBP NO_DPTX && ")
                         if args.compiler_test:
                             prefix = toolchain
                         if args.nvme_access:
@@ -732,6 +752,8 @@ def boot(args, *, change=None):
     packages = package_inventory(clean) if args.package_test else None
     if args.package_test and packages is None:
         limitations.append("Missing or incomplete guest package inventory.")
+    if args.displayport_test and not displayport_verified(clean):
+        limitations.append("Expected verified firmware and rejection at the missing power lease on QEMU.")
     if args.compiler_test and not toolchain_verified(clean):
         limitations.append("Missing or out-of-order C, C++ or Cargo build and execution evidence.")
     slot_result = None
@@ -778,6 +800,7 @@ def boot(args, *, change=None):
                  "secondary NVMe namespace checks and healthy root isolation" if args.nvme_probe else
                  "two CPU park/restart cycles, resume count, uname and timed sleep" if args.park_test else
                  "installed package list, uname and timed sleep" if args.package_test else
+                 "transmitter firmware and rejection on a non-RK3399 guest" if args.displayport_test else
                  "native C, C++ exceptions, offline Cargo with C library" if args.compiler_test else
                  "A/B disk selection, slot status, uname and timed sleep" if args.slot_test else
                  f"slot {change.label} and scheduling the trial" if change else
@@ -788,6 +811,7 @@ def boot(args, *, change=None):
         "serial_login_and_sleep_verified": success and not args.yield_probe,
         "userspace_yield_probe_verified": success and args.yield_probe,
         "runtime_probe_verified": success and args.runtime_probe,
+        "displayport_guard_verified": success and args.displayport_test,
         "compiler_probe_verified": success and args.compiler_test,
         "compiler_script_sha256": toolchain_sha256,
         "shared_irqs_verified": list(irq.IDS) if success and args.irq_test else [],
