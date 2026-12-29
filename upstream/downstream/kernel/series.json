@@ -1,6 +1,6 @@
 {
   "base": "8f0e965e99856fc6215294663fa1a9d1018a7eb2",
-  "tree": "a0264cdf5b65646ec88442bf1feaae45aa906310",
+  "tree": "78d88fb4f106d5b941f44cecf9b9f12ecd60ad8b",
   "patches": [
     {
       "file": "001-cpu-discovery-boot-interrupts-and-time.patch",
@@ -655,6 +655,12 @@
       "file": "109-suspend-partial-return.patch",
       "source": [
         "80b252c004b56fdcc489bfd52d874189a7be0d83"
+      ]
+    },
+    {
+      "file": "110-park-ipi-admission.patch",
+      "source": [
+        "1200bccb775052f410b6d3ef5ab3003c0c18f624"
       ]
     }
   ]

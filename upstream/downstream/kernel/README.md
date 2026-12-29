@@ -114,6 +114,7 @@ Base `8f0e965e99856fc6215294663fa1a9d1018a7eb2`. [Replay manifest](series.json).
 | [107](107-aarch64-high-irq-stats.patch) | Include high GIC interrupts in kernel CPU and system totals (Codex) | 8b14c332d |
 | [108](108-irq-controller-dirs.patch) | Open listed IRQ controller directories by full phandle (Codex) | 468b75cc5 |
 | [109](109-suspend-partial-return.patch) | Report CPU and local interrupt restore failures (Codex) | 80b252c00 |
+| [110](110-park-ipi-admission.patch) | Close admission on a missed CPU park request (Codex) | 1200bccb7 |
 
 ### Review note for 100
 
@@ -247,3 +248,18 @@ Two park-test cycles restored five of five secondary CPUs each time on
 both QEMU virt GICv3 with DT and GICv2 with ACPI. The system resume
 counter remained zero. System power-down and physical restart failures
 still need hardware testing. See the separate powerd companion.
+
+### Review note for 110
+
+A delayed park IPI could previously race the BSP's recovery pass and
+power a CPU off after the BSP had already decided it was still on.
+Please review this per-CPU rendezvous. The BSP either grants all
+arrivals permission to call CPU_OFF or cancels the entire round. A
+handler that has already arrived releases its own slot. The next
+request refuses to start while any such handler remains outstanding.
+
+Host tests cover early, late and duplicate arrivals. Both six-CPU
+QEMU guests passed normal cycles and a separate kernel that withheld
+CPU 1's first response. The latter returned EBUSY before CPU_OFF,
+then completed two cycles. This covers a late interrupt. A firmware
+call that stalls after the grant needs separate recovery handling.

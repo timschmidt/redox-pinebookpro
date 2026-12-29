@@ -26,7 +26,9 @@ use syscall::{
     Result,
 };
 
+mod park;
 mod request;
+use park::Park;
 use request::Request;
 
 use crate::{
@@ -34,7 +36,7 @@ use crate::{
         cpu::{boot, registers::control_regs},
         hangdiag, psci,
     },
-    cpu_set::LogicalCpuId,
+    cpu_set::{LogicalCpuId, MAX_CPU_COUNT},
     percpu::PercpuBlock,
     sync::CleanLockToken,
 };
@@ -280,7 +282,12 @@ pub fn resume_count(_token: &mut CleanLockToken) -> Result<Vec<u8>> {
     Ok(format!("{}\n", RESUME_COUNT.load(Ordering::Acquire)).into_bytes())
 }
 
-static PARK_REQUESTED: AtomicBool = AtomicBool::new(false);
+static PARK: [Park; MAX_CPU_COUNT as usize] = [const { Park::new() }; MAX_CPU_COUNT as usize];
+
+fn park(cpu: LogicalCpuId) -> &'static Park {
+    &PARK[cpu.get() as usize]
+}
+
 static SUSPENDING: AtomicBool = AtomicBool::new(false);
 static PARKED: AtomicUsize = AtomicUsize::new(0);
 static RESUMED: AtomicUsize = AtomicUsize::new(0);
@@ -301,7 +308,10 @@ fn stage(n: usize) {
 
 /// Park IPI: power this CPU off until the initiator turns it back on.
 pub(crate) fn park_this_cpu(token: &mut CleanLockToken) {
-    if !PARK_REQUESTED.load(Ordering::Acquire) {
+    let Some(arrival) = park(PercpuBlock::current().cpu_id).arrive() else {
+        return;
+    };
+    if !arrival.committed() {
         return;
     }
     stage(1);
@@ -316,6 +326,7 @@ pub(crate) fn park_this_cpu(token: &mut CleanLockToken) {
     }
     stage(4);
     RESUMED.fetch_add(1, Ordering::AcqRel);
+    drop(arrival);
     crate::context::switch::drain_ipi_context_wakeups(token);
 }
 
@@ -360,8 +371,7 @@ fn unpark(cpus: &[(LogicalCpuId, u64)]) -> usize {
             Err(_) => slot.store(999, Ordering::Relaxed),
         }
     }
-    let expected = PARKED.load(Ordering::Acquire);
-    wait_until(2000, || RESUMED.load(Ordering::Acquire) >= expected);
+    wait_until(2000, || cpus.iter().all(|&(cpu, _)| park(cpu).idle()));
     started
 }
 
@@ -423,6 +433,9 @@ fn suspend_on_bsp(park_test: bool, token: &mut CleanLockToken) -> Result<usize> 
             Ok((cpu, mpidr))
         })
         .collect::<Result<_>>()?;
+    if !others.iter().all(|&(cpu, _)| park(cpu).idle()) {
+        return Err(Error::new(EBUSY));
+    }
     info!("suspend: on CPU {}, parking {} CPUs", me, others.len());
 
     let daif: u64;
@@ -431,8 +444,26 @@ fn suspend_on_bsp(park_test: bool, token: &mut CleanLockToken) -> Result<usize> 
     RESUMED.store(0, Ordering::Release);
     PARK_FAILED.store(0, Ordering::Release);
     LOCAL_FAILED.store(false, Ordering::Release);
-    PARK_REQUESTED.store(true, Ordering::Release);
+    for &(cpu, _) in &others {
+        park(cpu).request();
+    }
     crate::ipi::ipi(crate::ipi::IpiKind::Park, crate::ipi::IpiTarget::Other);
+
+    // A missed IPI must abort the whole round before *any* CPU powers
+    // down. Otherwise a late handler can pass the request flag and turn
+    // itself off after the BSP already decided it was still running.
+    if !wait_until(1000, || others.iter().all(|&(cpu, _)| park(cpu).ready())) {
+        for &(cpu, _) in &others {
+            park(cpu).cancel();
+        }
+        wait_until(1000, || others.iter().all(|&(cpu, _)| park(cpu).idle()));
+        unsafe { asm!("msr daif, {}", in(reg) daif, options(nomem, nostack)) };
+        warn!("suspend: park IPI timeout, cancelled before CPU_OFF");
+        return Err(Error::new(EBUSY));
+    }
+    for &(cpu, _) in &others {
+        park(cpu).commit();
+    }
 
     let all_off = wait_until(1000, || {
         PARKED.load(Ordering::Acquire) == others.len()
@@ -465,7 +496,6 @@ fn suspend_on_bsp(park_test: bool, token: &mut CleanLockToken) -> Result<usize> 
             outcome = Err(Error::new(EIO));
         }
     }
-    PARK_REQUESTED.store(false, Ordering::Release);
     let restarted = unpark(&others);
     unsafe { asm!("msr daif, {}", in(reg) daif, options(nomem, nostack)) };
 

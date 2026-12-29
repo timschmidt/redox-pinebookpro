@@ -1,0 +1,239 @@
+diff --git a/src/arch/aarch64/suspend.rs b/src/arch/aarch64/suspend.rs
+index 9e243789ccc039cdc65590b8bd0195a149f45f64..0fecd45587c5a3e6c7f3fa2f88b38ecb23f69669 100644
+--- a/src/arch/aarch64/suspend.rs
++++ b/src/arch/aarch64/suspend.rs
+@@ -26,7 +26,9 @@ use syscall::{
+     Result,
+ };
+ 
++mod park;
+ mod request;
++use park::Park;
+ use request::Request;
+ 
+ use crate::{
+@@ -34,7 +36,7 @@ use crate::{
+         cpu::{boot, registers::control_regs},
+         hangdiag, psci,
+     },
+-    cpu_set::LogicalCpuId,
++    cpu_set::{LogicalCpuId, MAX_CPU_COUNT},
+     percpu::PercpuBlock,
+     sync::CleanLockToken,
+ };
+@@ -280,7 +282,12 @@ pub fn resume_count(_token: &mut CleanLockToken) -> Result<Vec<u8>> {
+     Ok(format!("{}\n", RESUME_COUNT.load(Ordering::Acquire)).into_bytes())
+ }
+ 
+-static PARK_REQUESTED: AtomicBool = AtomicBool::new(false);
++static PARK: [Park; MAX_CPU_COUNT as usize] = [const { Park::new() }; MAX_CPU_COUNT as usize];
++
++fn park(cpu: LogicalCpuId) -> &'static Park {
++    &PARK[cpu.get() as usize]
++}
++
+ static SUSPENDING: AtomicBool = AtomicBool::new(false);
+ static PARKED: AtomicUsize = AtomicUsize::new(0);
+ static RESUMED: AtomicUsize = AtomicUsize::new(0);
+@@ -301,7 +308,10 @@ fn stage(n: usize) {
+ 
+ /// Park IPI: power this CPU off until the initiator turns it back on.
+ pub(crate) fn park_this_cpu(token: &mut CleanLockToken) {
+-    if !PARK_REQUESTED.load(Ordering::Acquire) {
++    let Some(arrival) = park(PercpuBlock::current().cpu_id).arrive() else {
++        return;
++    };
++    if !arrival.committed() {
+         return;
+     }
+     stage(1);
+@@ -316,6 +326,7 @@ pub(crate) fn park_this_cpu(token: &mut CleanLockToken) {
+     }
+     stage(4);
+     RESUMED.fetch_add(1, Ordering::AcqRel);
++    drop(arrival);
+     crate::context::switch::drain_ipi_context_wakeups(token);
+ }
+ 
+@@ -360,8 +371,7 @@ fn unpark(cpus: &[(LogicalCpuId, u64)]) -> usize {
+             Err(_) => slot.store(999, Ordering::Relaxed),
+         }
+     }
+-    let expected = PARKED.load(Ordering::Acquire);
+-    wait_until(2000, || RESUMED.load(Ordering::Acquire) >= expected);
++    wait_until(2000, || cpus.iter().all(|&(cpu, _)| park(cpu).idle()));
+     started
+ }
+ 
+@@ -423,6 +433,9 @@ fn suspend_on_bsp(park_test: bool, token: &mut CleanLockToken) -> Result<usize>
+             Ok((cpu, mpidr))
+         })
+         .collect::<Result<_>>()?;
++    if !others.iter().all(|&(cpu, _)| park(cpu).idle()) {
++        return Err(Error::new(EBUSY));
++    }
+     info!("suspend: on CPU {}, parking {} CPUs", me, others.len());
+ 
+     let daif: u64;
+@@ -431,9 +444,27 @@ fn suspend_on_bsp(park_test: bool, token: &mut CleanLockToken) -> Result<usize>
+     RESUMED.store(0, Ordering::Release);
+     PARK_FAILED.store(0, Ordering::Release);
+     LOCAL_FAILED.store(false, Ordering::Release);
+-    PARK_REQUESTED.store(true, Ordering::Release);
++    for &(cpu, _) in &others {
++        park(cpu).request();
++    }
+     crate::ipi::ipi(crate::ipi::IpiKind::Park, crate::ipi::IpiTarget::Other);
+ 
++    // A missed IPI must abort the whole round before *any* CPU powers
++    // down. Otherwise a late handler can pass the request flag and turn
++    // itself off after the BSP already decided it was still running.
++    if !wait_until(1000, || others.iter().all(|&(cpu, _)| park(cpu).ready())) {
++        for &(cpu, _) in &others {
++            park(cpu).cancel();
++        }
++        wait_until(1000, || others.iter().all(|&(cpu, _)| park(cpu).idle()));
++        unsafe { asm!("msr daif, {}", in(reg) daif, options(nomem, nostack)) };
++        warn!("suspend: park IPI timeout, cancelled before CPU_OFF");
++        return Err(Error::new(EBUSY));
++    }
++    for &(cpu, _) in &others {
++        park(cpu).commit();
++    }
++
+     let all_off = wait_until(1000, || {
+         PARKED.load(Ordering::Acquire) == others.len()
+             && others
+@@ -465,7 +496,6 @@ fn suspend_on_bsp(park_test: bool, token: &mut CleanLockToken) -> Result<usize>
+             outcome = Err(Error::new(EIO));
+         }
+     }
+-    PARK_REQUESTED.store(false, Ordering::Release);
+     let restarted = unpark(&others);
+     unsafe { asm!("msr daif, {}", in(reg) daif, options(nomem, nostack)) };
+ 
+diff --git a/src/arch/aarch64/suspend/park.rs b/src/arch/aarch64/suspend/park.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..fdd81c8afb7db99746787769c88e0ef0a2545a23
+--- /dev/null
++++ b/src/arch/aarch64/suspend/park.rs
+@@ -0,0 +1,119 @@
++//! One rendezvous per secondary. An IPI may arrive long after the BSP
++//! timed out. No CPU may call CPU_OFF until every handler has arrived.
++
++use core::sync::atomic::{AtomicU8, Ordering};
++
++const IDLE: u8 = 0;
++const REQUESTED: u8 = 1;
++const READY: u8 = 2;
++const COMMITTED: u8 = 3;
++const CANCELLED: u8 = 4;
++
++pub(super) struct Park(AtomicU8);
++
++impl Park {
++    pub(super) const fn new() -> Self {
++        Self(AtomicU8::new(IDLE))
++    }
++
++    pub(super) fn idle(&self) -> bool {
++        self.0.load(Ordering::Acquire) == IDLE
++    }
++
++    // The BSP is the only requester. It checks all CPUs are idle before
++    // issuing any requests, including after an earlier failed restart.
++    pub(super) fn request(&self) {
++        self.0.store(REQUESTED, Ordering::Release);
++    }
++
++    pub(super) fn ready(&self) -> bool {
++        self.0.load(Ordering::Acquire) == READY
++    }
++
++    // Called only once all CPUs are ready. READY is stable until the
++    // BSP commits or cancels.
++    pub(super) fn commit(&self) {
++        self.0.store(COMMITTED, Ordering::Release);
++    }
++
++    pub(super) fn cancel(&self) {
++        // Close admission atomically. A handler that already arrived
++        // owns the transition back to IDLE, even on cancellation.
++        if self
++            .0
++            .compare_exchange(REQUESTED, IDLE, Ordering::AcqRel, Ordering::Acquire)
++            == Err(READY)
++        {
++            self.0.store(CANCELLED, Ordering::Release);
++        }
++    }
++
++    pub(super) fn arrive(&self) -> Option<Arrival<'_>> {
++        self.0
++            .compare_exchange(REQUESTED, READY, Ordering::AcqRel, Ordering::Acquire)
++            .ok()?;
++        Some(Arrival(&self.0))
++    }
++}
++
++pub(super) struct Arrival<'a>(&'a AtomicU8);
++
++impl Arrival<'_> {
++    pub(super) fn committed(&self) -> bool {
++        loop {
++            match self.0.load(Ordering::Acquire) {
++                READY => core::hint::spin_loop(),
++                COMMITTED => return true,
++                _ => return false,
++            }
++        }
++    }
++}
++
++impl Drop for Arrival<'_> {
++    fn drop(&mut self) {
++        self.0.store(IDLE, Ordering::Release);
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn timeout_closes_admission_before_or_after_an_ipi() {
++        let early = Park::new();
++        let late = Park::new();
++        early.request();
++        late.request();
++        let arrival = early.arrive().unwrap();
++        assert!(early.ready());
++        assert!(!late.ready());
++        early.cancel();
++        late.cancel();
++        assert!(!arrival.committed());
++        assert!(!early.idle());
++        assert!(late.arrive().is_none());
++        assert!(late.idle());
++        drop(arrival);
++        assert!(early.idle());
++    }
++
++    #[test]
++    fn each_round_requires_a_fresh_request_and_acknowledgement() {
++        let cpu = Park::new();
++        for _ in 0..3 {
++            assert!(cpu.idle());
++            assert!(cpu.arrive().is_none());
++            cpu.request();
++            let arrival = cpu.arrive().unwrap();
++            assert!(cpu.arrive().is_none());
++            assert!(cpu.ready());
++            cpu.commit();
++            assert!(arrival.committed());
++            assert!(!cpu.idle());
++            assert!(cpu.arrive().is_none());
++            drop(arrival);
++        }
++    }
++}
