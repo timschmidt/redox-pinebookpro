@@ -29,3 +29,20 @@ Base `581378a4d6f4e2750478c1d010a65cdaca24cf03`. [Replay manifest](series.json).
 | [22](022-fifo-identity.patch) | fifo-identity | 63efaddb5 |
 | [23](023-dir-mtime.patch) | dir-mtime | 88ae0a696 |
 | [24](024-creat-dir-eisdir.patch) | creat-dir-eisdir | 50672115f |
+| [25](025-reformat-header-ring.patch) | Invalidate old headers when formatting a reused disk (Codex) | 218bb17e1 |
+
+### Review note for 25
+
+Please review the reformat case in FileSystem::create_reserved. The
+ring scan on reopen compares generations. Old slots can win even
+after cloning a whole new root. An AArch64 update left 118 headers
+from the new copy and 138 from the previous system. The reader picked
+the old UUID and the copy failed to open. Invalidate the other slots
+before writing generation zero and report a short write as EIO.
+
+This diff applies independently to 581378a4 as well as after 1–24.
+The new DiskMemory test reproduced the wrong UUID before the fix.
+It checks a plain disk and a reserved prefix. All 39 library tests
+passed on the original revision plus this patch. With 1–25, 49 passed
+and one was ignored. The standalone slot manager pins the older
+library, so its matching compatibility change has a separate review.

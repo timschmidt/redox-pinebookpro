@@ -1,6 +1,6 @@
 {
   "base": "581378a4d6f4e2750478c1d010a65cdaca24cf03",
-  "tree": "bd0bfe8ead9b39889b23dc1d9e865cf8ac6d94cd",
+  "tree": "34106768b021e3063df23e2f84297761a9f825d8",
   "patches": [
     {
       "file": "001-unmount-on-sigterm.patch",
@@ -144,6 +144,12 @@
       "file": "024-creat-dir-eisdir.patch",
       "source": [
         "50672115f37d3f353c86de7725515cc80f466ae0"
+      ]
+    },
+    {
+      "file": "025-reformat-header-ring.patch",
+      "source": [
+        "218bb17e1f6133702c36d9dd9aa2c812ec91a97c"
       ]
     }
   ]

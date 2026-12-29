@@ -71,6 +71,9 @@ patches = [
     # open(dir, O_CREAT) without O_DIRECTORY is EISDIR, as on Linux (it
     # opened the directory).
     "creat-dir-eisdir.patch",
+    # A reused partition can still have higher-generation headers from
+    # its old filesystem. Invalidate those before publishing the new one.
+    "reformat-header-ring.patch",
 ]
 
 # Host and target share a checkout. Let Cookbook reset the new file

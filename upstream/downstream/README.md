@@ -47,8 +47,10 @@ not a mail client.
   matched the local patched build byte for byte. The 0.12.0 redox-scheme
   change is applied separately by the recipe. The host RedoxFS library
   suite overflowed its default debug test stack. With
-  `RUST_MIN_STACK=33554432 cargo test --locked --lib`, 48 tests passed
-  and one was ignored. This does not exercise the Redox mount service.
+  `RUST_MIN_STACK=33554432 cargo test --locked --lib`, 49 tests passed
+  and one was ignored. Patch 25 also passed all 39 tests on 581378a4
+  alone. The new reformat test failed there before applying the patch.
+  These tests do not exercise the Redox mount service.
 * GitLab had advanced beyond the recorded kernel, bootloader, base,
   relibc and build-system bases when checked. Replay verifies the recorded
   tree, not compatibility with later upstream history. No per-patch boot

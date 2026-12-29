@@ -1,0 +1,55 @@
+diff --git a/src/filesystem.rs b/src/filesystem.rs
+index 1b44b41a4b08024aa83c10f3d41ddc192528016f..63696b10b1d8639814d460cee4ff3634d90f4ce4 100644
+--- a/src/filesystem.rs
++++ b/src/filesystem.rs
+@@ -183,4 +183,14 @@ impl<D: Disk> FileSystem<D> {
+         };
+
++        // A reused disk can still contain a valid header with a higher
++        // generation than the new filesystem. Readers scan the entire
++        // ring, so invalidate those slots before publishing generation 0.
++        let empty = [0; BLOCK_SIZE as usize];
++        for i in 1..HEADER_RING {
++            if unsafe { fs.disk.write_at(fs.block + i, &empty).await? } != empty.len() {
++                return Err(Error::new(syscall::error::EIO));
++            }
++        }
++
+         // Write header generation zero
+         let count = unsafe { fs.disk.write_at(fs.block, &fs.header).await? };
+diff --git a/src/tests.rs b/src/tests.rs
+index ad250075ef6ec4eb6f86b782cd438fdab5bcf7f8..3835059563aeb4470b80def598497389170e5109 100644
+--- a/src/tests.rs
++++ b/src/tests.rs
+@@ -12,4 +12,31 @@ use std::{fs, time};
+ static IMAGE_SEQ: AtomicUsize = AtomicUsize::new(0);
+
++#[pollster::test]
++async fn reformat_does_not_reopen_the_previous_filesystem() {
++    for reserved in [&b""[..], &b"boot"[..]] {
++        let disk = crate::DiskMemory::new(8 * 1024 * 1024);
++        let mut old = FileSystem::create_reserved(disk, None, reserved, 1, 0)
++            .await
++            .unwrap();
++        old.tx(async |tx| {
++            tx.create_node(TreePtr::root(), "old", Node::MODE_FILE, 1, 0)
++                .await?;
++            Ok(())
++        })
++        .await
++        .unwrap();
++        let generation = old.header.generation();
++        let new = FileSystem::create_reserved(old.disk, None, reserved, 2, 0)
++            .await
++            .unwrap();
++        assert!(generation > new.header.generation());
++        let id = new.header.uuid();
++        let reopened = FileSystem::open(new.disk, None, Some(new.block), false)
++            .await
++            .unwrap();
++        assert_eq!(reopened.header.uuid(), id);
++    }
++}
++
+ async fn with_redoxfs<T, F>(callback: F) -> T
+ where
