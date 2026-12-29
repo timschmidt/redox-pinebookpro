@@ -317,6 +317,7 @@ Base `9aa20b1a39cdbc55b7db23a798ef16e97ea1a198`. [Replay manifest](series.json).
 | [310](310-typec-sink-policy.patch) | Validate the connector and report USB-C current limits (Codex) | 86617b425 |
 | [311](311-rk3399-fusb302-pd-sink.patch) | Add an opt-in 5 V USB PD sink with a simulated FUSB302B (Codex) | 7a4b0f982 |
 | [312](312-slot-boot-disk.patch) | Match the A/B boot disk when two media are present (Codex) | d570a6c04 |
+| [313](313-slot-migration-bounds.patch) | Validate A/B migration layout before overwriting a partition (Codex) | 66bed299f |
 
 ### Review note for 298
 
@@ -517,3 +518,16 @@ malformed tags and preserving overrides at migration. With two
 NVMe disks in AArch64 QEMU, a trial on the second disk confirmed B
 and an explicit mark-good on the first disk was refused. Migration
 on physical hardware has not been exercised with this change.
+
+### Review note for 313
+
+Please review the checks for interrupted migrations. A third Linux
+filesystem partition alone was enough for the old code to treat it
+as an unfinished slot B. This patch checks both names, adjacency
+and the expected end, and validates the GPT bounds before writing.
+
+Nine native redox-slot tests passed. On an AArch64 QEMU scratch
+disk, I stopped the guest after the GPT rewrite. The next initfs
+recognized the pair, completed the clone and preserved an unrelated
+ESP override. The copied filesystem booted and confirmed itself.
+The experiment did not modify any physical media.

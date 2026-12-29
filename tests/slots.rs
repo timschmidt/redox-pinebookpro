@@ -5,6 +5,8 @@ extern crate alloc;
 
 #[path = "../sources/bootloader/src/slot.rs"]
 mod firmware;
+#[path = "../sources/base/redox-slot/src/gpt.rs"]
+mod gpt;
 #[path = "../sources/base/redox-slot/src/identity.rs"]
 mod identity;
 #[path = "../sources/base/redox-slot/src/state.rs"]

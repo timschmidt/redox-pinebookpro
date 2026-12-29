@@ -3,6 +3,7 @@
 use std::io::{self, Read, Seek, SeekFrom, Write};
 
 pub const SECTOR: u64 = 512;
+pub const MIB_SECTORS: u64 = (1 << 20) / SECTOR;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
@@ -101,6 +102,12 @@ fn invalid(msg: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.to_string())
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum Migration {
+    Split,
+    Resume,
+}
+
 impl Gpt {
     pub fn read<D: Read + Seek>(disk: &mut D) -> io::Result<Self> {
         let mut header = vec![0u8; SECTOR as usize];
@@ -121,8 +128,26 @@ impl Gpt {
         let entries_lba = le64(&header[72..]);
         let count = le32(&header[80..]) as usize;
         let entry_size = le32(&header[84..]) as usize;
-        if entry_size < 128 || count == 0 || count > 1024 {
+        if !(128..=4096).contains(&entry_size)
+            || !entry_size.is_power_of_two()
+            || count == 0
+            || count > 1024
+        {
             return Err(invalid("unsupported GPT entry layout"));
+        }
+        let sectors = disk.seek(SeekFrom::End(0))? / SECTOR;
+        let table_sectors = ((count * entry_size) as u64).div_ceil(SECTOR);
+        let first_usable = le64(&header[40..]);
+        let last_usable = le64(&header[48..]);
+        let backup_lba = le64(&header[32..]);
+        if le64(&header[24..]) != 1
+            || entries_lba < 2
+            || backup_lba >= sectors
+            || first_usable > last_usable
+            || last_usable >= backup_lba.saturating_sub(table_sectors)
+            || entries_lba > first_usable.saturating_sub(table_sectors)
+        {
+            return Err(invalid("invalid GPT metadata ranges"));
         }
         let mut raw = vec![0u8; count * entry_size];
         disk.seek(SeekFrom::Start(entries_lba * SECTOR))?;
@@ -130,18 +155,65 @@ impl Gpt {
         if crc32(&raw) != le32(&header[88..]) {
             return Err(invalid("GPT entry checksum mismatch"));
         }
-        Ok(Gpt {
-            last_usable: le64(&header[48..]),
-            backup_lba: le64(&header[32..]),
+        let gpt = Gpt {
+            last_usable,
+            backup_lba,
             entries_lba,
             entry_size,
             entries: raw.chunks(entry_size).map(Entry::parse).collect(),
             header,
-        })
+        };
+        gpt.validate_entries()?;
+        Ok(gpt)
+    }
+
+    fn validate_entries(&self) -> io::Result<()> {
+        let mut used: Vec<_> = self.entries.iter().filter(|e| e.is_used()).collect();
+        used.sort_unstable_by_key(|e| e.first_lba);
+        let mut next = le64(&self.header[40..]);
+        for e in used {
+            if e.first_lba < next || e.last_lba < e.first_lba || e.last_lba > self.last_usable {
+                return Err(invalid("overlapping or out-of-range GPT partitions"));
+            }
+            next = e.last_lba + 1;
+        }
+        Ok(())
+    }
+
+    /// A third partition of the same type could be unrelated user data.
+    /// Resume only the contiguous, named layout written by this tool.
+    pub fn migration(&self) -> io::Result<Migration> {
+        let [esp, a, b, rest @ ..] = self.entries.as_slice() else {
+            return Err(invalid("GPT has no room for slot B"));
+        };
+        if self.entry_size != 128
+            || esp.type_guid != ESP_TYPE
+            || !a.is_used()
+            || esp.last_lba >= a.first_lba
+            || rest.iter().any(Entry::is_used)
+        {
+            return Err(invalid("unsupported migration layout"));
+        }
+        if !b.is_used() {
+            return Ok(Migration::Split);
+        }
+        if a.name == "REDOX_A"
+            && b.name == "REDOX_B"
+            && b.type_guid == a.type_guid
+            && b.first_lba == a.last_lba + 1
+            && b.last_lba + 1 == (self.last_usable + 1) / MIB_SECTORS * MIB_SECTORS
+        {
+            Ok(Migration::Resume)
+        } else {
+            Err(invalid(
+                "partition 3 does not match an interrupted migration",
+            ))
+        }
     }
 
     /// Write the entries and both headers (backup first, then primary).
     pub fn write<D: Write + Seek>(&self, disk: &mut D) -> io::Result<()> {
+        self.validate_entries()?;
         let mut raw = vec![0u8; self.entries.len() * self.entry_size];
         for (e, b) in self.entries.iter().zip(raw.chunks_mut(self.entry_size)) {
             e.write(&mut b[..128]);
@@ -184,9 +256,90 @@ pub const ESP_TYPE: [u8; 16] = [
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Cursor;
+
+    fn partition(name: &str, start: u64, end: u64) -> Entry {
+        Entry {
+            type_guid: if name == "EFI" { ESP_TYPE } else { [1; 16] },
+            unique_guid: u128::from(start).to_le_bytes(),
+            first_lba: start,
+            last_lba: end,
+            attributes: 0,
+            name: name.into(),
+        }
+    }
+
+    fn table() -> Gpt {
+        let mut header = vec![0; 512];
+        header[..8].copy_from_slice(b"EFI PART");
+        header[12..16].copy_from_slice(&92_u32.to_le_bytes());
+        header[40..48].copy_from_slice(&34_u64.to_le_bytes());
+        header[48..56].copy_from_slice(&8158_u64.to_le_bytes());
+        header[80..84].copy_from_slice(&4_u32.to_le_bytes());
+        header[84..88].copy_from_slice(&128_u32.to_le_bytes());
+        Gpt {
+            header,
+            last_usable: 8158,
+            backup_lba: 8191,
+            entries_lba: 2,
+            entry_size: 128,
+            entries: vec![
+                partition("EFI", 34, 2047),
+                partition("REDOX_A", 2048, 4095),
+                partition("REDOX_B", 4096, 6143),
+                Entry::parse(&[0; 128]),
+            ],
+        }
+    }
 
     #[test]
     fn crc32_check_value() {
         assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+    }
+
+    #[test]
+    fn resume_only_a_matching_pair_of_slots() {
+        let gpt = table();
+        assert_eq!(gpt.migration().unwrap(), Migration::Resume);
+        for b in [
+            partition("DATA", 4096, 6143),
+            partition("REDOX_B", 4097, 6143),
+            partition("REDOX_B", 4096, 6142),
+        ] {
+            let mut disk = gpt.clone();
+            disk.entries[2] = b;
+            assert!(disk.migration().is_err());
+        }
+        let mut disk = gpt.clone();
+        disk.entries[2] = disk.entries[3].clone();
+        assert_eq!(disk.migration().unwrap(), Migration::Split);
+        disk.entries[3] = partition("DATA", 7000, 8000);
+        assert!(disk.migration().is_err());
+        disk.entries.truncate(2);
+        assert!(disk.migration().is_err());
+    }
+
+    #[test]
+    fn validate_before_writing_either_copy() {
+        for (start, end) in [(2047, 4095), (2048, 1024), (2048, 4096), (2048, 8159)] {
+            let mut disk = Cursor::new(Vec::new());
+            let mut gpt = table();
+            gpt.entries[1] = partition("REDOX_A", start, end);
+            assert!(gpt.write(&mut disk).is_err());
+            assert!(disk.into_inner().is_empty());
+        }
+    }
+
+    #[test]
+    fn round_trip_then_reject_truncated_disk_and_misplaced_table() {
+        let mut disk = Cursor::new(Vec::new());
+        let mut gpt = table();
+        gpt.write(&mut disk).unwrap();
+        assert_eq!(Gpt::read(&mut disk).unwrap().entries, gpt.entries);
+        disk.get_mut().truncate(8191 * 512);
+        assert!(Gpt::read(&mut disk).is_err());
+        gpt.entries_lba = 34;
+        gpt.write(&mut disk).unwrap();
+        assert!(Gpt::read(&mut disk).is_err());
     }
 }

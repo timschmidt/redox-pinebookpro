@@ -34,7 +34,7 @@ use std::time::Instant;
 use redoxfs::{BLOCK_SIZE, BlockAddr, BlockMeta, FileSystem, HEADER_RING, Header};
 
 use crate::esp::Esp;
-use crate::gpt::{Gpt, SECTOR};
+use crate::gpt::{Gpt, MIB_SECTORS, Migration, SECTOR};
 use crate::part::Part;
 use crate::state::{Slot, SlotState};
 
@@ -714,8 +714,6 @@ fn part_at(whole: &Part, e: &gpt::Entry) -> Result<Part> {
         .map_err(|e| e.to_string())
 }
 
-const MIB_SECTORS: u64 = (1 << 20) / SECTOR;
-
 fn migrate(disk: Option<PathBuf>, args: &[String]) -> Result<()> {
     let mut dry = args.iter().any(|a| a == "--dry-run");
     if args.iter().any(|a| a == "--if-requested") {
@@ -769,7 +767,8 @@ fn migrate(disk: Option<PathBuf>, args: &[String]) -> Result<()> {
         }
         Ok(())
     };
-    if esp.slot_state().map_err(|e| e.to_string())?.is_some() {
+    if let Some(record) = esp.read(esp::SLOT_PATH).map_err(|e| e.to_string())? {
+        SlotState::parse(&record).ok_or("invalid slot record, refusing migration")?;
         say!("redox-slot: the disk has A/B slots already");
         if !dry {
             finish()?;
@@ -778,17 +777,17 @@ fn migrate(disk: Option<PathBuf>, args: &[String]) -> Result<()> {
         return Ok(());
     }
 
+    let migration = gpt.migration().map_err(|e| e.to_string())?;
     let mut fs_a = pollster::block_on(FileSystem::open(part_at(&whole, &gpt.entries[1])?, None, None, false))
         .map_err(|e| format!("cannot open the root file system: {e}"))?;
     let fs_offset = fs_a.block * BLOCK_SIZE;
     let used = fs_a.header.size() - fs_a.allocator().free() * BLOCK_SIZE;
 
-    let others_free = gpt.entries[3..].iter().all(|e| !e.is_used());
-    if !gpt.entries[2].is_used() && others_free {
+    if migration == Migration::Split {
         // Split the root partition's space between A and B.
         let root = gpt.entries[1].clone();
         let space_end = (gpt.last_usable + 1) / MIB_SECTORS * MIB_SECTORS; // exclusive
-        let space = space_end - root.first_lba;
+        let space = space_end.saturating_sub(root.first_lba);
         let min_a_bytes = fs_offset + min_blocks(&fs_a) * BLOCK_SIZE;
         // Room for the copy in B: the data plus metadata and a margin.
         let need_b_bytes = used + used / 8 + (512 << 20);
@@ -836,19 +835,13 @@ fn migrate(disk: Option<PathBuf>, args: &[String]) -> Result<()> {
         };
         gpt.write(&mut whole).map_err(|e| format!("writing the partition table: {e}"))?;
         say!("redox-slot: partition table rewritten");
-    } else if gpt.entries[2].is_used()
-        && gpt.entries[2].type_guid == gpt.entries[1].type_guid
-        && gpt.entries[2].first_lba > gpt.entries[1].last_lba
-        && others_free
-    {
+    } else {
         // An earlier run stopped before slot B was complete.
         say!("redox-slot: continuing an earlier migration");
         if dry {
             say!("redox-slot: dry run, nothing changed");
             return Ok(());
         }
-    } else {
-        return Err("unsupported layout: unexpected partitions after the root".into());
     }
 
     let b = gpt.entries[2].clone();

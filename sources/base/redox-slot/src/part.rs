@@ -25,7 +25,7 @@ impl Part {
         let mut file = OpenOptions::new().read(true).write(write).open(path)?;
         let size = file.seek(SeekFrom::End(0))?;
         let len = match len {
-            Some(len) if start + len <= size => len,
+            Some(len) if start.checked_add(len).is_some_and(|end| end <= size) => len,
             Some(_) => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -44,7 +44,7 @@ impl Part {
 
     /// `start..start + len` of this range, sharing its file.
     pub fn slice(&self, start: u64, len: u64) -> io::Result<Self> {
-        if start + len > self.len {
+        if start.checked_add(len).is_none_or(|end| end > self.len) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "partition beyond the end of the disk",
@@ -63,7 +63,7 @@ impl Part {
     }
 
     fn check(&self, offset: u64, n: usize) -> io::Result<()> {
-        if offset + n as u64 > self.len {
+        if offset.checked_add(n as u64).is_none_or(|end| end > self.len) {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "access beyond the partition",
@@ -163,13 +163,13 @@ fn eio(err: io::Error) -> syscall::Error {
 
 impl redoxfs::Disk for Part {
     async unsafe fn read_at(&mut self, block: u64, buffer: &mut [u8]) -> syscall::Result<usize> {
-        let offset = block * redoxfs::BLOCK_SIZE;
+        let offset = block.checked_mul(redoxfs::BLOCK_SIZE).ok_or(syscall::Error::new(syscall::EIO))?;
         self.read_exact_at(buffer, offset).map_err(eio)?;
         Ok(buffer.len())
     }
 
     async unsafe fn write_at(&mut self, block: u64, buffer: &[u8]) -> syscall::Result<usize> {
-        let offset = block * redoxfs::BLOCK_SIZE;
+        let offset = block.checked_mul(redoxfs::BLOCK_SIZE).ok_or(syscall::Error::new(syscall::EIO))?;
         self.write_all_at(buffer, offset).map_err(eio)?;
         Ok(buffer.len())
     }
@@ -193,6 +193,8 @@ mod tests {
         part.read_exact_at(&mut buf, 508).unwrap();
         assert_eq!(&buf, b"\x07\x07hello\x07\x07");
         assert!(part.write_all_at(b"x", 2048).is_err());
+        assert!(part.slice(u64::MAX, 1).is_err());
+        assert!(part.write_all_at(b"x", u64::MAX).is_err());
         let data = std::fs::read(&path).unwrap();
         assert_eq!(&data[1534..1539], b"hello");
         assert_eq!(data.iter().filter(|&&b| b != 7).count(), 5);

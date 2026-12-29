@@ -1,6 +1,6 @@
 {
   "base": "9aa20b1a39cdbc55b7db23a798ef16e97ea1a198",
-  "tree": "978f4db7df2216b5128c25f28754a2a4bb58048b",
+  "tree": "a89129b361793d5a4cd39d8d9aefb16f59fb4943",
   "patches": [
     {
       "file": "001-hwd-only-start-pcid-when-the-device-tree-has-an-ecam-pci-host.patch",
@@ -1904,6 +1904,12 @@
       "file": "312-slot-boot-disk.patch",
       "source": [
         "d570a6c048d65dcbbabe3720d341a5a968068a14"
+      ]
+    },
+    {
+      "file": "313-slot-migration-bounds.patch",
+      "source": [
+        "66bed299f293a4d139e004ea19e095257d9652e6"
       ]
     }
   ]
