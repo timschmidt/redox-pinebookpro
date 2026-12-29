@@ -111,6 +111,14 @@ fi
 # This puts cargo build artifacts in the build directory
 export CARGO_TARGET_DIR="${COOKBOOK_BUILD}/target"
 
+# Rust uses -nodefaultlibs and pulls in libgcc_eh for static unwinding.
+# GCC 13 can emit calls to out-of-line AArch64 atomics in that archive.
+# Search libgcc after the unwinder. Target-specific flags keep this out
+# of host tools, the kernel and UEFI links.
+if [ "${TARGET}" = aarch64-unknown-redox ]; then
+    export CARGO_TARGET_AARCH64_UNKNOWN_REDOX_RUSTFLAGS+=" -Clink-arg=-lgcc"
+fi
+
 # This adds the sysroot includes for most C compilation
 #TODO: check paths for spaces!
 export CPPFLAGS="${CPPFLAGS:+$CPPFLAGS }-I${COOKBOOK_SYSROOT}/include"
