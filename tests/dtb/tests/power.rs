@@ -8,8 +8,8 @@ macro_rules! warn { ($($arg:tt)*) => { eprintln!($($arg)*) } }
 #[path = "../../../sources/base/drivers/power/rk3399-powerd/src/dt.rs"]
 mod dt;
 
-use std::io::Write;
-use std::process::{Command, Stdio};
+mod common;
+use common::compile_dtb;
 
 const BASE: usize = 0xff3d0000;
 const ADDR: u8 = 0x62;
@@ -31,24 +31,6 @@ fn battery_tree(properties: &str) -> Vec<u8> {
 };"#
     .replace("PROPERTIES", properties);
     compile_dtb(&dts)
-}
-
-fn compile_dtb(dts: &str) -> Vec<u8> {
-    let mut child = Command::new("dtc")
-        .args(["-q", "-I", "dts", "-O", "dtb"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(dts.as_bytes())
-        .unwrap();
-    let out = child.wait_with_output().unwrap();
-    assert!(out.status.success());
-    out.stdout
 }
 
 #[test]

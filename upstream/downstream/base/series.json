@@ -1,6 +1,6 @@
 {
   "base": "9aa20b1a39cdbc55b7db23a798ef16e97ea1a198",
-  "tree": "44f6793e921eeae461ac8e11a43a4aa93e42bfbf",
+  "tree": "4072f53b99e27b4fc6c6545af5af764bc5fadaf7",
   "patches": [
     {
       "file": "001-hwd-only-start-pcid-when-the-device-tree-has-an-ecam-pci-host.patch",
@@ -1976,6 +1976,12 @@
       "file": "324-pcie-guard.patch",
       "source": [
         "814124675b106e35775e659e7ed90a3450300f1c"
+      ]
+    },
+    {
+      "file": "325-pcie-board.patch",
+      "source": [
+        "97fac745485c9aea501bb6aa1c87d8fea11cff95"
       ]
     }
   ]

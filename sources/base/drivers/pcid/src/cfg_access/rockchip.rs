@@ -26,14 +26,15 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use common::{MemoryType, PhysBorrowed, Prot};
-use fdt::properties::PHandle;
 use pci_types::PciAddress;
 use pcid_interface::PciBar;
 
+mod board;
 mod endpoint;
+use board::{parse, Config, GIC_SPI, IRQ_LEVEL_HIGH, MEM_BASE, MEM_SIZE};
 use endpoint::{Endpoint, Error, Function, Port};
 
-use super::{Fdt, InterruptMap};
+use super::{Fdt, FdtParser, InterruptMap};
 
 const CRU: usize = 0xff76_0000;
 const GRF: usize = 0xff77_0000;
@@ -105,13 +106,6 @@ const AXI_TYPE0_CFG: u32 = 0xa;
 const AXI_MEM_WRITE: u32 = 0x2;
 const OB_DESC_HARDCODED_RID: u32 = 1 << 23;
 
-/// Memory window of `ranges` (identity mapped CPU <-> PCI).
-const MEM_BASE: u32 = 0xfa00_0000;
-const MEM_SIZE: u32 = 0x01e0_0000;
-
-const GIC_SPI: u32 = 0;
-const IRQ_LEVEL_HIGH: u32 = 4;
-
 fn hiword(mask: u32, val: u32) -> u32 {
     (mask << 16) | (val & mask)
 }
@@ -161,129 +155,6 @@ pub struct Rk3399Pcie {
     functions: [Option<Function>; 8],
     guard: Option<ProbeGuard>,
     interrupted: Cell<bool>,
-}
-
-struct Config {
-    axi: usize,
-    apb: usize,
-    gpio: usize,
-    perst_pin: u32,
-    lanes: u32,
-    gen2: bool,
-    no_l0s: bool,
-    gic_phandle: u32,
-    legacy_spi: u32,
-    scan_delay_ms: u64,
-}
-
-fn cells(prop: &[u8]) -> Vec<u32> {
-    prop.chunks_exact(4)
-        .map(|c| u32::from_be_bytes([c[0], c[1], c[2], c[3]]))
-        .collect()
-}
-
-fn parse(dt: &Fdt<'_>) -> io::Result<Option<Config>> {
-    let not_found = |what: &str| io::Error::new(io::ErrorKind::NotFound, what.to_string());
-    let Some(node) = dt.all_compatible(&["rockchip,rk3399-pcie"]).next() else {
-        return Ok(None);
-    };
-    if node
-        .raw_property("status")
-        .is_some_and(|s| !s.value.starts_with(b"okay") && !s.value.starts_with(b"ok\0"))
-    {
-        return Ok(None);
-    }
-    let names = node.raw_property("reg-names").map(|p| p.value).unwrap_or(&[]);
-    let names: Vec<&[u8]> = names.split(|&b| b == 0).collect();
-    let regs: Vec<u64> = node
-        .reg()
-        .ok_or_else(|| not_found("pcie reg"))?
-        .iter::<u64, u64>()
-        .filter_map(|r| r.ok().map(|r| r.address))
-        .collect();
-    let reg_named = |name: &[u8]| {
-        names
-            .iter()
-            .position(|n| *n == name)
-            .and_then(|i| regs.get(i).copied())
-            .map(|a| a as usize)
-    };
-    let axi = reg_named(b"axi-base").ok_or_else(|| not_found("axi-base"))?;
-    let apb = reg_named(b"apb-base").ok_or_else(|| not_found("apb-base"))?;
-
-    let ep = cells(node.raw_property("ep-gpios").ok_or_else(|| not_found("ep-gpios"))?.value);
-    let [gpio_phandle, perst_pin, ..] = ep[..] else {
-        return Err(not_found("ep-gpios cells"));
-    };
-    let gpio_node = dt
-        .root()
-        .resolve_phandle(PHandle::new(gpio_phandle))
-        .ok_or_else(|| not_found("ep-gpios controller"))?;
-    let gpio = gpio_node
-        .reg()
-        .and_then(|r| r.iter::<u64, u64>().next())
-        .and_then(|r| r.ok())
-        .ok_or_else(|| not_found("gpio reg"))?
-        .address as usize;
-
-    let lanes = node
-        .raw_property("num-lanes")
-        .and_then(|p| cells(p.value).first().copied())
-        .unwrap_or(1);
-    let gen2 = node
-        .raw_property("max-link-speed")
-        .and_then(|p| cells(p.value).first().copied())
-        .is_some_and(|s| s >= 2);
-    let no_l0s = node.raw_property("aspm-no-l0s").is_some();
-    // Some NVMe drives (seen with an Optane M10 on the Pinebook Pro) do not
-    // answer configuration requests for a while after the link comes up,
-    // and the controller reports the failed request as an SError, which is
-    // fatal. Downstream Pinebook Pro kernels wait 1 s ("bus-scan-delay-ms").
-    let scan_delay_ms = node
-        .raw_property("bus-scan-delay-ms")
-        .and_then(|p| cells(p.value).first().copied())
-        .map_or(1000, u64::from);
-
-    let int_names = node.raw_property("interrupt-names").map(|p| p.value).unwrap_or(&[]);
-    let legacy_idx = int_names
-        .split(|&b| b == 0)
-        .position(|n| n == b"legacy")
-        .ok_or_else(|| not_found("legacy interrupt"))?;
-    let root = dt.find_node("/").ok_or_else(|| not_found("root node"))?;
-    let gic_phandle = node
-        .raw_property("interrupt-parent")
-        .or_else(|| root.raw_property("interrupt-parent"))
-        .and_then(|p| cells(p.value).first().copied())
-        .ok_or_else(|| not_found("interrupt-parent"))?;
-    let gic = dt
-        .root()
-        .resolve_phandle(PHandle::new(gic_phandle))
-        .ok_or_else(|| not_found("interrupt controller"))?;
-    let gic_cells = gic
-        .raw_property("#interrupt-cells")
-        .and_then(|p| cells(p.value).first().copied())
-        .unwrap_or(3) as usize;
-    let ints = cells(node.raw_property("interrupts").ok_or_else(|| not_found("interrupts"))?.value);
-    let legacy = ints
-        .chunks_exact(gic_cells.max(1))
-        .nth(legacy_idx)
-        .ok_or_else(|| not_found("legacy interrupt cells"))?;
-    if legacy.len() < 2 || legacy[0] != GIC_SPI {
-        return Err(not_found("legacy interrupt is not a GIC SPI"));
-    }
-
-    Ok(Some(Config {
-        axi,
-        apb,
-        gpio,
-        perst_pin,
-        lanes,
-        gen2,
-        no_l0s,
-        gic_phandle,
-        legacy_spi: legacy[1],
-        scan_delay_ms,
-    }))
 }
 
 /// Marks the first requests to the device behind the root port. The
@@ -391,9 +262,9 @@ impl Rk3399Pcie {
         cru.write(CLKGATE_CON6, hiword((1 << 2) | (1 << 3), 0));
         cru.write(CLKGATE_CON12, hiword(1 << 6, 0));
 
-        // PERST# asserted (ep-gpios is active high: 1 releases the device).
+        // Set the asserted level before switching the pin to output.
         let perst = 1u32 << cfg.perst_pin;
-        gpio.modify(0x00, |v| v & !perst);
+        gpio.modify(0x00, |v| cfg.reset_level(v, false));
         gpio.modify(0x04, |v| v | perst);
         // Hold the device in reset for a while: it may have been running
         // when the SoC reset (PERST# then floats with the reset GPIO).
@@ -448,13 +319,13 @@ impl Rk3399Pcie {
 
         // Transmitted FTS count for leaving L0s.
         apb.modify(CORE_CTRL_PLC1, |v| (v & !0x00ff_ff00) | (0xffff << 8));
-        // Common clock configuration, read completion boundary 128.
+        // Slot Clock Configuration (Link Status) and 128-byte RCB.
         apb.modify(RC_CONFIG_CR + EXP_LNKCTL, |v| v | (1 << 28));
         apb.modify(RC_CONFIG_CR + EXP_LNKCTL, |v| v | (1 << 3));
 
         apb.write(CLIENT_CONFIG, hiword(LINK_TRAIN_ENABLE, LINK_TRAIN_ENABLE));
         sleep(Duration::from_millis(100));
-        gpio.modify(0x00, |v| v | perst);
+        gpio.modify(0x00, |v| cfg.reset_level(v, true));
         sleep(Duration::from_millis(100));
         poll("link training", 500, || {
             apb.read(CLIENT_BASIC_STATUS1) & 0x0030_0000 == 0x0030_0000

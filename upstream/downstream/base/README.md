@@ -329,6 +329,7 @@ Base `9aa20b1a39cdbc55b7db23a798ef16e97ea1a198`. [Replay manifest](series.json).
 | [322](322-pci-types.patch) | Use the checked pci_types configuration parser (Codex) | 162a47205 |
 | [323](323-pci-enumeration.patch) | Tolerate missing PCI configuration responses (Codex) | 527496ec8 |
 | [324](324-pcie-guard.patch) | Guard the full RK3399 configuration scan (Codex) | 814124675 |
+| [325](325-pcie-board.patch) | Check RK3399 PCIe device-tree resources (Codex) | 97fac7454 |
 
 ### Review note for 298
 
@@ -689,3 +690,14 @@ and ignored writes. Cross-built pcid and checked both ACPI NVMe with
 a delayed drive and DT virtio boots on QEMU. Physical Optane cold and
 warm boot tests remain open. An L0 check cannot guarantee completion
 once the CPU has issued a request.
+
+### Review note for 325
+
+Please review the assumptions for the RK3399 outbound window and reset
+polarity. The legacy interrupt travels over a three-cell interface. The
+fourth GICv3 SPI cell can be discarded only when it is zero.
+
+The host tests use both the Linux and U-Boot Pinebook Pro trees and
+synthetic negative cases. The AArch64 build and QEMU NVMe boot passed.
+QEMU exercises the generic PCI path. Physical link training with these
+changes still needs a supervised board run.

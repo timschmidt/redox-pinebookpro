@@ -14,6 +14,18 @@ will complete. Avoid writing to the drive while diagnosing it.
 
 ## RK3399 link and address assignment
 
+Before mapping registers, `pcid` reads the named AXI and APB windows
+at `0xf8000000` and `0xfd000000` and checks the outbound memory range.
+Both the pinned Linux tree and the [U-Boot FIT](firmware.md) select
+GPIO2_D4 for reset, four Gen1 lanes, no L0s and a 1000 ms scan delay.
+The GPIO bank comes from the phandle in each tree. The legacy interrupt
+is level-high SPI 50. Its fourth GICv3 cell must be zero to fit the
+three-cell PCI driver interface.
+
+Run `PBP_BOARD_DTB=/path/to/rk3399-pinebook-pro.dtb scripts/test-dtb.sh`
+for each tree to check these values. The synthetic tests also exercise
+reordered registers, reset polarity and invalid mappings without MMIO.
+
 The host bridge only forwards configuration requests to bus 1, device
 0. Its link must be up in L0 at each request, including both writes and
 readbacks while sizing a 64-bit BAR. The endpoint's vendor register is
