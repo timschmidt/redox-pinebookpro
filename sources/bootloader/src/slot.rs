@@ -145,3 +145,94 @@ pub fn choose(state: &SlotState, switch: bool) -> (Slot, bool, Option<SlotState>
         (slot, trial, update)
     }
 }
+
+/// The partitions eligible for this boot, after accounting for the trial.
+/// Only a manual menu choice can explicitly boot a failed slot again.
+#[derive(Clone, Copy, Debug)]
+pub struct Plan {
+    pub primary: Slot,
+    pub trial: bool,
+    pub write_failed: bool,
+    fallback: bool,
+}
+
+impl Plan {
+    pub fn allows(self, boot_partition: Option<u32>) -> bool {
+        match boot_partition.and_then(Slot::from_partition) {
+            Some(slot) => slot == self.primary || self.fallback,
+            None => false,
+        }
+    }
+}
+
+/// Never start an automatic trial unless its attempt was recorded. Even
+/// when the default fails to open, a read-only ESP must not let the same
+/// trial boot indefinitely.
+pub fn begin(state: &SlotState, switch: bool, store: impl FnOnce(&SlotState) -> bool) -> Plan {
+    let (slot, trial, update) = choose(state, switch);
+    let write_failed = update.as_ref().is_some_and(|next| !store(next));
+    let primary = if write_failed { state.default } else { slot };
+    let other = primary.other();
+    Plan {
+        primary,
+        trial: trial && !write_failed,
+        write_failed,
+        fallback: other == state.default
+            || (state.try_slot != Some(other) && state.failed != Some(other)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn trial() -> SlotState {
+        SlotState::parse(b"default=a\ntry=b\ntries=1\n").unwrap()
+    }
+
+    #[test]
+    fn failed_write_excludes_the_uncharged_trial_even_as_fallback() {
+        let plan = begin(&trial(), false, |next| {
+            assert_eq!(next.tries, 0);
+            false
+        });
+        assert_eq!(plan.primary, Slot::A);
+        assert!(plan.write_failed && !plan.trial);
+        assert!(plan.allows(Some(2)));
+        assert!(!plan.allows(Some(3)));
+    }
+
+    #[test]
+    fn last_attempt_rolls_back_and_stays_excluded() {
+        let mut next = trial();
+        let plan = begin(&next.clone(), false, |s| {
+            next = SlotState::parse(&s.to_bytes()).unwrap();
+            true
+        });
+        assert_eq!(plan.primary, Slot::B);
+        assert!(plan.trial && plan.allows(Some(2)));
+        assert_eq!(next.tries, 0);
+        let expired = begin(&next.clone(), false, |s| {
+            next = s.clone();
+            true
+        });
+        assert_eq!(next.failed, Some(Slot::B));
+        for plan in [expired, begin(&next, false, |_| unreachable!())] {
+            assert_eq!(plan.primary, Slot::A);
+            assert!(!plan.trial && !plan.allows(Some(3)));
+        }
+        let manual = begin(&next, true, |_| unreachable!());
+        assert_eq!(manual.primary, Slot::B);
+        assert!(manual.allows(Some(2)) && !manual.trial);
+    }
+
+    #[test]
+    fn only_slots_on_this_disk_are_candidates() {
+        let normal = SlotState::parse(b"default=b\n").unwrap();
+        let plan = begin(&normal, false, |_| unreachable!());
+        assert!(plan.allows(Some(2)) && plan.allows(Some(3)));
+        assert!(!plan.allows(None) && !plan.allows(Some(1)) && !plan.allows(Some(4)));
+        let skipped = begin(&trial(), true, |_| unreachable!());
+        assert!(!skipped.trial && !skipped.allows(Some(3)));
+    }
+}

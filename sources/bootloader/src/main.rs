@@ -79,7 +79,7 @@ pub static mut KERNEL_64BIT: bool = false;
 pub static mut LIVE_OPT: Option<(u64, &'static [u8])> = None;
 
 /// A/B slot requested for this boot (set before opening the filesystem).
-pub static mut SLOT_WANTED: Option<slot::Slot> = None;
+pub static mut SLOT_WANTED: Option<slot::Plan> = None;
 /// A/B slot actually booted (set by `Os::filesystem`).
 pub static mut SLOT_BOOTED: Option<slot::Slot> = None;
 
@@ -558,7 +558,6 @@ fn main(os: &impl Os) -> (usize, u64, KernelArgs) {
     let slot_state = os.slot_state();
     let slot_plan = slot_state.as_ref().map(|s| slot::choose(s, false).0);
     let mut slot_switch = false;
-    let mut slot_trial = false;
 
     let mut mode_opts = Vec::new();
     let mut live = cfg!(feature = "live");
@@ -572,28 +571,25 @@ fn main(os: &impl Os) -> (usize, u64, KernelArgs) {
     }
 
     if let Some(state) = slot_state.as_ref() {
-        let (slot, trial, update) = slot::choose(state, slot_switch);
-        if let Some(update) = update.as_ref() {
-            if !os.store_slot_state(update) {
-                println!("Warning: could not update {}", slot::SLOT_FILE);
-            }
+        let plan = slot::begin(state, slot_switch, |next| os.store_slot_state(next));
+        if plan.write_failed {
+            println!("Warning: could not update {}, using default", slot::SLOT_FILE);
         }
         println!(
             "System slot {}{}",
-            slot.letter().to_ascii_uppercase(),
-            if trial {
+            plan.primary.letter().to_ascii_uppercase(),
+            if plan.trial {
                 format!(" (trial boot, {} more after this)", state.tries - 1)
             } else if slot_switch {
                 String::from(" (chosen in the boot menu)")
-            } else if update.is_some() {
+            } else if state.try_slot.is_some() && state.tries == 0 {
                 String::from(" (trial of the other slot ran out of tries)")
             } else {
                 String::new()
             }
         );
-        slot_trial = trial;
         unsafe {
-            SLOT_WANTED = Some(slot);
+            SLOT_WANTED = Some(plan);
         }
     }
 
@@ -796,7 +792,7 @@ fn main(os: &impl Os) -> (usize, u64, KernelArgs) {
             writeln!(w, "REDOX_SLOT={}", slot.letter()).unwrap();
             // A trial only counts if the trial slot is what booted (not
             // the other slot after it failed to open).
-            if slot_trial && unsafe { SLOT_WANTED } == Some(slot) {
+            if unsafe { SLOT_WANTED }.is_some_and(|plan| plan.trial && plan.primary == slot) {
                 writeln!(w, "REDOX_SLOT_TRIAL=1").unwrap();
             }
         }

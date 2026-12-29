@@ -10,8 +10,8 @@
   "bootloader": {
     "snapshot": "bootloader",
     "base": "f3d9261b5fc81418c259c5059f46ee7087e86ed8",
-    "tip": "f139559973ddbc05db11eed653d9f4e269430eed",
-    "changes": 10,
+    "tip": "e1f73ff630d267b8d9ffd625a68246d876d90d4d",
+    "changes": 11,
     "claude_trailers": 10,
     "group": "downstream"
   },

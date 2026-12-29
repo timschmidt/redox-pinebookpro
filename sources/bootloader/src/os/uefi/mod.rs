@@ -214,12 +214,10 @@ impl Os for OsEfi {
         let mut devices = disk_device_priority();
         unsafe { crate::FS_MARKS[0] = crate::ms_since_reset() };
         let wanted = unsafe { crate::SLOT_WANTED };
-        if let Some(wanted) = wanted {
-            devices.sort_by_key(|d| match d.boot_partition {
-                Some(n) if n == wanted.partition() => 0,
-                Some(n) if n == wanted.other().partition() => 1,
-                _ => 2,
-            });
+        if let Some(plan) = wanted {
+            // An unrelated disk must never inherit this ESP's boot state.
+            devices.retain(|d| plan.allows(d.boot_partition));
+            devices.sort_by_key(|d| d.boot_partition != Some(plan.primary.partition()));
         }
         for device in devices {
             let slot = device
@@ -240,11 +238,11 @@ impl Os for OsEfi {
             match redoxfs::FileSystem::open_read_only(device.disk, password_opt, Some(block)) {
                 Ok(ok) => {
                     unsafe { crate::FS_MARKS[1] = crate::ms_since_reset() };
-                    if let Some(wanted) = wanted {
-                        if slot != Some(wanted) {
+                    if let Some(plan) = wanted {
+                        if slot != Some(plan.primary) {
                             println!(
                                 "Warning: system slot {} has no usable RedoxFS",
-                                wanted.letter().to_ascii_uppercase()
+                                plan.primary.letter().to_ascii_uppercase()
                             );
                         }
                         unsafe {

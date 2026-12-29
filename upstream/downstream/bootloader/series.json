@@ -1,6 +1,6 @@
 {
   "base": "f3d9261b5fc81418c259c5059f46ee7087e86ed8",
-  "tree": "1868363fa7fba44a33064c5ade490d1b5f9ab639",
+  "tree": "9b07bebc2455779105bd03dae74fad2dfbe60c7c",
   "patches": [
     {
       "file": "001-uefi-arm64-handoff-console-and-assembly.patch",
@@ -54,6 +54,12 @@
       "file": "009-fewer-console-lines-while-loading-1-2-s-of-the-pinebook-pro-boot.patch",
       "source": [
         "f139559973ddbc05db11eed653d9f4e269430eed"
+      ]
+    },
+    {
+      "file": "010-slot-record-before-boot.patch",
+      "source": [
+        "e1f73ff630d267b8d9ffd625a68246d876d90d4d"
       ]
     }
   ]

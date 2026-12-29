@@ -6,8 +6,8 @@
   },
   "bootloader": {
     "branch": "pinebookpro",
-    "revision": "f139559973ddbc05db11eed653d9f4e269430eed",
-    "tree": "81a36b28e63468b827f05f5245fee4804bf4f6c5"
+    "revision": "e1f73ff630d267b8d9ffd625a68246d876d90d4d",
+    "tree": "ba707558273a7fe31da6d30ba02af6c94766df9c"
   },
   "extrautils": {
     "branch": "pinebookpro",

@@ -1,0 +1,201 @@
+diff --git a/src/main.rs b/src/main.rs
+index 4ef238efcea268c73564561f640de0048ba7e00e..b7d7887d41b6970a7268cc083d3b3394d83d204e 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -79,7 +79,7 @@ pub static mut KERNEL_64BIT: bool = false;
+ pub static mut LIVE_OPT: Option<(u64, &'static [u8])> = None;
+ 
+ /// A/B slot requested for this boot (set before opening the filesystem).
+-pub static mut SLOT_WANTED: Option<slot::Slot> = None;
++pub static mut SLOT_WANTED: Option<slot::Plan> = None;
+ /// A/B slot actually booted (set by `Os::filesystem`).
+ pub static mut SLOT_BOOTED: Option<slot::Slot> = None;
+ 
+@@ -558,7 +558,6 @@ fn main(os: &impl Os) -> (usize, u64, KernelArgs) {
+     let slot_state = os.slot_state();
+     let slot_plan = slot_state.as_ref().map(|s| slot::choose(s, false).0);
+     let mut slot_switch = false;
+-    let mut slot_trial = false;
+ 
+     let mut mode_opts = Vec::new();
+     let mut live = cfg!(feature = "live");
+@@ -572,28 +571,25 @@ fn main(os: &impl Os) -> (usize, u64, KernelArgs) {
+     }
+ 
+     if let Some(state) = slot_state.as_ref() {
+-        let (slot, trial, update) = slot::choose(state, slot_switch);
+-        if let Some(update) = update.as_ref() {
+-            if !os.store_slot_state(update) {
+-                println!("Warning: could not update {}", slot::SLOT_FILE);
+-            }
++        let plan = slot::begin(state, slot_switch, |next| os.store_slot_state(next));
++        if plan.write_failed {
++            println!("Warning: could not update {}, using default", slot::SLOT_FILE);
+         }
+         println!(
+             "System slot {}{}",
+-            slot.letter().to_ascii_uppercase(),
+-            if trial {
++            plan.primary.letter().to_ascii_uppercase(),
++            if plan.trial {
+                 format!(" (trial boot, {} more after this)", state.tries - 1)
+             } else if slot_switch {
+                 String::from(" (chosen in the boot menu)")
+-            } else if update.is_some() {
++            } else if state.try_slot.is_some() && state.tries == 0 {
+                 String::from(" (trial of the other slot ran out of tries)")
+             } else {
+                 String::new()
+             }
+         );
+-        slot_trial = trial;
+         unsafe {
+-            SLOT_WANTED = Some(slot);
++            SLOT_WANTED = Some(plan);
+         }
+     }
+ 
+@@ -796,7 +792,7 @@ fn main(os: &impl Os) -> (usize, u64, KernelArgs) {
+             writeln!(w, "REDOX_SLOT={}", slot.letter()).unwrap();
+             // A trial only counts if the trial slot is what booted (not
+             // the other slot after it failed to open).
+-            if slot_trial && unsafe { SLOT_WANTED } == Some(slot) {
++            if unsafe { SLOT_WANTED }.is_some_and(|plan| plan.trial && plan.primary == slot) {
+                 writeln!(w, "REDOX_SLOT_TRIAL=1").unwrap();
+             }
+         }
+diff --git a/src/os/uefi/mod.rs b/src/os/uefi/mod.rs
+index 9d00d11130f3d8faca5e931e5f3412d2a297f5b5..2c33e28a95917c6ccbefd75d83f550b8c782d576 100644
+--- a/src/os/uefi/mod.rs
++++ b/src/os/uefi/mod.rs
+@@ -214,12 +214,10 @@ impl Os for OsEfi {
+         let mut devices = disk_device_priority();
+         unsafe { crate::FS_MARKS[0] = crate::ms_since_reset() };
+         let wanted = unsafe { crate::SLOT_WANTED };
+-        if let Some(wanted) = wanted {
+-            devices.sort_by_key(|d| match d.boot_partition {
+-                Some(n) if n == wanted.partition() => 0,
+-                Some(n) if n == wanted.other().partition() => 1,
+-                _ => 2,
+-            });
++        if let Some(plan) = wanted {
++            // An unrelated disk must never inherit this ESP's boot state.
++            devices.retain(|d| plan.allows(d.boot_partition));
++            devices.sort_by_key(|d| d.boot_partition != Some(plan.primary.partition()));
+         }
+         for device in devices {
+             let slot = device
+@@ -240,11 +238,11 @@ impl Os for OsEfi {
+             match redoxfs::FileSystem::open_read_only(device.disk, password_opt, Some(block)) {
+                 Ok(ok) => {
+                     unsafe { crate::FS_MARKS[1] = crate::ms_since_reset() };
+-                    if let Some(wanted) = wanted {
+-                        if slot != Some(wanted) {
++                    if let Some(plan) = wanted {
++                        if slot != Some(plan.primary) {
+                             println!(
+                                 "Warning: system slot {} has no usable RedoxFS",
+-                                wanted.letter().to_ascii_uppercase()
++                                plan.primary.letter().to_ascii_uppercase()
+                             );
+                         }
+                         unsafe {
+diff --git a/src/slot.rs b/src/slot.rs
+index b85e308fd848251c15a049f96d16da61e032414c..869da01a30098ace54261193d28ea17451ae6f22 100644
+--- a/src/slot.rs
++++ b/src/slot.rs
+@@ -145,3 +145,94 @@ pub fn choose(state: &SlotState, switch: bool) -> (Slot, bool, Option<SlotState>
+         (slot, trial, update)
+     }
+ }
++
++/// The partitions eligible for this boot, after accounting for the trial.
++/// Only a manual menu choice can explicitly boot a failed slot again.
++#[derive(Clone, Copy, Debug)]
++pub struct Plan {
++    pub primary: Slot,
++    pub trial: bool,
++    pub write_failed: bool,
++    fallback: bool,
++}
++
++impl Plan {
++    pub fn allows(self, boot_partition: Option<u32>) -> bool {
++        match boot_partition.and_then(Slot::from_partition) {
++            Some(slot) => slot == self.primary || self.fallback,
++            None => false,
++        }
++    }
++}
++
++/// Never start an automatic trial unless its attempt was recorded. Even
++/// when the default fails to open, a read-only ESP must not let the same
++/// trial boot indefinitely.
++pub fn begin(state: &SlotState, switch: bool, store: impl FnOnce(&SlotState) -> bool) -> Plan {
++    let (slot, trial, update) = choose(state, switch);
++    let write_failed = update.as_ref().is_some_and(|next| !store(next));
++    let primary = if write_failed { state.default } else { slot };
++    let other = primary.other();
++    Plan {
++        primary,
++        trial: trial && !write_failed,
++        write_failed,
++        fallback: other == state.default
++            || (state.try_slot != Some(other) && state.failed != Some(other)),
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn trial() -> SlotState {
++        SlotState::parse(b"default=a\ntry=b\ntries=1\n").unwrap()
++    }
++
++    #[test]
++    fn failed_write_excludes_the_uncharged_trial_even_as_fallback() {
++        let plan = begin(&trial(), false, |next| {
++            assert_eq!(next.tries, 0);
++            false
++        });
++        assert_eq!(plan.primary, Slot::A);
++        assert!(plan.write_failed && !plan.trial);
++        assert!(plan.allows(Some(2)));
++        assert!(!plan.allows(Some(3)));
++    }
++
++    #[test]
++    fn last_attempt_rolls_back_and_stays_excluded() {
++        let mut next = trial();
++        let plan = begin(&next.clone(), false, |s| {
++            next = SlotState::parse(&s.to_bytes()).unwrap();
++            true
++        });
++        assert_eq!(plan.primary, Slot::B);
++        assert!(plan.trial && plan.allows(Some(2)));
++        assert_eq!(next.tries, 0);
++        let expired = begin(&next.clone(), false, |s| {
++            next = s.clone();
++            true
++        });
++        assert_eq!(next.failed, Some(Slot::B));
++        for plan in [expired, begin(&next, false, |_| unreachable!())] {
++            assert_eq!(plan.primary, Slot::A);
++            assert!(!plan.trial && !plan.allows(Some(3)));
++        }
++        let manual = begin(&next, true, |_| unreachable!());
++        assert_eq!(manual.primary, Slot::B);
++        assert!(manual.allows(Some(2)) && !manual.trial);
++    }
++
++    #[test]
++    fn only_slots_on_this_disk_are_candidates() {
++        let normal = SlotState::parse(b"default=b\n").unwrap();
++        let plan = begin(&normal, false, |_| unreachable!());
++        assert!(plan.allows(Some(2)) && plan.allows(Some(3)));
++        assert!(!plan.allows(None) && !plan.allows(Some(1)) && !plan.allows(Some(4)));
++        let skipped = begin(&trial(), true, |_| unreachable!());
++        assert!(!skipped.trial && !skipped.allows(Some(3)));
++    }
++}
