@@ -1,83 +1,151 @@
 #!/usr/bin/env python3
-"""Swap the TF-A BL31 inside the Pinebook Pro's U-Boot FIT image.
+"""Build a Pinebook Pro U-Boot FIT from the board's boot area and RK3399 BL31.
 
-    rebuild-uboot-itb.py BOOT_AREA.bin BL31.elf OUT.itb
-
-BOOT_AREA.bin is a dump of eMMC sectors 0..65535 (U-Boot `mmc read`), whose
-u-boot.itb at sector 0x4000 is Manjaro's U-Boot 2021.10 with TF-A v2.5. The
-U-Boot binary and device tree are kept; the three BL31 load segments
-(0x40000, PMU SRAM 0xff3b0000, M0 SRAM 0xff8c0000) are replaced with those
-of BL31.elf, built from TF-A v2.16.0:
-
-    make CROSS_COMPILE=aarch64-unknown-redox- M0_CROSS_COMPILE=arm-none-eabi- \
-        PLAT=rk3399 bl31
-
-The ELF file offsets below are those of that build; the asserts check the
-version banners. Image data is 8-byte aligned after the FIT header, as
-mkimage does. Flash from U-Boot (loady 0x10000000, then
-`mmc write 0x10000000 0x4000 <blocks>`) and compare `crc32` of the written
-blocks with the printed value. Needs dtc.
+Accepts the Manjaro 2021.10-2 factory FIT and the port's TF-A 2.16.0
+replacement. See docs/firmware.md for exact inputs. Never writes a device.
 """
+import argparse
+import hashlib
+from pathlib import Path
+import struct
 import subprocess
-import sys
 import zlib
 
 ITB_SECTOR = 0x4000
-ITB_REGION = 8 << 20
-
-area, elf_path, out = sys.argv[1:4]
-old = open(area, "rb").read()[ITB_SECTOR * 512:ITB_SECTOR * 512 + ITB_REGION]
-assert old[:4] == bytes.fromhex("d00dfeed"), "no FIT header at sector 0x4000"
-hdr = int.from_bytes(old[4:8], "big")
-base = (hdr + 3) & ~3
-
-
-def oldimg(off, size):
-    return old[base + off:base + off + size]
-
-
-uboot = oldimg(0x0, 0xb11f8)
-fdt = oldimg(0xd71b8, 0x10fc8)
-assert b"v2.5(release)" in oldimg(0xb11f8, 0x22062), "old BL31 banner missing"
-assert fdt[:4] == bytes.fromhex("d00dfeed")
-
-elf = open(elf_path, "rb").read()
-atf1 = elf[0x10000:0x10000 + 0x22000] + elf[0x32000:0x32000 + 0x49]
-atf2 = elf[0x33000:0x33000 + 0x1f58]
-atf3 = elf[0x35000:0x35000 + 0x2000]
-assert b"v2.16.0(release)" in atf1, "BL31 is not the expected v2.16.0 build"
-
-imgs = [("uboot", uboot), ("atf_1", atf1), ("atf_2", atf2), ("atf_3", atf3), ("fdt_1", fdt)]
-offs = {}
-o = 0
-for n, d in imgs:
-    offs[n] = (o, len(d))
-    o = (o + len(d) + 7) & ~7
+REFERENCE_SHA256 = "e58acf553533f5c240a141fbd72ad49477bdb2895765db51a6ad62aea6bd133e"
+# These validated FIT images have external data in a known order. The
+# values are (header size rounded to 4 bytes, FDT offset in external data).
+KNOWN_FITS = {
+    "f1069aedb30f91907fa4367ed2b4450d31f265177f48c4b8d10bae710e0e2485": (1400, 0xd71b8),
+    REFERENCE_SHA256: (1392, 0xd71a0),
+}
+FIT_BYTES = 0x744 * 512
+# TF-A plat/rockchip/rk3399/include/{shared,plat.ld.S}: TZRAM from
+# BL31_BASE, reserved PMUSRAM, then SRAM shared with the Cortex-M0.
+REGIONS = ((0x40000, 0x100000), (0xff3b0000, 0xff3b2000), (0xff8c0000, 0xff8f0000))
+ELF64 = struct.Struct("<16sHHIQQQIHHHHHH")
+PHDR = struct.Struct("<IIQQQQQQ")
 
 
-def node(n, extra):
-    off, size = offs[n]
-    return "\t\t%s {\n\t\t\tdata-size = <%#x>;\n\t\t\tdata-offset = <%#x>;\n%s\t\t};\n" % (n, size, off, extra)
+def board_images(path):
+    with path.open("rb") as stream:
+        # A FIT-only backup contains no unrelated disk sectors.
+        if path.stat().st_size != FIT_BYTES:
+            stream.seek(ITB_SECTOR * 512)
+        fit = stream.read(FIT_BYTES)
+    digest = hashlib.sha256(fit).hexdigest()
+    if digest not in KNOWN_FITS:
+        raise ValueError(f"unknown or truncated FIT (sha256 {digest})")
+    base, offset = KNOWN_FITS[digest]
+    return fit[base:base + 0xb11f8], fit[base + offset:base + offset + 0x10fc8]
 
 
-atf = ('\t\t\tdescription = "ARM Trusted Firmware";\n\t\t\ttype = "firmware";\n'
-       '\t\t\tarch = "arm64";\n\t\t\tos = "arm-trusted-firmware";\n\t\t\tcompression = "none";\n')
-dts = ('/dts-v1/;\n/ {\n\ttimestamp = <0x61c74755>;\n'
-       '\tdescription = "FIT image for U-Boot with bl31 (TF-A)";\n\t#address-cells = <0x01>;\n\timages {\n')
-dts += node("uboot", '\t\t\tdescription = "U-Boot (64-bit)";\n\t\t\ttype = "standalone";\n'
-            '\t\t\tos = "U-Boot";\n\t\t\tarch = "arm64";\n\t\t\tcompression = "none";\n\t\t\tload = <0x200000>;\n')
-dts += node("atf_1", atf + "\t\t\tload = <0x40000>;\n\t\t\tentry = <0x40000>;\n")
-dts += node("atf_2", atf + "\t\t\tload = <0xff3b0000>;\n")
-dts += node("atf_3", atf + "\t\t\tload = <0xff8c0000>;\n")
-dts += node("fdt_1", '\t\t\tdescription = "rk3399-pinebook-pro.dtb";\n\t\t\ttype = "flat_dt";\n'
-            '\t\t\tcompression = "none";\n')
-dts += ('\t};\n\tconfigurations {\n\t\tdefault = "config_1";\n\t\tconfig_1 {\n'
-        '\t\t\tdescription = "rk3399-pinebook-pro.dtb";\n\t\t\tfirmware = "atf_1";\n'
-        '\t\t\tloadables = "uboot", "atf_2", "atf_3";\n\t\t\tfdt = "fdt_1";\n\t\t};\n\t};\n};\n')
-h = subprocess.run(["dtc", "-I", "dts", "-O", "dtb", "-"], input=dts.encode(),
-                   capture_output=True, check=True).stdout
-h += b"\0" * (((len(h) + 3) & ~3) - len(h))
-itb = h + b"".join(d + b"\0" * ((-len(d)) % 8) for _, d in imgs)
-itb += b"\0" * ((-len(itb)) % 512)
-open(out, "wb").write(itb)
-print("%s: %d bytes = %#x blocks, crc32 %08x" % (out, len(itb), len(itb) // 512, zlib.crc32(itb)))
+def load_segments(elf):
+    """Collect file-backed PT_LOAD bytes by physical destination, omitting BSS."""
+    if len(elf) < ELF64.size:
+        raise ValueError("truncated ELF header")
+    ident, kind, machine, version, entry, phoff, _, _, size, stride, count, *_ = ELF64.unpack_from(elf)
+    if (ident[:7] != b"\x7fELF\x02\x01\x01" or (kind, machine, version) != (2, 183, 1)
+            or entry != REGIONS[0][0]):
+        raise ValueError("expected a little-endian AArch64 BL31 executable at 0x40000")
+    if (size != ELF64.size or stride != PHDR.size or phoff < size
+            or phoff + count * stride > len(elf)):
+        raise ValueError("invalid ELF program header table")
+    loads = []
+    for i in range(count):
+        kind, flags, offset, _, addr, filesz, memsz, _ = PHDR.unpack_from(elf, phoff + i * stride)
+        if kind != 1:
+            continue
+        if filesz > memsz or offset + filesz > len(elf):
+            raise ValueError(f"invalid PT_LOAD file range at {addr:#x}")
+        if memsz:
+            loads.append((addr, memsz, flags, elf[offset:offset + filesz]))
+    images = {base: bytearray() for base, _ in REGIONS}
+    end = 0
+    for addr, memsz, flags, data in sorted(loads):
+        if addr < end:
+            raise ValueError(f"overlapping PT_LOAD at {addr:#x}")
+        end = addr + memsz
+        for base, limit in REGIONS:
+            if base <= addr and end <= limit:
+                break
+        else:
+            raise ValueError(f"PT_LOAD outside RK3399 firmware memory at {addr:#x}")
+        if not data:
+            continue
+        if addr == entry and not flags & 1:
+            raise ValueError("BL31 entry is not executable")
+        image = images[base]
+        if not image and addr != base:
+            raise ValueError(f"missing start of segment at {base:#x}")
+        image.extend(bytes(addr - base - len(image)))
+        image.extend(data)
+    if not all(images.values()):
+        raise ValueError("BL31 must populate TZRAM, PMU SRAM and M0 SRAM")
+    if b"v2.16.0(release)" not in images[entry]:
+        raise ValueError("expected the TF-A v2.16.0 release banner")
+    return tuple(bytes(image) for image in images.values())
+
+
+def build(uboot, fdt, segments):
+    atf1, atf2, atf3 = segments
+    imgs = [("uboot", uboot), ("atf_1", atf1), ("atf_2", atf2), ("atf_3", atf3), ("fdt_1", fdt)]
+    offs = {}
+    o = 0
+    for n, d in imgs:
+        offs[n] = (o, len(d))
+        o = (o + len(d) + 7) & ~7
+
+
+    def node(n, extra):
+        off, size = offs[n]
+        return "\t\t%s {\n\t\t\tdata-size = <%#x>;\n\t\t\tdata-offset = <%#x>;\n%s\t\t};\n" % (n, size, off, extra)
+
+
+    atf = ('\t\t\tdescription = "ARM Trusted Firmware";\n\t\t\ttype = "firmware";\n'
+           '\t\t\tarch = "arm64";\n\t\t\tos = "arm-trusted-firmware";\n\t\t\tcompression = "none";\n')
+    dts = ('/dts-v1/;\n/ {\n\ttimestamp = <0x61c74755>;\n'
+           '\tdescription = "FIT image for U-Boot with bl31 (TF-A)";\n\t#address-cells = <0x01>;\n\timages {\n')
+    dts += node("uboot", '\t\t\tdescription = "U-Boot (64-bit)";\n\t\t\ttype = "standalone";\n'
+                '\t\t\tos = "U-Boot";\n\t\t\tarch = "arm64";\n\t\t\tcompression = "none";\n\t\t\tload = <0x200000>;\n')
+    dts += node("atf_1", atf + "\t\t\tload = <0x40000>;\n\t\t\tentry = <0x40000>;\n")
+    dts += node("atf_2", atf + "\t\t\tload = <0xff3b0000>;\n")
+    dts += node("atf_3", atf + "\t\t\tload = <0xff8c0000>;\n")
+    dts += node("fdt_1", '\t\t\tdescription = "rk3399-pinebook-pro.dtb";\n\t\t\ttype = "flat_dt";\n'
+                '\t\t\tcompression = "none";\n')
+    dts += ('\t};\n\tconfigurations {\n\t\tdefault = "config_1";\n\t\tconfig_1 {\n'
+            '\t\t\tdescription = "rk3399-pinebook-pro.dtb";\n\t\t\tfirmware = "atf_1";\n'
+            '\t\t\tloadables = "uboot", "atf_2", "atf_3";\n\t\t\tfdt = "fdt_1";\n\t\t};\n\t};\n};\n')
+    h = subprocess.run(["dtc", "-I", "dts", "-O", "dtb", "-"], input=dts.encode(),
+                       capture_output=True, check=True).stdout
+    h += b"\0" * (((len(h) + 3) & ~3) - len(h))
+    itb = h + b"".join(d + b"\0" * ((-len(d)) % 8) for _, d in imgs)
+    itb += b"\0" * ((-len(itb)) % 512)
+    if len(itb) > FIT_BYTES:
+        raise ValueError("FIT exceeds the known board image footprint")
+    return itb
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("boot_area", type=Path)
+    parser.add_argument("bl31", type=Path)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("--require-reference", action="store_true",
+                        help="write only if identical to the hardware-tested FIT")
+    args = parser.parse_args()
+    try:
+        itb = build(*board_images(args.boot_area), load_segments(args.bl31.read_bytes()))
+        digest = hashlib.sha256(itb).hexdigest()
+        if args.require_reference and digest != REFERENCE_SHA256:
+            raise ValueError(f"FIT differs from hardware-tested image (sha256 {digest})")
+        with args.output.open("xb") as stream:
+            stream.write(itb)
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        parser.error(str(error))
+    print(f"{args.output}: {len(itb)} bytes = {len(itb) // 512:#x} blocks, "
+          f"crc32 {zlib.crc32(itb):08x}, sha256 {digest}")
+
+
+if __name__ == "__main__":
+    main()

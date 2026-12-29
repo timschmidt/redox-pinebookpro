@@ -315,8 +315,10 @@ the installed daemon unchanged.
 The eMMC's `u-boot.itb` (sector 0x4000, 0x744 blocks) is Manjaro's U-Boot
 2021.10 with its TF-A BL31 replaced by mainline TF-A v2.16.0, for the
 suspend/resume fixes since v2.5. `scripts/rebuild-uboot-itb.py` builds it
-from a dump of eMMC sectors 0–65535 and `bl31.elf` (build command in the
-script). To flash it from the U-Boot prompt: `loady 0x10000000` (send the
+from either a boot-area dump or the original FIT sectors and `bl31.elf`.
+Follow the [verified firmware reconstruction](docs/firmware.md) first.
+The following sizes apply only to that exact reference image. To flash
+it from the U-Boot prompt: `loady 0x10000000` (send the
 file with `scripts/pbp-loady.py`), `mmc dev 0`,
 `mmc write 0x10000000 0x4000 0x744`, then `mmc read 0x20000000 0x4000 0x744`
 and `crc32 0x20000000 0xe8800` must match the script's output. To go back,
