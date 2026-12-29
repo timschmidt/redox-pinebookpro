@@ -3,5 +3,10 @@
 git = "https://github.com/cowboy8625/rusty-rain"
 rev = "dac8154"
 shallow_clone = true
+script = """
+echo "02f842ee9a619265037cd98d9d7207e2026a260c4bef1b8d8e10f87f1661a713  ../rusty-rain.lock" | sha256sum -c -
+cp ../rusty-rain.lock Cargo.lock
+"""
+
 [build]
 template = "cargo"

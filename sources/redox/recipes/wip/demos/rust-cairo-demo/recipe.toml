@@ -2,6 +2,11 @@
 [source]
 git = "https://gitlab.redox-os.org/redox-os/rust-cairo-demo"
 shallow_clone = true
+script = """
+echo "4922f8ed6d8ac258254aca126e54b62480df39768dc015c4f50d337a18f4f667  ../rust-cairo-demo.lock" | sha256sum -c -
+cp ../rust-cairo-demo.lock Cargo.lock
+"""
+
 [build]
 template = "cargo"
 dependencies = [

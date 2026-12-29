@@ -2,6 +2,11 @@
 [source]
 git = "https://github.com/simd-lite/simd-json"
 shallow_clone = true
+script = """
+echo "46031e4ea4d8b0ed7fbba1920ca8fbb106cd4f52094d915e6117a06f39ee7f52  ../simdjson-rs.lock" | sha256sum -c -
+cp ../simdjson-rs.lock Cargo.lock
+"""
+
 [build]
 template = "cargo"
 cargoexamples = ["perf"]

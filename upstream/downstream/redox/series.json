@@ -1,6 +1,6 @@
 {
   "base": "f71658dfca2b978bee55a4c19d95ab926a948c21",
-  "tree": "75c895e361df27bafbf99f1986a84894dd8b744b",
+  "tree": "9d4bd90066e8d2e96aca7b3f7f66f26b579734e9",
   "patches": [
     {
       "file": "001-src-cook-script-rs.patch",
@@ -999,6 +999,12 @@
       "file": "140-application-locks.patch",
       "source": [
         "dd39a5125eaeeba0b901e2bb0103576c0a12b321"
+      ]
+    },
+    {
+      "file": "141-rust-demo-locks.patch",
+      "source": [
+        "f52d1af20c4907e6bf1425ea3b79c13c109882d6"
       ]
     }
   ]

@@ -2,6 +2,11 @@
 [source]
 git = "https://github.com/rust-lang/ferris-says"
 shallow_clone = true
+script = """
+echo "2e13bab9e59ced3e4a6403bf1a0fa599dd9a1bbbf70933e8dbed96af0906d6e8  ../ferris-says.lock" | sha256sum -c -
+cp ../ferris-says.lock Cargo.lock
+"""
+
 [build]
 template = "cargo"
 cargopackages = [

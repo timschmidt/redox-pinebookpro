@@ -145,6 +145,7 @@ Base `f71658dfca2b978bee55a4c19d95ab926a948c21`. [Replay manifest](series.json).
 | [138](138-smallvil-lock.patch) | Make the Smallvil redraw patch usable from a fresh checkout (Codex) | 03e1d3d7c |
 | [139](139-ui-example-locks.patch) | Pin dependency resolution for the UI examples (Codex) | 9a72f3ce1 |
 | [140](140-application-locks.patch) | Retain the tested lci, perg and rusty-checkers dependencies (Codex) | dd39a5125 |
+| [141](141-rust-demo-locks.patch) | Lock the remaining Rust examples in the full system (Codex) | f52d1af20 |
 
 ### Review note for 119
 
@@ -386,3 +387,13 @@ first Cargo fetch. One uses an unpinned Git dependency. Please check
 the local lockfile copies in each source preparation step. I restored
 each lock from the full build and ran Redox Cargo metadata with
 --locked --offline for aarch64-unknown-redox on clean Git archives.
+
+### Review note for 141
+
+The six demo repositories omit Cargo.lock. Please review these
+recipe-local inputs and the digest checks. The versions are from a
+successful cross-build. Each was accepted by the Redox Cargo tool
+with metadata --locked --offline on the pinned source archive.
+
+No upstream checkout or source manifest needs changing. Updating any
+of these versions requires updating the recipe digest as well.

@@ -12,6 +12,41 @@ CONFIG = ROOT / "inputs/gnu-config/config.sub"
 
 
 class ExtraDownloads(unittest.TestCase):
+    def test_recipe_cargo_locks_are_installed_before_fetch(self):
+        names = {"cosmic-text", "glutin", "orbclient", "lci", "perg", "ferris-says",
+                 "rust-cairo-demo", "rusty-rain", "simdjson-rs", "spinners", "taffy",
+                 "rusty-checkers", "smallvil", "rsille"}
+        locations = {path.parent.name: path for path in (REDOX / "recipes").rglob("recipe.toml")
+                     if path.parent.name in names}
+        self.assertEqual(locations.keys(), names)
+        for name, recipe in locations.items():
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
+                config = tomllib.loads(recipe.read_text())
+                script = config["source"]["script"]
+                lock, = recipe.parent.glob("*.lock")
+                dep = Path(tmp) / lock.name
+                data = lock.read_bytes()
+                packages = tomllib.loads(data.decode())["package"]
+                for pkg in packages:
+                    source = pkg.get("source", "")
+                    if source.startswith("registry+"):
+                        self.assertRegex(pkg["checksum"], r"^[a-f0-9]{64}$")
+                    elif source.startswith("git+"):
+                        self.assertRegex(source, r"#[a-f0-9]{40}$")
+                    self.assertNotIn("file://", source)
+                source = Path(tmp) / "source"
+                dest = source / config["build"].get("cargopath", "") / "Cargo.lock"
+                dest.parent.mkdir(parents=True)
+                for contents in [b"damaged", data]:
+                    dep.write_bytes(contents)
+                    proc = subprocess.run(["bash", "-ec", script], cwd=source, capture_output=True)
+                    if contents != data:
+                        self.assertNotEqual(proc.returncode, 0)
+                        self.assertFalse(dest.exists())
+                    else:
+                        self.assertEqual(proc.returncode, 0, proc.stderr)
+                        self.assertEqual(dest.read_bytes(), data)
+
     def test_bad_download_never_reaches_install_or_tar(self):
         for name, section, filename in (
             ("dev/composer", "build", "composer.phar"),

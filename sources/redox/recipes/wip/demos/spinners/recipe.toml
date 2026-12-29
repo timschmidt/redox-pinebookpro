@@ -3,6 +3,11 @@
 git = "https://github.com/FGRibreau/spinners"
 rev = "f4aa1ab"
 shallow_clone = true
+script = """
+echo "ed7b792257810b69c419478935a0f31c9fbcd14399af5389c8b23f4fbd21c780  ../spinners.lock" | sha256sum -c -
+cp ../spinners.lock Cargo.lock
+"""
+
 [build]
 template = "cargo"
 cargoexamples = [

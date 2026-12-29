@@ -2,6 +2,11 @@
 [source]
 git = "https://github.com/DioxusLabs/taffy"
 shallow_clone = true
+script = """
+echo "a1e4e6e39371d56068ef88eee65a5e45dd31f300a3306134b31e65c2a93b3b8e  ../taffy.lock" | sha256sum -c -
+cp ../taffy.lock Cargo.lock
+"""
+
 [build]
 template = "cargo"
 cargoexamples = [
