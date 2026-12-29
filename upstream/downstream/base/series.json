@@ -1,6 +1,6 @@
 {
   "base": "9aa20b1a39cdbc55b7db23a798ef16e97ea1a198",
-  "tree": "453c38939b078c14eca11001b5c9a9509cb11dd7",
+  "tree": "efdcca2b27d75d786b50674b9b69caa95d935703",
   "patches": [
     {
       "file": "001-hwd-only-start-pcid-when-the-device-tree-has-an-ecam-pci-host.patch",
@@ -2204,6 +2204,12 @@
       "file": "362-pcid-channel-claims.patch",
       "source": [
         "2b4c407d412fc536b236a6d9ffda2712325cbd60"
+      ]
+    },
+    {
+      "file": "363-pcid-power-restore.patch",
+      "source": [
+        "ab3c870e3cd5ab6c794c44026c20db3f2fb5ad0e"
       ]
     }
   ]

@@ -25,6 +25,7 @@ use std::io;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
+use common::resume::{DeviceAccess, DevicePower};
 use common::{MemoryType, PhysBorrowed, Prot};
 use pci_types::PciAddress;
 use pcid_interface::PciBar;
@@ -150,6 +151,11 @@ fn poll(what: &str, timeout_ms: u64, mut done: impl FnMut() -> bool) -> io::Resu
 }
 
 pub struct Rk3399Pcie {
+    power: DevicePower,
+    enumerating: Option<DeviceAccess>,
+    generation: u64,
+    wiring: Config,
+    offline: bool,
     apb: Mmio,
     axi: Mmio,
     functions: [Option<Function>; 8],
@@ -203,16 +209,23 @@ impl Rk3399Pcie {
         let Some(cfg) = parse(&dt)? else {
             return Ok(None);
         };
+        let power = DevicePower::open()?;
+        let access = power.acquire()?;
         let mut pcie = Self {
+            power,
+            generation: access.generation(),
+            enumerating: Some(access),
+            offline: false,
             apb: Mmio::map(cfg.apb, 0x100_0000)?,
             axi: Mmio::map(cfg.axi, 0x200_0000)?,
             functions: [None; 8],
+            wiring: cfg,
             guard: None,
             interrupted: Cell::new(false),
         };
-        match pcie.bring_up(&cfg) {
+        match pcie.bring_up(&pcie.wiring) {
             Ok(()) => {
-                sleep(Duration::from_millis(cfg.scan_delay_ms));
+                sleep(Duration::from_millis(pcie.wiring.scan_delay_ms));
                 match ProbeGuard::enter(PROBE_GUARD) {
                     Some(guard) => {
                         log::info!("rk3399 pcie: reading the endpoint's configuration");
@@ -242,8 +255,8 @@ impl Rk3399Pcie {
             .map(|pin| InterruptMap {
                 addr: [0, 0, 0],
                 interrupt: pin,
-                parent_phandle: cfg.gic_phandle,
-                parent_interrupt: [GIC_SPI, cfg.legacy_spi, IRQ_LEVEL_HIGH],
+                parent_phandle: pcie.wiring.gic_phandle,
+                parent_interrupt: [GIC_SPI, pcie.wiring.legacy_spi, IRQ_LEVEL_HIGH],
                 parent_interrupt_cells: 3,
             })
             .collect();
@@ -517,6 +530,7 @@ impl Rk3399Pcie {
     /// Keep the crash marker through the generic capability and ROM
     /// reads. The published functions must match the devices we configured.
     pub(super) fn finish_enumeration(&mut self, id: impl Fn(PciAddress) -> Option<u32>) -> bool {
+        let _enumerating = self.enumerating.take();
         let Some(guard) = self.guard.take() else { return true };
         let complete = !self.interrupted.get() && self.link_l0()
             && self.functions.iter().enumerate().all(|(n, function)| {
@@ -527,6 +541,40 @@ impl Rk3399Pcie {
             self.functions = [None; 8];
         }
         complete
+    }
+
+    /// Redox serializes scheme requests. Retrain once on the first
+    /// configuration access after power loss, before reading even the
+    /// root port's MMIO status. Failed recovery invalidates old handles.
+    pub(super) fn acquire(&mut self, claimed: impl Fn(PciAddress) -> bool) -> io::Result<DeviceAccess> {
+        if self.offline {
+            return Err(io::Error::other("RK3399 PCIe offline after resume"));
+        }
+        let access = self.power.acquire()?;
+        if self.generation == access.generation() || self.functions[0].is_none() {
+            return Ok(access);
+        }
+
+        self.offline = true;
+        let expected = std::mem::take(&mut self.functions);
+        self.bring_up(&self.wiring)?;
+        sleep(Duration::from_millis(self.wiring.scan_delay_ms));
+        let marker = ProbeGuard::enter(PROBE_GUARD)
+            .ok_or_else(|| io::Error::other("earlier PCIe probe incomplete"))?;
+        let result = self.setup_bridge_and_endpoint().and_then(|()| {
+            endpoint::restore_claims(self, &expected, &self.functions, |n| {
+                claimed(PciAddress::new(0, 1, 0, n))
+            })
+        });
+        marker.leave(result.is_ok());
+        if let Err(err) = result {
+            self.functions = [None; 8];
+            return Err(io::Error::other(format!("PCIe resume failed: {err:?}")));
+        }
+        self.offline = false;
+        self.generation = access.generation();
+        log::info!("rk3399 pcie: restored endpoint for resume {}", self.generation);
+        Ok(access)
     }
 
     fn endpoint(&self, addr: PciAddress) -> Option<Endpoint<'_, Self>> {

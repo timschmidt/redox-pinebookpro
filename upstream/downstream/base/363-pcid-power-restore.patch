@@ -1,0 +1,337 @@
+diff --git a/drivers/pcid/src/cfg_access/mod.rs b/drivers/pcid/src/cfg_access/mod.rs
+index 23dac229175a86276024206710ad4a7eb8b194e2..caf400324125ee108e2cdd04fc775d3eb672443d 100644
+--- a/drivers/pcid/src/cfg_access/mod.rs
++++ b/drivers/pcid/src/cfg_access/mod.rs
+@@ -249,6 +249,22 @@ impl Pcie {
+         self.rockchip.as_ref()?.bars(address)
+     }
+ 
++    /// The DT root port loses its registers in deep suspend. Other
++    /// bridges keep their existing configuration access paths.
++    pub fn acquire(
++        &mut self,
++        tree: &std::collections::BTreeMap<PciAddress, crate::Func>,
++    ) -> syscall::Result<Option<common::resume::DeviceAccess>> {
++        self.rockchip
++            .as_mut()
++            .map(|rc| rc.acquire(|addr| tree.get(&addr).is_some_and(|func| func.enabled)))
++            .transpose()
++            .map_err(|err| {
++                log::warn!("rk3399 pcie: configuration unavailable: {err}");
++                syscall::Error::new(syscall::ENODEV)
++            })
++    }
++
+     pub fn finish_enumeration(&mut self, id: impl Fn(PciAddress) -> Option<u32>) -> bool {
+         self.rockchip.as_mut().is_none_or(|rc| rc.finish_enumeration(id))
+     }
+diff --git a/drivers/pcid/src/cfg_access/rockchip.rs b/drivers/pcid/src/cfg_access/rockchip.rs
+index d664e864a9bd7c472917fbb8e3c2b1cdb2ca6b71..1a41637473befdf9a711951c3229fb1102e90319 100644
+--- a/drivers/pcid/src/cfg_access/rockchip.rs
++++ b/drivers/pcid/src/cfg_access/rockchip.rs
+@@ -25,6 +25,7 @@ use std::io;
+ use std::thread::sleep;
+ use std::time::{Duration, Instant};
+ 
++use common::resume::{DeviceAccess, DevicePower};
+ use common::{MemoryType, PhysBorrowed, Prot};
+ use pci_types::PciAddress;
+ use pcid_interface::PciBar;
+@@ -150,6 +151,11 @@ fn poll(what: &str, timeout_ms: u64, mut done: impl FnMut() -> bool) -> io::Resu
+ }
+ 
+ pub struct Rk3399Pcie {
++    power: DevicePower,
++    enumerating: Option<DeviceAccess>,
++    generation: u64,
++    wiring: Config,
++    offline: bool,
+     apb: Mmio,
+     axi: Mmio,
+     functions: [Option<Function>; 8],
+@@ -203,16 +209,23 @@ impl Rk3399Pcie {
+         let Some(cfg) = parse(&dt)? else {
+             return Ok(None);
+         };
++        let power = DevicePower::open()?;
++        let access = power.acquire()?;
+         let mut pcie = Self {
++            power,
++            generation: access.generation(),
++            enumerating: Some(access),
++            offline: false,
+             apb: Mmio::map(cfg.apb, 0x100_0000)?,
+             axi: Mmio::map(cfg.axi, 0x200_0000)?,
+             functions: [None; 8],
++            wiring: cfg,
+             guard: None,
+             interrupted: Cell::new(false),
+         };
+-        match pcie.bring_up(&cfg) {
++        match pcie.bring_up(&pcie.wiring) {
+             Ok(()) => {
+-                sleep(Duration::from_millis(cfg.scan_delay_ms));
++                sleep(Duration::from_millis(pcie.wiring.scan_delay_ms));
+                 match ProbeGuard::enter(PROBE_GUARD) {
+                     Some(guard) => {
+                         log::info!("rk3399 pcie: reading the endpoint's configuration");
+@@ -242,8 +255,8 @@ impl Rk3399Pcie {
+             .map(|pin| InterruptMap {
+                 addr: [0, 0, 0],
+                 interrupt: pin,
+-                parent_phandle: cfg.gic_phandle,
+-                parent_interrupt: [GIC_SPI, cfg.legacy_spi, IRQ_LEVEL_HIGH],
++                parent_phandle: pcie.wiring.gic_phandle,
++                parent_interrupt: [GIC_SPI, pcie.wiring.legacy_spi, IRQ_LEVEL_HIGH],
+                 parent_interrupt_cells: 3,
+             })
+             .collect();
+@@ -517,6 +530,7 @@ impl Rk3399Pcie {
+     /// Keep the crash marker through the generic capability and ROM
+     /// reads. The published functions must match the devices we configured.
+     pub(super) fn finish_enumeration(&mut self, id: impl Fn(PciAddress) -> Option<u32>) -> bool {
++        let _enumerating = self.enumerating.take();
+         let Some(guard) = self.guard.take() else { return true };
+         let complete = !self.interrupted.get() && self.link_l0()
+             && self.functions.iter().enumerate().all(|(n, function)| {
+@@ -529,6 +543,40 @@ impl Rk3399Pcie {
+         complete
+     }
+ 
++    /// Redox serializes scheme requests. Retrain once on the first
++    /// configuration access after power loss, before reading even the
++    /// root port's MMIO status. Failed recovery invalidates old handles.
++    pub(super) fn acquire(&mut self, claimed: impl Fn(PciAddress) -> bool) -> io::Result<DeviceAccess> {
++        if self.offline {
++            return Err(io::Error::other("RK3399 PCIe offline after resume"));
++        }
++        let access = self.power.acquire()?;
++        if self.generation == access.generation() || self.functions[0].is_none() {
++            return Ok(access);
++        }
++
++        self.offline = true;
++        let expected = std::mem::take(&mut self.functions);
++        self.bring_up(&self.wiring)?;
++        sleep(Duration::from_millis(self.wiring.scan_delay_ms));
++        let marker = ProbeGuard::enter(PROBE_GUARD)
++            .ok_or_else(|| io::Error::other("earlier PCIe probe incomplete"))?;
++        let result = self.setup_bridge_and_endpoint().and_then(|()| {
++            endpoint::restore_claims(self, &expected, &self.functions, |n| {
++                claimed(PciAddress::new(0, 1, 0, n))
++            })
++        });
++        marker.leave(result.is_ok());
++        if let Err(err) = result {
++            self.functions = [None; 8];
++            return Err(io::Error::other(format!("PCIe resume failed: {err:?}")));
++        }
++        self.offline = false;
++        self.generation = access.generation();
++        log::info!("rk3399 pcie: restored endpoint for resume {}", self.generation);
++        Ok(access)
++    }
++
+     fn endpoint(&self, addr: PciAddress) -> Option<Endpoint<'_, Self>> {
+         if (addr.segment(), addr.bus(), addr.device()) != (0, 1, 0) {
+             return None;
+diff --git a/drivers/pcid/src/cfg_access/rockchip/endpoint.rs b/drivers/pcid/src/cfg_access/rockchip/endpoint.rs
+index eb3821ebd26a7228c508a2c7bae476260267fb84..7360bc4d3b610a4507357920d789f03987fc5263 100644
+--- a/drivers/pcid/src/cfg_access/rockchip/endpoint.rs
++++ b/drivers/pcid/src/cfg_access/rockchip/endpoint.rs
+@@ -16,6 +16,7 @@ pub(super) enum Error {
+     InvalidBar(u16),
+     NoSpace(u16),
+     Readback(u16),
++    ChangedEndpoint,
+ }
+ 
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+@@ -25,9 +26,12 @@ pub(super) struct Window {
+     pub wide: bool,
+ }
+ 
+-#[derive(Clone, Copy, Debug)]
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub(super) struct Function {
+     pub id: u32,
++    class_revision: u32,
++    subsystem: u32,
++    interrupt_pin: u8,
+     pub multifunction: bool,
+     pub windows: [Option<Window>; 6],
+ }
+@@ -147,14 +151,61 @@ impl<P: Port> Endpoint<'_, P> {
+         if self.read(0)? != id {
+             return Err(Error::NoResponse);
+         }
++        let class_revision = self.read(0x08)?;
++        let subsystem = self.read(0x2c)?;
++        let interrupt_pin = (self.read(0x3c)? >> 8) as u8;
++        if class_revision == u32::MAX || interrupt_pin > 4 {
++            return Err(Error::NoResponse);
++        }
+         Ok(Function {
+             id,
++            class_revision,
++            subsystem,
++            interrupt_pin,
+             multifunction: header & (1 << 23) != 0,
+             windows,
+         })
+     }
+ }
+ 
++/// After PERST# the endpoint has decoding disabled. First verify every
++/// function and its newly assigned windows, then re-enable memory and bus
++/// mastering only for clients which still own a channel. This bridge uses
++/// legacy INTx, with a fixed GIC route for every pin.
++pub(super) fn restore_claims(
++    port: &impl Port,
++    expected: &[Option<Function>; 8],
++    found: &[Option<Function>; 8],
++    claimed: impl Fn(u8) -> bool,
++) -> Result<(), Error> {
++    if found != expected || found[0].is_none() {
++        return Err(Error::ChangedEndpoint);
++    }
++    for (index, function) in found.iter().enumerate() {
++        let Some(function) = function else { continue };
++        if !claimed(index as u8) {
++            continue;
++        }
++        let ep = Endpoint {
++            port,
++            function: index as u8,
++        };
++        if ep.read(0)? != function.id {
++            return Err(Error::ChangedEndpoint);
++        }
++        let cmd = ep.read(4)? & 0xffff;
++        if cmd == 0xffff {
++            return Err(Error::NoResponse);
++        }
++        // Clear INTx disable and I/O enable. Never write status W1C bits.
++        ep.write(4, (cmd & !0x401) | 0x6)?;
++        if ep.read(4)? & 0x407 != 0x6 {
++            return Err(Error::Readback(4));
++        }
++    }
++    Ok(())
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+@@ -277,6 +328,67 @@ mod tests {
+         assert_eq!(port.regs.borrow()[1], 0x100);
+     }
+ 
++    fn scanned(mock: &Mock) -> [Option<Function>; 8] {
++        let mut functions = [None; 8];
++        functions[0] = Some(mock.configure().unwrap());
++        functions
++    }
++
++    #[test]
++    fn resume_only_reenables_existing_claims_on_an_identical_endpoint() {
++        let original = scanned(&Mock::new());
++        let port = Mock::new();
++        port.regs.borrow_mut()[1] |= 1 << 10;
++        let found = scanned(&port);
++        restore_claims(&port, &original, &found, |_| false).unwrap();
++        assert_eq!(port.regs.borrow()[1] & 0x407, 0x400);
++        restore_claims(&port, &original, &found, |n| n == 0).unwrap();
++        assert_eq!(port.regs.borrow()[1] & 0x407, 6);
++    }
++
++    #[test]
++    fn changed_function_geometry_or_identity_never_enables_dma() {
++        let port = Mock::new();
++        let original = scanned(&port);
++        for field in 0..7 {
++            let mut found = original;
++            let f = found[0].as_mut().unwrap();
++            match field {
++                0 => f.id ^= 1,
++                1 => f.class_revision ^= 1,
++                2 => f.subsystem ^= 1,
++                3 => f.interrupt_pin ^= 1,
++                4 => f.windows[0].as_mut().unwrap().size *= 2,
++                5 => found[0] = None,
++                _ => found[1] = original[0],
++            }
++            assert_eq!(
++                restore_claims(&port, &original, &found, |_| true),
++                Err(Error::ChangedEndpoint)
++            );
++        }
++        assert_eq!(port.regs.borrow()[1] & 7, 0);
++    }
++
++    #[test]
++    fn resume_detects_ignored_command_write_and_link_loss() {
++        let mut port = Mock::new();
++        let original = scanned(&port);
++        port.ignore = Some(1);
++        assert_eq!(
++            restore_claims(&port, &original, &original, |_| true),
++            Err(Error::Readback(4))
++        );
++        port.ignore = None;
++        for i in 0..4 {
++            port.link_until = port.requests.get() + i;
++            assert_eq!(
++                restore_claims(&port, &original, &original, |_| true),
++                Err(Error::LinkDown)
++            );
++        }
++    }
++
+     #[test]
+     fn link_loss_before_each_individual_request() {
+         let good = Mock::new();
+diff --git a/drivers/pcid/src/scheme.rs b/drivers/pcid/src/scheme.rs
+index 7dfef82b4cc808e221154509ea286f54008ce7ea..8efd5e8aab909a914a2ae08afc88eecf8afc5184 100644
+--- a/drivers/pcid/src/scheme.rs
++++ b/drivers/pcid/src/scheme.rs
+@@ -152,6 +152,7 @@ impl SchemeSync for PciScheme {
+         }
+ 
+         if let Some(addr) = handle.claim(stat) {
++            let _access = self.pcie.acquire(&self.tree)?;
+             let func = self.tree.get_mut(&addr).ok_or(Error::new(ENOENT))?;
+             if func.enabled {
+                 return Err(Error::new(ENOLCK));
+@@ -203,6 +204,7 @@ impl SchemeSync for PciScheme {
+ 
+         match handle.inner {
+             Handle::Config { addr, len } => {
++                let _access = self.pcie.acquire(&self.tree)?;
+                 let start = offset.min(u64::from(len)) as u16;
+                 let end = (u64::from(start) + buf.len() as u64).min(u64::from(len)) as u16;
+                 for pos in start..end {
+@@ -283,6 +285,7 @@ impl SchemeSync for PciScheme {
+ 
+         match handle.inner {
+             Handle::Channel { addr, ref mut st } => {
++                let _access = self.pcie.acquire(&self.tree)?;
+                 Self::write_channel(&self.pcie, &mut self.tree, addr, st, buf)
+             }
+ 
+@@ -305,6 +308,7 @@ impl SchemeSync for PciScheme {
+ 
+         match handle.inner {
+             Handle::Access => {
++                let _access = self.pcie.acquire(&self.tree)?;
+                 let payload_len = u16::try_from(payload.len()).map_err(|_| Error::new(EINVAL))?;
+                 let write = match metadata.first() {
+                     Some(1) => false,
+@@ -382,6 +386,7 @@ impl SchemeSync for PciScheme {
+             return Err(Error::new(EBADF));
+         };
+ 
++        let _access = self.pcie.acquire(&self.tree)?;
+         let bir = (offset >> (64 - 3)) as u8;
+         // FIXME check consistent mapping type between mmap calls
+         let memory_type = match (offset >> (64 - 3 - 2)) & 0b11 {

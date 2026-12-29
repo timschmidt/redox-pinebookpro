@@ -187,6 +187,22 @@ every step of configuration and invalid BAR cases. See the
 [pci_types series](../upstream/external/pci_types/) for the separate
 generic capability walk and memory sizing fixes.
 
+## PCIe after deep sleep
+
+The RK3399 root controller holds a suspend inhibitor through initial
+enumeration and each later configuration access. On the first request
+after a changed resume count it repeats the clock, reset, PHY, link
+and bridge setup. All functions must return with the original PCI ID,
+class and revision, subsystem, interrupt pin, and BAR assignments.
+Only functions with a live driver channel regain memory decoding and
+bus mastering. The board uses INTx. A failure leaves this controller
+offline until restart. No driver can infer that an old MMIO mapping is
+usable just because its virtual address remains mapped.
+
+Host tests in `pcid/src/cfg_access/rockchip/endpoint.rs` simulate
+changed devices, unclaimed functions, lost links and ignored writes.
+Only physical deep sleep can verify the PHY and the link returning.
+
 ## Register checks
 
 The driver needs 4 KiB pages and four doorbells, two for the admin

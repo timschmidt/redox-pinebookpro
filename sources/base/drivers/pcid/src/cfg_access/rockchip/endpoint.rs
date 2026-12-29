@@ -16,6 +16,7 @@ pub(super) enum Error {
     InvalidBar(u16),
     NoSpace(u16),
     Readback(u16),
+    ChangedEndpoint,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,9 +26,12 @@ pub(super) struct Window {
     pub wide: bool,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Function {
     pub id: u32,
+    class_revision: u32,
+    subsystem: u32,
+    interrupt_pin: u8,
     pub multifunction: bool,
     pub windows: [Option<Window>; 6],
 }
@@ -147,12 +151,59 @@ impl<P: Port> Endpoint<'_, P> {
         if self.read(0)? != id {
             return Err(Error::NoResponse);
         }
+        let class_revision = self.read(0x08)?;
+        let subsystem = self.read(0x2c)?;
+        let interrupt_pin = (self.read(0x3c)? >> 8) as u8;
+        if class_revision == u32::MAX || interrupt_pin > 4 {
+            return Err(Error::NoResponse);
+        }
         Ok(Function {
             id,
+            class_revision,
+            subsystem,
+            interrupt_pin,
             multifunction: header & (1 << 23) != 0,
             windows,
         })
     }
+}
+
+/// After PERST# the endpoint has decoding disabled. First verify every
+/// function and its newly assigned windows, then re-enable memory and bus
+/// mastering only for clients which still own a channel. This bridge uses
+/// legacy INTx, with a fixed GIC route for every pin.
+pub(super) fn restore_claims(
+    port: &impl Port,
+    expected: &[Option<Function>; 8],
+    found: &[Option<Function>; 8],
+    claimed: impl Fn(u8) -> bool,
+) -> Result<(), Error> {
+    if found != expected || found[0].is_none() {
+        return Err(Error::ChangedEndpoint);
+    }
+    for (index, function) in found.iter().enumerate() {
+        let Some(function) = function else { continue };
+        if !claimed(index as u8) {
+            continue;
+        }
+        let ep = Endpoint {
+            port,
+            function: index as u8,
+        };
+        if ep.read(0)? != function.id {
+            return Err(Error::ChangedEndpoint);
+        }
+        let cmd = ep.read(4)? & 0xffff;
+        if cmd == 0xffff {
+            return Err(Error::NoResponse);
+        }
+        // Clear INTx disable and I/O enable. Never write status W1C bits.
+        ep.write(4, (cmd & !0x401) | 0x6)?;
+        if ep.read(4)? & 0x407 != 0x6 {
+            return Err(Error::Readback(4));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -275,6 +326,67 @@ mod tests {
         assert_eq!(f.windows.iter().flatten().count(), 2);
         assert_eq!(next, 0xfa20_0000);
         assert_eq!(port.regs.borrow()[1], 0x100);
+    }
+
+    fn scanned(mock: &Mock) -> [Option<Function>; 8] {
+        let mut functions = [None; 8];
+        functions[0] = Some(mock.configure().unwrap());
+        functions
+    }
+
+    #[test]
+    fn resume_only_reenables_existing_claims_on_an_identical_endpoint() {
+        let original = scanned(&Mock::new());
+        let port = Mock::new();
+        port.regs.borrow_mut()[1] |= 1 << 10;
+        let found = scanned(&port);
+        restore_claims(&port, &original, &found, |_| false).unwrap();
+        assert_eq!(port.regs.borrow()[1] & 0x407, 0x400);
+        restore_claims(&port, &original, &found, |n| n == 0).unwrap();
+        assert_eq!(port.regs.borrow()[1] & 0x407, 6);
+    }
+
+    #[test]
+    fn changed_function_geometry_or_identity_never_enables_dma() {
+        let port = Mock::new();
+        let original = scanned(&port);
+        for field in 0..7 {
+            let mut found = original;
+            let f = found[0].as_mut().unwrap();
+            match field {
+                0 => f.id ^= 1,
+                1 => f.class_revision ^= 1,
+                2 => f.subsystem ^= 1,
+                3 => f.interrupt_pin ^= 1,
+                4 => f.windows[0].as_mut().unwrap().size *= 2,
+                5 => found[0] = None,
+                _ => found[1] = original[0],
+            }
+            assert_eq!(
+                restore_claims(&port, &original, &found, |_| true),
+                Err(Error::ChangedEndpoint)
+            );
+        }
+        assert_eq!(port.regs.borrow()[1] & 7, 0);
+    }
+
+    #[test]
+    fn resume_detects_ignored_command_write_and_link_loss() {
+        let mut port = Mock::new();
+        let original = scanned(&port);
+        port.ignore = Some(1);
+        assert_eq!(
+            restore_claims(&port, &original, &original, |_| true),
+            Err(Error::Readback(4))
+        );
+        port.ignore = None;
+        for i in 0..4 {
+            port.link_until = port.requests.get() + i;
+            assert_eq!(
+                restore_claims(&port, &original, &original, |_| true),
+                Err(Error::LinkDown)
+            );
+        }
     }
 
     #[test]

@@ -249,6 +249,22 @@ impl Pcie {
         self.rockchip.as_ref()?.bars(address)
     }
 
+    /// The DT root port loses its registers in deep suspend. Other
+    /// bridges keep their existing configuration access paths.
+    pub fn acquire(
+        &mut self,
+        tree: &std::collections::BTreeMap<PciAddress, crate::Func>,
+    ) -> syscall::Result<Option<common::resume::DeviceAccess>> {
+        self.rockchip
+            .as_mut()
+            .map(|rc| rc.acquire(|addr| tree.get(&addr).is_some_and(|func| func.enabled)))
+            .transpose()
+            .map_err(|err| {
+                log::warn!("rk3399 pcie: configuration unavailable: {err}");
+                syscall::Error::new(syscall::ENODEV)
+            })
+    }
+
     pub fn finish_enumeration(&mut self, id: impl Fn(PciAddress) -> Option<u32>) -> bool {
         self.rockchip.as_mut().is_none_or(|rc| rc.finish_enumeration(id))
     }

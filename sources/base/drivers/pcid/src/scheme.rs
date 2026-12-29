@@ -152,6 +152,7 @@ impl SchemeSync for PciScheme {
         }
 
         if let Some(addr) = handle.claim(stat) {
+            let _access = self.pcie.acquire(&self.tree)?;
             let func = self.tree.get_mut(&addr).ok_or(Error::new(ENOENT))?;
             if func.enabled {
                 return Err(Error::new(ENOLCK));
@@ -203,6 +204,7 @@ impl SchemeSync for PciScheme {
 
         match handle.inner {
             Handle::Config { addr, len } => {
+                let _access = self.pcie.acquire(&self.tree)?;
                 let start = offset.min(u64::from(len)) as u16;
                 let end = (u64::from(start) + buf.len() as u64).min(u64::from(len)) as u16;
                 for pos in start..end {
@@ -283,6 +285,7 @@ impl SchemeSync for PciScheme {
 
         match handle.inner {
             Handle::Channel { addr, ref mut st } => {
+                let _access = self.pcie.acquire(&self.tree)?;
                 Self::write_channel(&self.pcie, &mut self.tree, addr, st, buf)
             }
 
@@ -305,6 +308,7 @@ impl SchemeSync for PciScheme {
 
         match handle.inner {
             Handle::Access => {
+                let _access = self.pcie.acquire(&self.tree)?;
                 let payload_len = u16::try_from(payload.len()).map_err(|_| Error::new(EINVAL))?;
                 let write = match metadata.first() {
                     Some(1) => false,
@@ -382,6 +386,7 @@ impl SchemeSync for PciScheme {
             return Err(Error::new(EBADF));
         };
 
+        let _access = self.pcie.acquire(&self.tree)?;
         let bir = (offset >> (64 - 3)) as u8;
         // FIXME check consistent mapping type between mmap calls
         let memory_type = match (offset >> (64 - 3 - 2)) & 0b11 {

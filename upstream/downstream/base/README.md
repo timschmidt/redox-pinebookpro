@@ -367,6 +367,7 @@ Base `9aa20b1a39cdbc55b7db23a798ef16e97ea1a198`. [Replay manifest](series.json).
 | [360](360-partition-device-size.patch) | Check GPT and MBR partitions against the current disk length (Codex) | f632522a0 |
 | [361](361-device-power-guard.patch) | Share a driver suspend hold across overlapping requests (Codex) | 0ebedc839 |
 | [362](362-pcid-channel-claims.patch) | Keep PCI channel ownership independent of metadata handles (Codex) | 2b4c407d4 |
+| [363](363-pcid-power-restore.patch) | Re-establish the RK3399 PCIe root and verify all function mappings (Codex) | ab3c870e3 |
 
 ### Review note for 298
 
@@ -979,3 +980,7 @@ This optional wrapper is for queue-based drivers. It leaves the single-request A
 ### Review note for 362
 
 This affects the generic PCI scheme. Channel ownership needs to describe live drivers before restoring device state. A stat descriptor is never a claim. cargo test --locked -p pcid --bin pcid passed seven tests and the driver cross-built for AArch64 Redox.
+
+### Review note for 363
+
+This handles the root complex. Clients with mapped BARs must separately inhibit suspend and request configuration access before using them again. The bridge only routes INTx. Host pcid tests (10) and the Redox AArch64 cross-build passed. The mock covers identity, window, command readback and link failure. Actual PERST#, PHY and link recovery await hardware testing.
