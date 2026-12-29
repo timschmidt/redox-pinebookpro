@@ -1,6 +1,10 @@
 [source]
 git = "https://github.com/pop-os/cosmic-text.git"
 branch = "main"
+script = """
+echo "bb516af2aed56889d91fb51dc6065c1c9aaf6665a8b4392f15ffcb600bb01de1  ../cosmic-text.lock" | sha256sum -c -
+cp ../cosmic-text.lock Cargo.lock
+"""
 
 [build]
 template = "custom"
@@ -10,7 +14,6 @@ dependencies = [
 script = """
 DYNAMIC_INIT
 export RUSTONIG_DYNAMIC_LIBONIG=1
-COOKBOOK_CARGO_FLAGS=() # remove --locked
 COOKBOOK_CARGO_PATH=examples/editor cookbook_cargo_build
 """
 

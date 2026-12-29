@@ -1,6 +1,6 @@
 {
   "base": "f71658dfca2b978bee55a4c19d95ab926a948c21",
-  "tree": "ce4d4e9b3936693780f8573c06d55c2d71bee576",
+  "tree": "b2f6193d8b010aa4ac57abf9180eccf7c1d63275",
   "patches": [
     {
       "file": "001-src-cook-script-rs.patch",
@@ -987,6 +987,12 @@
       "file": "138-smallvil-lock.patch",
       "source": [
         "03e1d3d7cc2ebf924912d0923d8add5e760b3926"
+      ]
+    },
+    {
+      "file": "139-ui-example-locks.patch",
+      "source": [
+        "9a72f3ce1e479356865cc5c2c50f797df4ddfd10"
       ]
     }
   ]

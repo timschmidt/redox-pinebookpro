@@ -143,6 +143,7 @@ Base `f71658dfca2b978bee55a4c19d95ab926a948c21`. [Replay manifest](series.json).
 | [136](136-rsille-lock.patch) | Lock the standalone rsille showcase dependencies (Codex) | abfdd373e |
 | [137](137-sdl-gfx-configure.patch) | Build SDL_gfx without host SDL 1.2 macros (Codex) | 3cac68e16 |
 | [138](138-smallvil-lock.patch) | Make the Smallvil redraw patch usable from a fresh checkout (Codex) | 03e1d3d7c |
+| [139](139-ui-example-locks.patch) | Pin dependency resolution for the UI examples (Codex) | 9a72f3ce1 |
 
 ### Review note for 119
 
@@ -368,3 +369,11 @@ previous working checkout of the same Smithay commit 13488e2, including
 winit f2cbeed. Source preparation checks its hash and the build restores
 it on exit. AArch64 packaging completed in the isolated full build.
 I have not retested the compositor's redraw behavior on the laptop.
+
+### Review note for 139
+
+Please review these recipe-local lockfiles for projects that leave
+Cargo.lock out of Git. They preserve the AArch64 full build's versions.
+The library checkouts keep their original manifests. On fresh archives of
+the pinned revisions, the Redox Cargo tool accepted each lockfile with
+metadata --locked --offline for aarch64-unknown-redox.

@@ -3,6 +3,10 @@ description = "Orbital client library example"
 
 [source]
 git = "https://gitlab.redox-os.org/redox-os/orbclient.git"
+script = """
+echo "4f4e7cc8e23f8a57769761728086bbd117fbdaf2448cdcb10ff56a21905a49e1  ../orbclient.lock" | sha256sum -c -
+cp ../orbclient.lock Cargo.lock
+"""
 
 [build]
 template = "cargo"
