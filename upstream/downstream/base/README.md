@@ -302,3 +302,15 @@ Base `9aa20b1a39cdbc55b7db23a798ef16e97ea1a198`. [Replay manifest](series.json).
 | [295](295-udsd-recvmsg-on-a-client-that-is-not-accepted-yet-waits-as-read-do.patch) | udsd: recvmsg on a client that is not accepted yet waits, as read does | 2c43175d3 |
 | [296](296-procmgr-rlimit-nofile-starts-at-1024-hard-limit-65536.patch) | procmgr: RLIMIT_NOFILE starts at 1024, hard limit 65536 | 0b3d4634a |
 | [297](297-procmgr-sigkill-a-child-that-was-never-started.patch) | procmgr: SIGKILL a child that was never started | 4c297598a, 2d0356c47 |
+| [298](298-rk3399-i2c-progress.patch) | RK3399 I²C polling deadlines (Codex) | 7edff0660 |
+
+### Review note for 298
+
+The serial log showed FUSB302 timeouts in READ with IPD 0 and STOP
+with IPD 3. A delayed poll can issue either operation and abort it in
+the same iteration. Renew the timeout when a phase or FIFO chunk
+completes. The worst case now includes a separate wait for each chunk.
+Check both powerd and audiod, which share this file. The
+[host regression](../../../tests/rk3399_i2c.rs) exercises delayed and
+stalled hardware. A board soak is still needed to establish whether
+this accounts for the observed USB-C resets.

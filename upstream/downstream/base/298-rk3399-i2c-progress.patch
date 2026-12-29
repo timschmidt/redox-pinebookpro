@@ -1,0 +1,39 @@
+diff --git a/drivers/power/rk3399-powerd/src/i2c.rs b/drivers/power/rk3399-powerd/src/i2c.rs
+index f3e86822e96c44b22df27a5ad3189eef3084fbfc..0bad34ca5b9d19ea74be77b58f9f109fbf43f6b4 100644
+--- a/drivers/power/rk3399-powerd/src/i2c.rs
++++ b/drivers/power/rk3399-powerd/src/i2c.rs
+@@ -52,7 +52,7 @@ const INT_STOP: u32 = 1 << 5;
+ const INT_NAKRCV: u32 = 1 << 6;
+ const INT_ALL: u32 = 0x7f;
+ 
+-/// Base timeout for one transfer; extended by the transfer length.
++/// Maximum wait without progress, plus an allowance for the transfer length.
+ const XFER_TIMEOUT: Duration = Duration::from_millis(10);
+ 
+ #[derive(Debug, Clone, PartialEq, Eq)]
+@@ -524,16 +524,24 @@ impl I2c {
+         x.clean_ipd();
+         x.start();
+ 
+-        let start = Instant::now();
++        let mut start = Instant::now();
+         loop {
+             // Evaluate the deadline before polling so the status is always
+             // checked once more after it passed (we may have been
+             // descheduled for a while).
+             let expired = start.elapsed() > timeout;
++            let before = (x.state, x.processed);
+             x.poll();
+             if x.state == State::Idle {
+                 break;
+             }
++            // A late poll can complete START or a FIFO chunk and launch
++            // the next operation. Give that operation its own deadline.
++            // Only finite progress renews it, never a repeated status bit.
++            if (x.state, x.processed) != before {
++                start = Instant::now();
++                continue;
++            }
+             if expired {
+                 let ipd = self.regs.r32(REG_IPD);
+                 let state = x.state.name();
