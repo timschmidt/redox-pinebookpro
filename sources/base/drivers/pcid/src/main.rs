@@ -27,12 +27,7 @@ pub struct Func {
     enabled: bool,
 }
 
-fn handle_parsed_header(
-    pcie: &Pcie,
-    tree: &mut BTreeMap<PciAddress, Func>,
-    endpoint_header: EndpointHeader,
-    full_device_id: FullDeviceId,
-) {
+fn probe_bars(pcie: &Pcie, endpoint_header: &EndpointHeader) -> [PciBar; 6] {
     let mut bars = [PciBar::None; 6];
     let mut skip = false;
     for i in 0..6 {
@@ -72,6 +67,19 @@ fn handle_parsed_header(
             None => bars[i as usize] = PciBar::None,
         }
     }
+
+    bars
+}
+
+fn handle_parsed_header(
+    pcie: &Pcie,
+    tree: &mut BTreeMap<PciAddress, Func>,
+    endpoint_header: EndpointHeader,
+    full_device_id: FullDeviceId,
+) {
+    let bars = pcie
+        .assigned_bars(endpoint_header.header().address())
+        .unwrap_or_else(|| probe_bars(pcie, &endpoint_header));
 
     let mut string = String::new();
     for (i, bar) in bars.iter().enumerate() {
@@ -304,6 +312,14 @@ fn daemon(daemon: daemon::Daemon) -> ! {
                 dev_num,
             );
         }
+    }
+    if !scheme.pcie.finish_enumeration(|addr| {
+        let id = &scheme.tree.get(&addr)?.inner.full_device_id;
+        Some(u32::from(id.vendor_id) | (u32::from(id.device_id) << 16))
+    }) {
+        // The RK3399 backend serves exactly one direct endpoint.
+        warn!("pcid: incomplete endpoint enumeration, no devices published");
+        scheme.tree.clear();
     }
     debug!("Enumeration complete, now starting pci scheme");
 

@@ -245,6 +245,14 @@ unsafe impl Sync for Pcie {}
 const BYTES_PER_BUS: usize = 1 << 20;
 
 impl Pcie {
+    pub fn assigned_bars(&self, address: PciAddress) -> Option<[pcid_interface::PciBar; 6]> {
+        self.rockchip.as_ref()?.bars(address)
+    }
+
+    pub fn finish_enumeration(&mut self, id: impl Fn(PciAddress) -> Option<u32>) -> bool {
+        self.rockchip.as_mut().is_none_or(|rc| rc.finish_enumeration(id))
+    }
+
     pub fn new() -> Self {
         match Mcfg::with(Self::from_allocs) {
             Ok(pcie) => pcie,

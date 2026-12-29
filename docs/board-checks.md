@@ -136,6 +136,12 @@ elapsed time has been established on the board.
    image. Keep the installed eMMC and firmware intact. Verify that
    the root device is the SD card with `lsblk` before testing changes.
    Check for EFI overrides if the kernel or initfs differs.
+   For the [PCIe checks](storage.md#rk3399-link-and-address-assignment),
+   record `lsblk`, `lspci`, the files under `/var/lib/pcid` and the
+   lines containing `rk3399 pcie` or `nvmed` from `/scheme/sys/log`.
+   Compare cold boots and warm restarts with a known-good drive if
+   available. Power down before any hardware change. Leave the existing
+   NVMe partition intact.
 3. At the keyboard, toggle Caps Lock and check both the LED and typed
    letters. Close and reopen the lid and compare `/scheme/power/lid`
    and the backlight. Try a low-speed mouse on the right USB-A hub.

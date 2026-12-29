@@ -12,6 +12,30 @@ namespace geometry and a successful first read, in that order. An
 earlier boot with a visible disk does not establish that the next one
 will complete. Avoid writing to the drive while diagnosing it.
 
+## RK3399 link and address assignment
+
+The host bridge only forwards configuration requests to bus 1, device
+0. Its link must be up in L0 at each request, including both writes and
+readbacks while sizing a 64-bit BAR. The endpoint's vendor register is
+the only register read during Configuration Request Retry Status.
+The driver maps memory BARs into `0xfa000000..0xfbe00000` with decoding
+and bus mastering disabled. It checks the assignments and retains the
+sizes for the PCI scan. Only the driver claiming a function enables
+decoding. There is no port I/O window.
+
+On a writable root, `/var/lib/pcid/rk3399-probe` stays at `probing`
+until the generic PCI scan has found every assigned function with its
+original device ID. A detected link loss during that scan, invalid BAR
+or bad readback leaves the endpoint offline and records `failed`.
+A stalled CPU can leave the marker at `probing`. The next boot skips
+the endpoint once. A link check cannot prevent loss **after** a
+transaction has started.
+
+Run `scripts/test-bringup.sh endpoint` for a simulated link loss at
+every step of configuration and invalid BAR cases. See the
+[pci_types series](../upstream/external/pci_types/) for the separate
+generic capability walk and memory sizing fixes.
+
 ## Register checks
 
 The driver needs 4 KiB pages and four doorbells, two for the admin

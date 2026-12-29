@@ -4,3 +4,5 @@ mod controller;
 #[path = "../sources/base/drivers/storage/nvmed/src/nvme/geometry.rs"]
 #[allow(dead_code)]
 mod geometry;
+#[path = "../sources/base/drivers/pcid/src/cfg_access/rockchip/endpoint.rs"]
+mod endpoint;

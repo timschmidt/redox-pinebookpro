@@ -328,6 +328,7 @@ Base `9aa20b1a39cdbc55b7db23a798ef16e97ea1a198`. [Replay manifest](series.json).
 | [321](321-nvme-phase-ordering.patch) | Order NVMe completion loads after the phase tag (Codex) | a909a80da |
 | [322](322-pci-types.patch) | Use the checked pci_types configuration parser (Codex) | 162a47205 |
 | [323](323-pci-enumeration.patch) | Tolerate missing PCI configuration responses (Codex) | 527496ec8 |
+| [324](324-pcie-guard.patch) | Guard the full RK3399 configuration scan (Codex) | 814124675 |
 
 ### Review note for 298
 
@@ -674,3 +675,17 @@ An AArch64 QEMU boot using ACPI passed with a GPU and virtio disk
 sharing an interrupt. A DT guest booted after a secondary NVMe
 controller returned an I/O error. These runs check ordinary
 enumeration and do not simulate removal during a register read.
+
+### Review note for 324
+
+Please review the all-or-nothing policy for the single device behind
+this host bridge. Stop all AXI accesses if the link leaves L0 during
+the scan. Leave command decoding off until the function is claimed.
+There is no I/O window. Do not map a BAR that cannot fit or read back.
+
+The mock drops the link before every individual transaction in turn.
+Other tests cover 32-bit and 64-bit BARs, alignment, malformed responses
+and ignored writes. Cross-built pcid and checked both ACPI NVMe with
+a delayed drive and DT virtio boots on QEMU. Physical Optane cold and
+warm boot tests remain open. An L0 check cannot guarantee completion
+once the CPU has issued a request.

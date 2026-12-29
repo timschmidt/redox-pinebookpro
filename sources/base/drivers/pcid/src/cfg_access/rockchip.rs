@@ -19,6 +19,7 @@
 //! The controller has no MSI support of its own (MSIs would go to the GIC
 //! ITS, which the kernel does not drive).
 
+use std::cell::Cell;
 use std::fs;
 use std::io;
 use std::thread::sleep;
@@ -27,6 +28,10 @@ use std::time::{Duration, Instant};
 use common::{MemoryType, PhysBorrowed, Prot};
 use fdt::properties::PHandle;
 use pci_types::PciAddress;
+use pcid_interface::PciBar;
+
+mod endpoint;
+use endpoint::{Endpoint, Error, Function, Port};
 
 use super::{Fdt, InterruptMap};
 
@@ -153,9 +158,9 @@ fn poll(what: &str, timeout_ms: u64, mut done: impl FnMut() -> bool) -> io::Resu
 pub struct Rk3399Pcie {
     apb: Mmio,
     axi: Mmio,
-    link_up: bool,
-    /// The endpoint answers function numbers above 0.
-    multifunction: bool,
+    functions: [Option<Function>; 8],
+    guard: Option<ProbeGuard>,
+    interrupted: Cell<bool>,
 }
 
 struct Config {
@@ -311,9 +316,9 @@ impl ProbeGuard {
         Some(Self(written.is_ok().then_some(path)))
     }
 
-    pub(crate) fn leave(self) {
+    fn leave(self, complete: bool) {
         if let Some(path) = self.0 {
-            let _ = write_synced(path, "ok");
+            let _ = write_synced(path, if complete { "ok" } else { "failed" });
         }
     }
 }
@@ -330,18 +335,24 @@ impl Rk3399Pcie {
         let mut pcie = Self {
             apb: Mmio::map(cfg.apb, 0x100_0000)?,
             axi: Mmio::map(cfg.axi, 0x200_0000)?,
-            link_up: false,
-            multifunction: false,
+            functions: [None; 8],
+            guard: None,
+            interrupted: Cell::new(false),
         };
         match pcie.bring_up(&cfg) {
             Ok(()) => {
-                pcie.link_up = true;
                 sleep(Duration::from_millis(cfg.scan_delay_ms));
                 match ProbeGuard::enter(PROBE_GUARD) {
                     Some(guard) => {
                         log::info!("rk3399 pcie: reading the endpoint's configuration");
-                        pcie.setup_bridge_and_endpoint();
-                        guard.leave();
+                        match pcie.setup_bridge_and_endpoint() {
+                            Ok(()) => pcie.guard = Some(guard),
+                            Err(err) => {
+                                log::warn!("rk3399 pcie: leaving endpoint offline: {err:?}");
+                                pcie.functions = [None; 8];
+                                guard.leave(false);
+                            }
+                        }
                     }
                     None => {
                         log::warn!(
@@ -349,7 +360,6 @@ impl Rk3399Pcie {
                              finished (the device stopped answering and stalled the CPU); \
                              leaving it alone this boot, the next boot tries again"
                         );
-                        pcie.link_up = false;
                     }
                 }
             }
@@ -562,22 +572,21 @@ impl Rk3399Pcie {
     /// Waits until the endpoint stops answering with Configuration Request
     /// Retry Status (vendor ID 0x0001). Only the vendor ID read is safe
     /// before that.
-    fn wait_endpoint_ready(&self) -> bool {
+    fn wait_endpoint_ready(&self, ep: &Endpoint<'_, Self>) -> Result<Option<u32>, Error> {
         let start = Instant::now();
         loop {
             if !self.wait_link_l0(Duration::from_millis(100)) {
-                return false;
+                return Err(Error::LinkDown);
             }
-            let vendor = self.axi.read(Self::ep_offset(0, 0)) & 0xffff;
-            if vendor != 0x0001 {
-                if start.elapsed() > Duration::from_millis(100) {
-                    log::info!("rk3399 pcie: endpoint ready after {:?}", start.elapsed());
-                }
-                return vendor != 0xffff;
+            let id = ep.read(0)?;
+            match id as u16 {
+                0 | 0xffff => return Ok(None),
+                1 => {}
+                _ => return Ok(Some(id)),
             }
             if start.elapsed() > Duration::from_secs(10) {
                 log::warn!("rk3399 pcie: endpoint still not ready after 10 s");
-                return false;
+                return Err(Error::NoResponse);
             }
             sleep(Duration::from_millis(10));
         }
@@ -589,13 +598,10 @@ impl Rk3399Pcie {
     fn own_write(&self, off: u16, val: u32) {
         self.apb.write(RC_CONFIG_NORMAL_BASE + usize::from(off), val)
     }
-    fn ep_offset(func: u8, off: u16) -> usize {
-        (1 << 20) | (usize::from(func) << 12) | usize::from(off)
-    }
 
     /// Root port: bridge to bus 1 forwarding the memory window. Endpoint:
     /// BARs placed in the memory window (pcid only reads them).
-    fn setup_bridge_and_endpoint(&mut self) {
+    fn setup_bridge_and_endpoint(&mut self) -> Result<(), Error> {
         self.own_write(0x18, 0x0001_0100); // primary 0, secondary 1, subordinate 1
         self.own_write(0x1c, 0x0000_00f0); // no I/O window
         let limit = MEM_BASE + MEM_SIZE - 1;
@@ -604,98 +610,123 @@ impl Rk3399Pcie {
         self.own_write(0x28, 0);
         self.own_write(0x2c, 0);
         let cmd = self.own_read(0x04);
-        self.own_write(0x04, (cmd & 0xffff) | 0x6); // memory, bus master
+        if cmd & 0xffff == 0xffff {
+            return Err(Error::NoResponse);
+        }
+        self.own_write(0x04, (cmd & 0xfffe) | 0x6); // memory, bus master
         log::info!("rk3399 pcie: root port set up as a bridge");
 
-        if !self.wait_endpoint_ready() {
-            log::warn!("rk3399 pcie: no device answers behind the root port");
-            self.link_up = false;
-            return;
-        }
-        self.multifunction = self.axi.read(Self::ep_offset(0, 0x0c)) & (1 << 23) != 0;
-        let mut next = MEM_BASE as u64;
-        let end = MEM_BASE as u64 + MEM_SIZE as u64;
-        for func in 0..if self.multifunction { 8 } else { 1 } {
-            let reg = |off: u16| Self::ep_offset(func, off);
-            if self.axi.read(reg(0)) & 0xffff == 0xffff {
+        let mut next = u64::from(MEM_BASE);
+        let end = next + u64::from(MEM_SIZE);
+        for function in 0..8 {
+            let ep = Endpoint { port: &*self, function };
+            let Some(id) = self.wait_endpoint_ready(&ep)? else {
+                if function == 0 {
+                    return Err(Error::NoResponse);
+                }
                 continue;
-            }
-            // Header type 0 only; decoding off while sizing.
-            if (self.axi.read(reg(0x0c)) >> 16) & 0x7f != 0 {
-                continue;
-            }
-            let cmd = self.axi.read(reg(0x04)) & 0xffff;
-            self.axi.write(reg(0x04), cmd & !0x7);
-            let mut bar = 0u16;
-            while bar < 6 {
-                let off = 0x10 + bar * 4;
-                let orig = self.axi.read(reg(off));
-                self.axi.write(reg(off), 0xffff_ffff);
-                let lo = self.axi.read(reg(off));
-                if lo == 0 || orig & 1 != 0 {
-                    // Unused, or an I/O BAR (no I/O window).
-                    self.axi.write(reg(off), 0);
-                    bar += 1;
-                    continue;
+            };
+            let info = ep.configure(id, &mut next, end)?;
+            for (i, bar) in info.windows.iter().enumerate() {
+                if let Some(bar) = bar {
+                    log::info!(
+                        "rk3399 pcie: function {function} BAR {i}: {:#x}, {:#x} bytes",
+                        bar.address, bar.size
+                    );
                 }
-                let is64 = (lo >> 1) & 3 == 2;
-                let mut mask = u64::from(lo & !0xf);
-                if is64 {
-                    self.axi.write(reg(off + 4), 0xffff_ffff);
-                    mask |= u64::from(self.axi.read(reg(off + 4))) << 32;
-                } else {
-                    mask |= 0xffff_ffff_0000_0000;
-                }
-                let size = (!mask).wrapping_add(1);
-                let addr = (next + size - 1) & !(size - 1);
-                if size == 0 || addr + size > end {
-                    log::warn!("rk3399 pcie: BAR {bar} of function {func} ({size:#x} bytes) does not fit");
-                    self.axi.write(reg(off), 0);
-                    if is64 {
-                        self.axi.write(reg(off + 4), 0);
-                    }
-                } else {
-                    self.axi.write(reg(off), addr as u32);
-                    if is64 {
-                        self.axi.write(reg(off + 4), (addr >> 32) as u32);
-                    }
-                    log::info!("rk3399 pcie: function {func} BAR {bar}: {addr:#x}, {size:#x} bytes");
-                    next = addr + size;
-                }
-                bar += if is64 { 2 } else { 1 };
             }
-            self.axi.write(reg(0x04), cmd);
+            self.functions[usize::from(function)] = Some(info);
+            if function == 0 && !info.multifunction {
+                break;
+            }
         }
+        Ok(())
     }
 
-    fn ep_ok(&self, address: PciAddress, offset: u16) -> bool {
-        self.link_up
-            && address.bus() == 1
-            && address.device() == 0
-            && (address.function() == 0 || self.multifunction)
-            && offset < 0x1000
+    /// Keep the crash marker through the generic capability and ROM
+    /// reads. The published functions must match the devices we configured.
+    pub(super) fn finish_enumeration(&mut self, id: impl Fn(PciAddress) -> Option<u32>) -> bool {
+        let Some(guard) = self.guard.take() else { return true };
+        let complete = !self.interrupted.get() && self.link_l0()
+            && self.functions.iter().enumerate().all(|(n, function)| {
+                function.is_none_or(|f| id(PciAddress::new(0, 1, 0, n as u8)) == Some(f.id))
+            });
+        guard.leave(complete);
+        if !complete {
+            self.functions = [None; 8];
+        }
+        complete
+    }
+
+    fn endpoint(&self, addr: PciAddress) -> Option<Endpoint<'_, Self>> {
+        if (addr.segment(), addr.bus(), addr.device()) != (0, 1, 0) {
+            return None;
+        }
+        let function = addr.function();
+        self.functions[usize::from(function)]?;
+        Some(Endpoint { port: self, function })
+    }
+
+    /// Sizing was already done with decoding disabled. Do not write
+    /// another round of all-ones probes during generic enumeration.
+    pub(super) fn bars(&self, addr: PciAddress) -> Option<[PciBar; 6]> {
+        let ep = self.endpoint(addr)?;
+        let f = self.functions[usize::from(ep.function)]?;
+        Some(f.windows.map(|window| match window {
+            Some(w) if w.wide => PciBar::Memory64 {
+                addr: u64::from(w.address),
+                size: u64::from(w.size),
+            },
+            Some(w) => PciBar::Memory32 { addr: w.address, size: w.size },
+            None => PciBar::None,
+        }))
+    }
+
+    fn root_register(&self, addr: PciAddress, offset: u16) -> bool {
+        self.functions[0].is_some()
+            && addr == PciAddress::new(0, 0, 0, 0)
+            && offset < 4096
+            && offset & 3 == 0
     }
 
     pub fn read(&self, address: PciAddress, offset: u16) -> u32 {
-        match (address.bus(), address.device(), address.function()) {
-            // Without a usable device the root port is hidden as well: its
-            // bus numbers are only set up together with the device, and a
-            // bridge whose secondary bus is 0 would make the scan loop.
-            (0, 0, 0) if self.link_up => self.own_read(offset),
-            _ if self.ep_ok(address, offset) && self.link_l0() => {
-                self.axi.read(Self::ep_offset(address.function(), offset))
-            }
-            _ => 0xffff_ffff,
+        if self.root_register(address, offset) {
+            return self.own_read(offset);
         }
+        self.endpoint(address)
+            .and_then(|ep| ep.read(offset).ok())
+            .unwrap_or(u32::MAX)
     }
 
     pub fn write(&self, address: PciAddress, offset: u16, value: u32) {
-        match (address.bus(), address.device(), address.function()) {
-            (0, 0, 0) if self.link_up => self.own_write(offset, value),
-            _ if self.ep_ok(address, offset) && self.link_l0() => {
-                self.axi.write(Self::ep_offset(address.function(), offset), value)
-            }
-            _ => {}
+        if self.root_register(address, offset) {
+            self.own_write(offset, value);
+        } else if let Some(ep) = self.endpoint(address) {
+            // The bridge does not forward port I/O.
+            let value = if offset == 4 { value & !1 } else { value };
+            let _ = ep.write(offset, value);
         }
+    }
+}
+
+impl Port for Rk3399Pcie {
+    fn in_l0(&self) -> bool {
+        if self.interrupted.get() {
+            return false;
+        }
+        let ready = self.link_l0();
+        if !ready && self.guard.is_some() {
+            // Don't resume a partial scan even if the link recovers.
+            self.interrupted.set(true);
+        }
+        ready
+    }
+
+    fn axi_read(&self, address: usize) -> u32 {
+        self.axi.read(address)
+    }
+
+    fn axi_write(&self, address: usize, value: u32) {
+        self.axi.write(address, value)
     }
 }
