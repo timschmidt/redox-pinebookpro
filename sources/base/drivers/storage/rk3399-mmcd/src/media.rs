@@ -1,7 +1,7 @@
 //! A handle remains tied to the card seen when its partitions were
 //! read. A power cycle invalidates host state, not that association.
 
-use common::resume::ResumeWatch;
+use common::resume::{ResumeWatch, SuspendGuard, SuspendLock};
 use log::{error, warn};
 use syscall::{Error, Result, EIO, ENODEV};
 
@@ -20,15 +20,42 @@ enum State {
     Replaced,
 }
 
-#[derive(Default)]
 pub struct Recovery {
+    lock: SuspendLock,
     watch: Option<ResumeWatch>,
     state: State,
 }
 
 impl Recovery {
-    pub fn watch(&mut self, watch: ResumeWatch) {
-        self.watch = Some(watch);
+    /// Keep the first hold through controller setup. Future requests
+    /// take the hold before checking the counter, closing the race
+    /// between identifying the card and starting DMA.
+    pub fn open() -> std::result::Result<(Self, SuspendGuard), String> {
+        let lock = SuspendLock::open().map_err(|e| format!("suspend inhibitor: {e}"))?;
+        let setup = lock.hold().map_err(|e| format!("suspend hold: {e}"))?;
+        let watch = match ResumeWatch::open() {
+            Ok(watch) => Some(watch),
+            Err(e) if !lock.supported() && e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(format!("resume counter: {e}")),
+        };
+        if !lock.supported() {
+            warn!("MMC: kernel has no suspend inhibitor");
+        }
+        Ok((
+            Self {
+                lock,
+                watch,
+                state: State::Ready,
+            },
+            setup,
+        ))
+    }
+
+    pub fn hold(&self) -> Result<SuspendGuard> {
+        self.lock.hold().map_err(|err| {
+            warn!("MMC: cannot inhibit suspend: {err}");
+            Error::new(EIO)
+        })
     }
 
     pub fn replaced(&self) -> bool {

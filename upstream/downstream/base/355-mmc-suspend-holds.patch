@@ -1,0 +1,331 @@
+diff --git a/drivers/storage/rk3399-mmcd/src/dwmmc.rs b/drivers/storage/rk3399-mmcd/src/dwmmc.rs
+index e47b08bfc789769f9edd2e7e1836e54fe77b7243..cd02559f281fce34bdae2cbecad2dae4faf52eb2 100644
+--- a/drivers/storage/rk3399-mmcd/src/dwmmc.rs
++++ b/drivers/storage/rk3399-mmcd/src/dwmmc.rs
+@@ -272,6 +272,7 @@ impl DwMmc {
+         opts: &Options,
+         name: String,
+     ) -> std::result::Result<Self, String> {
++        let (recovery, _setup) = crate::media::Recovery::open()?;
+         let regs = Mmio::map(phys, size.max(0x1000), true)?;
+ 
+         let verid = regs.r32(VERID);
+@@ -339,7 +340,7 @@ impl DwMmc {
+             clock_hz: 0,
+             rca: 0,
+             card: crate::media::Card::default(),
+-            recovery: crate::media::Recovery::default(),
++            recovery,
+             idmac: None,
+             irq: None,
+             name,
+@@ -363,10 +364,6 @@ impl DwMmc {
+         Ok(host)
+     }
+ 
+-    pub fn set_resume_watch(&mut self, watch: common::resume::ResumeWatch) {
+-        self.recovery.watch(watch);
+-    }
+-
+     pub fn replaced(&self) -> bool {
+         self.recovery.replaced()
+     }
+@@ -383,7 +380,7 @@ impl DwMmc {
+         }
+         // Only identification, tuning and reads until the previous
+         // card has been positively matched. Never run a write probe.
+-        let result = self.insert_card();
++        let result = self.reset_card();
+         self.recovery.verify(&self.name, &mut self.card, expected, result)?;
+         info!("{}: SD re-initialized after resume, clock {} Hz", self.name, self.clock_hz);
+         Ok(())
+@@ -391,6 +388,11 @@ impl DwMmc {
+ 
+     /// Reset the controller and initialize a (newly inserted) card.
+     pub fn insert_card(&mut self) -> std::result::Result<(), String> {
++        let _insert = self.recovery.hold().map_err(|e| e.to_string())?;
++        self.reset_card()
++    }
++
++    fn reset_card(&mut self) -> std::result::Result<(), String> {
+         self.card = crate::media::Card::default();
+         self.clock_hz = 0;
+         self.rca = 0;
+@@ -422,6 +424,9 @@ impl DwMmc {
+         self.card = crate::media::Card::default();
+         self.clock_hz = 0;
+         self.rca = 0;
++        let Ok(_remove) = self.recovery.hold() else {
++            return;
++        };
+         self.idmac_stop();
+         self.regs.w32(CLKENA, 0);
+         let _ = self.update_clock();
+@@ -1307,6 +1312,7 @@ impl Disk for DwMmc {
+         }
+         let avail = ((self.card.blocks - block) as usize).saturating_mul(BLOCK_SIZE);
+         let len = buffer.len().min(avail);
++        let _transfer = self.recovery.hold()?;
+         let mut done = 0;
+         while done < len {
+             self.check_resume()?;
+@@ -1339,6 +1345,7 @@ impl Disk for DwMmc {
+         }
+         let avail = ((self.card.blocks - block) as usize).saturating_mul(BLOCK_SIZE);
+         let len = buffer.len().min(avail);
++        let _transfer = self.recovery.hold()?;
+         let mut done = 0;
+         while done < len {
+             self.check_resume()?;
+diff --git a/drivers/storage/rk3399-mmcd/src/main.rs b/drivers/storage/rk3399-mmcd/src/main.rs
+index 56a8416203fab4f10788bb5396af0c42aa2a2301..ed325e9790edd69c4b4c8abdef377e76982b53c9 100644
+--- a/drivers/storage/rk3399-mmcd/src/main.rs
++++ b/drivers/storage/rk3399-mmcd/src/main.rs
+@@ -244,10 +244,6 @@ fn daemon_main(daemon: daemon::Daemon) -> ! {
+                             }
+                             _ => {}
+                         }
+-                        match common::resume::ResumeWatch::open() {
+-                            Ok(watch) => host.set_resume_watch(watch),
+-                            Err(err) => info!("{logname}: no resume notification: {err}"),
+-                        }
+                         let detect = CardDetect::new(&node, logname, &desc);
+                         slots.push(Slot {
+                             id: slots.len() as u32,
+@@ -330,10 +326,6 @@ fn daemon_main(daemon: daemon::Daemon) -> ! {
+                             host.size(),
+                             host.clock_hz()
+                         );
+-                        match common::resume::ResumeWatch::open() {
+-                            Ok(watch) => host.set_resume_watch(watch),
+-                            Err(err) => info!("{logname}: no resume notification: {err}"),
+-                        }
+                         disks.push(host);
+                     }
+                     Err(err) => error!("{logname}: {desc}: initialization failed: {err}"),
+diff --git a/drivers/storage/rk3399-mmcd/src/media.rs b/drivers/storage/rk3399-mmcd/src/media.rs
+index 332d360a5c240cc78ee5ce03f8e2d28fa9275be7..bddde485adb0cc6868eb87b89fd050a776e39bc1 100644
+--- a/drivers/storage/rk3399-mmcd/src/media.rs
++++ b/drivers/storage/rk3399-mmcd/src/media.rs
+@@ -1,7 +1,7 @@
+ //! A handle remains tied to the card seen when its partitions were
+ //! read. A power cycle invalidates host state, not that association.
+ 
+-use common::resume::ResumeWatch;
++use common::resume::{ResumeWatch, SuspendGuard, SuspendLock};
+ use log::{error, warn};
+ use syscall::{Error, Result, EIO, ENODEV};
+ 
+@@ -20,15 +20,42 @@ enum State {
+     Replaced,
+ }
+ 
+-#[derive(Default)]
+ pub struct Recovery {
++    lock: SuspendLock,
+     watch: Option<ResumeWatch>,
+     state: State,
+ }
+ 
+ impl Recovery {
+-    pub fn watch(&mut self, watch: ResumeWatch) {
+-        self.watch = Some(watch);
++    /// Keep the first hold through controller setup. Future requests
++    /// take the hold before checking the counter, closing the race
++    /// between identifying the card and starting DMA.
++    pub fn open() -> std::result::Result<(Self, SuspendGuard), String> {
++        let lock = SuspendLock::open().map_err(|e| format!("suspend inhibitor: {e}"))?;
++        let setup = lock.hold().map_err(|e| format!("suspend hold: {e}"))?;
++        let watch = match ResumeWatch::open() {
++            Ok(watch) => Some(watch),
++            Err(e) if !lock.supported() && e.kind() == std::io::ErrorKind::NotFound => None,
++            Err(e) => return Err(format!("resume counter: {e}")),
++        };
++        if !lock.supported() {
++            warn!("MMC: kernel has no suspend inhibitor");
++        }
++        Ok((
++            Self {
++                lock,
++                watch,
++                state: State::Ready,
++            },
++            setup,
++        ))
++    }
++
++    pub fn hold(&self) -> Result<SuspendGuard> {
++        self.lock.hold().map_err(|err| {
++            warn!("MMC: cannot inhibit suspend: {err}");
++            Error::new(EIO)
++        })
+     }
+ 
+     pub fn replaced(&self) -> bool {
+diff --git a/drivers/storage/rk3399-mmcd/src/sdhci.rs b/drivers/storage/rk3399-mmcd/src/sdhci.rs
+index 1e4856abc3cd8a4e198c159312a6eb37bbef4ba1..c62657d361cde06e1c039dded26bc3dfc41fad1e 100644
+--- a/drivers/storage/rk3399-mmcd/src/sdhci.rs
++++ b/drivers/storage/rk3399-mmcd/src/sdhci.rs
+@@ -388,6 +388,7 @@ impl Sdhci {
+         opts: &Options,
+         name: String,
+     ) -> std::result::Result<Self, String> {
++        let (recovery, _setup) = crate::media::Recovery::open()?;
+         let regs = Mmio::map(phys, size.clamp(0x100, 0x1000), true)?;
+         let version = regs.r16(HOST_VERSION);
+         let spec = version & 0xff;
+@@ -457,7 +458,7 @@ impl Sdhci {
+             bus_width: 1,
+             opts: *opts,
+             caps,
+-            recovery: crate::media::Recovery::default(),
++            recovery,
+         };
+         if !opts.pio && caps & (1 << 19) != 0 {
+             match Adma::new() {
+@@ -878,10 +879,6 @@ impl Sdhci {
+ 
+     /// Re-initialize the controller and the device when a system suspend
+     /// (which powers the eMMC domain down) happened since the last request.
+-    pub fn set_resume_watch(&mut self, watch: common::resume::ResumeWatch) {
+-        self.recovery.watch(watch);
+-    }
+-
+     fn check_resume(&mut self) -> Result<()> {
+         if !self.recovery.needs_reset()? {
+             return Ok(());
+@@ -1428,6 +1425,7 @@ impl Disk for Sdhci {
+         }
+         let avail = ((self.card.blocks - block) as usize).saturating_mul(BLOCK_SIZE);
+         let len = buffer.len().min(avail);
++        let _transfer = self.recovery.hold()?;
+         let mut done = 0;
+         while done < len {
+             self.check_resume()?;
+@@ -1464,6 +1462,7 @@ impl Disk for Sdhci {
+             );
+             return Err(Error::new(EACCES));
+         }
++        let _transfer = self.recovery.hold()?;
+         let mut done = 0;
+         while done < buffer.len() {
+             self.check_resume()?;
+diff --git a/drivers/storage/rk3399-mmcd/tests/dwmmc.rs b/drivers/storage/rk3399-mmcd/tests/dwmmc.rs
+index c01063628cdc7e7b45a6197a3f5bf3460802940d..a575fbc7d05dc141380111a1923cb81e8157936d 100644
+--- a/drivers/storage/rk3399-mmcd/tests/dwmmc.rs
++++ b/drivers/storage/rk3399-mmcd/tests/dwmmc.rs
+@@ -24,12 +24,41 @@ mod media;
+ mod resume {
+     use std::cell::Cell;
+     thread_local! {
++        pub static HELD: Cell<bool> = const { Cell::new(false) };
++        pub static DENY: Cell<bool> = const { Cell::new(false) };
+         pub static GENERATION: Cell<Option<u64>> = const { Cell::new(Some(0)) };
+     }
+     #[derive(Default)]
+     pub struct ResumeWatch(u64);
++    pub struct SuspendGuard;
++    pub struct SuspendLock;
++    impl SuspendLock {
++        pub fn open() -> std::io::Result<Self> {
++            Ok(Self)
++        }
++        pub fn supported(&self) -> bool {
++            true
++        }
++        pub fn hold(&self) -> std::io::Result<SuspendGuard> {
++            if DENY.get() {
++                return Err(std::io::ErrorKind::PermissionDenied.into());
++            }
++            assert!(!HELD.replace(true), "nested suspend hold");
++            Ok(SuspendGuard)
++        }
++    }
++    impl Drop for SuspendGuard {
++        fn drop(&mut self) {
++            assert!(HELD.replace(false));
++        }
++    }
+     impl ResumeWatch {
++        pub fn open() -> std::io::Result<Self> {
++            assert!(HELD.get());
++            Ok(Self(GENERATION.get().unwrap()))
++        }
+         pub fn try_resumed(&mut self) -> std::io::Result<u64> {
++            assert!(HELD.get());
+             let now = GENERATION.get().ok_or(std::io::ErrorKind::InvalidData)?;
+             Ok(now.wrapping_sub(std::mem::replace(&mut self.0, now)))
+         }
+@@ -38,6 +67,11 @@ mod resume {
+ const EOVERFLOW: i32 = 75;
+ #[derive(Debug, PartialEq, Eq)]
+ struct Error(i32);
++impl std::fmt::Display for Error {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        write!(f, "errno {}", self.0)
++    }
++}
+ impl Error {
+     fn new(errno: i32) -> Self {
+         Self(errno)
+@@ -148,6 +182,7 @@ mod hw {
+         }
+ 
+         pub fn r32(&self, off: usize) -> u32 {
++            assert!(crate::resume::HELD.get());
+             let mut regs = self.0.borrow_mut();
+             match off {
+                 0x48 => regs[0x20 / 4].min(512) / 4 << 17,
+@@ -163,6 +198,7 @@ mod hw {
+         }
+ 
+         pub fn w32(&self, off: usize, val: u32) {
++            assert!(crate::resume::HELD.get());
+             let mut regs = self.0.borrow_mut();
+             match off {
+                 0 => regs[0] = val & !7, // resets complete immediately
+@@ -268,8 +304,7 @@ fn false_completion_on_blank_card_falls_back_to_pio() {
+ 
+ #[test]
+ fn failed_reinitialization_preserves_original_geometry_and_retries() {
+-    let mut recovery = media::Recovery::default();
+-    recovery.watch(resume::ResumeWatch::default());
++    let (mut recovery, _setup) = media::Recovery::open().unwrap();
+     let original = media::Card {
+         cid: [123; 4],
+         blocks: 1024,
+@@ -322,7 +357,7 @@ fn identity_size_and_address_mode_must_all_match() {
+             ..original
+         },
+     ] {
+-        let mut recovery = media::Recovery::default();
++        let (mut recovery, _setup) = media::Recovery::open().unwrap();
+         let mismatch = recovery.verify("slot", &mut found, original, Ok(()));
+         assert_eq!(mismatch, Err(Error(ENODEV)));
+         assert!(found == original);
+@@ -341,7 +376,6 @@ fn complete<F: std::future::Future>(future: F) -> F::Output {
+ 
+ fn mounted() -> dwmmc::DwMmc {
+     let mut disk = host();
+-    disk.set_resume_watch(resume::ResumeWatch::default());
+     disk.insert_card().unwrap();
+     hw::COMMANDS.with_borrow_mut(Vec::clear);
+     disk
+@@ -406,3 +440,17 @@ fn same_size_swap_during_sleep_cannot_reuse_a_mounted_card() {
+     assert!(!disk.replaced());
+     assert_eq!(complete(disk.read(2, &mut buf)), Ok(512));
+ }
++
++#[test]
++fn a_failed_hold_never_reaches_the_card() {
++    let mut disk = mounted();
++    assert!(!resume::HELD.get());
++    resume::DENY.set(true);
++    assert_eq!(complete(disk.write(2, &[0; 512])), Err(Error(EIO)));
++    assert_eq!(complete(disk.read(2, &mut [0; 512])), Err(Error(EIO)));
++    assert!(hw::COMMANDS.with_borrow(|cmds| cmds.is_empty()));
++    assert!(!resume::HELD.get());
++    resume::DENY.set(false);
++    assert_eq!(complete(disk.read(2, &mut [0; 512])), Ok(512));
++    assert!(!resume::HELD.get());
++}

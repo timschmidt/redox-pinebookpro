@@ -272,6 +272,7 @@ impl DwMmc {
         opts: &Options,
         name: String,
     ) -> std::result::Result<Self, String> {
+        let (recovery, _setup) = crate::media::Recovery::open()?;
         let regs = Mmio::map(phys, size.max(0x1000), true)?;
 
         let verid = regs.r32(VERID);
@@ -339,7 +340,7 @@ impl DwMmc {
             clock_hz: 0,
             rca: 0,
             card: crate::media::Card::default(),
-            recovery: crate::media::Recovery::default(),
+            recovery,
             idmac: None,
             irq: None,
             name,
@@ -363,10 +364,6 @@ impl DwMmc {
         Ok(host)
     }
 
-    pub fn set_resume_watch(&mut self, watch: common::resume::ResumeWatch) {
-        self.recovery.watch(watch);
-    }
-
     pub fn replaced(&self) -> bool {
         self.recovery.replaced()
     }
@@ -383,7 +380,7 @@ impl DwMmc {
         }
         // Only identification, tuning and reads until the previous
         // card has been positively matched. Never run a write probe.
-        let result = self.insert_card();
+        let result = self.reset_card();
         self.recovery.verify(&self.name, &mut self.card, expected, result)?;
         info!("{}: SD re-initialized after resume, clock {} Hz", self.name, self.clock_hz);
         Ok(())
@@ -391,6 +388,11 @@ impl DwMmc {
 
     /// Reset the controller and initialize a (newly inserted) card.
     pub fn insert_card(&mut self) -> std::result::Result<(), String> {
+        let _insert = self.recovery.hold().map_err(|e| e.to_string())?;
+        self.reset_card()
+    }
+
+    fn reset_card(&mut self) -> std::result::Result<(), String> {
         self.card = crate::media::Card::default();
         self.clock_hz = 0;
         self.rca = 0;
@@ -422,6 +424,9 @@ impl DwMmc {
         self.card = crate::media::Card::default();
         self.clock_hz = 0;
         self.rca = 0;
+        let Ok(_remove) = self.recovery.hold() else {
+            return;
+        };
         self.idmac_stop();
         self.regs.w32(CLKENA, 0);
         let _ = self.update_clock();
@@ -1307,6 +1312,7 @@ impl Disk for DwMmc {
         }
         let avail = ((self.card.blocks - block) as usize).saturating_mul(BLOCK_SIZE);
         let len = buffer.len().min(avail);
+        let _transfer = self.recovery.hold()?;
         let mut done = 0;
         while done < len {
             self.check_resume()?;
@@ -1339,6 +1345,7 @@ impl Disk for DwMmc {
         }
         let avail = ((self.card.blocks - block) as usize).saturating_mul(BLOCK_SIZE);
         let len = buffer.len().min(avail);
+        let _transfer = self.recovery.hold()?;
         let mut done = 0;
         while done < len {
             self.check_resume()?;

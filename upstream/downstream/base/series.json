@@ -1,6 +1,6 @@
 {
   "base": "9aa20b1a39cdbc55b7db23a798ef16e97ea1a198",
-  "tree": "c8118d36697253d2c49357dc4d729dc0265be77a",
+  "tree": "1dd792c6ec0817dd913a08d74c472e74b73e4a3e",
   "patches": [
     {
       "file": "001-hwd-only-start-pcid-when-the-device-tree-has-an-ecam-pci-host.patch",
@@ -2156,6 +2156,12 @@
       "file": "354-suspend-inhibitor-guard.patch",
       "source": [
         "bfb472964df5d3c2b23a7d9b67a2a279f34a547f"
+      ]
+    },
+    {
+      "file": "355-mmc-suspend-holds.patch",
+      "source": [
+        "e8b18c1adc9a408e01dbe4d8ce291fa22dae10c1"
       ]
     }
   ]

@@ -24,12 +24,41 @@ mod media;
 mod resume {
     use std::cell::Cell;
     thread_local! {
+        pub static HELD: Cell<bool> = const { Cell::new(false) };
+        pub static DENY: Cell<bool> = const { Cell::new(false) };
         pub static GENERATION: Cell<Option<u64>> = const { Cell::new(Some(0)) };
     }
     #[derive(Default)]
     pub struct ResumeWatch(u64);
+    pub struct SuspendGuard;
+    pub struct SuspendLock;
+    impl SuspendLock {
+        pub fn open() -> std::io::Result<Self> {
+            Ok(Self)
+        }
+        pub fn supported(&self) -> bool {
+            true
+        }
+        pub fn hold(&self) -> std::io::Result<SuspendGuard> {
+            if DENY.get() {
+                return Err(std::io::ErrorKind::PermissionDenied.into());
+            }
+            assert!(!HELD.replace(true), "nested suspend hold");
+            Ok(SuspendGuard)
+        }
+    }
+    impl Drop for SuspendGuard {
+        fn drop(&mut self) {
+            assert!(HELD.replace(false));
+        }
+    }
     impl ResumeWatch {
+        pub fn open() -> std::io::Result<Self> {
+            assert!(HELD.get());
+            Ok(Self(GENERATION.get().unwrap()))
+        }
         pub fn try_resumed(&mut self) -> std::io::Result<u64> {
+            assert!(HELD.get());
             let now = GENERATION.get().ok_or(std::io::ErrorKind::InvalidData)?;
             Ok(now.wrapping_sub(std::mem::replace(&mut self.0, now)))
         }
@@ -38,6 +67,11 @@ mod resume {
 const EOVERFLOW: i32 = 75;
 #[derive(Debug, PartialEq, Eq)]
 struct Error(i32);
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "errno {}", self.0)
+    }
+}
 impl Error {
     fn new(errno: i32) -> Self {
         Self(errno)
@@ -148,6 +182,7 @@ mod hw {
         }
 
         pub fn r32(&self, off: usize) -> u32 {
+            assert!(crate::resume::HELD.get());
             let mut regs = self.0.borrow_mut();
             match off {
                 0x48 => regs[0x20 / 4].min(512) / 4 << 17,
@@ -163,6 +198,7 @@ mod hw {
         }
 
         pub fn w32(&self, off: usize, val: u32) {
+            assert!(crate::resume::HELD.get());
             let mut regs = self.0.borrow_mut();
             match off {
                 0 => regs[0] = val & !7, // resets complete immediately
@@ -268,8 +304,7 @@ fn false_completion_on_blank_card_falls_back_to_pio() {
 
 #[test]
 fn failed_reinitialization_preserves_original_geometry_and_retries() {
-    let mut recovery = media::Recovery::default();
-    recovery.watch(resume::ResumeWatch::default());
+    let (mut recovery, _setup) = media::Recovery::open().unwrap();
     let original = media::Card {
         cid: [123; 4],
         blocks: 1024,
@@ -322,7 +357,7 @@ fn identity_size_and_address_mode_must_all_match() {
             ..original
         },
     ] {
-        let mut recovery = media::Recovery::default();
+        let (mut recovery, _setup) = media::Recovery::open().unwrap();
         let mismatch = recovery.verify("slot", &mut found, original, Ok(()));
         assert_eq!(mismatch, Err(Error(ENODEV)));
         assert!(found == original);
@@ -341,7 +376,6 @@ fn complete<F: std::future::Future>(future: F) -> F::Output {
 
 fn mounted() -> dwmmc::DwMmc {
     let mut disk = host();
-    disk.set_resume_watch(resume::ResumeWatch::default());
     disk.insert_card().unwrap();
     hw::COMMANDS.with_borrow_mut(Vec::clear);
     disk
@@ -405,4 +439,18 @@ fn same_size_swap_during_sleep_cannot_reuse_a_mounted_card() {
     disk.insert_card().unwrap();
     assert!(!disk.replaced());
     assert_eq!(complete(disk.read(2, &mut buf)), Ok(512));
+}
+
+#[test]
+fn a_failed_hold_never_reaches_the_card() {
+    let mut disk = mounted();
+    assert!(!resume::HELD.get());
+    resume::DENY.set(true);
+    assert_eq!(complete(disk.write(2, &[0; 512])), Err(Error(EIO)));
+    assert_eq!(complete(disk.read(2, &mut [0; 512])), Err(Error(EIO)));
+    assert!(hw::COMMANDS.with_borrow(|cmds| cmds.is_empty()));
+    assert!(!resume::HELD.get());
+    resume::DENY.set(false);
+    assert_eq!(complete(disk.read(2, &mut [0; 512])), Ok(512));
+    assert!(!resume::HELD.get());
 }

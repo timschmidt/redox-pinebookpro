@@ -244,10 +244,6 @@ fn daemon_main(daemon: daemon::Daemon) -> ! {
                             }
                             _ => {}
                         }
-                        match common::resume::ResumeWatch::open() {
-                            Ok(watch) => host.set_resume_watch(watch),
-                            Err(err) => info!("{logname}: no resume notification: {err}"),
-                        }
                         let detect = CardDetect::new(&node, logname, &desc);
                         slots.push(Slot {
                             id: slots.len() as u32,
@@ -330,10 +326,6 @@ fn daemon_main(daemon: daemon::Daemon) -> ! {
                             host.size(),
                             host.clock_hz()
                         );
-                        match common::resume::ResumeWatch::open() {
-                            Ok(watch) => host.set_resume_watch(watch),
-                            Err(err) => info!("{logname}: no resume notification: {err}"),
-                        }
                         disks.push(host);
                     }
                     Err(err) => error!("{logname}: {desc}: initialization failed: {err}"),

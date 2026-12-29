@@ -35,9 +35,17 @@ invalidates handles, and restarts normal card detection and partition
 discovery. Old open files do not migrate to the new medium. A CID
 does not detect a cloned card with identical identification fields.
 
-Host tests cover recovery failure and replacement. Earlier eMMC hardware
-tests used the size-only check. These guards cannot quiesce an in-flight
-DMA transfer before power loss. Keep storage idle for the
+The current drivers hold a [kernel suspend inhibitor](light-sleep.md#driver-suspend-inhibitors)
+across controller setup, card insertion and removal, and each disk
+request. A transfer takes the hold before reading the resume count.
+Initialization, DMA, retries and interrupt completion all finish before
+the hold is released. An overlapping suspend request returns `EBUSY`.
+A failed hold stops I/O. Older kernels without the control retain
+generation checks but cannot exclude suspend while DMA is active.
+
+Host tests cover recovery failure, replacement and the scope of the
+hold. Earlier eMMC hardware tests used the size-only check. Other
+devices may still be active. Keep storage idle for the
 [attended suspend test](board-checks.md#one-attended-session).
 
 ## NVMe bring-up

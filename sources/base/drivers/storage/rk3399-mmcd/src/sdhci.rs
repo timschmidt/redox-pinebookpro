@@ -388,6 +388,7 @@ impl Sdhci {
         opts: &Options,
         name: String,
     ) -> std::result::Result<Self, String> {
+        let (recovery, _setup) = crate::media::Recovery::open()?;
         let regs = Mmio::map(phys, size.clamp(0x100, 0x1000), true)?;
         let version = regs.r16(HOST_VERSION);
         let spec = version & 0xff;
@@ -457,7 +458,7 @@ impl Sdhci {
             bus_width: 1,
             opts: *opts,
             caps,
-            recovery: crate::media::Recovery::default(),
+            recovery,
         };
         if !opts.pio && caps & (1 << 19) != 0 {
             match Adma::new() {
@@ -878,10 +879,6 @@ impl Sdhci {
 
     /// Re-initialize the controller and the device when a system suspend
     /// (which powers the eMMC domain down) happened since the last request.
-    pub fn set_resume_watch(&mut self, watch: common::resume::ResumeWatch) {
-        self.recovery.watch(watch);
-    }
-
     fn check_resume(&mut self) -> Result<()> {
         if !self.recovery.needs_reset()? {
             return Ok(());
@@ -1428,6 +1425,7 @@ impl Disk for Sdhci {
         }
         let avail = ((self.card.blocks - block) as usize).saturating_mul(BLOCK_SIZE);
         let len = buffer.len().min(avail);
+        let _transfer = self.recovery.hold()?;
         let mut done = 0;
         while done < len {
             self.check_resume()?;
@@ -1464,6 +1462,7 @@ impl Disk for Sdhci {
             );
             return Err(Error::new(EACCES));
         }
+        let _transfer = self.recovery.hold()?;
         let mut done = 0;
         while done < buffer.len() {
             self.check_resume()?;

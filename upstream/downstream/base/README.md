@@ -359,6 +359,7 @@ Base `9aa20b1a39cdbc55b7db23a798ef16e97ea1a198`. [Replay manifest](series.json).
 | [352](352-mmc-resume-recheck.patch) | Only resume MMC transfers after verified recovery (Codex) | 151feb110 |
 | [353](353-sd-recover-card.patch) | Resume the DesignWare SD host and handle card exchanges (Codex) | bd99e5cd2 |
 | [354](354-suspend-inhibitor-guard.patch) | A driver guard for short operations that cannot span suspend (Codex) | bfb472964 |
+| [355](355-mmc-suspend-holds.patch) | Protect active SD and eMMC requests from suspend (Codex) | e8b18c1ad |
 
 ### Review note for 298
 
@@ -939,3 +940,7 @@ Please review the read-only DiskScheme accessor and stale-handle behavior during
 ### Review note for 354
 
 Pair with the AArch64 sys/suspend_inhibit change. The control is optional for older kernels. Review the retry window for EBUSY and error handling on drop. The host tests cover missing controls and the QEMU test exercises the driver guard with the new kernel.
+
+### Review note for 355
+
+The driver uses the new common SuspendLock. Earlier kernels without the inhibitor file still support generation checks. Please review the lifetime through reset and the synchronous DMA completion path. Cross-build and host controller tests pass. The physical tests precede this change.
