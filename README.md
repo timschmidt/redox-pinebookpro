@@ -254,6 +254,9 @@ to check modifier and button releases when a driver exits. Use
 [`--fork-test`](docs/verification/README.md#fork-grant-enumeration) on
 that copy to exercise the address space used when starting USB drivers.
 
+Run the [six-core QEMU suspend suite](docs/light-sleep.md#run-all-ten-checks)
+to cover process creation, input, CPU parking, timer and interrupt wake,
+and two firmware cycles per USB configuration.
 For a bounded light-sleep test, see [timer and GPIO wake](docs/light-sleep.md).
 Use the new `freeze` files only. The older installed kernel can interpret
 unknown writes to `sys/suspend` as a request for deep sleep.

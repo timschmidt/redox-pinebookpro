@@ -174,6 +174,40 @@ disks before sleeping and close any external display test first. The
 
 ## QEMU checks
 
+### Run all ten checks
+
+Use one minimal build, an ordinary AArch64 UEFI image in `$efi`, and
+the [EL3 ROM](firmware.md#qemu-virt-el3-firmware). Choose a new output
+directory for each run. Set `QEMU_AARCH64` to select the QEMU executable.
+
+```sh
+work=.build/reproduction
+scripts/qemu_firmware.py --redox "$work/redox" --output .build/qemu-el3
+scripts/test-resume.sh "$work/redox" "$efi" .build/qemu-el3/flash.bin "$work/resume"
+```
+
+The suite checks fork and input driver state, CPU parking with a driver
+hold, timer and unclaimed interrupt wake, then direct interrupt wake on
+GICv3 and GICv2 with DT and on GICv2 with ACPI. The three EL3 boots
+exercise USB 2 and USB 3 sharing an interrupt with NVMe, then USB 3
+polling. Each uses two firmware suspend cycles. All tests use six CPUs.
+The runner removes its temporary probe copy, keeps the individual
+`result.json` and serial logs, and returns failure if any boot fails.
+Inspect the corresponding top-level log if a case exits before QEMU
+starts. These tests cannot validate RK3399 power rails or the physical
+wake signal.
+
+On December 29, 2026 all ten cases passed with the minimal profile
+built from `252a9b3`. Each direct wake test reported one wait for each
+of timer, interrupt and timer, with five of five secondary CPUs back.
+The unclaimed interrupt case took 23 waits on that run. The USB 2 and
+USB 3 interrupt tests each reported shared GIC interrupt 36. Both and
+the polling control recovered NVMe, read fresh disk data and checked
+the keyboard after each of two firmware returns. The firmware can
+return immediately on QEMU. These timings do not measure sleep power.
+
+### Individual checks
+
 Start with a newly built [minimal image](../README.md#building-an-image)
 and a host QEMU with qtest support. Set the paths below to match the build.
 
