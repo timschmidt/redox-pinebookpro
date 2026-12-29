@@ -336,9 +336,10 @@ checkout first for the full image. From the original checkout, run
 `python3 scripts/image_inputs.py prepare --redox /absolute/path/to/new-build/redox`
 and export `COOKBOOK_BINARY_REPO` as above. Set `PATH` and `ACLOCAL_PATH`
 from the new build's `redox/` directory. The helper checks the download hashes
-and installs only under the destination's `.build`. libX11 and other
-recipes need both xorg-macros.m4 and xtrans.m4 when preparing sources,
-before Cookbook creates their target sysroots.
+and installs only under the destination's `.build`. libX11, libfontenc
+and other recipes need the X.Org macros from `xorg-macros.m4`,
+`xtrans.m4` and `fontutil.m4` during source preparation, before
+Cookbook creates their target sysroots.
 
 Changes in the generated checkouts stay local. To publish a change, update
 the corresponding tracked source under `sources/` and record its origin in

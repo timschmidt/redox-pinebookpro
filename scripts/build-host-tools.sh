@@ -35,4 +35,18 @@ fetch_archive https://xorg.freedesktop.org/archive/individual/lib/xtrans-1.6.0.t
     faafea166bf2451a173d9d593352940ec6404145c5d1da5c213423ce4d359e92
 tar -xOf xtrans-1.6.0.tar.xz xtrans-1.6.0/xtrans.m4 >share/aclocal/xtrans.m4
 test -s share/aclocal/xtrans.m4
+
+# libfontenc requires XORG_FONT_MACROS_VERSION while running aclocal.
+# The matching target font-util package is built in a separate sysroot.
+fetch_archive https://www.x.org/releases/individual/font/font-util-1.4.1.tar.xz \
+    5c9f64123c194b150fee89049991687386e6ff36ef2af7b80ba53efaf368cc95
+(
+    work=$(mktemp -d "$prefix/font-util.XXXXXXXX")
+    trap 'rm -rf -- "$work"' EXIT
+    tar -xf font-util-1.4.1.tar.xz -C "$work"
+    cd "$work/font-util-1.4.1"
+    ./configure --prefix="$prefix"
+    install -m 644 fontutil.m4 "$prefix/share/aclocal/"
+)
+test -s share/aclocal/fontutil.m4
 printf 'Host tools ready in %s\n' "$prefix"
