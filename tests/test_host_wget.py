@@ -27,7 +27,7 @@ exit "$WGET_RESULT"
         self.tool("curl", """#!/bin/sh
 printf '%s\\n' "$@" > curl.args
 while [ "$1" != --output ]; do shift || exit 99; done
-printf replacement > "$2"
+if [ "$CURL_RESULT" != empty ]; then printf replacement > "$2"; else exit 0; fi
 exit "$CURL_RESULT"
 """)
 
@@ -65,6 +65,21 @@ exit "$CURL_RESULT"
             self.assertNotIn("-k", args)
             self.assertIn("--retry-all-errors", args)
             self.assertEqual(self.output.read_bytes(), b"replacement")
+
+    def test_success_without_an_archive_retries_the_same_url(self):
+        for initial in (None, b""):
+            with self.subTest(initial=initial):
+                if initial is None:
+                    self.output.unlink()
+                else:
+                    self.output.write_bytes(initial)
+                self.assertEqual(self.invoke(0), 0)
+                self.assertEqual(self.output.read_bytes(), b"replacement")
+                self.assertEqual((self.base / "curl.args").read_text().splitlines()[-1], URL)
+
+    def test_empty_fallback_cannot_replace_a_partial_download(self):
+        self.assertEqual(self.invoke(4, "empty"), 4)
+        self.assertEqual(self.output.read_bytes(), b"partial")
 
     def test_failed_fallback_retains_the_original_partial_file(self):
         self.assertEqual(self.invoke(5, 35), 35)

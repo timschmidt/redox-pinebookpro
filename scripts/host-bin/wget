@@ -21,8 +21,15 @@ if [[ ${#args[@]} != 4 || ${args[0]} != https://* ||
     exec /usr/bin/wget "${args[@]}"
 fi
 
-/usr/bin/wget "${args[@]}" && exit 0
-status=$?
+if /usr/bin/wget "${args[@]}"; then
+    # wget2 can report "HTTP response 0" and exit successfully without
+    # creating the archive. An empty archive is also unusable here.
+    [[ -s ${args[3]} ]] && exit 0
+    printf 'wget returned no archive at %s\n' "${args[3]}" >&2
+    status=4
+else
+    status=$?
+fi
 case "$status" in
     4|5) ;; # network or TLS failure
     *) exit "$status" ;;
@@ -37,4 +44,8 @@ tmp=$(mktemp "${args[3]}.curl.XXXXXXXX")
 trap 'rm -f -- "$tmp"' EXIT
 curl --disable --proto '=https' --proto-redir '=https' -fsSL \
     --connect-timeout 15 --retry 4 --retry-all-errors --output "$tmp" -- "${args[0]}"
+if [[ ! -s $tmp ]]; then
+    printf 'curl returned an empty archive\n' >&2
+    exit 4
+fi
 mv -T -- "$tmp" "${args[3]}"
