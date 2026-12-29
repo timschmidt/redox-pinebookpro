@@ -244,6 +244,10 @@ fn daemon_main(daemon: daemon::Daemon) -> ! {
                             }
                             _ => {}
                         }
+                        match common::resume::ResumeWatch::open() {
+                            Ok(watch) => host.set_resume_watch(watch),
+                            Err(err) => info!("{logname}: no resume notification: {err}"),
+                        }
                         let detect = CardDetect::new(&node, logname, &desc);
                         slots.push(Slot {
                             id: slots.len() as u32,
@@ -457,8 +461,15 @@ const DETECT_POLL_MS: i64 = 250;
 const DETECT_DEBOUNCE: u32 = 2;
 
 fn update_slot(slot: &mut Slot, scheme: &mut DiskScheme<dwmmc::DwMmc>, logname: &str) {
-    let inserted = scheme.has_disk(slot.id);
-    let present = slot.detect.present();
+    let disk = scheme.disk(slot.id);
+    let inserted = disk.is_some();
+    // A card can be exchanged during sleep without a visible GPIO
+    // transition. Invalidate handles before debouncing the new card.
+    let present = if disk.is_some_and(|d| d.replaced()) {
+        Some(false)
+    } else {
+        slot.detect.present()
+    };
     match present {
         Some(false) => {
             slot.seen = 0;

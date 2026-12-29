@@ -252,8 +252,8 @@ pub struct DwMmc {
     ciu_hz: u64,
     clock_hz: u32,
     rca: u32,
-    high_capacity: bool,
-    blocks: u64,
+    card: crate::media::Card,
+    recovery: crate::media::Recovery,
     name: String,
     idmac: Option<Idmac>,
     /// The controller interrupt, for DMA completion (polled without it).
@@ -338,8 +338,8 @@ impl DwMmc {
             ciu_hz,
             clock_hz: 0,
             rca: 0,
-            high_capacity: false,
-            blocks: 0,
+            card: crate::media::Card::default(),
+            recovery: crate::media::Recovery::default(),
             idmac: None,
             irq: None,
             name,
@@ -363,11 +363,37 @@ impl DwMmc {
         Ok(host)
     }
 
+    pub fn set_resume_watch(&mut self, watch: common::resume::ResumeWatch) {
+        self.recovery.watch(watch);
+    }
+
+    pub fn replaced(&self) -> bool {
+        self.recovery.replaced()
+    }
+
+    fn check_resume(&mut self) -> Result<()> {
+        if !self.recovery.needs_reset()? {
+            return Ok(());
+        }
+        let expected = self.card;
+        if let Some(cru) = &self.opts.sample_phase {
+            let hz = cru.set_clk_sdmmc(2 * u64::from(HS_CLOCK_HZ)).ok_or(Error::new(EIO))?;
+            self.ciu_hz = hz / 2;
+            cru.set_sdmmc_phases(90, 0);
+        }
+        // Only identification, tuning and reads until the previous
+        // card has been positively matched. Never run a write probe.
+        let result = self.insert_card();
+        self.recovery.verify(&self.name, &mut self.card, expected, result)?;
+        info!("{}: SD re-initialized after resume, clock {} Hz", self.name, self.clock_hz);
+        Ok(())
+    }
+
     /// Reset the controller and initialize a (newly inserted) card.
     pub fn insert_card(&mut self) -> std::result::Result<(), String> {
-        self.blocks = 0;
+        self.card = crate::media::Card::default();
+        self.clock_hz = 0;
         self.rca = 0;
-        self.high_capacity = false;
         if self.has_idmac && self.idmac.is_none() {
             match Idmac::new() {
                 Ok(idmac) => self.idmac = Some(idmac),
@@ -382,7 +408,7 @@ impl DwMmc {
         let result = self.init_card(&opts);
         self.idmac = idmac;
         if let Err(err) = result {
-            self.blocks = 0;
+            self.card.blocks = 0;
             return Err(err);
         }
         self.dma_self_test();
@@ -392,14 +418,14 @@ impl DwMmc {
     /// Forget the card (it was removed): stop the card clock and cut card
     /// power, so the next card starts from a clean power-on.
     pub fn remove_card(&mut self) {
-        self.blocks = 0;
+        self.recovery.removed();
+        self.card = crate::media::Card::default();
+        self.clock_hz = 0;
         self.rca = 0;
-        self.high_capacity = false;
         self.idmac_stop();
         self.regs.w32(CLKENA, 0);
         let _ = self.update_clock();
         self.regs.w32(PWREN, 0);
-        self.clock_hz = 0;
     }
 
     /// Compare PIO and IDMAC reads of the same blocks. Card insertion
@@ -408,7 +434,7 @@ impl DwMmc {
         let Some(mut idmac) = self.idmac.take() else {
             return;
         };
-        let Some(lba) = self.blocks.checked_sub(MAX_BLOCKS_PER_CMD as u64) else {
+        let Some(lba) = self.card.blocks.checked_sub(MAX_BLOCKS_PER_CMD as u64) else {
             warn!("{}: card smaller than DMA probe, using PIO", self.name);
             return;
         };
@@ -1006,10 +1032,10 @@ impl DwMmc {
             }
             sleep_ms(10);
         };
-        self.high_capacity = v2 && ocr & (1 << 30) != 0;
+        self.card.sectors = v2 && ocr & (1 << 30) != 0;
         info!(
             "{name}: OCR {ocr:#010x}: {}",
-            if self.high_capacity {
+            if self.card.sectors {
                 "SDHC/SDXC (block addressed)"
             } else {
                 "SDSC (byte addressed)"
@@ -1022,6 +1048,7 @@ impl DwMmc {
                 .cmd(2, 0, Resp::R2)
                 .map_err(|e| format!("CMD2 failed: {e:?}"))?,
         };
+        self.card.cid = cid.raw;
         info!("{name}: CID {}", card::sd_cid_string(&cid));
 
         // CMD3: SEND_RELATIVE_ADDR
@@ -1037,7 +1064,7 @@ impl DwMmc {
                 .cmd(9, self.rca << 16, Resp::R2)
                 .map_err(|e| format!("CMD9 failed: {e:?}"))?,
         };
-        self.blocks =
+        self.card.blocks =
             card::sd_csd_blocks(&csd).ok_or_else(|| format!("unknown CSD structure {:?}", csd))?;
         let ccc = card::csd_ccc(&csd);
         info!(
@@ -1047,8 +1074,8 @@ impl DwMmc {
             csd.raw[1],
             csd.raw[0],
             csd.bits(127, 126) + 1,
-            self.blocks,
-            card::size_string(self.blocks)
+            self.card.blocks,
+            card::size_string(self.card.blocks)
         );
 
         // CMD7: SELECT_CARD
@@ -1068,7 +1095,7 @@ impl DwMmc {
             info!("{name}: bus width 1 bit");
         }
 
-        if !self.high_capacity {
+        if !self.card.sectors {
             self.cmd(16, BLOCK_SIZE as u32, Resp::R1)
                 .map_err(|e| format!("CMD16 failed: {e:?}"))?;
         }
@@ -1159,7 +1186,7 @@ impl DwMmc {
     }
 
     fn block_arg(&self, block: u64) -> u32 {
-        if self.high_capacity {
+        if self.card.sectors {
             block as u32
         } else {
             (block * BLOCK_SIZE as u64) as u32
@@ -1264,31 +1291,33 @@ impl Disk for DwMmc {
     }
 
     fn size(&self) -> u64 {
-        self.blocks * BLOCK_SIZE as u64
+        self.card.blocks * BLOCK_SIZE as u64
     }
 
     async fn read(&mut self, block: u64, buffer: &mut [u8]) -> Result<usize> {
         if !buffer.len().is_multiple_of(BLOCK_SIZE) {
             return Err(Error::new(EINVAL));
         }
-        if block >= self.blocks {
+        if block >= self.card.blocks {
             return if buffer.is_empty() {
                 Ok(0)
             } else {
                 Err(Error::new(EOVERFLOW))
             };
         }
-        let avail = ((self.blocks - block) as usize).saturating_mul(BLOCK_SIZE);
+        let avail = ((self.card.blocks - block) as usize).saturating_mul(BLOCK_SIZE);
         let len = buffer.len().min(avail);
         let mut done = 0;
         while done < len {
+            self.check_resume()?;
             let chunk = (len - done).min(MAX_BLOCKS_PER_CMD * BLOCK_SIZE);
             let lba = block + (done / BLOCK_SIZE) as u64;
             if self
                 .read_blocks(lba, &mut buffer[done..done + chunk])
                 .is_err()
             {
-                // One retry after recovery.
+                // A suspend may have interrupted the first attempt.
+                self.check_resume()?;
                 self.read_blocks(lba, &mut buffer[done..done + chunk])
                     .map_err(|_| Error::new(EIO))?;
             }
@@ -1301,20 +1330,22 @@ impl Disk for DwMmc {
         if !buffer.len().is_multiple_of(BLOCK_SIZE) {
             return Err(Error::new(EINVAL));
         }
-        if block >= self.blocks {
+        if block >= self.card.blocks {
             return if buffer.is_empty() {
                 Ok(0)
             } else {
                 Err(Error::new(EOVERFLOW))
             };
         }
-        let avail = ((self.blocks - block) as usize).saturating_mul(BLOCK_SIZE);
+        let avail = ((self.card.blocks - block) as usize).saturating_mul(BLOCK_SIZE);
         let len = buffer.len().min(avail);
         let mut done = 0;
         while done < len {
+            self.check_resume()?;
             let chunk = (len - done).min(MAX_BLOCKS_PER_CMD * BLOCK_SIZE);
             let lba = block + (done / BLOCK_SIZE) as u64;
             if self.write_blocks(lba, &buffer[done..done + chunk]).is_err() {
+                self.check_resume()?;
                 self.write_blocks(lba, &buffer[done..done + chunk])
                     .map_err(|_| Error::new(EIO))?;
             }

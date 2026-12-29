@@ -1,6 +1,6 @@
 {
   "base": "9aa20b1a39cdbc55b7db23a798ef16e97ea1a198",
-  "tree": "4fc0ee8710e2e1e8ecd4ae2bb46b26b0d3a58627",
+  "tree": "02007eb6a76a0fb4aa17be9af07b761318894f63",
   "patches": [
     {
       "file": "001-hwd-only-start-pcid-when-the-device-tree-has-an-ecam-pci-host.patch",
@@ -2144,6 +2144,12 @@
       "file": "352-mmc-resume-recheck.patch",
       "source": [
         "151feb11084d0d890bba1792b83d4fd5f5f3fab3"
+      ]
+    },
+    {
+      "file": "353-sd-recover-card.patch",
+      "source": [
+        "bd99e5cd213ca92950f70d20dcdc96ddf1ff064b"
       ]
     }
   ]

@@ -381,6 +381,8 @@ impl<T: Disk> DiskScheme<T> {
     /// the same id.
     pub fn remove_disk(&mut self, id: u32) -> Option<T> {
         let disk = self.inner.disks.remove(&id)?;
+        self.inner.written.remove(&id);
+        self.inner.rescan.remove(&id);
         for (_, handle) in self.inner.handles.iter_mut() {
             match *handle {
                 Handle::Disk(i) | Handle::Partition(i, _) | Handle::Stat(i, _) if i == id => {
@@ -390,6 +392,13 @@ impl<T: Disk> DiskScheme<T> {
             }
         }
         Some(disk.disk)
+    }
+
+    /// Inspect controller state without taking the disk away from
+    /// open handles. A hotplug driver can check for a media change
+    /// discovered during I/O, even if the detect line stayed high.
+    pub fn disk(&self, id: u32) -> Option<&T> {
+        self.inner.disks.get(&id).map(DiskWrapper::disk)
     }
 
     pub fn has_disk(&self, id: u32) -> bool {

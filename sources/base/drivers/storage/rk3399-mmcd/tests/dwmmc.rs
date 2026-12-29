@@ -61,6 +61,9 @@ mod phase;
 mod cru {
     pub struct Cru;
     impl Cru {
+        pub fn set_clk_sdmmc(&self, hz: u64) -> Option<u64> {
+            Some(hz)
+        }
         pub fn set_sdmmc_phases(&self, _: u32, _: u32) {}
     }
 }
@@ -131,6 +134,7 @@ mod hw {
 
     thread_local! {
         pub static COMMANDS: RefCell<Vec<(u32, u32, bool)>> = const { RefCell::new(Vec::new()) };
+        pub static FAIL_ID: Cell<bool> = const { Cell::new(false) };
         pub static STALE: Cell<bool> = const { Cell::new(false) };
         pub static CID: Cell<u32> = const { Cell::new(0x1234_5601) };
     }
@@ -172,6 +176,10 @@ mod hw {
                     regs[0x44 / 4] |= 4; // command complete
                     regs[0x30 / 4..=0x3c / 4].fill(0);
                     regs[0x30 / 4] = match cmd {
+                        2 if FAIL_ID.replace(false) => {
+                            regs[0x44 / 4] |= 1 << 8; // response timeout
+                            0
+                        }
                         2 => CID.get(),
                         3 => 1 << 16,
                         8 => 0x1aa,
@@ -321,4 +329,80 @@ fn identity_size_and_address_mode_must_all_match() {
         assert!(recovery.replaced());
         assert_eq!(recovery.needs_reset(), Err(Error(ENODEV)));
     }
+}
+
+fn complete<F: std::future::Future>(future: F) -> F::Output {
+    let mut ctx = std::task::Context::from_waker(std::task::Waker::noop());
+    match std::pin::pin!(future).poll(&mut ctx) {
+        std::task::Poll::Ready(result) => result,
+        std::task::Poll::Pending => panic!("unexpected asynchronous operation"),
+    }
+}
+
+fn mounted() -> dwmmc::DwMmc {
+    let mut disk = host();
+    disk.set_resume_watch(resume::ResumeWatch::default());
+    disk.insert_card().unwrap();
+    hw::COMMANDS.with_borrow_mut(Vec::clear);
+    disk
+}
+
+#[test]
+fn same_card_resumes_only_once_per_generation() {
+    let mut disk = mounted();
+    let mut buf = [1; 512];
+    resume::GENERATION.set(Some(1));
+    for lba in [2, 3] {
+        assert_eq!(complete(disk.read(lba, &mut buf)), Ok(buf.len()));
+    }
+    assert_eq!(buf, [0; 512]);
+    hw::COMMANDS.with_borrow(|commands| {
+        assert_eq!(commands.iter().filter(|cmd| cmd.0 == 2).count(), 1);
+        let reads: Vec<_> = commands
+            .iter()
+            .filter(|cmd| cmd.0 == 17 && cmd.2)
+            .map(|cmd| cmd.1)
+            .collect();
+        assert_eq!(reads, [2, 3]);
+    });
+}
+
+#[test]
+fn failed_identification_blocks_io_until_a_new_identification() {
+    let mut disk = mounted();
+    let size = disk.size();
+    let mut buf = [0; 512];
+    resume::GENERATION.set(None);
+    assert_eq!(complete(disk.write(2, &buf)), Err(Error(EIO)));
+    assert!(hw::COMMANDS.with_borrow(|cmds| cmds.is_empty()));
+    resume::GENERATION.set(Some(1));
+    hw::FAIL_ID.set(true);
+    assert_eq!(complete(disk.write(2, &buf)), Err(Error(EIO)));
+    assert_eq!(disk.size(), size);
+    assert_eq!(complete(disk.read(2, &mut buf)), Ok(512));
+    assert_eq!(
+        hw::COMMANDS.with_borrow(|cmds| cmds.iter().filter(|cmd| cmd.0 == 2).count()),
+        2
+    );
+}
+
+#[test]
+fn same_size_swap_during_sleep_cannot_reuse_a_mounted_card() {
+    let mut disk = mounted();
+    let size = disk.size();
+    let mut buf = [1; 512];
+    hw::CID.set(0xabc0_0101);
+    resume::GENERATION.set(Some(1));
+    assert_eq!(complete(disk.write(2, &buf)), Err(Error(ENODEV)));
+    assert_eq!(disk.size(), size);
+    assert!(disk.replaced());
+    hw::COMMANDS.with_borrow_mut(Vec::clear);
+    assert_eq!(complete(disk.read(2, &mut buf)), Err(Error(ENODEV)));
+    assert_eq!(complete(disk.write(2, &buf)), Err(Error(ENODEV)));
+    assert!(hw::COMMANDS.with_borrow(|cmds| cmds.is_empty()));
+    // The slot driver removes the disk from the scheme before this.
+    disk.remove_card();
+    disk.insert_card().unwrap();
+    assert!(!disk.replaced());
+    assert_eq!(complete(disk.read(2, &mut buf)), Ok(512));
 }

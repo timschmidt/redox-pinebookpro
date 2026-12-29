@@ -1,0 +1,413 @@
+diff --git a/drivers/storage/driver-block/src/lib.rs b/drivers/storage/driver-block/src/lib.rs
+index e2746227bc4bda633234a0ff8ce3aeaa1e2e78a7..b38ed29558e9bba0de400b20e3a3fbe7b2c45b4d 100644
+--- a/drivers/storage/driver-block/src/lib.rs
++++ b/drivers/storage/driver-block/src/lib.rs
+@@ -381,6 +381,8 @@ impl<T: Disk> DiskScheme<T> {
+     /// the same id.
+     pub fn remove_disk(&mut self, id: u32) -> Option<T> {
+         let disk = self.inner.disks.remove(&id)?;
++        self.inner.written.remove(&id);
++        self.inner.rescan.remove(&id);
+         for (_, handle) in self.inner.handles.iter_mut() {
+             match *handle {
+                 Handle::Disk(i) | Handle::Partition(i, _) | Handle::Stat(i, _) if i == id => {
+@@ -392,6 +394,13 @@ impl<T: Disk> DiskScheme<T> {
+         Some(disk.disk)
+     }
+ 
++    /// Inspect controller state without taking the disk away from
++    /// open handles. A hotplug driver can check for a media change
++    /// discovered during I/O, even if the detect line stayed high.
++    pub fn disk(&self, id: u32) -> Option<&T> {
++        self.inner.disks.get(&id).map(DiskWrapper::disk)
++    }
++
+     pub fn has_disk(&self, id: u32) -> bool {
+         self.inner.disks.contains_key(&id)
+     }
+diff --git a/drivers/storage/rk3399-mmcd/src/dwmmc.rs b/drivers/storage/rk3399-mmcd/src/dwmmc.rs
+index d2ee2514db145196fedbe8159143b6ff553eaddf..e47b08bfc789769f9edd2e7e1836e54fe77b7243 100644
+--- a/drivers/storage/rk3399-mmcd/src/dwmmc.rs
++++ b/drivers/storage/rk3399-mmcd/src/dwmmc.rs
+@@ -252,8 +252,8 @@ pub struct DwMmc {
+     ciu_hz: u64,
+     clock_hz: u32,
+     rca: u32,
+-    high_capacity: bool,
+-    blocks: u64,
++    card: crate::media::Card,
++    recovery: crate::media::Recovery,
+     name: String,
+     idmac: Option<Idmac>,
+     /// The controller interrupt, for DMA completion (polled without it).
+@@ -338,8 +338,8 @@ impl DwMmc {
+             ciu_hz,
+             clock_hz: 0,
+             rca: 0,
+-            high_capacity: false,
+-            blocks: 0,
++            card: crate::media::Card::default(),
++            recovery: crate::media::Recovery::default(),
+             idmac: None,
+             irq: None,
+             name,
+@@ -363,11 +363,37 @@ impl DwMmc {
+         Ok(host)
+     }
+ 
++    pub fn set_resume_watch(&mut self, watch: common::resume::ResumeWatch) {
++        self.recovery.watch(watch);
++    }
++
++    pub fn replaced(&self) -> bool {
++        self.recovery.replaced()
++    }
++
++    fn check_resume(&mut self) -> Result<()> {
++        if !self.recovery.needs_reset()? {
++            return Ok(());
++        }
++        let expected = self.card;
++        if let Some(cru) = &self.opts.sample_phase {
++            let hz = cru.set_clk_sdmmc(2 * u64::from(HS_CLOCK_HZ)).ok_or(Error::new(EIO))?;
++            self.ciu_hz = hz / 2;
++            cru.set_sdmmc_phases(90, 0);
++        }
++        // Only identification, tuning and reads until the previous
++        // card has been positively matched. Never run a write probe.
++        let result = self.insert_card();
++        self.recovery.verify(&self.name, &mut self.card, expected, result)?;
++        info!("{}: SD re-initialized after resume, clock {} Hz", self.name, self.clock_hz);
++        Ok(())
++    }
++
+     /// Reset the controller and initialize a (newly inserted) card.
+     pub fn insert_card(&mut self) -> std::result::Result<(), String> {
+-        self.blocks = 0;
++        self.card = crate::media::Card::default();
++        self.clock_hz = 0;
+         self.rca = 0;
+-        self.high_capacity = false;
+         if self.has_idmac && self.idmac.is_none() {
+             match Idmac::new() {
+                 Ok(idmac) => self.idmac = Some(idmac),
+@@ -382,7 +408,7 @@ impl DwMmc {
+         let result = self.init_card(&opts);
+         self.idmac = idmac;
+         if let Err(err) = result {
+-            self.blocks = 0;
++            self.card.blocks = 0;
+             return Err(err);
+         }
+         self.dma_self_test();
+@@ -392,14 +418,14 @@ impl DwMmc {
+     /// Forget the card (it was removed): stop the card clock and cut card
+     /// power, so the next card starts from a clean power-on.
+     pub fn remove_card(&mut self) {
+-        self.blocks = 0;
++        self.recovery.removed();
++        self.card = crate::media::Card::default();
++        self.clock_hz = 0;
+         self.rca = 0;
+-        self.high_capacity = false;
+         self.idmac_stop();
+         self.regs.w32(CLKENA, 0);
+         let _ = self.update_clock();
+         self.regs.w32(PWREN, 0);
+-        self.clock_hz = 0;
+     }
+ 
+     /// Compare PIO and IDMAC reads of the same blocks. Card insertion
+@@ -408,7 +434,7 @@ impl DwMmc {
+         let Some(mut idmac) = self.idmac.take() else {
+             return;
+         };
+-        let Some(lba) = self.blocks.checked_sub(MAX_BLOCKS_PER_CMD as u64) else {
++        let Some(lba) = self.card.blocks.checked_sub(MAX_BLOCKS_PER_CMD as u64) else {
+             warn!("{}: card smaller than DMA probe, using PIO", self.name);
+             return;
+         };
+@@ -1006,10 +1032,10 @@ impl DwMmc {
+             }
+             sleep_ms(10);
+         };
+-        self.high_capacity = v2 && ocr & (1 << 30) != 0;
++        self.card.sectors = v2 && ocr & (1 << 30) != 0;
+         info!(
+             "{name}: OCR {ocr:#010x}: {}",
+-            if self.high_capacity {
++            if self.card.sectors {
+                 "SDHC/SDXC (block addressed)"
+             } else {
+                 "SDSC (byte addressed)"
+@@ -1022,6 +1048,7 @@ impl DwMmc {
+                 .cmd(2, 0, Resp::R2)
+                 .map_err(|e| format!("CMD2 failed: {e:?}"))?,
+         };
++        self.card.cid = cid.raw;
+         info!("{name}: CID {}", card::sd_cid_string(&cid));
+ 
+         // CMD3: SEND_RELATIVE_ADDR
+@@ -1037,7 +1064,7 @@ impl DwMmc {
+                 .cmd(9, self.rca << 16, Resp::R2)
+                 .map_err(|e| format!("CMD9 failed: {e:?}"))?,
+         };
+-        self.blocks =
++        self.card.blocks =
+             card::sd_csd_blocks(&csd).ok_or_else(|| format!("unknown CSD structure {:?}", csd))?;
+         let ccc = card::csd_ccc(&csd);
+         info!(
+@@ -1047,8 +1074,8 @@ impl DwMmc {
+             csd.raw[1],
+             csd.raw[0],
+             csd.bits(127, 126) + 1,
+-            self.blocks,
+-            card::size_string(self.blocks)
++            self.card.blocks,
++            card::size_string(self.card.blocks)
+         );
+ 
+         // CMD7: SELECT_CARD
+@@ -1068,7 +1095,7 @@ impl DwMmc {
+             info!("{name}: bus width 1 bit");
+         }
+ 
+-        if !self.high_capacity {
++        if !self.card.sectors {
+             self.cmd(16, BLOCK_SIZE as u32, Resp::R1)
+                 .map_err(|e| format!("CMD16 failed: {e:?}"))?;
+         }
+@@ -1159,7 +1186,7 @@ impl DwMmc {
+     }
+ 
+     fn block_arg(&self, block: u64) -> u32 {
+-        if self.high_capacity {
++        if self.card.sectors {
+             block as u32
+         } else {
+             (block * BLOCK_SIZE as u64) as u32
+@@ -1264,31 +1291,33 @@ impl Disk for DwMmc {
+     }
+ 
+     fn size(&self) -> u64 {
+-        self.blocks * BLOCK_SIZE as u64
++        self.card.blocks * BLOCK_SIZE as u64
+     }
+ 
+     async fn read(&mut self, block: u64, buffer: &mut [u8]) -> Result<usize> {
+         if !buffer.len().is_multiple_of(BLOCK_SIZE) {
+             return Err(Error::new(EINVAL));
+         }
+-        if block >= self.blocks {
++        if block >= self.card.blocks {
+             return if buffer.is_empty() {
+                 Ok(0)
+             } else {
+                 Err(Error::new(EOVERFLOW))
+             };
+         }
+-        let avail = ((self.blocks - block) as usize).saturating_mul(BLOCK_SIZE);
++        let avail = ((self.card.blocks - block) as usize).saturating_mul(BLOCK_SIZE);
+         let len = buffer.len().min(avail);
+         let mut done = 0;
+         while done < len {
++            self.check_resume()?;
+             let chunk = (len - done).min(MAX_BLOCKS_PER_CMD * BLOCK_SIZE);
+             let lba = block + (done / BLOCK_SIZE) as u64;
+             if self
+                 .read_blocks(lba, &mut buffer[done..done + chunk])
+                 .is_err()
+             {
+-                // One retry after recovery.
++                // A suspend may have interrupted the first attempt.
++                self.check_resume()?;
+                 self.read_blocks(lba, &mut buffer[done..done + chunk])
+                     .map_err(|_| Error::new(EIO))?;
+             }
+@@ -1301,20 +1330,22 @@ impl Disk for DwMmc {
+         if !buffer.len().is_multiple_of(BLOCK_SIZE) {
+             return Err(Error::new(EINVAL));
+         }
+-        if block >= self.blocks {
++        if block >= self.card.blocks {
+             return if buffer.is_empty() {
+                 Ok(0)
+             } else {
+                 Err(Error::new(EOVERFLOW))
+             };
+         }
+-        let avail = ((self.blocks - block) as usize).saturating_mul(BLOCK_SIZE);
++        let avail = ((self.card.blocks - block) as usize).saturating_mul(BLOCK_SIZE);
+         let len = buffer.len().min(avail);
+         let mut done = 0;
+         while done < len {
++            self.check_resume()?;
+             let chunk = (len - done).min(MAX_BLOCKS_PER_CMD * BLOCK_SIZE);
+             let lba = block + (done / BLOCK_SIZE) as u64;
+             if self.write_blocks(lba, &buffer[done..done + chunk]).is_err() {
++                self.check_resume()?;
+                 self.write_blocks(lba, &buffer[done..done + chunk])
+                     .map_err(|_| Error::new(EIO))?;
+             }
+diff --git a/drivers/storage/rk3399-mmcd/src/main.rs b/drivers/storage/rk3399-mmcd/src/main.rs
+index f1828513c6c05bc6d3462aff801d1cd80ae8fd8a..56a8416203fab4f10788bb5396af0c42aa2a2301 100644
+--- a/drivers/storage/rk3399-mmcd/src/main.rs
++++ b/drivers/storage/rk3399-mmcd/src/main.rs
+@@ -244,6 +244,10 @@ fn daemon_main(daemon: daemon::Daemon) -> ! {
+                             }
+                             _ => {}
+                         }
++                        match common::resume::ResumeWatch::open() {
++                            Ok(watch) => host.set_resume_watch(watch),
++                            Err(err) => info!("{logname}: no resume notification: {err}"),
++                        }
+                         let detect = CardDetect::new(&node, logname, &desc);
+                         slots.push(Slot {
+                             id: slots.len() as u32,
+@@ -457,8 +461,15 @@ const DETECT_POLL_MS: i64 = 250;
+ const DETECT_DEBOUNCE: u32 = 2;
+ 
+ fn update_slot(slot: &mut Slot, scheme: &mut DiskScheme<dwmmc::DwMmc>, logname: &str) {
+-    let inserted = scheme.has_disk(slot.id);
+-    let present = slot.detect.present();
++    let disk = scheme.disk(slot.id);
++    let inserted = disk.is_some();
++    // A card can be exchanged during sleep without a visible GPIO
++    // transition. Invalidate handles before debouncing the new card.
++    let present = if disk.is_some_and(|d| d.replaced()) {
++        Some(false)
++    } else {
++        slot.detect.present()
++    };
+     match present {
+         Some(false) => {
+             slot.seen = 0;
+diff --git a/drivers/storage/rk3399-mmcd/src/media.rs b/drivers/storage/rk3399-mmcd/src/media.rs
+index 944ae29481e0be1a4d8f2dab0fcc1b761e24b720..332d360a5c240cc78ee5ce03f8e2d28fa9275be7 100644
+--- a/drivers/storage/rk3399-mmcd/src/media.rs
++++ b/drivers/storage/rk3399-mmcd/src/media.rs
+@@ -35,6 +35,11 @@ impl Recovery {
+         self.state == State::Replaced
+     }
+ 
++    /// Called after the disk scheme has invalidated all old handles.
++    pub fn removed(&mut self) {
++        self.state = State::Ready;
++    }
++
+     /// A failed reset must be retried before the next transfer, even
+     /// though the previous check consumed the generation change.
+     pub fn needs_reset(&mut self) -> Result<bool> {
+diff --git a/drivers/storage/rk3399-mmcd/tests/dwmmc.rs b/drivers/storage/rk3399-mmcd/tests/dwmmc.rs
+index 7a91c7cccda3602aa77011a8c1e1df503f52469a..c01063628cdc7e7b45a6197a3f5bf3460802940d 100644
+--- a/drivers/storage/rk3399-mmcd/tests/dwmmc.rs
++++ b/drivers/storage/rk3399-mmcd/tests/dwmmc.rs
+@@ -61,6 +61,9 @@ mod phase;
+ mod cru {
+     pub struct Cru;
+     impl Cru {
++        pub fn set_clk_sdmmc(&self, hz: u64) -> Option<u64> {
++            Some(hz)
++        }
+         pub fn set_sdmmc_phases(&self, _: u32, _: u32) {}
+     }
+ }
+@@ -131,6 +134,7 @@ mod hw {
+ 
+     thread_local! {
+         pub static COMMANDS: RefCell<Vec<(u32, u32, bool)>> = const { RefCell::new(Vec::new()) };
++        pub static FAIL_ID: Cell<bool> = const { Cell::new(false) };
+         pub static STALE: Cell<bool> = const { Cell::new(false) };
+         pub static CID: Cell<u32> = const { Cell::new(0x1234_5601) };
+     }
+@@ -172,6 +176,10 @@ mod hw {
+                     regs[0x44 / 4] |= 4; // command complete
+                     regs[0x30 / 4..=0x3c / 4].fill(0);
+                     regs[0x30 / 4] = match cmd {
++                        2 if FAIL_ID.replace(false) => {
++                            regs[0x44 / 4] |= 1 << 8; // response timeout
++                            0
++                        }
+                         2 => CID.get(),
+                         3 => 1 << 16,
+                         8 => 0x1aa,
+@@ -322,3 +330,79 @@ fn identity_size_and_address_mode_must_all_match() {
+         assert_eq!(recovery.needs_reset(), Err(Error(ENODEV)));
+     }
+ }
++
++fn complete<F: std::future::Future>(future: F) -> F::Output {
++    let mut ctx = std::task::Context::from_waker(std::task::Waker::noop());
++    match std::pin::pin!(future).poll(&mut ctx) {
++        std::task::Poll::Ready(result) => result,
++        std::task::Poll::Pending => panic!("unexpected asynchronous operation"),
++    }
++}
++
++fn mounted() -> dwmmc::DwMmc {
++    let mut disk = host();
++    disk.set_resume_watch(resume::ResumeWatch::default());
++    disk.insert_card().unwrap();
++    hw::COMMANDS.with_borrow_mut(Vec::clear);
++    disk
++}
++
++#[test]
++fn same_card_resumes_only_once_per_generation() {
++    let mut disk = mounted();
++    let mut buf = [1; 512];
++    resume::GENERATION.set(Some(1));
++    for lba in [2, 3] {
++        assert_eq!(complete(disk.read(lba, &mut buf)), Ok(buf.len()));
++    }
++    assert_eq!(buf, [0; 512]);
++    hw::COMMANDS.with_borrow(|commands| {
++        assert_eq!(commands.iter().filter(|cmd| cmd.0 == 2).count(), 1);
++        let reads: Vec<_> = commands
++            .iter()
++            .filter(|cmd| cmd.0 == 17 && cmd.2)
++            .map(|cmd| cmd.1)
++            .collect();
++        assert_eq!(reads, [2, 3]);
++    });
++}
++
++#[test]
++fn failed_identification_blocks_io_until_a_new_identification() {
++    let mut disk = mounted();
++    let size = disk.size();
++    let mut buf = [0; 512];
++    resume::GENERATION.set(None);
++    assert_eq!(complete(disk.write(2, &buf)), Err(Error(EIO)));
++    assert!(hw::COMMANDS.with_borrow(|cmds| cmds.is_empty()));
++    resume::GENERATION.set(Some(1));
++    hw::FAIL_ID.set(true);
++    assert_eq!(complete(disk.write(2, &buf)), Err(Error(EIO)));
++    assert_eq!(disk.size(), size);
++    assert_eq!(complete(disk.read(2, &mut buf)), Ok(512));
++    assert_eq!(
++        hw::COMMANDS.with_borrow(|cmds| cmds.iter().filter(|cmd| cmd.0 == 2).count()),
++        2
++    );
++}
++
++#[test]
++fn same_size_swap_during_sleep_cannot_reuse_a_mounted_card() {
++    let mut disk = mounted();
++    let size = disk.size();
++    let mut buf = [1; 512];
++    hw::CID.set(0xabc0_0101);
++    resume::GENERATION.set(Some(1));
++    assert_eq!(complete(disk.write(2, &buf)), Err(Error(ENODEV)));
++    assert_eq!(disk.size(), size);
++    assert!(disk.replaced());
++    hw::COMMANDS.with_borrow_mut(Vec::clear);
++    assert_eq!(complete(disk.read(2, &mut buf)), Err(Error(ENODEV)));
++    assert_eq!(complete(disk.write(2, &buf)), Err(Error(ENODEV)));
++    assert!(hw::COMMANDS.with_borrow(|cmds| cmds.is_empty()));
++    // The slot driver removes the disk from the scheme before this.
++    disk.remove_card();
++    disk.insert_card().unwrap();
++    assert!(!disk.replaced());
++    assert_eq!(complete(disk.read(2, &mut buf)), Ok(512));
++}

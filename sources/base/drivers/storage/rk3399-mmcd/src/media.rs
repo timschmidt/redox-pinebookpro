@@ -35,6 +35,11 @@ impl Recovery {
         self.state == State::Replaced
     }
 
+    /// Called after the disk scheme has invalidated all old handles.
+    pub fn removed(&mut self) {
+        self.state = State::Ready;
+    }
+
     /// A failed reset must be retried before the next transfer, even
     /// though the previous check consumed the generation change.
     pub fn needs_reset(&mut self) -> Result<bool> {

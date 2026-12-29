@@ -26,6 +26,15 @@ scheme. A different CID, capacity or addressing mode returns `ENODEV`.
 Even a retry of a single transfer checks for an intervening resume.
 The driver also checks for a second suspend during initialization.
 
+On the removable SD slot the first I/O after resume also restores
+the RK3399 card clock and phases and runs the controller's read-only
+initialization again. A different CID, size or addressing mode
+prevents the original request and any retries from reaching the new
+card. The following slot poll removes the old disk from the scheme,
+invalidates handles, and restarts normal card detection and partition
+discovery. Old open files do not migrate to the new medium. A CID
+does not detect a cloned card with identical identification fields.
+
 Host tests cover recovery failure and replacement. Earlier eMMC hardware
 tests used the size-only check. These guards cannot quiesce an in-flight
 DMA transfer before power loss. Keep storage idle for the

@@ -357,6 +357,7 @@ Base `9aa20b1a39cdbc55b7db23a798ef16e97ea1a198`. [Replay manifest](series.json).
 | [350](350-sd-read-only-dma-probe.patch) | Make SD insertion a read-only operation (Codex) | 6688fb268 |
 | [351](351-resume-watch-errors.patch) | Expose failed reads of the kernel resume counter (Codex) | c4969e2ea |
 | [352](352-mmc-resume-recheck.patch) | Only resume MMC transfers after verified recovery (Codex) | 151feb110 |
+| [353](353-sd-recover-card.patch) | Resume the DesignWare SD host and handle card exchanges (Codex) | bd99e5cd2 |
 
 ### Review note for 298
 
@@ -929,3 +930,7 @@ The existing method still returns zero on failure. The additional operation pres
 ### Review note for 352
 
 Review the failure paths after PHY power loss, particularly a failed timing setup followed by another disk request. The host tests simulate generation changes and compare identities. The AArch64 driver builds. This change does not drain in-flight I/O before PSCI entry.
+
+### Review note for 353
+
+Please review the read-only DiskScheme accessor and stale-handle behavior during an exchange without a visible detect transition. The register model checks that no writes reach a swapped card. An attended resume with an idle test card remains necessary.
