@@ -113,7 +113,45 @@ trials with the rebuilt library no Cargo instruction exceptions
 appeared. The library imports `getauxval` as verified by
 `readelf -Ws /usr/lib/libcrypto.so.3`.
 
-### USB input through Orbital
+## Native compilation on the full image
+
+Run the [compiler workload](../../tests/guest-toolchain.sh) in a new
+full-system guest with the following command.
+
+```sh
+python3 scripts/test-redox-qemu.py --cpus 6 --compiler-test \
+    --image redox/build/aarch64/full/harddrive.img \
+    --output .build/native-compiler
+```
+
+The runner attaches the script on a temporary second NVMe disk. The guest
+uses an empty Cargo home, runs a C pthread example, catches an exception
+in C++ and invokes `cargo run --offline`. A native build script compiles
+and archives a C function. A Rust thread calls it and checks its result.
+The runner records the script digest and requires all execution markers in
+order. The test takes a snapshot of the system disk. On a running full
+install, `bash guest-toolchain.sh` runs the same workload under `TMPDIR`.
+
+Four December 29 boots stalled during Rust code generation. A diagnostic
+kernel's thread registers and syscall trace showed a pass initializer
+waiting on another `std::call_once` while a second worker held the
+libstdc++ global once mutex and waited for the first initializer. GCC 13
+documents this deadlock in its `<mutex>` implementation for builds without
+`_GLIBCXX_HAVE_TLS` (PR 97949). The LLVM 21 recipe selects LLVM's existing
+per-flag implementation for that configuration on Redox. The source
+revision remains pinned by `cookbook.lock`. This addresses LLVM pass
+registration. Other users of the affected C++ library can still encounter
+the underlying issue.
+
+The first successful diagnostic boot replaced the LLVM shared library
+on a disposable copy with the relibc and OpenSSL updates. Four more
+boots used the standard kernel, source-built linker and archiver. All
+five passed. The standard-kernel tests took 80.69 to 81.31 seconds each. The
+image checker compares all three LLVM components, Clang and libcrypto
+against the local packages, including the separate `llvm21.runtime`
+archive.
+
+## USB input through Orbital
 
 Use the `desktop` profile with the stock Orbital Terminal launcher and
 the firmware framebuffer. Run this on the host from the repository root.

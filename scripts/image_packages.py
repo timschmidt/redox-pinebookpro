@@ -23,13 +23,18 @@ class RecipeFiles:
         self.scratch = scratch
 
     def directory(self, recipe):
-        category = {"libgcc": "libs", "orbutils": "gui"}.get(recipe, "core")
-        return self.redox / "recipes" / category / recipe / "target" / self.target
+        name = recipe.partition(".")[0]
+        category = {"libgcc": "libs", "openssl3": "libs", "orbutils": "gui",
+                    "clang21": "dev", "llvm21": "dev", "lld21": "dev"}.get(name, "core")
+        return self.redox / "recipes" / category / name / "target" / self.target
 
     def file(self, recipe, relative):
         directory = self.directory(recipe)
-        stage = directory / "stage" / relative
-        archive = directory / "stage.pkgar"
+        # Split packages share their parent's recipe and signing key.
+        _, dot, part = recipe.partition(".")
+        stem = "stage" + dot + part
+        stage = directory / stem / relative
+        archive = directory / (stem + ".pkgar")
         if not archive.is_file():
             if not stage.is_file():
                 raise ValueError(f"missing {stage} and {archive}")

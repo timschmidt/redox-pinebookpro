@@ -33,15 +33,15 @@ key pair under `redox/build`.
 
 | Profile | Binary packages including split packages |
 | --- | ---: |
-| minimal | 15 |
-| desktop | 28 |
-| full | 73 |
-| Union | 84 |
+| minimal | 14 |
+| desktop | 26 |
+| full | 68 |
+| Union | 77 |
 
 ## Restore
 
 After [setup](../README.md#building-an-image), run these commands from
-the repository root. Default preparation downloads about 732 MiB from
+the repository root. Default preparation downloads about 634 MiB from
 Redox. It checks every file and copies the pinned compiler archives
 into the new checkout. Cookbook checks signed package headers against
 the repository index when it imports the packages.

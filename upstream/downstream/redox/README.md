@@ -151,6 +151,7 @@ Base `f71658dfca2b978bee55a4c19d95ab926a948c21`. [Replay manifest](series.json).
 | [144](144-openssl-auxv.patch) | Use the AArch64 CPU features already exported by relibc (Codex) | 88a1ec61c |
 | [145](145-git-patch-additions.patch) | Reset Git recipe patch additions on reprepare (Codex) | de64ab960 |
 | [146](146-llvm-once.patch) | Avoid nested pass registration deadlocks on no-TLS libstdc++ (Codex) | 0eb522e2b |
+| [147](147-full-llvm-source.patch) | Select the patched LLVM stack for native builds on Pinebook Pro (Codex) | 139c72429 |
 
 ### Review note for 119
 
@@ -460,3 +461,12 @@ The port's tests/guest-toolchain.sh reproduces this with an offline
 Cargo project. It also exercises pthreads and C++ exceptions. Four
 six-CPU boots stalled before the change and five have passed since.
 The check is specific to LLVM. A general fix belongs in libstdc++.
+
+### Review note for 147
+
+Please review the full profile selection alongside the LLVM recipe change.
+The prebuilt LLVM predates the once-flag fix. The full profile already
+builds Clang from this tree. The linker, runtime and library now follow
+the same source policy. I tested native C, C++ and Cargo with a C library
+using the AArch64 build in six-CPU QEMU. The physical laptop still needs
+a run with the new packages.

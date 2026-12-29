@@ -45,6 +45,11 @@ def check(redox, image, offsets, tool, profile):
         paths["orbutils"] = ["usr/bin/launcher", "usr/bin/wifi-picker", "usr/bin/camera"]
     if profile == "full":
         paths["profiled"] = ["usr/bin/profiled"]
+        paths["openssl3"] = ["usr/lib/libcrypto.so.3"]
+        paths["clang21"] = ["usr/bin/clang-21"]
+        paths["llvm21"] = ["usr/lib/libLLVM.so.21.1"]
+        paths["llvm21.runtime"] = ["usr/bin/llvm-ar"]
+        paths["lld21"] = ["usr/bin/ld.lld"]
     hashes = {}
     with tempfile.TemporaryDirectory() as tmp:
         directory = Path(tmp)

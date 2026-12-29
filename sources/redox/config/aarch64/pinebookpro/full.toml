@@ -38,11 +38,11 @@ rustpython = "binary"
 # Rust toolchain on the machine (rustc, cargo); lld21 links for it through
 # the /usr/bin/cc wrapper below.
 rust = "binary"
-lld21 = "binary"
+lld21 = "source"
 # Native C/C++ compiler (cross-built here: upstream has no aarch64 package).
 clang21 = "source"
 # LLVM tools (llvm-ar, llvm-nm, llvm-objdump, ...): build scripts need an archiver.
-"llvm21.runtime" = "binary"
+"llvm21.runtime" = "source"
 # Build tools for C projects on the machine.
 pkg-config = "source"
 m4 = "source"
@@ -294,7 +294,9 @@ libxau = "binary"
 libxcb = "binary"
 libxkbcommon = "binary"
 libxml2 = "binary"
-llvm21 = "binary"
+# Use LLVM's own once flags for parallel pass registration on the
+# no-TLS build of libstdc++ shipped by the cross toolchain.
+llvm21 = "source"
 lz4 = "binary"
 ncursesw = "binary"
 nghttp2 = "binary"
@@ -405,8 +407,9 @@ rsync, wget, curl, git, ssh, sqlite3, jq, ncdu, lsd, zoxide, tokei,
 onefetch, cmatrix, ffmpeg, mdbook, zola, cosmic-monitor. Servers: nginx
 (nginx -p DIR -c CONF), simple-http-server.
 
-Rust: rustc and cargo work on the machine (`cargo new hello && cd hello &&
-cargo run`); crates that compile C code do not, as there is no C compiler.
+Build a Rust project here with `cargo new hello && cd hello && cargo run`.
+Use `cc` and `c++` for C and C++. Cargo build scripts can compile C
+sources with Clang and archive objects with `ar` (LLVM).
 
 Claude Code: run `claude` in a terminal and log in with an Anthropic
 account (or set ANTHROPIC_API_KEY). Node.js 21 is installed as `node`.

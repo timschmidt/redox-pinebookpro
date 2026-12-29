@@ -16,6 +16,38 @@ selected_packages = recorder["selected_packages"]
 
 
 class BootReports(unittest.TestCase):
+    def test_split_package_uses_its_own_stage_in_the_parent_recipe(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            files = image_check["RecipeFiles"](root, "target-triple", root / "scratch")
+            parent = root / "recipes/dev/llvm21/target/target-triple"
+            runtime = parent / "stage.runtime/usr/bin/llvm-ar"
+            runtime.parent.mkdir(parents=True)
+            runtime.write_bytes(b"runtime")
+            self.assertEqual(files.file("llvm21.runtime", "usr/bin/llvm-ar"), runtime)
+            with self.assertRaisesRegex(ValueError, "missing"):
+                files.file("llvm21", "usr/bin/llvm-ar")
+
+    def test_compiler_probe_requires_execution_in_order(self):
+        verified = runner["toolchain_verified"]
+        markers = list(runner["TOOLCHAIN_MARKERS"])
+        prefix = b"Redox\ndd if=/scheme/disk | bash\n"
+        self.assertTrue(verified(prefix + b"\r\n".join(markers) + b"\n"))
+        for index, marker in enumerate(markers):
+            bad = markers.copy()
+            bad[index] = b"echo " + marker
+            self.assertFalse(verified(prefix + b"\n".join(bad)))
+        self.assertFalse(verified(prefix + b"\n".join(markers[::-1])))
+        self.assertFalse(verified(prefix + b"\n".join(markers + markers)))
+
+    def test_compiler_probe_media_rounds_up_to_disk_blocks(self):
+        for length in (1, 4095, 4096, 4097, 12345):
+            script = b"#" * length
+            raw, blocks = runner["toolchain_media"](script)
+            self.assertEqual(len(raw), blocks * 4096)
+            self.assertLess(len(raw) - length, 4096)
+            self.assertEqual(raw.rstrip(b"\n"), script)
+
     def test_irq_probe_holds_gicv2_pin_until_guest_close(self):
         channel, send = Mock(), Mock()
         channel.readline.return_value = b"OK\n"

@@ -18,6 +18,20 @@ import time
 
 ROOT = Path(__file__).resolve().parent.parent
 PARK_CYCLES = 2
+TOOLCHAIN_MARKERS = (b"PBP_TOOLS_START", b"PBP_C_OK", b"PBP_CXX_OK",
+                     b"PBP_RUST_OK", b"PBP_TOOLS_DONE")
+
+
+def toolchain_media(script):
+    """Pad only with newlines so the guest can read whole disk blocks into bash."""
+    blocks = (len(script) + 4095) // 4096
+    return script.ljust(blocks * 4096, b"\n"), blocks
+
+
+def toolchain_verified(serial):
+    """Only accept one ordered run. A shell echo or a partial build isn't enough."""
+    markers = [line for line in serial.splitlines() if line in TOOLCHAIN_MARKERS]
+    return tuple(markers) == TOOLCHAIN_MARKERS
 
 
 class IrqProbe:
@@ -290,7 +304,8 @@ def main():
     parser.add_argument("--qemu", default=os.environ.get("QEMU_AARCH64") or shutil.which("qemu-system-aarch64")
                         or str(ROOT / ".build/qemu-local/usr/bin/qemu-system-aarch64"))
     parser.add_argument("--output", type=Path, default=ROOT / ".build/redox-qemu")
-    parser.add_argument("--seconds", type=int, default=90)
+    parser.add_argument("--seconds", type=int,
+                        help="wall time limit (90 s, 200 s for --desktop-test, 900 s for --compiler-test)")
     parser.add_argument("--gic-version", choices=("2", "3"), default="3")
     parser.add_argument("--acpi", choices=("off", "on"), default="off")
     parser.add_argument("--pci-slot", type=int, default=1,
@@ -332,6 +347,8 @@ def main():
                             help="first expect recovery on a test-only delayed-cpu-off kernel")
     probe.add_argument("--package-test", action="store_true",
                        help="read the installed package inventory using the guest's pkg command")
+    probe.add_argument("--compiler-test", action="store_true",
+                       help="build and run C, C++ and offline Rust/C programs on the full system")
     probe.add_argument("--irq-test", action="store_true",
                        help="inject high shared SPIs into a copy made with check-image.py --irq-copy")
     probe.add_argument("--slot-test", action="store_true",
@@ -364,6 +381,8 @@ def main():
         parser.error("--require-shared-intx needs --acpi on and a virtio GPU or NIC")
     if args.park_test and args.cpus < 2:
         parser.error("--park-test needs at least two CPUs")
+    if args.seconds is None:
+        args.seconds = 900 if args.compiler_test else 200 if args.desktop_test else 90
     if (args.missed_ipi or args.delayed_off) and not args.park_test:
         parser.error("CPU parking fault checks require --park-test")
     if args.desktop_test and args.virtio_gpu:
@@ -415,7 +434,7 @@ def boot(args, *, change=None):
     disk += f",addr=0x{args.pci_slot:x}"
     if args.nvme_limits:
         disk += ",mqes=127,mdts=5"
-    if args.peer_image or args.install_test or args.nvme_probe:
+    if args.peer_image or args.install_test or args.nvme_probe or args.compiler_test:
         disk += ",bootindex=1"
     command = [args.qemu, "-machine", f"virt,gic-version={args.gic_version},virtualization=on,acpi={args.acpi}",
                "-cpu", "cortex-a72", "-smp", str(args.cpus), "-m", "2048", "-bios", str(args.firmware),
@@ -497,12 +516,30 @@ def boot(args, *, change=None):
     irq_error = None
     desktop = None
     desktop_error = None
+    toolchain_sha256 = None
     started = time.monotonic()
     ansi = re.compile(rb"\x1b\[[0-?]*[ -/]*[@-~]")
     with (args.output / "qemu.log").open("wb") as stderr, \
             (args.output / "serial.log").open("wb") as serial, ExitStack() as channels:
         environment = os.environ.copy()
         environment["TMPDIR"] = str(args.output.resolve())
+        if args.compiler_test:
+            # Feed the unmodified script over a second disk. Sending the full
+            # source as an interactive command can overflow the serial input.
+            script = (ROOT / "tests/guest-toolchain.sh").read_bytes()
+            toolchain_sha256 = hashlib.sha256(script).hexdigest()
+            content, blocks = toolchain_media(script)
+            scratch = channels.enter_context(tempfile.TemporaryDirectory(dir=args.output))
+            media = Path(scratch) / "toolchain.img"
+            with media.open("wb") as f:
+                f.write(content)
+                f.truncate(max(len(content), 1 << 20))
+            slot = next(free)
+            source = f"/scheme/disk.pci-0000-00-{slot:02x}.0-nvme/1"
+            path = str(media).replace(",", ",,")
+            command += ["-drive", f"if=none,id=tools,file={path},format=raw,snapshot=on",
+                        "-device", f"nvme,drive=tools,serial=PBPTOOLS,addr=0x{slot:x},bootindex=2"]
+            toolchain = f"dd if={source} bs=4096 count={blocks} | bash && ".encode()
         if args.slot_rollback or args.slot_readonly:
             scratch = channels.enter_context(tempfile.TemporaryDirectory(dir=args.output))
             command = slot_probe.prepare_copy(args, command, environment, Path(scratch))
@@ -573,6 +610,8 @@ def boot(args, *, change=None):
                         if args.package_test:
                             prefix = (b"printf '%s_%s\\n' PBP PACKAGES && pkg --yes list && "
                                       b"printf '%s_%s\\n' PBP PACKAGES_END && ")
+                        if args.compiler_test:
+                            prefix = toolchain
                         if args.nvme_access:
                             prefix = nvme_access_command(device, sibling_size)
                         if args.nvme_probe:
@@ -596,7 +635,10 @@ def boot(args, *, change=None):
                             prefix = slot_probe.command()
                         if change:
                             prefix = change.command(update_slot)
-                        send(early + prefix + b"uname -a && sleep 2 && printf '%s_%s\\n' PBP SHELL_OK\r")
+                        shell = b"uname -a && sleep 2 && printf '%s_%s\\n' PBP SHELL_OK"
+                        if args.compiler_test:
+                            shell += b" || printf '%s_%s\\n' PBP TOOLS_FAILED"
+                        send(early + prefix + shell + b"\r")
                     command_time = time.monotonic()
                     stage = "shell-command"
                 if not selector.select(0.02 if stage == "orbital" else 0.2):
@@ -614,6 +656,8 @@ def boot(args, *, change=None):
                     send(b"\x1b[24;1R")
                 queries = total_queries
                 clean = ansi.sub(b"", data).replace(b"\r", b"")
+                if args.compiler_test and b"\nPBP_TOOLS_FAILED\n" in clean:
+                    break
                 if irq is not None and command_time is not None:
                     try:
                         irq.service(clean, send)
@@ -688,6 +732,8 @@ def boot(args, *, change=None):
     packages = package_inventory(clean) if args.package_test else None
     if args.package_test and packages is None:
         limitations.append("Missing or incomplete guest package inventory.")
+    if args.compiler_test and not toolchain_verified(clean):
+        limitations.append("Missing or out-of-order C, C++ or Cargo build and execution evidence.")
     slot_result = None
     if slot_probe:
         try:
@@ -732,6 +778,7 @@ def boot(args, *, change=None):
                  "secondary NVMe namespace checks and healthy root isolation" if args.nvme_probe else
                  "two CPU park/restart cycles, resume count, uname and timed sleep" if args.park_test else
                  "installed package list, uname and timed sleep" if args.package_test else
+                 "native C, C++ exceptions, offline Cargo with C library" if args.compiler_test else
                  "A/B disk selection, slot status, uname and timed sleep" if args.slot_test else
                  f"slot {change.label} and scheduling the trial" if change else
                  "static and dynamic headers, unwinding, uname and timed sleep" if args.runtime_probe else
@@ -741,6 +788,8 @@ def boot(args, *, change=None):
         "serial_login_and_sleep_verified": success and not args.yield_probe,
         "userspace_yield_probe_verified": success and args.yield_probe,
         "runtime_probe_verified": success and args.runtime_probe,
+        "compiler_probe_verified": success and args.compiler_test,
+        "compiler_script_sha256": toolchain_sha256,
         "shared_irqs_verified": list(irq.IDS) if success and args.irq_test else [],
         "freeze_wake_verified": ["timer", "SPI 287", "timer"] if success and args.freeze_test else [],
         "nvme_probe_verified": args.nvme_probe if success else None,
