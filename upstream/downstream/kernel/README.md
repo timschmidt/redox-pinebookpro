@@ -116,6 +116,7 @@ Base `8f0e965e99856fc6215294663fa1a9d1018a7eb2`. [Replay manifest](series.json).
 | [109](109-suspend-partial-return.patch) | Report CPU and local interrupt restore failures (Codex) | 80b252c00 |
 | [110](110-park-ipi-admission.patch) | Close admission on a missed CPU park request (Codex) | 1200bccb7 |
 | [111](111-late-cpu-off.patch) | Restart CPUs that finish powering down during error recovery (Codex) | 2c58ec48a |
+| [112](112-timed-light-sleep.patch) | Wait in WFI with a bounded timer and optional SPI wake (Codex) | a15bd4853 |
 
 ### Review note for 100
 
@@ -278,3 +279,21 @@ patch. With the change, both QEMU GICv2 and GICv3 recovered all five
 secondaries after the timeout and completed two subsequent cycles.
 A permanently stalled firmware call can still exceed the two-second
 recovery window. Further suspend is refused while a CPU is missing.
+
+### Review note for 112
+
+Please review this diagnostic separately from deep sleep. The caller
+must give a one to ten second bound and can supply a shared GIC ID.
+The BSP raises the timer priority while the PPI is disabled and
+temporarily masks ordinary IRQ delivery. It observes the requested
+SPI without acknowledging it. The result leaves resume_count unchanged.
+
+Timer, injected SPI 287 and repeat timer waits passed on six-core
+QEMU virt with both GIC versions and both ACPI and device tree. A
+one-core guest passed without an AP trampoline. The accompanying QEMU
+test lives in the port repository. The command parser has host tests.
+
+The system does not quiesce DMA or userspace before parking. Keep
+this opt-in and short. Energy use, actual board wake and a wedged
+firmware call are outside the coverage of this test. An older kernel
+can enter deep sleep on unknown sys/suspend input, hence sys/freeze.

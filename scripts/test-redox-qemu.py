@@ -93,6 +93,45 @@ class IrqProbe:
                 and [(p.decode(), int(i)) for p, i in markers] == self.steps)
 
 
+class FreezeProbe(IrqProbe):
+    """Check timer wake, an early SPI wake and timer wake again."""
+
+    def __init__(self, channel, gic_version, cpus):
+        super().__init__(channel, gic_version, cpus)
+        self.steps = [(b"suspend: freeze timeout=5 wake=Some(287)", 1),
+                      (b"suspend: freeze ended by interrupt", 0)]
+        self.aps = cpus - 1
+
+    def service(self, serial, send):
+        if self.index == len(self.steps):
+            return
+        marker, level = self.steps[self.index]
+        if marker not in serial:
+            return
+        if level:
+            # Let the BSP finish parking and enter WFI before asserting
+            # the final SPI on the 288-line virt controller.
+            time.sleep(0.45)
+        self.command(f"set_irq_in {self.gic} unnamed-gpio-in 255 {level}")
+        self.index += 1
+
+    def verified(self, serial):
+        wakes = re.findall(rb"suspend: freeze ended by (\w+) after (\d+) ms, (\d+) waits, "
+                           rb"(\d+) of (\d+) CPUs restarted", serial)
+        if (self.index != 2 or [w[0] for w in wakes] != [b"timer", b"interrupt", b"timer"]
+                or b"\nPBP_RESUMES\n0\n" not in serial
+                or b"stuck at stage" in serial or b"SYSTEM_SUSPEND entry=" in serial):
+            return False
+        for cause, ms, waits, up, total in wakes:
+            if int(up) != self.aps or int(total) != self.aps or not 1 <= int(waits) <= 300:
+                return False
+            if cause == b"timer" and not 1000 <= int(ms) < 2500:
+                return False
+            if cause == b"interrupt" and not 1 <= int(ms) < 4500:
+                return False
+        return True
+
+
 def package_inventory(serial):
     """Read just the numbered rows emitted by pkg list between shell markers."""
     start = b"\nPBP_PACKAGES\n"
@@ -211,6 +250,8 @@ def main():
                        help="also check the C and Rust probes installed by check-image.py --runtime-copy")
     probe.add_argument("--park-test", action="store_true",
                        help="park and restart all secondary CPUs twice without suspending the system")
+    probe.add_argument("--freeze-test", action="store_true",
+                       help="exercise timer and SPI wake from bounded light sleep")
     park_fault = parser.add_mutually_exclusive_group()
     park_fault.add_argument("--missed-ipi", action="store_true",
                             help="first expect a cancelled round on a test-only missed-park-ipi kernel")
@@ -348,15 +389,16 @@ def boot(args, *, change=None):
             change.interrupt(args, command, environment)
             started = time.monotonic()
         fds = ()
-        if args.irq_test:
+        if args.irq_test or args.freeze_test:
             parent, child = (channels.enter_context(s) for s in socket.socketpair())
             parent.settimeout(5)
-            irq = IrqProbe(channels.enter_context(parent.makefile("rwb")), args.gic_version, args.cpus)
+            probe = FreezeProbe if args.freeze_test else IrqProbe
+            irq = probe(channels.enter_context(parent.makefile("rwb")), args.gic_version, args.cpus)
             fds = (child.fileno(),)
             command += ["-chardev", f"socket,id=qt,fd={fds[0]}", "-qtest", "chardev:qt"]
         process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr,
                                    env=environment, pass_fds=fds)
-        if args.irq_test:
+        if args.irq_test or args.freeze_test:
             child.close()
         selector = selectors.DefaultSelector()
         selector.register(process.stdout, selectors.EVENT_READ)
@@ -389,6 +431,11 @@ def boot(args, *, change=None):
                                       b"printf '%s_%s\\n' PBP PACKAGES_END && ")
                         if args.irq_test:
                             prefix = f"port-check-irq --qemu-v{args.gic_version} && ".encode()
+                        if args.freeze_test:
+                            timer = b"printf 'timeout=1' | cat > /scheme/sys/freeze && "
+                            early_wake = b"printf 'timeout=5 wake-spi=287' | cat > /scheme/sys/freeze && "
+                            prefix = (timer + early_wake + timer
+                                      + b"printf '%s_%s\\n' PBP RESUMES && cat /scheme/sys/resume_count && ")
                         if slot_probe:
                             prefix = slot_probe.command()
                         if change:
@@ -511,6 +558,7 @@ def boot(args, *, change=None):
         "status": "passed" if success else "failed",
         "test": ("static userspace yield/register probe" if args.yield_probe else
                  "shared high interrupt delivery and mask checks" if args.irq_test else
+                 "timer, SPI 287 and repeated timer wake from light sleep" if args.freeze_test else
                  "two CPU park/restart cycles, resume count, uname and timed sleep" if args.park_test else
                  "installed package list, uname and timed sleep" if args.package_test else
                  "A/B disk selection, slot status, uname and timed sleep" if args.slot_test else
@@ -522,7 +570,8 @@ def boot(args, *, change=None):
         "serial_login_and_sleep_verified": success and not args.yield_probe,
         "userspace_yield_probe_verified": success and args.yield_probe,
         "runtime_probe_verified": success and args.runtime_probe,
-        "shared_irqs_verified": list(irq.IDS) if success and irq is not None else [],
+        "shared_irqs_verified": list(irq.IDS) if success and args.irq_test else [],
+        "freeze_wake_verified": ["timer", "SPI 287", "timer"] if success and args.freeze_test else [],
         "installed_packages": packages,
         "verified_slots": slot_result,
         "cpu_park_cycles_verified": PARK_CYCLES if success and args.park_test else 0,

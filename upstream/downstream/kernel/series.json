@@ -1,6 +1,6 @@
 {
   "base": "8f0e965e99856fc6215294663fa1a9d1018a7eb2",
-  "tree": "64bcd0438c45474a3561529f4007cecebaa8c1db",
+  "tree": "99e61ded4216658da0d32d2b838035c5e1175e8b",
   "patches": [
     {
       "file": "001-cpu-discovery-boot-interrupts-and-time.patch",
@@ -667,6 +667,12 @@
       "file": "111-late-cpu-off.patch",
       "source": [
         "2c58ec48a185b0a0ce3ceba425181f07ae96bfb2"
+      ]
+    },
+    {
+      "file": "112-timed-light-sleep.patch",
+      "source": [
+        "a15bd485342a40f7d3e664deb9c3adce614c097c"
       ]
     }
   ]

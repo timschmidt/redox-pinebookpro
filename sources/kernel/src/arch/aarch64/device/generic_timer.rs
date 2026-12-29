@@ -231,6 +231,41 @@ pub(crate) fn init_ap() -> Result<()> {
     irqchip::enable_local_irq(config.hwirq)
 }
 
+/// Bounded shallow sleep on the BSP. All other CPUs are off and local
+/// IRQ delivery is masked in DAIF. The timer remains level-triggered,
+/// so programming the next deadline drops the previous assertion.
+pub(crate) fn freeze(seconds: u8, wake: Option<u32>) -> Result<(u64, bool, u32)> {
+    let config = TIMER.get().ok_or(Error::new(ENODEV))?;
+    let cpu = crate::cpu_id().get() as usize;
+    let freq = u64::from(config.clk_freq);
+    let span = freq * u64::from(seconds);
+    let step = 2 * u64::from(config.reload_count);
+    let result = irqchip::idle::with_timer(config.hwirq, wake, |signalled| {
+        let start = counter();
+        let mut waits = 0;
+        loop {
+            let now = counter();
+            let elapsed = now.wrapping_sub(start);
+            let interrupt = signalled();
+            if interrupt || elapsed >= span {
+                break Ok((elapsed * 1000 / freq, interrupt, waits));
+            }
+            // Refuse to spin for the full interval on a stuck interrupt
+            // or on platforms where WFI is effectively a no-op.
+            if waits >= 1000 * u32::from(seconds) {
+                break Err(Error::new(syscall::EBUSY));
+            }
+            arm(config, cpu, now.saturating_add(step.min(span - elapsed)));
+            unsafe { core::arch::asm!("dsb sy", "isb", "wfi", options(nostack, preserves_flags)) };
+            waits += 1;
+        }
+    });
+    // Fire promptly once the other CPUs return and the BSP unmasks
+    // interrupts. The normal tick handler accounts for elapsed time.
+    arm(config, cpu, counter());
+    result?
+}
+
 /// Consume one local timer interrupt while an AP is still booting.
 ///
 /// This deliberately avoids the scheduler-facing timer handler: the AP does

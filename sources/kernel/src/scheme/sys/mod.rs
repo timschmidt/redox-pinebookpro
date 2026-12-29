@@ -119,6 +119,8 @@ const FILES: &[(&str, Kind)] = &[
     #[cfg(target_arch = "aarch64")]
     ("suspend", Wr(crate::arch::suspend::system_suspend)),
     #[cfg(target_arch = "aarch64")]
+    ("freeze", Wr(crate::arch::suspend::system_freeze)),
+    #[cfg(target_arch = "aarch64")]
     ("trial_ok", Wr(crate::arch::device::watchdog::trial_ok)),
     #[cfg(target_arch = "aarch64")]
     ("resume_count", Live(crate::arch::suspend::resume_count)),

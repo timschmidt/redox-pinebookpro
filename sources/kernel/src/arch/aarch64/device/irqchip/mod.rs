@@ -10,6 +10,7 @@ pub(crate) mod gicv3;
 mod gicv3_cpu;
 mod gicv3_regs;
 mod gicv3_sgi;
+pub(crate) mod idle;
 mod irq_bcm2835;
 mod irq_bcm2836;
 mod null;

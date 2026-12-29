@@ -65,6 +65,17 @@ pub(crate) fn active() -> bool {
     GICD_BASE.load(Ordering::Acquire) != 0 && GICC_BASE.load(Ordering::Acquire) != 0
 }
 
+pub(super) fn idle_registers() -> super::idle::Local {
+    let dist = GICD_BASE.load(Ordering::Acquire);
+    let cpu = GICC_BASE.load(Ordering::Acquire);
+    super::idle::Local {
+        dist,
+        lines: ((read32(dist, GICD_TYPER) & 31) + 1) * 32,
+        private: dist,
+        interface: super::idle::Interface::V2 { cpu },
+    }
+}
+
 pub(crate) fn cpu_capacity() -> Option<usize> {
     let count = GIC_CPU_CAPACITY.load(Ordering::Acquire);
     (count != 0).then_some(count)

@@ -388,11 +388,22 @@ fn unpark(cpus: &mut [Secondary]) -> usize {
 ///
 /// Writing `park-test` parks and restarts the other CPUs without suspending.
 pub fn system_suspend(arg: &[u8], token: &mut CleanLockToken) -> Result<usize> {
-    let request = Request::parse(arg).ok_or(Error::new(EINVAL))?;
-    let park_test = request == Request::ParkTest;
+    suspend(Request::parse(arg).ok_or(Error::new(EINVAL))?, arg.len(), token)
+}
+
+/// Keep light sleep on its own file. Some earlier kernels treated any
+/// unfamiliar write to sys/suspend as a request for SYSTEM_SUSPEND.
+pub fn system_freeze(arg: &[u8], token: &mut CleanLockToken) -> Result<usize> {
+    suspend(Request::freeze(arg).ok_or(Error::new(EINVAL))?, arg.len(), token)
+}
+
+fn suspend(request: Request, len: usize, token: &mut CleanLockToken) -> Result<usize> {
     // Testing CPU_OFF/CPU_ON does not require SYSTEM_SUSPEND. In
     // particular, QEMU virt can exercise this path without sleep support.
-    if psci::uses_hvc().is_none() || (!park_test && !psci::supports(psci::PSCI_SYSTEM_SUSPEND_64)) {
+    let single_freeze = matches!(request, Request::Freeze { .. }) && crate::cpu_count() == 1;
+    if (!single_freeze && psci::uses_hvc().is_none())
+        || (matches!(request, Request::Mem { .. }) && !psci::supports(psci::PSCI_SYSTEM_SUSPEND_64))
+    {
         return Err(Error::new(EOPNOTSUPP));
     }
     if SUSPENDING.swap(true, Ordering::AcqRel) {
@@ -415,7 +426,7 @@ pub fn system_suspend(arg: &[u8], token: &mut CleanLockToken) -> Result<usize> {
     while crate::cpu_id() != LogicalCpuId::BSP {
         crate::context::switch(token);
     }
-    let outcome = suspend_on_bsp(park_test, token);
+    let outcome = suspend_on_bsp(request);
     context
         .write(token.token())
         .sched_affinity
@@ -423,16 +434,21 @@ pub fn system_suspend(arg: &[u8], token: &mut CleanLockToken) -> Result<usize> {
     SUSPENDING.store(false, Ordering::Release);
     // The result is the write count: report the whole argument as written,
     // so a writer does not repeat the rest (and suspend again).
-    outcome.map(|_| arg.len())
+    outcome.map(|_| len)
 }
 
-fn suspend_on_bsp(park_test: bool, token: &mut CleanLockToken) -> Result<usize> {
+fn suspend_on_bsp(request: Request) -> Result<usize> {
+    let park_test = request == Request::ParkTest;
     let me = PercpuBlock::current().cpu_id;
     // Allocate and log before parking: a parked CPU may hold a lock.
     // CPU IDs are published contiguously. Only include online CPUs and
     // preflight all resume contexts while allocation can still take locks.
     // PSCI addresses are the ones used at boot, independent of the GIC.
-    boot::resume_target(me).ok_or(Error::new(EOPNOTSUPP))?;
+    // Only SYSTEM_SUSPEND restarts the BSP. A single-CPU guest may
+    // have no AP trampoline at all and can still idle on its timer.
+    if matches!(request, Request::Mem { .. }) {
+        boot::resume_target(me).ok_or(Error::new(EOPNOTSUPP))?;
+    }
     let mut others: Vec<Secondary> = (1..crate::cpu_count())
         .map(|id| {
             let cpu = LogicalCpuId::new(id);
@@ -445,6 +461,9 @@ fn suspend_on_bsp(park_test: bool, token: &mut CleanLockToken) -> Result<usize> 
         return Err(Error::new(EBUSY));
     }
     info!("suspend: on CPU {}, parking {} CPUs", me, others.len());
+    if let Request::Freeze { seconds, wake } = request {
+        info!("suspend: freeze timeout={} wake={:?}", seconds, wake);
+    }
 
     let daif: u64;
     unsafe { asm!("mrs {}, daif", "msr daifset, #3", out(reg) daif, options(nomem, nostack)) };
@@ -455,7 +474,9 @@ fn suspend_on_bsp(park_test: bool, token: &mut CleanLockToken) -> Result<usize> 
     for ap in &others {
         park(ap.cpu).request();
     }
-    crate::ipi::ipi(crate::ipi::IpiKind::Park, crate::ipi::IpiTarget::Other);
+    if !others.is_empty() {
+        crate::ipi::ipi(crate::ipi::IpiKind::Park, crate::ipi::IpiTarget::Other);
+    }
 
     // A missed IPI must abort the whole round before *any* CPU powers
     // down. Otherwise a late handler can pass the request flag and turn
@@ -481,8 +502,14 @@ fn suspend_on_bsp(park_test: bool, token: &mut CleanLockToken) -> Result<usize> 
     });
     let mut outcome = Err(Error::new(EBUSY));
     let mut asleep_ticks = 0;
+    let mut frozen = None;
     if all_off && park_test {
         outcome = Ok(0);
+    } else if let (true, Request::Freeze { seconds, wake }) = (all_off, request) {
+        outcome = crate::arch::device::generic_timer::freeze(seconds, wake).map(|report| {
+            frozen = Some(report);
+            0
+        });
     } else if all_off {
         use core::fmt::Write;
         let mut raw = crate::arch::device::hangdiag::Raw;
@@ -541,6 +568,17 @@ fn suspend_on_bsp(park_test: bool, token: &mut CleanLockToken) -> Result<usize> 
         info!("suspend: park-test: {} of {} CPUs restarted", resumed, others.len());
         return Ok(0);
     }
+    if all_off && matches!(request, Request::Freeze { .. }) {
+        if let Some((ms, interrupt, waits)) = frozen {
+            info!(
+                "suspend: freeze ended by {} after {} ms, {} waits, {} of {} CPUs restarted",
+                if interrupt { "interrupt" } else { "timer" }, ms, waits, resumed, others.len()
+            );
+        } else {
+            warn!("suspend: freeze failed: {:?}", outcome);
+        }
+        return outcome;
+    }
     match &outcome {
         Ok(_) => {
             info!(
@@ -563,6 +601,5 @@ fn suspend_on_bsp(park_test: bool, token: &mut CleanLockToken) -> Result<usize> 
             warn!("suspend: SYSTEM_SUSPEND refused; {} CPUs restarted", restarted);
         }
     }
-    let _ = token;
     outcome
 }

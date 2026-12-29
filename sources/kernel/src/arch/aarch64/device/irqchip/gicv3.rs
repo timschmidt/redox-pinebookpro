@@ -144,6 +144,16 @@ pub(crate) fn init_current_cpu() -> Result<()> {
     Ok(())
 }
 
+pub(super) fn idle_registers() -> Result<super::idle::Local> {
+    let regs = local_registers()?;
+    Ok(super::idle::Local {
+        dist: regs.distributor,
+        lines: regs.irq_count,
+        private: regs.redistributor + super::gicv3_regs::FRAME_SIZE,
+        interface: super::idle::Interface::V3 { redistributor: regs.redistributor },
+    })
+}
+
 pub(crate) fn enable_local_irq(hwirq: u32) -> Result<()> {
     if hwirq >= 32 {
         return Err(Error::new(EINVAL));
