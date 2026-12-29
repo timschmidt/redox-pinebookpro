@@ -13,6 +13,7 @@ import shutil
 import socket
 import stat
 import subprocess
+import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -202,6 +203,15 @@ def main():
                        help="read the installed package inventory using the guest's pkg command")
     probe.add_argument("--irq-test", action="store_true",
                        help="inject high shared SPIs into a copy made with check-image.py --irq-copy")
+    probe.add_argument("--slot-test", action="store_true",
+                       help="check A/B boot and confirmation against board_image.py's manifest")
+    scenario = parser.add_mutually_exclusive_group()
+    scenario.add_argument("--slot-switch", action="store_true", help="switch slots in the boot menu")
+    scenario.add_argument("--slot-rollback", action="store_true",
+                          help="interrupt 1 to 3 trial boots on a private copy and check rollback")
+    scenario.add_argument("--slot-readonly", action="store_true",
+                          help="mark redox/slot read-only on a private copy and check fallback")
+    parser.add_argument("--peer-image", type=Path, help="second independent A/B disk for --slot-test")
     args = parser.parse_args()
     if not args.image.is_file() or not args.firmware.is_file():
         parser.error("image and firmware must exist")
@@ -213,6 +223,12 @@ def main():
         parser.error("--require-shared-intx needs --acpi on and a virtio GPU or NIC")
     if args.park_test and args.cpus < 2:
         parser.error("--park-test needs at least two CPUs")
+    if (args.peer_image or args.slot_switch or args.slot_rollback or args.slot_readonly) and not args.slot_test:
+        parser.error("slot options need --slot-test")
+    if args.slot_rollback and (args.gdb_port or args.gdb_pipe):
+        parser.error("--slot-rollback runs unattended and cannot use a debugger")
+    if args.slot_test and args.disk != "nvme":
+        parser.error("--slot-test requires NVMe")
     if args.gdb_port is not None and not 1 <= args.gdb_port <= 65535:
         parser.error("GDB port must be in 1..65535")
     if args.gdb_wait and args.gdb_port is None and not args.gdb_pipe:
@@ -220,6 +236,8 @@ def main():
     args.output.mkdir(parents=True, exist_ok=True)
     disk = "nvme,drive=redox,serial=PBP0001" if args.disk == "nvme" else "virtio-blk-pci,drive=redox"
     disk += f",addr=0x{args.pci_slot:x}"
+    if args.peer_image:
+        disk += ",bootindex=1"
     command = [args.qemu, "-machine", f"virt,gic-version={args.gic_version},virtualization=on,acpi={args.acpi}",
                "-cpu", "cortex-a72", "-smp", str(args.cpus), "-m", "2048", "-bios", str(args.firmware),
                "-drive", f"if=none,id=redox,file={args.image},format=raw,snapshot=on",
@@ -227,6 +245,20 @@ def main():
                "-serial", "stdio", "-monitor", "none", "-nic", "none", "-no-reboot"]
     slots = {"blk": args.pci_slot} if args.disk == "virtio" else {}
     free = (slot for slot in range(1, 32) if slot != args.pci_slot)
+    slot_probe = None
+    if args.slot_test:
+        from slot_probe import SlotProbe, metadata
+        peer = peer_slot = None
+        try:
+            if args.peer_image:
+                peer = metadata(args.peer_image)
+                peer_slot = next(free)
+                command += ["-drive", f"if=none,id=peer,file={args.peer_image},format=raw,snapshot=on",
+                            "-device", f"nvme,drive=peer,serial=PBP0002,addr=0x{peer_slot:x},bootindex=2"]
+            slot_probe = SlotProbe(metadata(args.image), args.pci_slot, args.slot_switch,
+                                   peer, peer_slot, args.slot_rollback, args.slot_readonly)
+        except (OSError, KeyError, ValueError) as exc:
+            parser.error(str(exc))
     if args.virtio_gpu:
         slots["gpu"] = next(free)
         command += ["-device", f"virtio-gpu-pci,addr=0x{slots['gpu']:x}"]
@@ -263,6 +295,10 @@ def main():
             (args.output / "serial.log").open("wb") as serial, ExitStack() as channels:
         environment = os.environ.copy()
         environment["TMPDIR"] = str(args.output.resolve())
+        if args.slot_rollback or args.slot_readonly:
+            scratch = channels.enter_context(tempfile.TemporaryDirectory(dir=args.output))
+            command = slot_probe.prepare_copy(args, command, environment, Path(scratch))
+            started = time.monotonic()
         fds = ()
         if args.irq_test:
             parent, child = (channels.enter_context(s) for s in socket.socketpair())
@@ -300,6 +336,8 @@ def main():
                                       b"printf '%s_%s\\n' PBP PACKAGES_END && ")
                         if args.irq_test:
                             prefix = f"port-check-irq --qemu-v{args.gic_version} && ".encode()
+                        if slot_probe:
+                            prefix = slot_probe.command()
                         send(early + prefix + b"uname -a && sleep 2 && printf '%s_%s\\n' PBP SHELL_OK\r")
                     command_time = time.monotonic()
                     stage = "shell-command"
@@ -327,7 +365,7 @@ def main():
                     if b"panicked at " in clean or b"NAME /usr/bin/port-check-irq" in clean:
                         break
                 if not entered and b"Press e to edit boot environment" in clean:
-                    send(b"\r")
+                    send(b"s\r" if args.slot_switch else b"\r")
                     entered = True
                     stage = "kernel-boot"
                 if stage == "kernel-boot" and b"redox login:" in clean:
@@ -380,6 +418,12 @@ def main():
     packages = package_inventory(clean) if args.package_test else None
     if args.package_test and packages is None:
         limitations.append("Missing or incomplete guest package inventory.")
+    slot_result = None
+    if slot_probe:
+        try:
+            slot_result = slot_probe.verify(clean)
+        except ValueError as exc:
+            limitations.append(str(exc))
     if limitations:
         success = False
     if b"MSI-X is not implemented on this architecture" in data:
@@ -414,6 +458,7 @@ def main():
                  "shared high interrupt delivery and mask checks" if args.irq_test else
                  "two CPU park/restart cycles, resume count, uname and timed sleep" if args.park_test else
                  "installed package list, uname and timed sleep" if args.package_test else
+                 "A/B disk selection, slot status, uname and timed sleep" if args.slot_test else
                  "static and dynamic headers, unwinding, uname and timed sleep" if args.runtime_probe else
                  "uname and timed sleep"),
         "last_stage": stage,
@@ -423,6 +468,7 @@ def main():
         "runtime_probe_verified": success and args.runtime_probe,
         "shared_irqs_verified": list(irq.IDS) if success and irq is not None else [],
         "installed_packages": packages,
+        "verified_slots": slot_result,
         "cpu_park_cycles_verified": PARK_CYCLES if success and args.park_test else 0,
         "gicv3_initialized": gic_initialized,
         "virtual_timer_initialized": timer_initialized,
