@@ -3,6 +3,10 @@ description = "Interpreter for LOLCODE programming language"
 
 [source]
 git = "https://github.com/jD91mZM2/rust-lci"
+script = """
+echo "62de7ab9181d8651d00f578b0ffb01af9da5bf50d5505c4db7af71eb6020d0cf  ../lci.lock" | sha256sum -c -
+cp ../lci.lock Cargo.lock
+"""
 
 [build]
 template = "cargo"

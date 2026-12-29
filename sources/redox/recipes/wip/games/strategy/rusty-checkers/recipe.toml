@@ -3,5 +3,10 @@
 git = "https://github.com/dboone/rusty-checkers"
 rev = "4f5347f"
 shallow_clone = true
+script = """
+echo "c6f1d43d27bb230fb5a19570eed68803f7cf6db97f34a8ebd61740e878a0f66f  ../rusty-checkers.lock" | sha256sum -c -
+cp ../rusty-checkers.lock Cargo.lock
+"""
+
 [build]
 template = "cargo"

@@ -4,5 +4,10 @@ description = "Print lines that match patterns (Rust reimplementation of grep)"
 [source]
 git = "https://github.com/guerinoni/perg.git"
 rev = "e206fab6bbd9c363c686fa7503d318304e48ddbe"
+script = """
+echo "8e17c44d6325205da8b97dc72a2d32a20da3909ef6f80bf74da7fe4d448e6315  ../perg.lock" | sha256sum -c -
+cp ../perg.lock Cargo.lock
+"""
+
 [build]
 template = "cargo"

@@ -1,6 +1,6 @@
 {
   "base": "f71658dfca2b978bee55a4c19d95ab926a948c21",
-  "tree": "b2f6193d8b010aa4ac57abf9180eccf7c1d63275",
+  "tree": "75c895e361df27bafbf99f1986a84894dd8b744b",
   "patches": [
     {
       "file": "001-src-cook-script-rs.patch",
@@ -993,6 +993,12 @@
       "file": "139-ui-example-locks.patch",
       "source": [
         "9a72f3ce1e479356865cc5c2c50f797df4ddfd10"
+      ]
+    },
+    {
+      "file": "140-application-locks.patch",
+      "source": [
+        "dd39a5125eaeeba0b901e2bb0103576c0a12b321"
       ]
     }
   ]
