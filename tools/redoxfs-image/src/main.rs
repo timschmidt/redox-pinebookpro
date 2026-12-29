@@ -74,31 +74,36 @@ fn create_exec(tx: &mut Transaction<Image>, path: &str) -> Result<TreeData<Node>
 
 fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args_os().collect();
-    if args.len() != 6 {
+    let info = args.len() == 5 && args[3] == "info";
+    if !info && args.len() != 6 {
         return Err(
-            "usage: redoxfs-image IMAGE OFFSET_BYTES get|put|create-exec REDOX_PATH HOST_PATH"
+            "usage: redoxfs-image IMAGE OFFSET_BYTES {info LENGTH_BYTES|get|put|create-exec REDOX_PATH HOST_PATH}"
                 .into(),
         );
     }
     let offset: u64 = args[2].to_str().ok_or("invalid offset")?.parse()?;
     let operation = args[3].to_str().ok_or("invalid operation")?;
-    if !matches!(operation, "get" | "put" | "create-exec") {
+    if !info && !matches!(operation, "get" | "put" | "create-exec") {
         return Err("expected get, put or create-exec".into());
     }
-    let path = args[4].to_str().ok_or("invalid path")?;
     let file = OpenOptions::new()
         .read(true)
-        .write(operation != "get")
+        .write(!info && operation != "get")
         .open(&args[1])?;
     let metadata = file.metadata()?;
     if !metadata.is_file() {
         return Err("image must be a regular file".into());
     }
-    let length = metadata
+    let available = metadata
         .len()
         .checked_sub(offset)
         .ok_or("offset exceeds image size")?;
-    if offset % BLOCK_SIZE != 0 || length < BLOCK_SIZE {
+    let length = if info {
+        args[4].to_str().ok_or("invalid partition size")?.parse()?
+    } else {
+        available
+    };
+    if offset % BLOCK_SIZE != 0 || length < BLOCK_SIZE || length > available {
         return Err("invalid partition offset".into());
     }
     let image = Image {
@@ -107,6 +112,18 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         length,
     };
     let mut filesystem = FileSystem::open(image, None, Some(0), false)?;
+    if info {
+        if filesystem.header.size() > length {
+            return Err("RedoxFS exceeds partition size".into());
+        }
+        println!("size={}", filesystem.header.size());
+        println!(
+            "uuid={:032x}",
+            u128::from_be_bytes(filesystem.header.uuid())
+        );
+        return Ok(());
+    }
+    let path = args[4].to_str().ok_or("invalid path")?;
     if operation == "get" {
         let data = filesystem.tx(|tx| {
             let node = find(tx, path)?;
