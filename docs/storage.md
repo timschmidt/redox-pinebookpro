@@ -1,4 +1,22 @@
-# NVMe bring-up
+# Storage bring-up
+
+## SD card insertion
+
+The DesignWare host identifies the card and reads sector zero before
+trying DMA. With IDMAC it compares a 128 KiB programmed I/O read at
+the end of the card with a DMA read of the same blocks. It fills the
+bounce buffer with the inverse of the expected data first. A reported
+completion with no transfer must fail even on zero-filled media.
+A discrepancy leaves the card on programmed I/O.
+
+Earlier builds wrote back the original bytes to test DMA writes.
+Those blocks can hold the secondary GPT and user data. Current code
+issues no block writes on insertion. The host simulation in
+[`tests/dwmmc.rs`](../sources/base/drivers/storage/rk3399-mmcd/tests/dwmmc.rs) runs the production
+initialisation code and checks the commands, including a false
+completion. Run it with `scripts/test-bringup.sh`.
+
+## NVMe bring-up
 
 The Pinebook Pro boots Redox from the SD card or eMMC. After switching
 to the persistent root, `40_pcie-rk3399` starts `pcid` for the RK3399

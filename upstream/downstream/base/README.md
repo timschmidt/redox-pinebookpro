@@ -354,6 +354,7 @@ Base `9aa20b1a39cdbc55b7db23a798ef16e97ea1a198`. [Replay manifest](series.json).
 | [347](347-rk3399-wake-observations.patch) | rk3399-powerd: preserve wake observations across suspend cleanup (Codex) | 1d81e92fc |
 | [348](348-rk808-ldo-selectors.patch) | RK808 fixed regulator selectors (Codex) | 2c6a68383 |
 | [349](349-rk808-sleep-settings.patch) | RK808 suspend programming and restoration (Codex) | c5acde6c6 |
+| [350](350-sd-read-only-dma-probe.patch) | Make SD insertion a read-only operation (Codex) | 6688fb268 |
 
 ### Review note for 298
 
@@ -914,3 +915,7 @@ Please review the conservative treatment of LDO3 codes 13 and 14. RK808 rev 1.6 
 ### Review note for 349
 
 Please check the scope of the test-only rails-off group on Pinebook Pro and the restore order on a failed entry. Simulated lost acknowledgements and ignored writes cover all changed registers in both profiles. The AArch64 driver builds. No new sleep test has been run on hardware.
+
+### Review note for 350
+
+Review the reduced IDMAC qualification on card insertion. Writes still use DMA for normal requests. The new standalone driver test rejects write commands during the probe and checks PIO fallback. The driver also cross-builds for AArch64. No media were changed.

@@ -385,9 +385,7 @@ impl DwMmc {
             self.blocks = 0;
             return Err(err);
         }
-        if self.idmac.is_some() {
-            self.dma_self_test();
-        }
+        self.dma_self_test();
         Ok(())
     }
 
@@ -404,51 +402,38 @@ impl DwMmc {
         self.clock_hz = 0;
     }
 
-    /// Check the IDMAC against PIO on the last blocks of the card before
-    /// trusting it with the file system: DMA must read what PIO reads, and
-    /// writing the same data back by DMA must leave it unchanged. Falls back
-    /// to PIO (restoring the original data) on any mismatch.
+    /// Compare PIO and IDMAC reads of the same blocks. Card insertion
+    /// never grants write access, even to write back identical data.
     fn dma_self_test(&mut self) {
-        let lba = self.blocks.saturating_sub(MAX_BLOCKS_PER_CMD as u64);
+        let Some(mut idmac) = self.idmac.take() else {
+            return;
+        };
+        let Some(lba) = self.blocks.checked_sub(MAX_BLOCKS_PER_CMD as u64) else {
+            warn!("{}: card smaller than DMA probe, using PIO", self.name);
+            return;
+        };
         let mut orig = vec![0u8; BOUNCE_LEN];
-        let mut check = vec![0u8; BOUNCE_LEN];
-        let idmac = self.idmac.take();
         if let Err(e) = self.read_blocks(lba, &mut orig) {
-            warn!(
-                "{}: DMA self-test: PIO read failed ({e:?}); using PIO",
-                self.name
-            );
+            warn!("{}: DMA probe: PIO read failed ({e:?}), using PIO", self.name);
             return;
         }
-        self.idmac = idmac;
+        // Force every byte to change, even on a blank card. A stale
+        // bounce buffer must not pass for a successful DMA transfer.
+        for (byte, &expected) in idmac.buf.iter_mut().zip(&orig) {
+            *byte = !expected;
+        }
+        self.idmac = Some(idmac);
+        let mut check = vec![0u8; BOUNCE_LEN];
         let start = std::time::Instant::now();
         let read = self.read_blocks(lba, &mut check);
         let read_time = start.elapsed();
         if read.is_err() || check != orig {
-            error!(
-                "{}: DMA self-test: DMA read differs from PIO ({read:?}); using PIO",
-                self.name
-            );
+            error!("{}: DMA probe: read differs from PIO ({read:?}), using PIO", self.name);
             self.idmac = None;
             return;
         }
-        let write = self.write_blocks(lba, &orig);
-        let idmac = self.idmac.take();
-        check.fill(0);
-        let reread = self.read_blocks(lba, &mut check);
-        if write.is_err() || reread.is_err() || check != orig {
-            error!(
-                "{}: DMA self-test: DMA write did not round-trip ({write:?}, {reread:?}); restoring with PIO and using PIO",
-                self.name
-            );
-            if let Err(e) = self.write_blocks(lba, &orig) {
-                error!("{}: restoring block {lba} failed: {e:?}", self.name);
-            }
-            return;
-        }
-        self.idmac = idmac;
         info!(
-            "{}: DMA self-test passed at block {lba} ({} KiB DMA read in {read_time:?})",
+            "{}: DMA read probe passed at block {lba} ({} KiB in {read_time:?})",
             self.name,
             BOUNCE_LEN / 1024
         );
