@@ -92,7 +92,7 @@ members = [
 # Bootstrap needs it's own profile configuration
 # redox-slot uses redoxfs, which needs the redox-rings revision of its own
 # lock file: built on its own (see the Makefile).
-exclude = ["bootstrap", "redox-slot"]
+exclude = ["bootstrap", "drivers/pcid/pci_types", "redox-slot"]
 
 # Low-level Redox OS crates should be kept in sync using workspace dependencies
 # Remember to also update bootstrap dependencies, those are not in the workspace
@@ -149,3 +149,7 @@ unused_io_amount = "warn" #TODO: have an abstraction to irq file read/write, the
 
 [patch."https://gitlab.redox-os.org/redox-os/relibc.git"]
 #redox-ioctl = { path = "../../relibc/source/redox-ioctl" }
+
+# Keep configuration-space reads bounded if an endpoint drops off the bus.
+[patch.crates-io]
+pci_types = { path = "drivers/pcid/pci_types" }

@@ -2,8 +2,8 @@
   "base": {
     "snapshot": "base",
     "base": "9aa20b1a39cdbc55b7db23a798ef16e97ea1a198",
-    "tip": "a909a80da4d4dc38a8c4423093129f63993b1b7b",
-    "changes": 288,
+    "tip": "162a472055a914430d99b1c480cbf6596072de09",
+    "changes": 289,
     "claude_trailers": 264,
     "group": "downstream"
   },
@@ -182,5 +182,13 @@
     "changes": 7,
     "claude_trailers": 7,
     "group": "downstream"
+  },
+  "pci_types": {
+    "snapshot": "base/drivers/pcid/pci_types",
+    "base": "eff856b6bab81adbe1bda0ab750009f3786cb8d3",
+    "tip": "46831461ad50df024657a1af9f26f186dae9a752",
+    "changes": 3,
+    "claude_trailers": 0,
+    "group": "external"
   }
 }

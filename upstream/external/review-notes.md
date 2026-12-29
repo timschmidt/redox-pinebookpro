@@ -5,6 +5,23 @@ Unsent technical notes for the [external queue](README.md). Read the
 The patches carry their own commit messages. A human contributor must
 write any uutils correspondence. No maintainer has agreed to a proposal.
 
+## PCI devices
+
+[**pci_types**](pci_types/) · We use this crate for PCI enumeration
+on AArch64 Redox. A disappearing endpoint can return all ones while
+the capability list is being walked. Please review 001 for the
+one-dword-per-bit visited set and handling of the reserved pointer
+bits. The tests limit reads even through a cycle of null entries.
+Patch 003 builds on that test helper and skips an MSI-X header if the
+two registers read by the constructor would leave conventional space.
+
+Patch 002 is independent. A 2 GiB window in a 64-bit memory BAR was
+reported as `0xffffffff80000000` bytes. Please check the unsigned mask
+calculation on both sides of 4 GiB and whether returning `None` for
+an unusable BAR is the right fit for the existing API. Six mock tests
+and two AArch64 guest boots passed. We have no physical hot-unplug
+result. These changes were developed with Codex.
+
 ## Timestamp handling
 
 [**filetime**](filetime/) · Can the Redox backend use relibc's

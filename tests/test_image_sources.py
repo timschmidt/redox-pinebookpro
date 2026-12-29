@@ -108,6 +108,9 @@ esac
                 if alias.is_symlink():
                     subprocess.run([alias, "--version"], check=True, stdout=subprocess.DEVNULL)
             snapshots = json.loads((ROOT / "sources/revisions.json").read_text())
+            pci = json.loads((ROOT / "upstream/external/pci_types/series.json").read_text())
+            self.assertEqual(git(dest / "base", "rev-parse", "HEAD:drivers/pcid/pci_types"),
+                             pci["tree"])
             for name, meta in snapshots.items():
                 # These forks have path substitutions, expanded gitlinks or added locks.
                 if name in {"redox", "extrautils", "uutils-procps", "relibc", "strace-redox"}:

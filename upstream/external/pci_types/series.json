@@ -1,0 +1,24 @@
+{
+  "base": "eff856b6bab81adbe1bda0ab750009f3786cb8d3",
+  "tree": "6a08bc03654a49ab31fb61a5eb4d766bc1ba8e7f",
+  "patches": [
+    {
+      "file": "001-bound-capability-list.patch",
+      "source": [
+        "38a5c752607f596ca27111d1ed242cbdd6ccac4f"
+      ]
+    },
+    {
+      "file": "002-check-memory-bar-size.patch",
+      "source": [
+        "4c5fc2f811b75958c27125493bef9770cfa9cc64"
+      ]
+    },
+    {
+      "file": "003-check-msix-extent.patch",
+      "source": [
+        "46831461ad50df024657a1af9f26f186dae9a752"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,44 @@
+From 46831461ad50df024657a1af9f26f186dae9a752 Mon Sep 17 00:00:00 2001
+From: Timothy Schmidt <timschmidt@gmail.com>
+Date: Tue, 29 Dec 2026 03:51:21 -0500
+Subject: [PATCH] Skip MSI-X capabilities that extend past conventional PCI
+ space
+
+MsixCapability::new reads the table and pending bit array dwords.
+Check that both fit before issuing either read. A truncated header
+can still point to a valid earlier capability.
+
+Exercise the last valid offset and both truncated offsets with a
+backend that accepts only the expected configuration reads.
+
+Assisted-by: OpenAI Codex
+---
+ src/capability/mod.rs | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/src/capability/mod.rs b/src/capability/mod.rs
+index e93afa1bd63e490eb227de98254c58b34bb1bd22..f050bd2badaea06c59648cbd5a7d167c9389929b 100644
+--- a/src/capability/mod.rs
++++ b/src/capability/mod.rs
+@@ -83,6 +83,9 @@ impl PciCapability {
+             0x0D => Some(PciCapability::BridgeSubsystemVendorId(address)),
+             0x0E => Some(PciCapability::AGP3(address)),
+             0x10 => Some(PciCapability::PciExpress(address)),
++            // MSI-X parsing reads two more dwords. Conventional
++            // capabilities cannot extend past byte 255.
++            0x11 if address.offset > 0xf4 => None,
+             0x11 => Some(PciCapability::MsiX(MsixCapability::new(address, extension, access))),
+             _ => Some(PciCapability::Unknown { address, id }),
+         }
+@@ -216,4 +219,11 @@ mod tests {
+         check(0xfd, &[(0xfc, 0x4109), (0x40, 0x5000), (0x50, 0x00fe)], &[0xfc, 0x50]);
+         check(0x3c, &[], &[]);
+     }
++
++    #[test]
++    fn msix_table_and_pba_stay_in_conventional_space() {
++        check(0xf4, &[(0xf4, 0x11), (0xf8, 0), (0xfc, 0)], &[0xf4]);
++        check(0xf8, &[(0xf8, 0x4011), (0x40, 0x01)], &[0x40]);
++        check(0xfc, &[(0xfc, 0x11)], &[]);
++    }
+ }

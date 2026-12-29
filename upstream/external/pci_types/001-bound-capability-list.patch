@@ -1,0 +1,123 @@
+From 38a5c752607f596ca27111d1ed242cbdd6ccac4f Mon Sep 17 00:00:00 2001
+From: Timothy Schmidt <timschmidt@gmail.com>
+Date: Tue, 29 Dec 2026 03:50:02 -0500
+Subject: [PATCH] Bound conventional PCI capability walks by visited dwords
+
+A controller which disappears while the host reads a capability
+can return all ones. Following the next pointer can issue unaligned
+reads indefinitely. Cycles of null capabilities can also leave a
+single next() call spinning.
+
+Ignore the reserved low pointer bits, reject header offsets and
+all-ones reads, and remember each visited dword with a u64. Retain
+non-monotonic capability order. Test the exact sequence of reads,
+including termination after a null cycle.
+
+Assisted-by: OpenAI Codex
+---
+ src/capability/mod.rs | 73 +++++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 71 insertions(+), 2 deletions(-)
+
+diff --git a/src/capability/mod.rs b/src/capability/mod.rs
+index 58463ce65b451507b9b58fe0773d997ccfaabc8d..e93afa1bd63e490eb227de98254c58b34bb1bd22 100644
+--- a/src/capability/mod.rs
++++ b/src/capability/mod.rs
+@@ -114,12 +114,13 @@ impl PciCapability {
+ pub struct CapabilityIterator<T: ConfigRegionAccess> {
+     address: PciAddress,
+     offset: u16,
++    visited: u64,
+     access: T,
+ }
+ 
+ impl<T: ConfigRegionAccess> CapabilityIterator<T> {
+     pub(crate) fn new(address: PciAddress, offset: u16, access: T) -> CapabilityIterator<T> {
+-        CapabilityIterator { address, offset, access }
++        CapabilityIterator { address, offset, visited: 0, access }
+     }
+ }
+ 
+@@ -128,10 +129,22 @@ impl<T: ConfigRegionAccess> Iterator for CapabilityIterator<T> {
+ 
+     fn next(&mut self) -> Option<Self::Item> {
+         loop {
+-            if self.offset == 0 {
++            // Conventional capabilities are dword-aligned in the first
++            // 256 bytes, past the 64-byte header. Ignore reserved low bits
++            // but do not follow an all-ones pointer from an absent device.
++            if !(0x40..0xff).contains(&self.offset) {
+                 return None;
+             }
++            self.offset &= !3;
++            let bit = 1u64 << (self.offset / 4);
++            if self.visited & bit != 0 {
++                return None;
++            }
++            self.visited |= bit;
+             let data = unsafe { self.access.read(self.address, self.offset) };
++            if data == u32::MAX {
++                return None;
++            }
+             let next_ptr = data.get_bits(8..16);
+             let id = data.get_bits(0..8);
+             let extension = data.get_bits(16..32) as u16;
+@@ -148,3 +161,59 @@ impl<T: ConfigRegionAccess> Iterator for CapabilityIterator<T> {
+         }
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use core::cell::Cell;
++
++    // Expect exactly these aligned reads. A regression fails at the first
++    // extra read even for a cycle of null capabilities within next().
++    struct Config<'a> {
++        expected: &'a [(u16, u32)],
++        reads: Cell<usize>,
++    }
++
++    impl ConfigRegionAccess for Config<'_> {
++        unsafe fn read(&self, _: PciAddress, offset: u16) -> u32 {
++            let i = self.reads.get();
++            let (expected, word) = self.expected[i];
++            assert_eq!(offset, expected);
++            self.reads.set(i + 1);
++            word
++        }
++
++        unsafe fn write(&self, _: PciAddress, _: u16, _: u32) {
++            panic!("unexpected write");
++        }
++    }
++
++    fn check(start: u16, expected: &[(u16, u32)], offsets: &[u16]) {
++        let config = Config { expected, reads: Cell::new(0) };
++        let mut caps = CapabilityIterator::new(PciAddress::default(), start, &config);
++        for &offset in offsets {
++            assert_eq!(caps.next().unwrap().address().offset, offset);
++        }
++        assert!(caps.next().is_none());
++        assert!(caps.next().is_none());
++        assert_eq!(config.reads.get(), expected.len());
++    }
++
++    #[test]
++    fn disappearing_device() {
++        check(0x40, &[(0x40, 0x6001), (0x60, u32::MAX)], &[0x40]);
++        check(0xff, &[], &[]);
++    }
++
++    #[test]
++    fn cycles_including_null_capabilities() {
++        check(0x40, &[(0x40, 0x4000)], &[]);
++        check(0x44, &[(0x44, 0x8009), (0x80, 0x4401)], &[0x44, 0x80]);
++    }
++
++    #[test]
++    fn non_monotonic_list_with_reserved_bits() {
++        check(0xfd, &[(0xfc, 0x4109), (0x40, 0x5000), (0x50, 0x00fe)], &[0xfc, 0x50]);
++        check(0x3c, &[], &[]);
++    }
++}

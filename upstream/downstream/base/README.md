@@ -326,6 +326,7 @@ Base `9aa20b1a39cdbc55b7db23a798ef16e97ea1a198`. [Replay manifest](series.json).
 | [319](319-nvme-ready.patch) | Check NVMe status and mapped doorbells (Codex) | ffa474af2 |
 | [320](320-nvme-geometry.patch) | Validate NVMe discovery and transfer sizes (Codex) | fd82acf2d |
 | [321](321-nvme-phase-ordering.patch) | Order NVMe completion loads after the phase tag (Codex) | a909a80da |
+| [322](322-pci-types.patch) | Use the checked pci_types configuration parser (Codex) | 162a47205 |
 
 ### Review note for 298
 
@@ -648,3 +649,15 @@ Verified both guest boots and the host readback of an A/B install on
 QEMU with 128 KiB MDTS and MQES 127. An ACPI guest also booted with the
 NIC and disk sharing INTx. QEMU cannot reproduce bus ordering on the
 Pinebook Pro itself. See docs/storage.md for the objdump check.
+
+### Review note for 322
+
+This integration selects the exact library tree in the separate
+pci_types review series. Please look at its three small diffs before
+the vendored copy here. The local patch avoids unbounded capability
+walks and invalid BAR sizes on a disappearing device. Remove the
+override once a released dependency covers these cases.
+
+Six mocked library tests, Clippy and documentation passed. The base
+workspace built its AArch64 drivers and booted on QEMU with DT GICv2
+virtio devices and an ACPI GICv3 shared NVMe and NIC interrupt.

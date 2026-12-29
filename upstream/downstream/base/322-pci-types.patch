@@ -1,0 +1,2069 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 33df26e84d6ef3ed28a3139809fa1c203cc7d04e..6b4d48bb0761096d9b75bfb485fd0ec61ccf0b6a 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1751,8 +1751,6 @@ checksum = "df94ce210e5bc13cb6651479fa48d14f601d9858cfe0467f43ae157023b938d3"
+ [[package]]
+ name = "pci_types"
+ version = "0.10.1"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "f0c2a105c657261a938ff68ee231c199a3d80eef33976004829de761ef5b1a9b"
+ dependencies = [
+  "bit_field",
+  "bitflags 2.13.2",
+diff --git a/Cargo.toml b/Cargo.toml
+index 44de171cee116000699821b0c0d1c656a3496186..c7b4ee11711121aa939516c11c7a1343d114407b 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -92,7 +92,7 @@ members = [
+ # Bootstrap needs it's own profile configuration
+ # redox-slot uses redoxfs, which needs the redox-rings revision of its own
+ # lock file: built on its own (see the Makefile).
+-exclude = ["bootstrap", "redox-slot"]
++exclude = ["bootstrap", "drivers/pcid/pci_types", "redox-slot"]
+ 
+ # Low-level Redox OS crates should be kept in sync using workspace dependencies
+ # Remember to also update bootstrap dependencies, those are not in the workspace
+@@ -149,3 +149,7 @@ unused_io_amount = "warn" #TODO: have an abstraction to irq file read/write, the
+ 
+ [patch."https://gitlab.redox-os.org/redox-os/relibc.git"]
+ #redox-ioctl = { path = "../../relibc/source/redox-ioctl" }
++
++# Keep configuration-space reads bounded if an endpoint drops off the bus.
++[patch.crates-io]
++pci_types = { path = "drivers/pcid/pci_types" }
+diff --git a/drivers/pcid/pci_types/.github/workflows/ci.yml b/drivers/pcid/pci_types/.github/workflows/ci.yml
+new file mode 100644
+index 0000000000000000000000000000000000000000..9d5537fd4fdd1306530c4576c8506e65b899ac88
+--- /dev/null
++++ b/drivers/pcid/pci_types/.github/workflows/ci.yml
+@@ -0,0 +1,35 @@
++name: CI
++
++on:
++  push:
++  pull_request:
++  merge_group:
++
++env:
++  RUSTFLAGS: -Dwarnings
++  RUSTDOCFLAGS: -Dwarnings
++
++jobs:
++  clippy:
++    name: Clippy
++    runs-on: ubuntu-latest
++    steps:
++      - uses: actions/checkout@v4
++      - uses: dtolnay/rust-toolchain@stable
++      - run: cargo clippy --all-features
++
++  doc:
++    name: Doc
++    runs-on: ubuntu-latest
++    steps:
++      - uses: actions/checkout@v4
++      - uses: dtolnay/rust-toolchain@stable
++      - run: cargo doc --all-features
++
++  test:
++    name: Test
++    runs-on: ubuntu-latest
++    steps:
++      - uses: actions/checkout@v4
++      - uses: dtolnay/rust-toolchain@stable
++      - run: cargo test --all-features
+diff --git a/drivers/pcid/pci_types/.gitignore b/drivers/pcid/pci_types/.gitignore
+new file mode 100644
+index 0000000000000000000000000000000000000000..96ef6c0b944e24fc22f51f18136cd62ffd5b0b8f
+--- /dev/null
++++ b/drivers/pcid/pci_types/.gitignore
+@@ -0,0 +1,2 @@
++/target
++Cargo.lock
+diff --git a/drivers/pcid/pci_types/Cargo.toml b/drivers/pcid/pci_types/Cargo.toml
+new file mode 100644
+index 0000000000000000000000000000000000000000..6eeee043a3c21ceeb2f292393b3343b720ba5933
+--- /dev/null
++++ b/drivers/pcid/pci_types/Cargo.toml
+@@ -0,0 +1,14 @@
++[package]
++name = "pci_types"
++version = "0.10.1"
++authors = ["Isaac Woods"]
++repository = "https://github.com/rust-osdev/pci_types"
++description = "Library with types for handling PCI devices"
++categories = ["hardware-support", "no-std"]
++readme = "README.md"
++license = "MIT/Apache-2.0"
++edition = "2021"
++
++[dependencies]
++bit_field = "0.10"
++bitflags = "2.5.0"
+diff --git a/drivers/pcid/pci_types/LICENSE-APACHE b/drivers/pcid/pci_types/LICENSE-APACHE
+new file mode 100644
+index 0000000000000000000000000000000000000000..8dada3edaf50dbc082c9a125058f25def75e625a
+--- /dev/null
++++ b/drivers/pcid/pci_types/LICENSE-APACHE
+@@ -0,0 +1,201 @@
++                                 Apache License
++                           Version 2.0, January 2004
++                        http://www.apache.org/licenses/
++
++   TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
++
++   1. Definitions.
++
++      "License" shall mean the terms and conditions for use, reproduction,
++      and distribution as defined by Sections 1 through 9 of this document.
++
++      "Licensor" shall mean the copyright owner or entity authorized by
++      the copyright owner that is granting the License.
++
++      "Legal Entity" shall mean the union of the acting entity and all
++      other entities that control, are controlled by, or are under common
++      control with that entity. For the purposes of this definition,
++      "control" means (i) the power, direct or indirect, to cause the
++      direction or management of such entity, whether by contract or
++      otherwise, or (ii) ownership of fifty percent (50%) or more of the
++      outstanding shares, or (iii) beneficial ownership of such entity.
++
++      "You" (or "Your") shall mean an individual or Legal Entity
++      exercising permissions granted by this License.
++
++      "Source" form shall mean the preferred form for making modifications,
++      including but not limited to software source code, documentation
++      source, and configuration files.
++
++      "Object" form shall mean any form resulting from mechanical
++      transformation or translation of a Source form, including but
++      not limited to compiled object code, generated documentation,
++      and conversions to other media types.
++
++      "Work" shall mean the work of authorship, whether in Source or
++      Object form, made available under the License, as indicated by a
++      copyright notice that is included in or attached to the work
++      (an example is provided in the Appendix below).
++
++      "Derivative Works" shall mean any work, whether in Source or Object
++      form, that is based on (or derived from) the Work and for which the
++      editorial revisions, annotations, elaborations, or other modifications
++      represent, as a whole, an original work of authorship. For the purposes
++      of this License, Derivative Works shall not include works that remain
++      separable from, or merely link (or bind by name) to the interfaces of,
++      the Work and Derivative Works thereof.
++
++      "Contribution" shall mean any work of authorship, including
++      the original version of the Work and any modifications or additions
++      to that Work or Derivative Works thereof, that is intentionally
++      submitted to Licensor for inclusion in the Work by the copyright owner
++      or by an individual or Legal Entity authorized to submit on behalf of
++      the copyright owner. For the purposes of this definition, "submitted"
++      means any form of electronic, verbal, or written communication sent
++      to the Licensor or its representatives, including but not limited to
++      communication on electronic mailing lists, source code control systems,
++      and issue tracking systems that are managed by, or on behalf of, the
++      Licensor for the purpose of discussing and improving the Work, but
++      excluding communication that is conspicuously marked or otherwise
++      designated in writing by the copyright owner as "Not a Contribution."
++
++      "Contributor" shall mean Licensor and any individual or Legal Entity
++      on behalf of whom a Contribution has been received by Licensor and
++      subsequently incorporated within the Work.
++
++   2. Grant of Copyright License. Subject to the terms and conditions of
++      this License, each Contributor hereby grants to You a perpetual,
++      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
++      copyright license to reproduce, prepare Derivative Works of,
++      publicly display, publicly perform, sublicense, and distribute the
++      Work and such Derivative Works in Source or Object form.
++
++   3. Grant of Patent License. Subject to the terms and conditions of
++      this License, each Contributor hereby grants to You a perpetual,
++      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
++      (except as stated in this section) patent license to make, have made,
++      use, offer to sell, sell, import, and otherwise transfer the Work,
++      where such license applies only to those patent claims licensable
++      by such Contributor that are necessarily infringed by their
++      Contribution(s) alone or by combination of their Contribution(s)
++      with the Work to which such Contribution(s) was submitted. If You
++      institute patent litigation against any entity (including a
++      cross-claim or counterclaim in a lawsuit) alleging that the Work
++      or a Contribution incorporated within the Work constitutes direct
++      or contributory patent infringement, then any patent licenses
++      granted to You under this License for that Work shall terminate
++      as of the date such litigation is filed.
++
++   4. Redistribution. You may reproduce and distribute copies of the
++      Work or Derivative Works thereof in any medium, with or without
++      modifications, and in Source or Object form, provided that You
++      meet the following conditions:
++
++      (a) You must give any other recipients of the Work or
++          Derivative Works a copy of this License; and
++
++      (b) You must cause any modified files to carry prominent notices
++          stating that You changed the files; and
++
++      (c) You must retain, in the Source form of any Derivative Works
++          that You distribute, all copyright, patent, trademark, and
++          attribution notices from the Source form of the Work,
++          excluding those notices that do not pertain to any part of
++          the Derivative Works; and
++
++      (d) If the Work includes a "NOTICE" text file as part of its
++          distribution, then any Derivative Works that You distribute must
++          include a readable copy of the attribution notices contained
++          within such NOTICE file, excluding those notices that do not
++          pertain to any part of the Derivative Works, in at least one
++          of the following places: within a NOTICE text file distributed
++          as part of the Derivative Works; within the Source form or
++          documentation, if provided along with the Derivative Works; or,
++          within a display generated by the Derivative Works, if and
++          wherever such third-party notices normally appear. The contents
++          of the NOTICE file are for informational purposes only and
++          do not modify the License. You may add Your own attribution
++          notices within Derivative Works that You distribute, alongside
++          or as an addendum to the NOTICE text from the Work, provided
++          that such additional attribution notices cannot be construed
++          as modifying the License.
++
++      You may add Your own copyright statement to Your modifications and
++      may provide additional or different license terms and conditions
++      for use, reproduction, or distribution of Your modifications, or
++      for any such Derivative Works as a whole, provided Your use,
++      reproduction, and distribution of the Work otherwise complies with
++      the conditions stated in this License.
++
++   5. Submission of Contributions. Unless You explicitly state otherwise,
++      any Contribution intentionally submitted for inclusion in the Work
++      by You to the Licensor shall be under the terms and conditions of
++      this License, without any additional terms or conditions.
++      Notwithstanding the above, nothing herein shall supersede or modify
++      the terms of any separate license agreement you may have executed
++      with Licensor regarding such Contributions.
++
++   6. Trademarks. This License does not grant permission to use the trade
++      names, trademarks, service marks, or product names of the Licensor,
++      except as required for reasonable and customary use in describing the
++      origin of the Work and reproducing the content of the NOTICE file.
++
++   7. Disclaimer of Warranty. Unless required by applicable law or
++      agreed to in writing, Licensor provides the Work (and each
++      Contributor provides its Contributions) on an "AS IS" BASIS,
++      WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
++      implied, including, without limitation, any warranties or conditions
++      of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A
++      PARTICULAR PURPOSE. You are solely responsible for determining the
++      appropriateness of using or redistributing the Work and assume any
++      risks associated with Your exercise of permissions under this License.
++
++   8. Limitation of Liability. In no event and under no legal theory,
++      whether in tort (including negligence), contract, or otherwise,
++      unless required by applicable law (such as deliberate and grossly
++      negligent acts) or agreed to in writing, shall any Contributor be
++      liable to You for damages, including any direct, indirect, special,
++      incidental, or consequential damages of any character arising as a
++      result of this License or out of the use or inability to use the
++      Work (including but not limited to damages for loss of goodwill,
++      work stoppage, computer failure or malfunction, or any and all
++      other commercial damages or losses), even if such Contributor
++      has been advised of the possibility of such damages.
++
++   9. Accepting Warranty or Additional Liability. While redistributing
++      the Work or Derivative Works thereof, You may choose to offer,
++      and charge a fee for, acceptance of support, warranty, indemnity,
++      or other liability obligations and/or rights consistent with this
++      License. However, in accepting such obligations, You may act only
++      on Your own behalf and on Your sole responsibility, not on behalf
++      of any other Contributor, and only if You agree to indemnify,
++      defend, and hold each Contributor harmless for any liability
++      incurred by, or claims asserted against, such Contributor by reason
++      of your accepting any such warranty or additional liability.
++
++   END OF TERMS AND CONDITIONS
++
++   APPENDIX: How to apply the Apache License to your work.
++
++      To apply the Apache License to your work, attach the following
++      boilerplate notice, with the fields enclosed by brackets "{}"
++      replaced with your own identifying information. (Don't include
++      the brackets!)  The text should be enclosed in the appropriate
++      comment syntax for the file format. We also recommend that a
++      file or class name and description of purpose be included on the
++      same "printed page" as the copyright notice for easier
++      identification within third-party archives.
++
++   Copyright {yyyy} {name of copyright owner}
++
++   Licensed under the Apache License, Version 2.0 (the "License");
++   you may not use this file except in compliance with the License.
++   You may obtain a copy of the License at
++
++       http://www.apache.org/licenses/LICENSE-2.0
++
++   Unless required by applicable law or agreed to in writing, software
++   distributed under the License is distributed on an "AS IS" BASIS,
++   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++   See the License for the specific language governing permissions and
++   limitations under the License.
+diff --git a/drivers/pcid/pci_types/LICENSE-MIT b/drivers/pcid/pci_types/LICENSE-MIT
+new file mode 100644
+index 0000000000000000000000000000000000000000..fe7c5432143020d9005fe052ea31e036c5faf38f
+--- /dev/null
++++ b/drivers/pcid/pci_types/LICENSE-MIT
+@@ -0,0 +1,21 @@
++The MIT License (MIT)
++
++Copyright (c) 2018 Isaac Woods
++
++Permission is hereby granted, free of charge, to any person obtaining a copy
++of this software and associated documentation files (the "Software"), to deal
++in the Software without restriction, including without limitation the rights
++to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++copies of the Software, and to permit persons to whom the Software is
++furnished to do so, subject to the following conditions:
++
++The above copyright notice and this permission notice shall be included in all
++copies or substantial portions of the Software.
++
++THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++SOFTWARE.
+diff --git a/drivers/pcid/pci_types/README.md b/drivers/pcid/pci_types/README.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..043cf111d905bf625d29601ef731529a197c19be
+--- /dev/null
++++ b/drivers/pcid/pci_types/README.md
+@@ -0,0 +1,17 @@
++# `pci_types`
++[![CI](https://github.com/rust-osdev/pci_types/actions/workflows/ci.yml/badge.svg)](https://github.com/rust-osdev/pci_types/actions/workflows/ci.yml)
++[![Version](https://img.shields.io/crates/v/pci_types.svg?style=rounded-square)](https://crates.io/crates/pci_types/)
++[![docs.rs](https://docs.rs/pci_types/badge.svg)](https://docs.rs/pci_types/)
++[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://opensource.org/licenses/Apache-2.0)
++[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://opensource.org/licenses/MIT)
++
++`pci_types` is a library that provides various types for handling PCI/PCIe enumeration and configuration.
++
++## Licence
++This project is dual-licenced under:
++- Apache Licence, Version 2.0 ([LICENCE-APACHE](LICENCE-APACHE) or http://www.apache.org/licenses/LICENSE-2.0)
++- MIT license ([LICENCE-MIT](LICENCE-MIT) or http://opensource.org/licenses/MIT)
++
++Unless you explicitly state otherwise, any contribution submitted for inclusion in this work by you,
++as defined in the Apache-2.0 licence, shall be dual licenced as above, without additional terms or
++conditions.
+diff --git a/drivers/pcid/pci_types/rustfmt.toml b/drivers/pcid/pci_types/rustfmt.toml
+new file mode 100755
+index 0000000000000000000000000000000000000000..843b897cf07456a469b2b31245f82f1e2076a0f6
+--- /dev/null
++++ b/drivers/pcid/pci_types/rustfmt.toml
+@@ -0,0 +1,10 @@
++unstable_features = true
++edition = "2018"
++
++imports_granularity = "Crate"
++imports_layout = "HorizontalVertical"
++use_field_init_shorthand = true
++use_try_shorthand = true
++format_code_in_doc_comments = true
++max_width = 115
++use_small_heuristics = "Max"
+diff --git a/drivers/pcid/pci_types/src/capability/mod.rs b/drivers/pcid/pci_types/src/capability/mod.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..f050bd2badaea06c59648cbd5a7d167c9389929b
+--- /dev/null
++++ b/drivers/pcid/pci_types/src/capability/mod.rs
+@@ -0,0 +1,229 @@
++use crate::{ConfigRegionAccess, PciAddress};
++use bit_field::BitField;
++use core::fmt::Formatter;
++
++mod msi;
++mod msix;
++
++pub use msi::{MsiCapability, MultipleMessageSupport, TriggerMode};
++pub use msix::MsixCapability;
++
++#[derive(Clone, Copy)]
++pub struct PciCapabilityAddress {
++    pub address: PciAddress,
++    pub offset: u16,
++}
++
++impl core::fmt::Debug for PciCapabilityAddress {
++    fn fmt(&self, f: &mut Formatter<'_>) -> core::fmt::Result {
++        write!(f, "{}, offset: {:02x}", self.address, self.offset)
++    }
++}
++
++/// PCI capabilities
++#[derive(Clone, Copy, Debug)]
++pub enum PciCapability {
++    /// Power management capability, Cap ID = `0x01`
++    PowerManagement(PciCapabilityAddress),
++    /// Accelerated graphics port capability, Cap ID = `0x02`
++    AcceleratedGraphicsPort(PciCapabilityAddress),
++    /// Vital product data capability, Cap ID = `0x3`
++    VitalProductData(PciCapabilityAddress),
++    /// Slot identification capability, Cap ID = `0x04`
++    SlotIdentification(PciCapabilityAddress),
++    /// Message signalling interrupts capability, Cap ID = `0x05`
++    Msi(MsiCapability),
++    /// CompactPCI HotSwap capability, Cap ID = `0x06`
++    CompactPCIHotswap(PciCapabilityAddress),
++    /// PCI-X capability, Cap ID = `0x07`
++    PciX(PciCapabilityAddress),
++    /// HyperTransport capability, Cap ID = `0x08`
++    HyperTransport(PciCapabilityAddress),
++    /// Vendor-specific capability, Cap ID = `0x09`
++    Vendor(PciCapabilityAddress),
++    /// Debug port capability, Cap ID = `0x0A`
++    DebugPort(PciCapabilityAddress),
++    /// CompactPCI Central Resource Control capability, Cap ID = `0x0B`
++    CompactPCICentralResourceControl(PciCapabilityAddress),
++    /// PCI Standard Hot-Plug Controller capability, Cap ID = `0x0C`
++    PciHotPlugControl(PciCapabilityAddress),
++    /// Bridge subsystem vendor/device ID capability, Cap ID = `0x0D`
++    BridgeSubsystemVendorId(PciCapabilityAddress),
++    /// AGP Target PCI-PCI bridge capability, Cap ID = `0x0E`
++    AGP3(PciCapabilityAddress),
++    /// PCI Express capability, Cap ID = `0x10`
++    PciExpress(PciCapabilityAddress),
++    /// MSI-X capability, Cap ID = `0x11`
++    MsiX(MsixCapability),
++    /// Unknown capability
++    Unknown { address: PciCapabilityAddress, id: u8 },
++}
++
++impl PciCapability {
++    fn parse(
++        id: u8,
++        address: PciCapabilityAddress,
++        extension: u16,
++        access: impl ConfigRegionAccess,
++    ) -> Option<PciCapability> {
++        match id {
++            0x00 => None, // null capability
++            0x01 => Some(PciCapability::PowerManagement(address)),
++            0x02 => Some(PciCapability::AcceleratedGraphicsPort(address)),
++            0x03 => Some(PciCapability::VitalProductData(address)),
++            0x04 => Some(PciCapability::SlotIdentification(address)),
++            0x05 => Some(PciCapability::Msi(MsiCapability::new(address, extension))),
++            0x06 => Some(PciCapability::CompactPCIHotswap(address)),
++            0x07 => Some(PciCapability::PciX(address)),
++            0x08 => Some(PciCapability::HyperTransport(address)),
++            0x09 => Some(PciCapability::Vendor(address)),
++            0x0A => Some(PciCapability::DebugPort(address)),
++            0x0B => Some(PciCapability::CompactPCICentralResourceControl(address)),
++            0x0C => Some(PciCapability::PciHotPlugControl(address)),
++            0x0D => Some(PciCapability::BridgeSubsystemVendorId(address)),
++            0x0E => Some(PciCapability::AGP3(address)),
++            0x10 => Some(PciCapability::PciExpress(address)),
++            // MSI-X parsing reads two more dwords. Conventional
++            // capabilities cannot extend past byte 255.
++            0x11 if address.offset > 0xf4 => None,
++            0x11 => Some(PciCapability::MsiX(MsixCapability::new(address, extension, access))),
++            _ => Some(PciCapability::Unknown { address, id }),
++        }
++    }
++
++    pub fn address(&self) -> PciCapabilityAddress {
++        match *self {
++            PciCapability::PowerManagement(address) => address,
++            PciCapability::AcceleratedGraphicsPort(address) => address,
++            PciCapability::VitalProductData(address) => address,
++            PciCapability::SlotIdentification(address) => address,
++            PciCapability::Msi(msi_cap) => msi_cap.address,
++            PciCapability::CompactPCIHotswap(address) => address,
++            PciCapability::PciX(address) => address,
++            PciCapability::HyperTransport(address) => address,
++            PciCapability::Vendor(address) => address,
++            PciCapability::DebugPort(address) => address,
++            PciCapability::CompactPCICentralResourceControl(address) => address,
++            PciCapability::PciHotPlugControl(address) => address,
++            PciCapability::BridgeSubsystemVendorId(address) => address,
++            PciCapability::AGP3(address) => address,
++            PciCapability::PciExpress(address) => address,
++            PciCapability::MsiX(msix_cap) => msix_cap.address,
++            PciCapability::Unknown { address, id: _ } => address,
++        }
++    }
++}
++
++pub struct CapabilityIterator<T: ConfigRegionAccess> {
++    address: PciAddress,
++    offset: u16,
++    visited: u64,
++    access: T,
++}
++
++impl<T: ConfigRegionAccess> CapabilityIterator<T> {
++    pub(crate) fn new(address: PciAddress, offset: u16, access: T) -> CapabilityIterator<T> {
++        CapabilityIterator { address, offset, visited: 0, access }
++    }
++}
++
++impl<T: ConfigRegionAccess> Iterator for CapabilityIterator<T> {
++    type Item = PciCapability;
++
++    fn next(&mut self) -> Option<Self::Item> {
++        loop {
++            // Conventional capabilities are dword-aligned in the first
++            // 256 bytes, past the 64-byte header. Ignore reserved low bits
++            // but do not follow an all-ones pointer from an absent device.
++            if !(0x40..0xff).contains(&self.offset) {
++                return None;
++            }
++            self.offset &= !3;
++            let bit = 1u64 << (self.offset / 4);
++            if self.visited & bit != 0 {
++                return None;
++            }
++            self.visited |= bit;
++            let data = unsafe { self.access.read(self.address, self.offset) };
++            if data == u32::MAX {
++                return None;
++            }
++            let next_ptr = data.get_bits(8..16);
++            let id = data.get_bits(0..8);
++            let extension = data.get_bits(16..32) as u16;
++            let cap = PciCapability::parse(
++                id as u8,
++                PciCapabilityAddress { address: self.address, offset: self.offset },
++                extension,
++                &self.access,
++            );
++            self.offset = next_ptr as u16;
++            if let Some(cap) = cap {
++                return Some(cap);
++            }
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use core::cell::Cell;
++
++    // Expect exactly these aligned reads. A regression fails at the first
++    // extra read even for a cycle of null capabilities within next().
++    struct Config<'a> {
++        expected: &'a [(u16, u32)],
++        reads: Cell<usize>,
++    }
++
++    impl ConfigRegionAccess for Config<'_> {
++        unsafe fn read(&self, _: PciAddress, offset: u16) -> u32 {
++            let i = self.reads.get();
++            let (expected, word) = self.expected[i];
++            assert_eq!(offset, expected);
++            self.reads.set(i + 1);
++            word
++        }
++
++        unsafe fn write(&self, _: PciAddress, _: u16, _: u32) {
++            panic!("unexpected write");
++        }
++    }
++
++    fn check(start: u16, expected: &[(u16, u32)], offsets: &[u16]) {
++        let config = Config { expected, reads: Cell::new(0) };
++        let mut caps = CapabilityIterator::new(PciAddress::default(), start, &config);
++        for &offset in offsets {
++            assert_eq!(caps.next().unwrap().address().offset, offset);
++        }
++        assert!(caps.next().is_none());
++        assert!(caps.next().is_none());
++        assert_eq!(config.reads.get(), expected.len());
++    }
++
++    #[test]
++    fn disappearing_device() {
++        check(0x40, &[(0x40, 0x6001), (0x60, u32::MAX)], &[0x40]);
++        check(0xff, &[], &[]);
++    }
++
++    #[test]
++    fn cycles_including_null_capabilities() {
++        check(0x40, &[(0x40, 0x4000)], &[]);
++        check(0x44, &[(0x44, 0x8009), (0x80, 0x4401)], &[0x44, 0x80]);
++    }
++
++    #[test]
++    fn non_monotonic_list_with_reserved_bits() {
++        check(0xfd, &[(0xfc, 0x4109), (0x40, 0x5000), (0x50, 0x00fe)], &[0xfc, 0x50]);
++        check(0x3c, &[], &[]);
++    }
++
++    #[test]
++    fn msix_table_and_pba_stay_in_conventional_space() {
++        check(0xf4, &[(0xf4, 0x11), (0xf8, 0), (0xfc, 0)], &[0xf4]);
++        check(0xf8, &[(0xf8, 0x4011), (0x40, 0x01)], &[0x40]);
++        check(0xfc, &[(0xfc, 0x11)], &[]);
++    }
++}
+diff --git a/drivers/pcid/pci_types/src/capability/msi.rs b/drivers/pcid/pci_types/src/capability/msi.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..20ec30547cb10d9610ed6494e1e0d21cb442d21d
+--- /dev/null
++++ b/drivers/pcid/pci_types/src/capability/msi.rs
+@@ -0,0 +1,187 @@
++use crate::{capability::PciCapabilityAddress, ConfigRegionAccess};
++use bit_field::BitField;
++use core::convert::TryFrom;
++
++/// Specifies how many MSI interrupts one device can have.
++/// Device will modify lower bits of interrupt vector to send multiple messages, so interrupt block
++/// must be aligned accordingly.
++#[derive(Debug, Copy, Clone, Ord, PartialOrd, Eq, PartialEq)]
++pub enum MultipleMessageSupport {
++    /// Device can send 1 interrupt. No interrupt vector modification is happening here
++    Int1 = 0b000,
++    /// Device can send 2 interrupts
++    Int2 = 0b001,
++    /// Device can send 4 interrupts
++    Int4 = 0b010,
++    /// Device can send 8 interrupts
++    Int8 = 0b011,
++    /// Device can send 16 interrupts
++    Int16 = 0b100,
++    /// Device can send 32 interrupts
++    Int32 = 0b101,
++}
++
++impl TryFrom<u8> for MultipleMessageSupport {
++    type Error = ();
++
++    fn try_from(value: u8) -> Result<Self, Self::Error> {
++        match value {
++            0b000 => Ok(MultipleMessageSupport::Int1),
++            0b001 => Ok(MultipleMessageSupport::Int2),
++            0b010 => Ok(MultipleMessageSupport::Int4),
++            0b011 => Ok(MultipleMessageSupport::Int8),
++            0b100 => Ok(MultipleMessageSupport::Int16),
++            0b101 => Ok(MultipleMessageSupport::Int32),
++            _ => Err(()),
++        }
++    }
++}
++
++/// When device should trigger the interrupt
++#[derive(Debug)]
++pub enum TriggerMode {
++    Edge = 0b00,
++    LevelAssert = 0b11,
++    LevelDeassert = 0b10,
++}
++
++#[derive(Debug, Clone, Copy)]
++pub struct MsiCapability {
++    pub(super) address: PciCapabilityAddress,
++    per_vector_masking: bool,
++    is_64bit: bool,
++    multiple_message_capable: MultipleMessageSupport,
++}
++
++impl MsiCapability {
++    pub(crate) fn new(address: PciCapabilityAddress, control: u16) -> MsiCapability {
++        MsiCapability {
++            address,
++            per_vector_masking: control.get_bit(8),
++            is_64bit: control.get_bit(7),
++            multiple_message_capable: MultipleMessageSupport::try_from(control.get_bits(1..4) as u8)
++                .unwrap_or(MultipleMessageSupport::Int1),
++        }
++    }
++
++    /// Does device supports masking individual vectors?
++    #[inline]
++    pub fn has_per_vector_masking(&self) -> bool {
++        self.per_vector_masking
++    }
++
++    /// Is device using 64-bit addressing?
++    #[inline]
++    pub fn is_64bit(&self) -> bool {
++        self.is_64bit
++    }
++
++    /// How many interrupts this device has?
++    #[inline]
++    pub fn multiple_message_capable(&self) -> MultipleMessageSupport {
++        self.multiple_message_capable
++    }
++
++    pub fn ctrl(&self, access: impl ConfigRegionAccess) -> u32 {
++        unsafe { access.read(self.address.address, self.address.offset) }
++    }
++
++    /// Is MSI capability enabled?
++    pub fn is_enabled(&self, access: impl ConfigRegionAccess) -> bool {
++        let reg = unsafe { access.read(self.address.address, self.address.offset) };
++        reg.get_bit(16)
++    }
++
++    /// Enable or disable MSI capability
++    pub fn set_enabled(&self, enabled: bool, access: impl ConfigRegionAccess) {
++        let mut reg = unsafe { access.read(self.address.address, self.address.offset) };
++        reg.set_bit(16, enabled);
++        unsafe { access.write(self.address.address, self.address.offset, reg) };
++    }
++
++    /// Set how many interrupts the device will use. If requested count is bigger than supported count,
++    /// the second will be used.
++    pub fn set_multiple_message_enable(&self, data: MultipleMessageSupport, access: impl ConfigRegionAccess) {
++        let mut reg = unsafe { access.read(self.address.address, self.address.offset) };
++        reg.set_bits(4..7, (data.min(self.multiple_message_capable)) as u32);
++        unsafe { access.write(self.address.address, self.address.offset, reg) };
++    }
++
++    /// Return how many interrupts the device is using
++    pub fn multiple_message_enable(&self, access: impl ConfigRegionAccess) -> MultipleMessageSupport {
++        let reg = unsafe { access.read(self.address.address, self.address.offset) };
++        MultipleMessageSupport::try_from(reg.get_bits(4..7) as u8).unwrap_or(MultipleMessageSupport::Int1)
++    }
++
++    /// Set the memory address that will be written to when the interrupt fires, and the data that
++    /// will be written to it.
++    pub fn set_message_info(&self, address: u64, data: u32, access: impl ConfigRegionAccess) {
++        unsafe {
++            access.write(self.address.address, self.address.offset + 0x04, address.get_bits(0..32) as u32);
++            if self.is_64bit {
++                access.write(self.address.address, self.address.offset + 0x08, address.get_bits(32..64) as u32);
++            }
++        }
++        let data_offset = if self.is_64bit { 0x0c } else { 0x08 };
++        unsafe {
++            access.write(self.address.address, self.address.offset + data_offset, data);
++        }
++    }
++
++    /// Set the memory address that will be written to when the interrupt fires, and the data that
++    /// will be written to it, specialised for the message format the LAPIC expects.
++    ///
++    /// # Arguments
++    /// * `address` - Target Local APIC address (if not changed, can be calculated with `0xfee00000 | (processor << 12)`)
++    /// * `vector` - Which interrupt vector should be triggered on LAPIC
++    /// * `trigger_mode` - When interrupt should be triggered
++    /// * `access` - PCI Configuration Space accessor
++    pub fn set_message_info_lapic(
++        &self,
++        address: u64,
++        vector: u8,
++        trigger_mode: TriggerMode,
++        access: impl ConfigRegionAccess,
++    ) {
++        let mut data = 0;
++        data.set_bits(0..8, vector as u32);
++        data.set_bits(14..16, trigger_mode as u32);
++        self.set_message_info(address, data, access);
++    }
++
++    /// Get interrupt mask
++    ///
++    /// # Note
++    /// Only supported on when device supports 64-bit addressing and per-vector masking. Otherwise
++    /// returns `0`
++    pub fn message_mask(&self, access: impl ConfigRegionAccess) -> u32 {
++        if self.is_64bit && self.per_vector_masking {
++            unsafe { access.read(self.address.address, self.address.offset + 0x10) }
++        } else {
++            0
++        }
++    }
++
++    /// Set interrupt mask
++    ///
++    /// # Note
++    /// Only supported on when device supports 64-bit addressing and per-vector masking. Otherwise
++    /// will do nothing
++    pub fn set_message_mask(&self, mask: u32, access: impl ConfigRegionAccess) {
++        if self.is_64bit && self.per_vector_masking {
++            unsafe { access.write(self.address.address, self.address.offset + 0x10, mask) }
++        }
++    }
++
++    /// Get pending interrupts
++    ///
++    /// # Note
++    /// Only supported on when device supports 64-bit addressing. Otherwise will return `0`
++    pub fn is_pending(&self, access: impl ConfigRegionAccess) -> u32 {
++        if self.is_64bit {
++            unsafe { access.read(self.address.address, self.address.offset + 0x14) }
++        } else {
++            0
++        }
++    }
++}
+diff --git a/drivers/pcid/pci_types/src/capability/msix.rs b/drivers/pcid/pci_types/src/capability/msix.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..1fe85c3a7b041c5c0fa82d37720ac43c6a32196e
+--- /dev/null
++++ b/drivers/pcid/pci_types/src/capability/msix.rs
+@@ -0,0 +1,93 @@
++use super::PciCapabilityAddress;
++use crate::ConfigRegionAccess;
++use bit_field::BitField;
++
++#[derive(Clone, Copy, Debug)]
++pub struct MsixCapability {
++    pub(super) address: PciCapabilityAddress,
++    table_size: u16,
++    /// Table BAR in bits 0..3 and offset into that BAR in bits 3..31
++    table: u32,
++    /// Pending Bit Array BAR in bits 0..3 and offset into that BAR in bits 3..31
++    pba: u32,
++}
++
++impl MsixCapability {
++    pub(crate) fn new(
++        address: PciCapabilityAddress,
++        control: u16,
++        access: impl ConfigRegionAccess,
++    ) -> MsixCapability {
++        let table_size = control.get_bits(0..11) + 1;
++        let table = unsafe { access.read(address.address, address.offset + 0x04) };
++        let pba = unsafe { access.read(address.address, address.offset + 0x08) };
++        MsixCapability { address, table_size, table, pba }
++    }
++
++    /// Enable MSI-X on the specified device feature.
++    ///
++    /// Unlike with MSI, the MSI message data and delivery address is not contained within the
++    /// capability, but instead in system memory, and pointed to by the BAR specified by
++    /// [`MsixCapability::table_bar`] and [`MsixCapability::table_offset`]. The caller is therefore
++    /// responsible for configuring this separately, as this crate does not have access to
++    /// arbitrary physical memory.
++    pub fn set_enabled(&mut self, enabled: bool, access: impl ConfigRegionAccess) {
++        let mut control = unsafe { access.read(self.address.address, self.address.offset) };
++        control.set_bit(31, enabled);
++        unsafe {
++            access.write(self.address.address, self.address.offset, control);
++        }
++    }
++
++    pub fn enabled(&self, access: impl ConfigRegionAccess) -> bool {
++        let control = unsafe { access.read(self.address.address, self.address.offset) };
++        control.get_bit(31)
++    }
++
++    /// Enable/disable masking of all interrupts for this PCI function.
++    ///
++    /// Individual interrupt sources can be masked using mask field of the corresponding entry in
++    /// the MSI-X table.
++    pub fn set_function_mask(&mut self, mask: bool, access: impl ConfigRegionAccess) {
++        let mut control = unsafe { access.read(self.address.address, self.address.offset) };
++        control.set_bit(30, mask);
++        unsafe {
++            access.write(self.address.address, self.address.offset, control);
++        }
++    }
++
++    pub fn function_mask(&self, access: impl ConfigRegionAccess) -> bool {
++        let control = unsafe { access.read(self.address.address, self.address.offset) };
++        control.get_bit(30)
++    }
++
++    /// The index of the BAR that contains the MSI-X table.
++    pub fn table_bar(&self) -> u8 {
++        self.table.get_bits(0..3) as u8
++    }
++
++    /// The offset, in bytes, of the MSI-X table within its BAR.
++    pub fn table_offset(&self) -> u32 {
++        /*
++         * To form the offset into the BAR, we mask off (set to zero) the lowest 3 bits, but
++         * they're retained as part of the offset.
++         */
++        self.table & !0b111
++    }
++
++    pub fn table_size(&self) -> u16 {
++        self.table_size
++    }
++
++    pub fn pba_bar(&self) -> u8 {
++        self.pba.get_bits(0..3) as u8
++    }
++
++    pub fn pba_offset(&self) -> u32 {
++        /*
++         * To form the offset into the BAR, we mask off (set to zero) the lowest 3 bits, but
++         * they're retained as part of the offset.
++         */
++        self.pba & !0b111
++    }
++}
+diff --git a/drivers/pcid/pci_types/src/device_type.rs b/drivers/pcid/pci_types/src/device_type.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..dac903c1b344354e178f7e9f5a8a38dcc085a73d
+--- /dev/null
++++ b/drivers/pcid/pci_types/src/device_type.rs
+@@ -0,0 +1,342 @@
++use crate::{BaseClass, Interface, SubClass};
++use core::convert::TryFrom;
++
++/// Combines the Base Class and the Sub-class of a device to classify it into a `DeviceType`. Combined with the
++/// device's Interface, this can be enough to know how to drive the device.
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub enum DeviceType {
++    Unknown,
++
++    /*
++     * Base Class 0x00 - Devices that predate Class Codes
++     */
++    LegacyVgaCompatible,
++    LegacyNotVgaCompatible,
++
++    /*
++     * Base Class 0x01 - Mass Storage Controllers
++     */
++    ScsiBusController,
++    IdeController,
++    FloppyController,
++    IpiBusController,
++    RaidController,
++    AtaController,
++    SataController,
++    SasController,
++    NvmeController,
++    UfsController,
++    OtherMassStorageController,
++
++    /*
++     * Base Class 0x02 - Network Controllers
++     */
++    EthernetController,
++    TokenRingController,
++    FddiController,
++    AtmController,
++    IsdnController,
++    WorldFipController,
++    PicmgController,
++    OtherNetworkController,
++
++    /*
++     * Base Class 0x03 - Display Controllers
++     */
++    VgaCompatibleController,
++    XgaController,
++    ThreeDController,
++    OtherDisplayController,
++
++    /*
++     * Base Class 0x04 - Multimedia Devices
++     */
++    VideoDevice,
++    AudioDevice,
++    TelephonyDevice,
++    OtherMultimediaDevice,
++
++    /*
++     * Base Class 0x05 - Memory Controllers
++     */
++    RamController,
++    FlashController,
++    OtherMemoryController,
++
++    /*
++     * Base Class 0x06 - Bridge Devices
++     */
++    HostBridge,
++    IsaBridge,
++    EisaBridge,
++    McaBridge,
++    PciPciBridge,
++    PcmciaBridge,
++    NuBusBridge,
++    CardBusBridge,
++    RacewayBridge,
++    SemiTransparentPciPciBridge,
++    InfinibandPciHostBridge,
++    OtherBridgeDevice,
++
++    /*
++     * Base Class 0x07 - Simple Communications Controllers
++     */
++    SerialController,
++    ParallelPort,
++    MultiportSerialController,
++    Modem,
++    GpibController,
++    SmartCard,
++    OtherCommunicationsDevice,
++
++    /*
++     * Base Class 0x08 - Generic System Peripherals
++     */
++    InterruptController,
++    DmaController,
++    SystemTimer,
++    RtcController,
++    GenericPciHotPlugController,
++    SdHostController,
++    OtherSystemPeripheral,
++
++    /*
++     * Base Class 0x09 - Input Devices
++     */
++    KeyboardController,
++    Digitizer,
++    MouseController,
++    ScannerController,
++    GameportController,
++    OtherInputController,
++
++    /*
++     * Base Class 0x0a - Docking Stations
++     */
++    GenericDockingStation,
++    OtherDockingStation,
++
++    /*
++     * Base Class 0x0b - Processors
++     */
++    Processor386,
++    Processor486,
++    ProcessorPentium,
++    ProcessorAlpha,
++    ProcessorPowerPc,
++    ProcessorMips,
++    CoProcessor,
++
++    /*
++     * Base Class 0x0c - Serial Bus Controllers
++     */
++    FirewireController,
++    AccessBusController,
++    SsaBusController,
++    UsbController,
++    FibreChannelController,
++    SmBusController,
++    InfiniBandController,
++    IpmiController,
++    SercosController,
++    CanBusController,
++
++    /*
++     * Base Class 0x0d - Wireless Controllers
++     */
++    IrdaController,
++    ConsumerIrController,
++    RfController,
++    BluetoothController,
++    BroadbandController,
++    Ethernet5GHzController,
++    Ethernet24GHzController,
++    OtherWirelessController,
++
++    /*
++     * Base Class 0x0e - Intelligent IO Controllers
++     */
++    IntelligentIoController,
++
++    /*
++     * Base Class 0x0f - Satellite Communications Controllers
++     */
++    TvSatelliteCommunicationsController,
++    AudioSatelliteCommunicationsController,
++    VoiceSatelliteCommunicationsController,
++    DataSatelliteCommunicationsController,
++
++    /*
++     * Base Class 0x10 - Encryption and Decryption Controllers
++     */
++    NetworkCryptionController,
++    EntertainmentCryptionController,
++    OtherCryptionController,
++
++    /*
++     * Base Class 0x11 - Data Acquisition and Signal Processing Controllers
++     */
++    DpioModule,
++    PerformanceCounter,
++    CommunicationsSynchronizationController,
++    ManagementCard,
++    OtherSignalProcessingController,
++}
++
++impl From<(BaseClass, SubClass)> for DeviceType {
++    fn from(class: (BaseClass, SubClass)) -> Self {
++        match class {
++            (0x00, 0x00) => DeviceType::LegacyNotVgaCompatible,
++            (0x00, 0x01) => DeviceType::LegacyVgaCompatible,
++
++            (0x01, 0x00) => DeviceType::ScsiBusController,
++            (0x01, 0x01) => DeviceType::IdeController,
++            (0x01, 0x02) => DeviceType::FloppyController,
++            (0x01, 0x03) => DeviceType::IpiBusController,
++            (0x01, 0x04) => DeviceType::RaidController,
++            (0x01, 0x05) => DeviceType::AtaController,
++            (0x01, 0x06) => DeviceType::SataController,
++            (0x01, 0x07) => DeviceType::SasController,
++            (0x01, 0x08) => DeviceType::NvmeController,
++            (0x01, 0x09) => DeviceType::UfsController,
++            (0x01, 0x80) => DeviceType::OtherMassStorageController,
++
++            (0x02, 0x00) => DeviceType::EthernetController,
++            (0x02, 0x01) => DeviceType::TokenRingController,
++            (0x02, 0x02) => DeviceType::FddiController,
++            (0x02, 0x03) => DeviceType::AtmController,
++            (0x02, 0x04) => DeviceType::IsdnController,
++            (0x02, 0x06) => DeviceType::PicmgController,
++            (0x02, 0x80) => DeviceType::OtherNetworkController,
++
++            (0x03, 0x00) => DeviceType::VgaCompatibleController,
++            (0x03, 0x01) => DeviceType::XgaController,
++            (0x03, 0x02) => DeviceType::ThreeDController,
++            (0x03, 0x80) => DeviceType::OtherDisplayController,
++
++            (0x04, 0x00) => DeviceType::VideoDevice,
++            (0x04, 0x01) => DeviceType::AudioDevice,
++            (0x04, 0x02) => DeviceType::TelephonyDevice,
++            (0x04, 0x03) => DeviceType::OtherMultimediaDevice,
++
++            (0x05, 0x00) => DeviceType::RamController,
++            (0x05, 0x01) => DeviceType::FlashController,
++            (0x05, 0x02) => DeviceType::OtherMemoryController,
++
++            (0x06, 0x00) => DeviceType::HostBridge,
++            (0x06, 0x01) => DeviceType::IsaBridge,
++            (0x06, 0x02) => DeviceType::EisaBridge,
++            (0x06, 0x03) => DeviceType::McaBridge,
++            (0x06, 0x04) => DeviceType::PciPciBridge,
++            (0x06, 0x05) => DeviceType::PcmciaBridge,
++            (0x06, 0x06) => DeviceType::NuBusBridge,
++            (0x06, 0x07) => DeviceType::CardBusBridge,
++            (0x06, 0x08) => DeviceType::RacewayBridge,
++            (0x06, 0x09) => DeviceType::SemiTransparentPciPciBridge,
++            (0x06, 0x0a) => DeviceType::InfinibandPciHostBridge,
++            (0x06, 0x80) => DeviceType::OtherBridgeDevice,
++
++            (0x07, 0x00) => DeviceType::SerialController,
++            (0x07, 0x01) => DeviceType::ParallelPort,
++            (0x07, 0x02) => DeviceType::MultiportSerialController,
++            (0x07, 0x03) => DeviceType::Modem,
++            (0x07, 0x04) => DeviceType::GpibController,
++            (0x07, 0x05) => DeviceType::SmartCard,
++            (0x07, 0x80) => DeviceType::OtherCommunicationsDevice,
++
++            (0x08, 0x00) => DeviceType::InterruptController,
++            (0x08, 0x01) => DeviceType::DmaController,
++            (0x08, 0x02) => DeviceType::SystemTimer,
++            (0x08, 0x03) => DeviceType::RtcController,
++            (0x08, 0x04) => DeviceType::GenericPciHotPlugController,
++            (0x08, 0x05) => DeviceType::SdHostController,
++            (0x08, 0x80) => DeviceType::OtherSystemPeripheral,
++
++            (0x09, 0x00) => DeviceType::KeyboardController,
++            (0x09, 0x01) => DeviceType::Digitizer,
++            (0x09, 0x02) => DeviceType::MouseController,
++            (0x09, 0x03) => DeviceType::ScannerController,
++            (0x09, 0x04) => DeviceType::GameportController,
++            (0x09, 0x80) => DeviceType::OtherInputController,
++
++            (0x0a, 0x00) => DeviceType::GenericDockingStation,
++            (0x0a, 0x80) => DeviceType::OtherDockingStation,
++
++            (0x0b, 0x00) => DeviceType::Processor386,
++            (0x0b, 0x01) => DeviceType::Processor486,
++            (0x0b, 0x02) => DeviceType::ProcessorPentium,
++            (0x0b, 0x10) => DeviceType::ProcessorAlpha,
++            (0x0b, 0x20) => DeviceType::ProcessorPowerPc,
++            (0x0b, 0x30) => DeviceType::ProcessorMips,
++            (0x0b, 0x40) => DeviceType::CoProcessor,
++
++            (0x0c, 0x00) => DeviceType::FirewireController,
++            (0x0c, 0x01) => DeviceType::AccessBusController,
++            (0x0c, 0x02) => DeviceType::SsaBusController,
++            (0x0c, 0x03) => DeviceType::UsbController,
++            (0x0c, 0x04) => DeviceType::FibreChannelController,
++            (0x0c, 0x05) => DeviceType::SmBusController,
++            (0x0c, 0x06) => DeviceType::InfiniBandController,
++            (0x0c, 0x07) => DeviceType::IpmiController,
++            (0x0c, 0x08) => DeviceType::SercosController,
++            (0x0c, 0x09) => DeviceType::CanBusController,
++
++            (0x0d, 0x00) => DeviceType::IrdaController,
++            (0x0d, 0x01) => DeviceType::ConsumerIrController,
++            (0x0d, 0x10) => DeviceType::RfController,
++            (0x0d, 0x11) => DeviceType::BluetoothController,
++            (0x0d, 0x12) => DeviceType::BroadbandController,
++            (0x0d, 0x20) => DeviceType::Ethernet5GHzController,
++            (0x0d, 0x21) => DeviceType::Ethernet24GHzController,
++            (0x0d, 0x80) => DeviceType::OtherWirelessController,
++
++            (0x0e, 0x00) => DeviceType::IntelligentIoController,
++
++            (0x0f, 0x00) => DeviceType::TvSatelliteCommunicationsController,
++            (0x0f, 0x01) => DeviceType::AudioSatelliteCommunicationsController,
++            (0x0f, 0x02) => DeviceType::VoiceSatelliteCommunicationsController,
++            (0x0f, 0x03) => DeviceType::DataSatelliteCommunicationsController,
++
++            (0x10, 0x00) => DeviceType::NetworkCryptionController,
++            (0x10, 0x10) => DeviceType::EntertainmentCryptionController,
++            (0x10, 0x80) => DeviceType::OtherCryptionController,
++
++            (0x11, 0x00) => DeviceType::DpioModule,
++            (0x11, 0x01) => DeviceType::PerformanceCounter,
++            (0x11, 0x10) => DeviceType::CommunicationsSynchronizationController,
++            (0x11, 0x20) => DeviceType::ManagementCard,
++            (0x11, 0x80) => DeviceType::OtherSignalProcessingController,
++
++            _ => DeviceType::Unknown,
++        }
++    }
++}
++
++/// The different register-level programming interfaces defined for USB controllers (devices of type
++/// `DeviceType::UsbController`).
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub enum UsbType {
++    Uhci,
++    Ohci,
++    Ehci,
++    Xhci,
++    OtherInterface,
++    Device,
++}
++
++impl TryFrom<Interface> for UsbType {
++    type Error = ();
++
++    fn try_from(interface: Interface) -> Result<Self, Self::Error> {
++        match interface {
++            0x00 => Ok(UsbType::Uhci),
++            0x10 => Ok(UsbType::Ohci),
++            0x20 => Ok(UsbType::Ehci),
++            0x30 => Ok(UsbType::Xhci),
++            0x80 => Ok(UsbType::OtherInterface),
++            0xfe => Ok(UsbType::Device),
++            _ => Err(()),
++        }
++    }
++}
+diff --git a/drivers/pcid/pci_types/src/lib.rs b/drivers/pcid/pci_types/src/lib.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..680b72ce707ab6b89dd10261d47b9d86f842b01c
+--- /dev/null
++++ b/drivers/pcid/pci_types/src/lib.rs
+@@ -0,0 +1,649 @@
++#![no_std]
++
++pub mod capability;
++pub mod device_type;
++mod register;
++
++pub use register::{CommandRegister, DevselTiming, StatusRegister};
++
++use crate::capability::CapabilityIterator;
++use bit_field::BitField;
++use core::fmt;
++
++/// The address of a PCIe function.
++///
++/// PCIe supports 65536 segments, each with 256 buses, each with 32 slots, each with 8 possible functions. We pack this into a `u32`:
++///
++/// ```ignore
++/// 32                              16               8         3      0
++///  +-------------------------------+---------------+---------+------+
++///  |            segment            |      bus      | device  | func |
++///  +-------------------------------+---------------+---------+------+
++/// ```
++#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
++pub struct PciAddress(u32);
++
++impl PciAddress {
++    pub fn new(segment: u16, bus: u8, device: u8, function: u8) -> PciAddress {
++        let mut result = 0;
++        result.set_bits(0..3, function as u32);
++        result.set_bits(3..8, device as u32);
++        result.set_bits(8..16, bus as u32);
++        result.set_bits(16..32, segment as u32);
++        PciAddress(result)
++    }
++
++    pub fn segment(&self) -> u16 {
++        self.0.get_bits(16..32) as u16
++    }
++
++    pub fn bus(&self) -> u8 {
++        self.0.get_bits(8..16) as u8
++    }
++
++    pub fn device(&self) -> u8 {
++        self.0.get_bits(3..8) as u8
++    }
++
++    pub fn function(&self) -> u8 {
++        self.0.get_bits(0..3) as u8
++    }
++}
++
++impl fmt::Display for PciAddress {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        write!(f, "{:04x}:{:02x}:{:02x}.{}", self.segment(), self.bus(), self.device(), self.function())
++    }
++}
++
++impl fmt::Debug for PciAddress {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        write!(f, "{}", self)
++    }
++}
++
++pub type VendorId = u16;
++pub type DeviceId = u16;
++pub type DeviceRevision = u8;
++pub type BaseClass = u8;
++pub type SubClass = u8;
++pub type Interface = u8;
++pub type SubsystemId = u16;
++pub type SubsystemVendorId = u16;
++pub type InterruptLine = u8;
++pub type InterruptPin = u8;
++
++// TODO: documentation
++pub trait ConfigRegionAccess {
++    /// Performs a PCI read at `address` with `offset`.
++    ///
++    /// # Safety
++    ///
++    /// `address` and `offset` must be valid for PCI reads.
++    unsafe fn read(&self, address: PciAddress, offset: u16) -> u32;
++
++    /// Performs a PCI write at `address` with `offset`.
++    ///
++    /// # Safety
++    ///
++    /// `address` and `offset` must be valid for PCI writes.
++    unsafe fn write(&self, address: PciAddress, offset: u16, value: u32);
++}
++
++impl<T: ConfigRegionAccess + ?Sized> ConfigRegionAccess for &T {
++    #[inline]
++    unsafe fn read(&self, address: PciAddress, offset: u16) -> u32 {
++        (**self).read(address, offset)
++    }
++
++    #[inline]
++    unsafe fn write(&self, address: PciAddress, offset: u16, value: u32) {
++        (**self).write(address, offset, value)
++    }
++}
++
++#[non_exhaustive]
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub enum HeaderType {
++    Endpoint,
++    PciPciBridge,
++    CardBusBridge,
++    Unknown(u8),
++}
++
++/// Every PCI configuration region starts with a header made up of two parts:
++///    - a predefined region that identify the function (bytes `0x00..0x10`)
++///    - a device-dependent region that depends on the Header Type field
++///
++/// The predefined region is of the form:
++/// ```ignore
++///     32                            16                              0
++///      +-----------------------------+------------------------------+
++///      |       Device ID             |       Vendor ID              | 0x00
++///      |                             |                              |
++///      +-----------------------------+------------------------------+
++///      |         Status              |       Command                | 0x04
++///      |                             |                              |
++///      +-----------------------------+---------------+--------------+
++///      |               Class Code                    |   Revision   | 0x08
++///      |                                             |      ID      |
++///      +--------------+--------------+---------------+--------------+
++///      |     BIST     |    Header    |    Latency    |  Cacheline   | 0x0c
++///      |              |     type     |     timer     |    size      |
++///      +--------------+--------------+---------------+--------------+
++/// ```
++pub struct PciHeader(PciAddress);
++
++impl PciHeader {
++    pub fn new(address: PciAddress) -> PciHeader {
++        PciHeader(address)
++    }
++
++    pub fn address(&self) -> PciAddress {
++        self.0
++    }
++
++    pub fn id(&self, access: impl ConfigRegionAccess) -> (VendorId, DeviceId) {
++        let id = unsafe { access.read(self.0, 0x00) };
++        (id.get_bits(0..16) as VendorId, id.get_bits(16..32) as DeviceId)
++    }
++
++    pub fn header_type(&self, access: impl ConfigRegionAccess) -> HeaderType {
++        /*
++         * Read bits 0..=6 of the Header Type. Bit 7 dictates whether the device has multiple functions and so
++         * isn't returned here.
++         */
++        match unsafe { access.read(self.0, 0x0c) }.get_bits(16..23) {
++            0x00 => HeaderType::Endpoint,
++            0x01 => HeaderType::PciPciBridge,
++            0x02 => HeaderType::CardBusBridge,
++            t => HeaderType::Unknown(t as u8),
++        }
++    }
++
++    pub fn has_multiple_functions(&self, access: impl ConfigRegionAccess) -> bool {
++        /*
++         * Reads bit 7 of the Header Type, which is 1 if the device has multiple functions.
++         */
++        unsafe { access.read(self.0, 0x0c) }.get_bit(23)
++    }
++
++    pub fn revision_and_class(
++        &self,
++        access: impl ConfigRegionAccess,
++    ) -> (DeviceRevision, BaseClass, SubClass, Interface) {
++        let field = unsafe { access.read(self.0, 0x08) };
++        (
++            field.get_bits(0..8) as DeviceRevision,
++            field.get_bits(24..32) as BaseClass,
++            field.get_bits(16..24) as SubClass,
++            field.get_bits(8..16) as Interface,
++        )
++    }
++
++    pub fn status(&self, access: impl ConfigRegionAccess) -> StatusRegister {
++        let data = unsafe { access.read(self.0, 0x4).get_bits(16..32) };
++        StatusRegister::new(data as u16)
++    }
++
++    pub fn command(&self, access: impl ConfigRegionAccess) -> CommandRegister {
++        let data = unsafe { access.read(self.0, 0x4).get_bits(0..16) };
++        CommandRegister::from_bits_retain(data as u16)
++    }
++
++    pub fn update_command<F>(&mut self, access: impl ConfigRegionAccess, f: F)
++    where
++        F: FnOnce(CommandRegister) -> CommandRegister,
++    {
++        let mut data = unsafe { access.read(self.0, 0x4) };
++        let new_command = f(CommandRegister::from_bits_retain(data.get_bits(0..16) as u16));
++        data.set_bits(0..16, new_command.bits() as u32);
++        unsafe {
++            access.write(self.0, 0x4, data);
++        }
++    }
++}
++
++/// Endpoints have a Type-0 header, so the remainder of the header is of the form:
++/// ```ignore
++///     32                           16                              0
++///     +-----------------------------------------------------------+ 0x00
++///     |                                                           |
++///     |                Predefined region of header                |
++///     |                                                           |
++///     |                                                           |
++///     +-----------------------------------------------------------+
++///     |                  Base Address Register 0                  | 0x10
++///     |                                                           |
++///     +-----------------------------------------------------------+
++///     |                  Base Address Register 1                  | 0x14
++///     |                                                           |
++///     +-----------------------------------------------------------+
++///     |                  Base Address Register 2                  | 0x18
++///     |                                                           |
++///     +-----------------------------------------------------------+
++///     |                  Base Address Register 3                  | 0x1c
++///     |                                                           |
++///     +-----------------------------------------------------------+
++///     |                  Base Address Register 4                  | 0x20
++///     |                                                           |
++///     +-----------------------------------------------------------+
++///     |                  Base Address Register 5                  | 0x24
++///     |                                                           |
++///     +-----------------------------------------------------------+
++///     |                  CardBus CIS Pointer                      | 0x28
++///     |                                                           |
++///     +----------------------------+------------------------------+
++///     |       Subsystem ID         |    Subsystem vendor ID       | 0x2c
++///     |                            |                              |
++///     +----------------------------+------------------------------+
++///     |               Expansion ROM Base Address                  | 0x30
++///     |                                                           |
++///     +--------------------------------------------+--------------+
++///     |                 Reserved                   | Capabilities | 0x34
++///     |                                            |   Pointer    |
++///     +--------------------------------------------+--------------+
++///     |                         Reserved                          | 0x38
++///     |                                                           |
++///     +--------------+--------------+--------------+--------------+
++///     |   Max_Lat    |   Min_Gnt    |  Interrupt   |  Interrupt   | 0x3c
++///     |              |              |   pin        |   line       |
++///     +--------------+--------------+--------------+--------------+
++/// ```
++pub struct EndpointHeader(PciAddress);
++
++impl EndpointHeader {
++    pub fn from_header(header: PciHeader, access: impl ConfigRegionAccess) -> Option<EndpointHeader> {
++        match header.header_type(access) {
++            HeaderType::Endpoint => Some(EndpointHeader(header.0)),
++            _ => None,
++        }
++    }
++
++    pub fn header(&self) -> PciHeader {
++        PciHeader(self.0)
++    }
++
++    pub fn status(&self, access: impl ConfigRegionAccess) -> StatusRegister {
++        self.header().status(access)
++    }
++
++    pub fn command(&self, access: impl ConfigRegionAccess) -> CommandRegister {
++        self.header().command(access)
++    }
++
++    pub fn update_command<F>(&mut self, access: impl ConfigRegionAccess, f: F)
++    where
++        F: FnOnce(CommandRegister) -> CommandRegister,
++    {
++        self.header().update_command(access, f);
++    }
++
++    pub fn capability_pointer(&self, access: impl ConfigRegionAccess) -> u16 {
++        let status = self.status(&access);
++        if status.has_capability_list() {
++            unsafe { access.read(self.0, 0x34).get_bits(0..8) as u16 }
++        } else {
++            0
++        }
++    }
++
++    pub fn capabilities<T: ConfigRegionAccess>(&self, access: T) -> CapabilityIterator<T> {
++        let pointer = self.capability_pointer(&access);
++        CapabilityIterator::new(self.0, pointer, access)
++    }
++
++    pub fn subsystem(&self, access: impl ConfigRegionAccess) -> (SubsystemId, SubsystemVendorId) {
++        let data = unsafe { access.read(self.0, 0x2c) };
++        (data.get_bits(16..32) as u16, data.get_bits(0..16) as u16)
++    }
++
++    /// Get the contents of a BAR in a given slot. Empty bars will return `None`.
++    ///
++    /// ### Note
++    /// 64-bit memory BARs use two slots, so if one is decoded in e.g. slot #0, this method should not be called
++    /// for slot #1
++    pub fn bar(&self, slot: u8, access: impl ConfigRegionAccess) -> Option<Bar> {
++        if slot >= 6 {
++            return None;
++        }
++
++        let offset = 0x10 + (slot as u16) * 4;
++        let bar = unsafe { access.read(self.0, offset) };
++        if bar == u32::MAX {
++            return None;
++        }
++
++        /*
++         * If bit 0 is `0`, the BAR is in memory. If it's `1`, it's in I/O.
++         */
++        if !bar.get_bit(0) {
++            let prefetchable = bar.get_bit(3);
++            let address = bar.get_bits(4..32) << 4;
++
++            match bar.get_bits(1..3) {
++                0b00 => {
++                    let size = unsafe {
++                        access.write(self.0, offset, 0xffffffff);
++                        let readback = access.read(self.0, offset);
++                        access.write(self.0, offset, address);
++
++                        // An absent device can return all ones. For an
++                        // unimplemented BAR no address bits are writable.
++                        if readback == u32::MAX {
++                            return None;
++                        }
++                        1u32.checked_shl((readback & !0xf).trailing_zeros())?
++                    };
++                    Some(Bar::Memory32 { address, size, prefetchable })
++                }
++
++                0b10 => {
++                    /*
++                     * If the BAR is 64 bit-wide and this slot is the last, there is no second slot to read.
++                     */
++                    if slot >= 5 {
++                        return None;
++                    }
++
++                    let address_upper = unsafe { access.read(self.0, offset + 4) };
++
++                    let size = unsafe {
++                        access.write(self.0, offset, 0xffffffff);
++                        access.write(self.0, offset + 4, 0xffffffff);
++                        let readback_low = access.read(self.0, offset);
++                        let readback_high = access.read(self.0, offset + 4);
++                        access.write(self.0, offset, address);
++                        access.write(self.0, offset + 4, address_upper);
++
++                        if readback_low == u32::MAX {
++                            return None;
++                        }
++                        // Use unsigned 64-bit arithmetic even when the
++                        // lowest set address bit is in the lower dword.
++                        let mask = (u64::from(readback_high) << 32) | u64::from(readback_low & !0xf);
++                        1u64.checked_shl(mask.trailing_zeros())?
++                    };
++
++                    let address = {
++                        let mut address = address as u64;
++                        // TODO: do we need to mask off the lower bits on this?
++                        address.set_bits(32..64, address_upper as u64);
++                        address
++                    };
++
++                    Some(Bar::Memory64 { address, size, prefetchable })
++                }
++                _ => None,
++            }
++        } else {
++            Some(Bar::Io { port: bar.get_bits(2..32) << 2 })
++        }
++    }
++
++    /// Write to a BAR, setting the address for a device to use.
++    ///
++    /// # Safety
++    ///
++    /// The supplied value must be a valid BAR value (refer to the PCIe specification for
++    /// requirements) and must be of the correct size (i.e. no larger than `u32::MAX` for 32-bit
++    /// BARs). In the case of a 64-bit BAR, the supplied slot should be the first slot of the pair.
++    pub unsafe fn write_bar(
++        &mut self,
++        slot: u8,
++        access: impl ConfigRegionAccess,
++        value: usize,
++    ) -> Result<(), BarWriteError> {
++        match self.bar(slot, &access) {
++            Some(Bar::Memory64 { .. }) => {
++                let offset = 0x10 + (slot as u16) * 4;
++                unsafe {
++                    access.write(self.0, offset, value.get_bits(0..32) as u32);
++                    access.write(self.0, offset + 4, value.get_bits(32..64) as u32);
++                }
++                Ok(())
++            }
++            Some(Bar::Memory32 { .. }) | Some(Bar::Io { .. }) => {
++                if value > u32::MAX as usize {
++                    return Err(BarWriteError::InvalidValue);
++                }
++
++                let offset = 0x10 + (slot as u16) * 4;
++                unsafe {
++                    access.write(self.0, offset, value as u32);
++                }
++                Ok(())
++            }
++            None => Err(BarWriteError::NoSuchBar),
++        }
++    }
++
++    pub fn interrupt(&self, access: impl ConfigRegionAccess) -> (InterruptPin, InterruptLine) {
++        // According to the PCI Express Specification 4.0, Min_Gnt/Max_Lat registers
++        // must be read-only and hardwired to 00h.
++        let data = unsafe { access.read(self.0, 0x3c) };
++        (data.get_bits(8..16) as u8, data.get_bits(0..8) as u8)
++    }
++
++    pub fn update_interrupt<F>(&mut self, access: impl ConfigRegionAccess, f: F)
++    where
++        F: FnOnce((InterruptPin, InterruptLine)) -> (InterruptPin, InterruptLine),
++    {
++        let mut data = unsafe { access.read(self.0, 0x3c) };
++        let (new_pin, new_line) = f((data.get_bits(8..16) as u8, data.get_bits(0..8) as u8));
++        data.set_bits(8..16, new_pin.into());
++        data.set_bits(0..8, new_line.into());
++        unsafe {
++            access.write(self.0, 0x3c, data);
++        }
++    }
++}
++
++/// PCI-PCI Bridges have a Type-1 header, so the remainder of the header is of the form:
++/// ```ignore
++///     32                           16                              0
++///     +-----------------------------------------------------------+ 0x00
++///     |                                                           |
++///     |                Predefined region of header                |
++///     |                                                           |
++///     |                                                           |
++///     +-----------------------------------------------------------+
++///     |                  Base Address Register 0                  | 0x10
++///     |                                                           |
++///     +-----------------------------------------------------------+
++///     |                  Base Address Register 1                  | 0x14
++///     |                                                           |
++///     +--------------+--------------+--------------+--------------+
++///     | Secondary    | Subordinate  |  Secondary   | Primary Bus  | 0x18
++///     |Latency Timer | Bus Number   |  Bus Number  |   Number     |
++///     +--------------+--------------+--------------+--------------+
++///     |      Secondary Status       |  I/O Limit   |   I/O Base   | 0x1C
++///     |                             |              |              |
++///     +-----------------------------+--------------+--------------+
++///     |        Memory Limit         |         Memory Base         | 0x20
++///     |                             |                             |
++///     +-----------------------------+-----------------------------+
++///     |  Prefetchable Memory Limit  |  Prefetchable Memory Base   | 0x24
++///     |                             |                             |
++///     +-----------------------------+-----------------------------+
++///     |             Prefetchable Base Upper 32 Bits               | 0x28
++///     |                                                           |
++///     +-----------------------------------------------------------+
++///     |             Prefetchable Limit Upper 32 Bits              | 0x2C
++///     |                                                           |
++///     +-----------------------------+-----------------------------+
++///     |   I/O Limit Upper 16 Bits   |   I/O Base Upper 16 Bits    | 0x30
++///     |                             |                             |
++///     +-----------------------------+--------------+--------------+
++///     |              Reserved                      |  Capability  | 0x34
++///     |                                            |   Pointer    |
++///     +--------------------------------------------+--------------+
++///     |                  Expansion ROM base address               | 0x38
++///     |                                                           |
++///     +-----------------------------+--------------+--------------+
++///     |    Bridge Control           |  Interrupt   | Interrupt    | 0x3C
++///     |                             |     PIN      |   Line       |
++///     +-----------------------------+--------------+--------------+
++/// ```
++pub struct PciPciBridgeHeader(PciAddress);
++
++impl PciPciBridgeHeader {
++    pub fn from_header(header: PciHeader, access: impl ConfigRegionAccess) -> Option<PciPciBridgeHeader> {
++        match header.header_type(access) {
++            HeaderType::PciPciBridge => Some(PciPciBridgeHeader(header.0)),
++            _ => None,
++        }
++    }
++
++    pub fn header(&self) -> PciHeader {
++        PciHeader(self.0)
++    }
++
++    pub fn status(&self, access: impl ConfigRegionAccess) -> StatusRegister {
++        self.header().status(access)
++    }
++
++    pub fn command(&self, access: impl ConfigRegionAccess) -> CommandRegister {
++        self.header().command(access)
++    }
++
++    pub fn update_command<F>(&mut self, access: impl ConfigRegionAccess, f: F)
++    where
++        F: FnOnce(CommandRegister) -> CommandRegister,
++    {
++        self.header().update_command(access, f);
++    }
++
++    pub fn primary_bus_number(&self, access: impl ConfigRegionAccess) -> u8 {
++        let data = unsafe { access.read(self.0, 0x18).get_bits(0..8) };
++        data as u8
++    }
++
++    pub fn secondary_bus_number(&self, access: impl ConfigRegionAccess) -> u8 {
++        let data = unsafe { access.read(self.0, 0x18).get_bits(8..16) };
++        data as u8
++    }
++
++    pub fn subordinate_bus_number(&self, access: impl ConfigRegionAccess) -> u8 {
++        let data = unsafe { access.read(self.0, 0x18).get_bits(16..24) };
++        data as u8
++    }
++
++    pub fn update_bus_number<F>(&self, access: impl ConfigRegionAccess, f: F)
++    where
++        F: FnOnce(BusNumber) -> BusNumber,
++    {
++        let mut data = unsafe { access.read(self.0, 0x18) };
++        let new_bus = f(BusNumber {
++            primary: data.get_bits(0..8) as u8,
++            secondary: data.get_bits(8..16) as u8,
++            subordinate: data.get_bits(16..24) as u8,
++        });
++        data.set_bits(16..24, new_bus.subordinate.into());
++        data.set_bits(8..16, new_bus.secondary.into());
++        data.set_bits(0..8, new_bus.primary.into());
++        unsafe {
++            access.write(self.0, 0x18, data);
++        }
++    }
++}
++
++pub struct BusNumber {
++    pub primary: u8,
++    pub secondary: u8,
++    pub subordinate: u8,
++}
++
++pub const MAX_BARS: usize = 6;
++
++#[derive(Clone, Copy, Debug)]
++pub enum Bar {
++    Memory32 { address: u32, size: u32, prefetchable: bool },
++    Memory64 { address: u64, size: u64, prefetchable: bool },
++    Io { port: u32 },
++}
++
++impl Bar {
++    /// Return the IO port of this BAR or panic if not an IO BAR.
++    pub fn unwrap_io(self) -> u32 {
++        match self {
++            Bar::Io { port } => port,
++            Bar::Memory32 { .. } | Bar::Memory64 { .. } => panic!("expected IO BAR, found memory BAR"),
++        }
++    }
++
++    /// Return the address and size of this BAR or panic if not a memory BAR.
++    pub fn unwrap_mem(self) -> (usize, usize) {
++        match self {
++            Bar::Memory32 { address, size, prefetchable: _ } => (address as usize, size as usize),
++            Bar::Memory64 { address, size, prefetchable: _ } => (
++                address.try_into().expect("conversion from 64bit BAR to usize failed"),
++                size.try_into().expect("conversion from 64bit BAR to usize failed"),
++            ),
++            Bar::Io { .. } => panic!("expected memory BAR, found IO BAR"),
++        }
++    }
++}
++
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub enum BarWriteError {
++    NoSuchBar,
++    InvalidValue,
++}
++
++#[cfg(test)]
++mod bar_tests {
++    use super::*;
++    use core::cell::Cell;
++
++    struct Config {
++        bar: [Cell<u32>; 2],
++        mask: [u32; 2],
++    }
++
++    impl ConfigRegionAccess for Config {
++        unsafe fn read(&self, _: PciAddress, offset: u16) -> u32 {
++            let i = usize::from(offset - 0x10) / 4;
++            match self.bar[i].get() {
++                u32::MAX => self.mask[i],
++                other => other,
++            }
++        }
++
++        unsafe fn write(&self, _: PciAddress, offset: u16, value: u32) {
++            let i = usize::from(offset - 0x10) / 4;
++            self.bar[i].set(value);
++        }
++    }
++
++    fn probe(initial: u32, low: u32, high: u32) -> Option<Bar> {
++        let config = Config { bar: [Cell::new(initial), Cell::new(0)], mask: [low, high] };
++        let result = EndpointHeader(PciAddress::default()).bar(0, &config);
++        assert_eq!(config.bar[0].get() & !0xf, initial & !0xf);
++        assert_eq!(config.bar[1].get(), 0);
++        result
++    }
++
++    #[test]
++    fn unusable_memory_bars() {
++        assert!(probe(0, u32::MAX, 0).is_none());
++        assert!(probe(8, 8, 0).is_none());
++        assert!(probe(4, 4, 0).is_none());
++        assert!(probe(6, 0, 0).is_none());
++    }
++
++    #[test]
++    fn sizes_on_either_side_of_four_gib() {
++        for (low, high, expected) in [
++            (0xffff_c004, u32::MAX, 16384),
++            (0x8000_0004, u32::MAX, 1u64 << 31),
++            (4, u32::MAX, 1u64 << 32),
++            (4, 0xffff_fffe, 1u64 << 33),
++        ] {
++            let Some(Bar::Memory64 { size, .. }) = probe(4, low, high) else {
++                panic!("expected a 64-bit memory BAR");
++            };
++            assert_eq!(size, expected);
++        }
++    }
++}
+diff --git a/drivers/pcid/pci_types/src/register.rs b/drivers/pcid/pci_types/src/register.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..7a2d2e8d195770bf1e9903cd38bd07b6870b7e9e
+--- /dev/null
++++ b/drivers/pcid/pci_types/src/register.rs
+@@ -0,0 +1,157 @@
++use bit_field::BitField;
++use core::{
++    convert::TryFrom,
++    fmt::{self, Debug, Formatter},
++};
++
++/// Slowest time that a device will assert DEVSEL# for any bus command except Configuration Space
++/// read and writes
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++pub enum DevselTiming {
++    Fast = 0x0,
++    Medium = 0x1,
++    Slow = 0x2,
++}
++
++#[derive(Debug)]
++pub struct TryFromDevselTimingError {
++    number: u8,
++}
++
++impl fmt::Display for TryFromDevselTimingError {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        write!(f, "No discriminant in `DevselTiming` matches the value `{}`", self.number)
++    }
++}
++
++impl TryFrom<u8> for DevselTiming {
++    type Error = TryFromDevselTimingError;
++
++    fn try_from(value: u8) -> Result<Self, Self::Error> {
++        match value {
++            0x0 => Ok(DevselTiming::Fast),
++            0x1 => Ok(DevselTiming::Medium),
++            0x2 => Ok(DevselTiming::Slow),
++            number => Err(TryFromDevselTimingError { number }),
++        }
++    }
++}
++
++#[derive(Clone, Copy, Eq, PartialEq)]
++pub struct StatusRegister(u16);
++
++impl StatusRegister {
++    pub fn new(value: u16) -> Self {
++        StatusRegister(value)
++    }
++
++    /// Will be `true` whenever the device detects a parity error, even if parity error handling is disabled.
++    pub fn parity_error_detected(&self) -> bool {
++        self.0.get_bit(15)
++    }
++
++    /// Will be `true` whenever the device asserts SERR#.
++    pub fn signalled_system_error(&self) -> bool {
++        self.0.get_bit(14)
++    }
++
++    /// Will return `true`, by a master device, whenever its transaction
++    /// (except for Special Cycle transactions) is terminated with Master-Abort.
++    pub fn received_master_abort(&self) -> bool {
++        self.0.get_bit(13)
++    }
++
++    /// Will return `true`, by a master device, whenever its transaction is terminated with Target-Abort.
++    pub fn received_target_abort(&self) -> bool {
++        self.0.get_bit(12)
++    }
++
++    /// Will return `true` whenever a target device terminates a transaction with Target-Abort.
++    pub fn signalled_target_abort(&self) -> bool {
++        self.0.get_bit(11)
++    }
++
++    /// The slowest time that a device will assert DEVSEL# for any bus command except
++    /// Configuration Space read and writes.
++    ///
++    /// For PCIe always set to `Fast`
++    pub fn devsel_timing(&self) -> Result<DevselTiming, TryFromDevselTimingError> {
++        let bits = self.0.get_bits(9..11);
++        DevselTiming::try_from(bits as u8)
++    }
++
++    /// This returns `true` only when the following conditions are met:
++    /// - The bus agent asserted PERR# on a read or observed an assertion of PERR# on a write
++    /// - the agent setting the bit acted as the bus master for the operation in which the error occurred
++    /// - bit 6 of the Command register (Parity Error Response bit) is set to 1.
++    pub fn master_data_parity_error(&self) -> bool {
++        self.0.get_bit(8)
++    }
++
++    /// If returns `true` the device can accept fast back-to-back transactions that are not from
++    /// the same agent; otherwise, transactions can only be accepted from the same agent.
++    ///
++    /// For PCIe always set to `false`
++    pub fn fast_back_to_back_capable(&self) -> bool {
++        self.0.get_bit(7)
++    }
++
++    /// If returns `true` the device is capable of running at 66 MHz; otherwise, the device runs at 33 MHz.
++    ///
++    /// For PCIe always set to `false`
++    pub fn capable_66mhz(&self) -> bool {
++        self.0.get_bit(5)
++    }
++
++    /// If returns `true` the device implements the pointer for a New Capabilities Linked list;
++    /// otherwise, the linked list is not available.
++    ///
++    /// For PCIe always set to `true`
++    pub fn has_capability_list(&self) -> bool {
++        self.0.get_bit(4)
++    }
++
++    /// Represents the state of the device's INTx# signal. If returns `true` and bit 10 of the
++    /// Command register (Interrupt Disable bit) is set to 0 the signal will be asserted;
++    /// otherwise, the signal will be ignored.
++    pub fn interrupt_status(&self) -> bool {
++        self.0.get_bit(3)
++    }
++}
++
++impl Debug for StatusRegister {
++    fn fmt(&self, f: &mut Formatter<'_>) -> core::fmt::Result {
++        f.debug_struct("StatusRegister")
++            .field("parity_error_detected", &self.parity_error_detected())
++            .field("signalled_system_error", &self.signalled_system_error())
++            .field("received_master_abort", &self.received_master_abort())
++            .field("received_target_abort", &self.received_target_abort())
++            .field("signalled_target_abort", &self.signalled_target_abort())
++            .field("devsel_timing", &self.devsel_timing())
++            .field("master_data_parity_error", &self.master_data_parity_error())
++            .field("fast_back_to_back_capable", &self.fast_back_to_back_capable())
++            .field("capable_66mhz", &self.capable_66mhz())
++            .field("has_capability_list", &self.has_capability_list())
++            .field("interrupt_status", &self.interrupt_status())
++            .finish()
++    }
++}
++
++bitflags::bitflags! {
++    #[repr(transparent)]
++    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
++    pub struct CommandRegister: u16 {
++        const IO_ENABLE = 1 << 0;
++        const MEMORY_ENABLE = 1 << 1;
++        const BUS_MASTER_ENABLE = 1 << 2;
++        const SPECIAL_CYCLE_ENABLE = 1 << 3;
++        const MEMORY_WRITE_AND_INVALIDATE = 1 << 4;
++        const VGA_PALETTE_SNOOP = 1 << 5;
++        const PARITY_ERROR_RESPONSE = 1 << 6;
++        const IDSEL_STEP_WAIT_CYCLE_CONTROL = 1 << 7;
++        const SERR_ENABLE = 1 << 8;
++        const FAST_BACK_TO_BACK_ENABLE = 1 << 9;
++        const INTERRUPT_DISABLE = 1 << 10;
++        const _ = !0;
++    }
++}

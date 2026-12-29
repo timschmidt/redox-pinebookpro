@@ -10,6 +10,7 @@ dependency resolution and local testing. No issues or requests were filed.
 
 | Series | Scope and dependencies | Local Linux checks |
 | --- | --- | --- |
+| [pci_types](pci_types/) · [base](https://github.com/rust-osdev/pci_types/commit/eff856b6bab81adbe1bda0ab750009f3786cb8d3) | Conventional capability traversal, BAR sizes and MSI-X bounds, with regression tests. Codex assistance recorded in each patch. | Six tests, Clippy and rustdoc passed. |
 | [sed](uutils-sed/) · [base](https://github.com/uutils/sed/commit/a38db064da7ae422d35c9256093be898fcfca946) | NUL-delimited records, then case conversion. New cases follow existing upstream tests. | 1,214 passed, 2 ignored |
 | [diffutils](uutils-diffutils/) · [base](https://github.com/uutils/diffutils/commit/19a4449854e7daf49d6a3ce5094f32089b052271) | Compare and merge behavior, cmp limit, output styles. Formatting folded into the originating changes. | 1,158 passed |
 | [findutils](uutils-findutils/) · [base](https://github.com/uutils/findutils/commit/e4a008f10f301f54b956066d936c4342402a67f5) | User and group lookups | 14 passed with the names filter |
@@ -39,6 +40,25 @@ upstream branch. In particular, procps needs a released sysinfo with the
 Redox backend for the full process and CPU behavior. The new utilities
 and larger diff formats require prior scope agreement with maintainers.
 
+## PCI configuration
+
+The [vendored library](../../sources/base/drivers/pcid/pci_types/)
+matches the three patches on v0.10.1. The base workspace selects it
+through `[patch.crates-io]`. Run the following in a disposable checkout
+after applying the series with `git am`.
+
+```sh
+cargo test --all-features
+cargo clippy --all-features --all-targets -- -D warnings
+RUSTDOCFLAGS=-Dwarnings cargo doc --all-features --no-deps
+```
+
+The patched checkout also passed `scripts/redox-cargo.sh check --offline`
+with the port toolchain. AArch64 guests booted with virtio disk, GPU
+and network via DT on GICv2 and with NVMe and the NIC sharing INTx via
+ACPI on GICv3. The device-loss and register-mask cases use simulated
+configuration reads. No physical device was detached.
+
 ## Target checks and timestamp support
 
 * [filetime](filetime/) targets [alexcrichton/filetime](https://github.com/alexcrichton/filetime)
@@ -48,7 +68,7 @@ and larger diff formats require prior scope agreement with maintainers.
   extrautils pin in [jackpot51/filetime](https://github.com/jackpot51/filetime).
   Only patch replay was checked. Do not stack the two versions.
 
-The other eight series passed `scripts/redox-cargo.sh check --offline`
+The nine series other than the filetime 0.2.24 backport passed `scripts/redox-cargo.sh check --offline`
 from their patched checkouts using the port toolchain and cached dependencies.
 Use the feature flags above for procps and util-linux. The latter and
 hostname update rustix to 1.1.7 for libc 0.2.192. The procps changes

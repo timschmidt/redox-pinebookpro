@@ -1,0 +1,157 @@
+From 4c5fc2f811b75958c27125493bef9770cfa9cc64 Mon Sep 17 00:00:00 2001
+From: Timothy Schmidt <timschmidt@gmail.com>
+Date: Tue, 29 Dec 2026 03:50:52 -0500
+Subject: [PATCH] Size memory BARs with unsigned shifts of the complete address
+ mask
+
+A 64-bit BAR with its first writable bit at bit 31 was sized via
+a signed 32-bit shift followed by a sign-extending cast to u64.
+This turns a 2 GiB window into 0xffffffff80000000 bytes.
+
+Combine the two dwords before counting trailing zeros. Use checked
+shifts for masks with no writable address bits and return None on
+reserved types or an all-ones read. Keep a high dword of all ones
+valid. Test both sides of 4 GiB and verify the address is restored.
+
+Assisted-by: OpenAI Codex
+---
+ src/lib.rs | 92 +++++++++++++++++++++++++++++++++++++++++++-----------
+ 1 file changed, 73 insertions(+), 19 deletions(-)
+
+diff --git a/src/lib.rs b/src/lib.rs
+index 3f5608400211b1c51c668d5e18977d48d9167658..680b72ce707ab6b89dd10261d47b9d86f842b01c 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -310,6 +310,9 @@ impl EndpointHeader {
+ 
+         let offset = 0x10 + (slot as u16) * 4;
+         let bar = unsafe { access.read(self.0, offset) };
++        if bar == u32::MAX {
++            return None;
++        }
+ 
+         /*
+          * If bit 0 is `0`, the BAR is in memory. If it's `1`, it's in I/O.
+@@ -322,18 +325,15 @@ impl EndpointHeader {
+                 0b00 => {
+                     let size = unsafe {
+                         access.write(self.0, offset, 0xffffffff);
+-                        let mut readback = access.read(self.0, offset);
++                        let readback = access.read(self.0, offset);
+                         access.write(self.0, offset, address);
+ 
+-                        /*
+-                         * If the entire readback value is zero, the BAR is not implemented, so we return `None`.
+-                         */
+-                        if readback == 0x0 {
++                        // An absent device can return all ones. For an
++                        // unimplemented BAR no address bits are writable.
++                        if readback == u32::MAX {
+                             return None;
+                         }
+-
+-                        readback.set_bits(0..4, 0);
+-                        1 << readback.trailing_zeros()
++                        1u32.checked_shl((readback & !0xf).trailing_zeros())?
+                     };
+                     Some(Bar::Memory32 { address, size, prefetchable })
+                 }
+@@ -351,20 +351,18 @@ impl EndpointHeader {
+                     let size = unsafe {
+                         access.write(self.0, offset, 0xffffffff);
+                         access.write(self.0, offset + 4, 0xffffffff);
+-                        let mut readback_low = access.read(self.0, offset);
++                        let readback_low = access.read(self.0, offset);
+                         let readback_high = access.read(self.0, offset + 4);
+                         access.write(self.0, offset, address);
+                         access.write(self.0, offset + 4, address_upper);
+ 
+-                        /*
+-                         * If the readback from the first slot is not 0, the size of the BAR is less than 4GiB.
+-                         */
+-                        readback_low.set_bits(0..4, 0);
+-                        if readback_low != 0 {
+-                            (1 << readback_low.trailing_zeros()) as u64
+-                        } else {
+-                            1u64 << ((readback_high.trailing_zeros() + 32) as u64)
++                        if readback_low == u32::MAX {
++                            return None;
+                         }
++                        // Use unsigned 64-bit arithmetic even when the
++                        // lowest set address bit is in the lower dword.
++                        let mask = (u64::from(readback_high) << 32) | u64::from(readback_low & !0xf);
++                        1u64.checked_shl(mask.trailing_zeros())?
+                     };
+ 
+                     let address = {
+@@ -376,8 +374,7 @@ impl EndpointHeader {
+ 
+                     Some(Bar::Memory64 { address, size, prefetchable })
+                 }
+-                // TODO: should we bother to return an error here?
+-                _ => panic!("BAR Memory type is reserved!"),
++                _ => None,
+             }
+         } else {
+             Some(Bar::Io { port: bar.get_bits(2..32) << 2 })
+@@ -593,3 +590,60 @@ pub enum BarWriteError {
+     NoSuchBar,
+     InvalidValue,
+ }
++
++#[cfg(test)]
++mod bar_tests {
++    use super::*;
++    use core::cell::Cell;
++
++    struct Config {
++        bar: [Cell<u32>; 2],
++        mask: [u32; 2],
++    }
++
++    impl ConfigRegionAccess for Config {
++        unsafe fn read(&self, _: PciAddress, offset: u16) -> u32 {
++            let i = usize::from(offset - 0x10) / 4;
++            match self.bar[i].get() {
++                u32::MAX => self.mask[i],
++                other => other,
++            }
++        }
++
++        unsafe fn write(&self, _: PciAddress, offset: u16, value: u32) {
++            let i = usize::from(offset - 0x10) / 4;
++            self.bar[i].set(value);
++        }
++    }
++
++    fn probe(initial: u32, low: u32, high: u32) -> Option<Bar> {
++        let config = Config { bar: [Cell::new(initial), Cell::new(0)], mask: [low, high] };
++        let result = EndpointHeader(PciAddress::default()).bar(0, &config);
++        assert_eq!(config.bar[0].get() & !0xf, initial & !0xf);
++        assert_eq!(config.bar[1].get(), 0);
++        result
++    }
++
++    #[test]
++    fn unusable_memory_bars() {
++        assert!(probe(0, u32::MAX, 0).is_none());
++        assert!(probe(8, 8, 0).is_none());
++        assert!(probe(4, 4, 0).is_none());
++        assert!(probe(6, 0, 0).is_none());
++    }
++
++    #[test]
++    fn sizes_on_either_side_of_four_gib() {
++        for (low, high, expected) in [
++            (0xffff_c004, u32::MAX, 16384),
++            (0x8000_0004, u32::MAX, 1u64 << 31),
++            (4, u32::MAX, 1u64 << 32),
++            (4, 0xffff_fffe, 1u64 << 33),
++        ] {
++            let Some(Bar::Memory64 { size, .. }) = probe(4, low, high) else {
++                panic!("expected a 64-bit memory BAR");
++            };
++            assert_eq!(size, expected);
++        }
++    }
++}
