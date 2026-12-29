@@ -3,6 +3,12 @@
 git = "https://github.com/jackpot51/smithay"
 branch = "redox"
 shallow_clone = true
+script = """
+# Smithay ignores Cargo.lock. A fresh checkout must select the same winit
+# revision as the redraw patch, even if another example has not built yet.
+echo "b951a44808afc17a953eb3400e70b61619e7a6496beaf9eb5731402aa78548eb  ../smallvil.lock" | sha256sum -c -
+cp ../smallvil.lock Cargo.lock
+"""
 [build]
 template = "custom"
 dependencies = [
@@ -31,12 +37,11 @@ fi
 # smithay's Cargo.toml patches crates-io winit to the git branch; this overrides that.
 WINIT_PATCH="patch.crates-io.winit.path='${WINIT_DIR}'"
 # Point Cargo.lock at the copy (drops the source lines of its crates only).
-# Cargo.lock is not tracked in this source: keep the original to put back.
-[ -f "${COOKBOOK_BUILD}/Cargo.lock.orig" ] || cp "${COOKBOOK_SOURCE}/Cargo.lock" "${COOKBOOK_BUILD}/Cargo.lock.orig"
+# Restore the shared source even on a failed build.
+trap 'cp "${COOKBOOK_RECIPE}/smallvil.lock" "${COOKBOOK_SOURCE}/Cargo.lock"' EXIT
 (cd "${COOKBOOK_SOURCE}" && cargo metadata --format-version 1 --config "${WINIT_PATCH}" > /dev/null)
 COOKBOOK_CARGO_FLAGS+=(--config "${WINIT_PATCH}")
 cookbook_cargo_packages smallvil
-cp "${COOKBOOK_BUILD}/Cargo.lock.orig" "${COOKBOOK_SOURCE}/Cargo.lock"
 """
 
 [package]

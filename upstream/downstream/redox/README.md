@@ -142,6 +142,7 @@ Base `f71658dfca2b978bee55a4c19d95ab926a948c21`. [Replay manifest](series.json).
 | [135](135-go-bootstrap.patch) | Isolate and check the Go bootstrap compiler (Codex) | 4447989de |
 | [136](136-rsille-lock.patch) | Lock the standalone rsille showcase dependencies (Codex) | abfdd373e |
 | [137](137-sdl-gfx-configure.patch) | Build SDL_gfx without host SDL 1.2 macros (Codex) | 3cac68e16 |
+| [138](138-smallvil-lock.patch) | Make the Smallvil redraw patch usable from a fresh checkout (Codex) | 03e1d3d7c |
 
 ### Review note for 119
 
@@ -358,3 +359,12 @@ I kept the release configure, including its own SDL checks, and updated
 config.sub as before. The AArch64 full build then packaged SDL_gfx
 2.0.27 with the target sdl1 dependency. I did not run an SDL application
 on the board for this change.
+
+### Review note for 138
+
+On a clean full build Smallvil could not select a winit revision.
+The source fork does not track Cargo.lock. This is the lock from the
+previous working checkout of the same Smithay commit 13488e2, including
+winit f2cbeed. Source preparation checks its hash and the build restores
+it on exit. AArch64 packaging completed in the isolated full build.
+I have not retested the compositor's redraw behavior on the laptop.

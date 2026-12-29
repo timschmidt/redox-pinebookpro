@@ -1,6 +1,6 @@
 {
   "base": "f71658dfca2b978bee55a4c19d95ab926a948c21",
-  "tree": "975bc6cac7cb8b054bcd6570a41175b3c33cc3d0",
+  "tree": "ce4d4e9b3936693780f8573c06d55c2d71bee576",
   "patches": [
     {
       "file": "001-src-cook-script-rs.patch",
@@ -981,6 +981,12 @@
       "file": "137-sdl-gfx-configure.patch",
       "source": [
         "3cac68e16b89dd619b13eb9d601eb8a73c231bf6"
+      ]
+    },
+    {
+      "file": "138-smallvil-lock.patch",
+      "source": [
+        "03e1d3d7cc2ebf924912d0923d8add5e760b3926"
       ]
     }
   ]
