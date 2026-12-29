@@ -114,6 +114,8 @@ impl Pl330 {
     }
 
     pub fn stop(&self) -> Result<(), String> {
+        // A previous DMAGO could still be in the debug interface.
+        self.wait_dbg_idle()?;
         if self.channel_state() != 0 {
             // DMAKILL on the channel thread.
             self.exec(&[0x01, 0x00], true)?;
@@ -188,16 +190,24 @@ impl Pl330 {
         go.extend_from_slice(&prog.to_le_bytes());
         self.exec(&go, false)?;
         let start = Instant::now();
-        while self.channel_state() == 0 {
-            if start.elapsed() > Duration::from_millis(10) {
-                return Err(format!(
-                    "pl330: channel {} did not start (DS {:#x})",
-                    self.chan,
-                    self.regs.r32(DS)
-                ));
+        loop {
+            // RK3399 TRM DMAC_CS: waiting for a peripheral is normal
+            // before I2S starts. A faulting channel has not started.
+            match self.channel_state() {
+                1..=5 | 7 => return Ok(()),
+                0xe | 0xf => {
+                    let status = self.status();
+                    self.stop()?;
+                    return Err(format!("pl330: fault on start: {status}"));
+                }
+                _ if start.elapsed() > Duration::from_millis(10) => {
+                    let status = self.status();
+                    self.stop()?;
+                    return Err(format!("pl330: failed to start: {status}"));
+                }
+                _ => {}
             }
         }
-        Ok(())
     }
 
     /// Current source address of the channel.

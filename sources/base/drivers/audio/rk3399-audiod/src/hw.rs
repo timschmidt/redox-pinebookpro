@@ -349,15 +349,25 @@ impl Hw {
         regs
     }
 
+    /// Stop both DMA request lines before resetting either channel.
+    pub fn i2s_stop(&self) {
+        let requests = self.i2s.r32(0x10);
+        self.i2s.w32(0x10, requests & !((1 << 8) | (1 << 24)));
+        self.i2s.w32(0x1c, 0);
+    }
+
     /// I2S1 as clock master: MCLK / 4 = BCLK = 64 fs, 16-bit, 2 channels,
     /// DMA request when the TX FIFO holds 16 words or fewer.
-    pub fn i2s_init(&self) {
+    pub fn i2s_init(&self) -> Result<(), String> {
+        self.i2s_stop();
         let i2s = &self.i2s;
-        i2s.w32(0x1c, 0); // XFER: stop
-        i2s.w32(0x20, 1); // CLR: TXC
+        i2s.w32(0x20, 3); // CLR: clear both RX and TX logic
         let start = Instant::now();
-        while i2s.r32(0x20) & 1 != 0 && start.elapsed() < Duration::from_millis(10) {}
-        // TXCR: VDW = 16 bits, I2S format, 2 channels.
+        while i2s.r32(0x20) & 3 != 0 {
+            if start.elapsed() >= Duration::from_millis(10) {
+                return Err("I2S1 FIFO clear timed out".into());
+            }
+        }
         let txcr = i2s.r32(0x00);
         i2s.w32(0x00, (txcr & !(0x1f | (3 << 15) | (1 << 5))) | 15);
         // CKR: master, MDIV 4, TSD = RSD = 64, TRCM tx/rx.
@@ -380,6 +390,7 @@ impl Hw {
             i2s.r32(0x08),
             i2s.r32(0x10)
         );
+        Ok(())
     }
 
     /// Enable TX and RX DMA requests and start the I2S clocks.

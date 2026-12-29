@@ -391,6 +391,7 @@ Base `9aa20b1a39cdbc55b7db23a798ef16e97ea1a198`. [Replay manifest](series.json).
 | [384](384-hid-detach.patch) | Handle device removal while reading HID reports (Codex) | 09b344a47 |
 | [385](385-resume-gate.patch) | Protect a serialized driver event loop across suspend (Codex) | 28c6ea64d |
 | [386](386-wifi-resume.patch) | Recover the Wi-Fi card before requests, interrupts and polls (Codex) | e4d6a2afe |
+| [387](387-audio-resume.patch) | Restart audio without dropping a live DMA buffer (Codex) | a58dc4369 |
 
 ### Review note for 298
 
@@ -1135,3 +1136,7 @@ A scheme call or interrupt can arrive before the first timer tick after wake. Re
 ### Review note for 386
 
 The timer can lose the race with an IRQ or a scheme request. Check ResumeGate on all three paths and keep the link unavailable on a failed restart. Yield between long receive bursts. Unit tests check the subscribed route and MAC and a partially written connection request. The Redox AArch64 build passes. A live SDIO rejoin under traffic is outstanding.
+
+### Review note for 387
+
+Ignoring a PL330 stop failure could release the capture ring while it was still a DMA destination. Keep both buffers, reject channel faults and test the restart against simulated registers. Six tests cover ordering, stop and clear timeouts, capture faults, microphone and codec failures, and a successful retry. The AArch64 driver builds. Physical recording over suspend is still outstanding.

@@ -1,0 +1,691 @@
+diff --git a/drivers/audio/rk3399-audiod/src/hw.rs b/drivers/audio/rk3399-audiod/src/hw.rs
+index 0953d9e290748be819bc72756206854ec7e5e4a3..20a1d3422e3c757c28a7f51a31a14083110466da 100644
+--- a/drivers/audio/rk3399-audiod/src/hw.rs
++++ b/drivers/audio/rk3399-audiod/src/hw.rs
+@@ -349,15 +349,25 @@ impl Hw {
+         regs
+     }
+ 
++    /// Stop both DMA request lines before resetting either channel.
++    pub fn i2s_stop(&self) {
++        let requests = self.i2s.r32(0x10);
++        self.i2s.w32(0x10, requests & !((1 << 8) | (1 << 24)));
++        self.i2s.w32(0x1c, 0);
++    }
++
+     /// I2S1 as clock master: MCLK / 4 = BCLK = 64 fs, 16-bit, 2 channels,
+     /// DMA request when the TX FIFO holds 16 words or fewer.
+-    pub fn i2s_init(&self) {
++    pub fn i2s_init(&self) -> Result<(), String> {
++        self.i2s_stop();
+         let i2s = &self.i2s;
+-        i2s.w32(0x1c, 0); // XFER: stop
+-        i2s.w32(0x20, 1); // CLR: TXC
++        i2s.w32(0x20, 3); // CLR: clear both RX and TX logic
+         let start = Instant::now();
+-        while i2s.r32(0x20) & 1 != 0 && start.elapsed() < Duration::from_millis(10) {}
+-        // TXCR: VDW = 16 bits, I2S format, 2 channels.
++        while i2s.r32(0x20) & 3 != 0 {
++            if start.elapsed() >= Duration::from_millis(10) {
++                return Err("I2S1 FIFO clear timed out".into());
++            }
++        }
+         let txcr = i2s.r32(0x00);
+         i2s.w32(0x00, (txcr & !(0x1f | (3 << 15) | (1 << 5))) | 15);
+         // CKR: master, MDIV 4, TSD = RSD = 64, TRCM tx/rx.
+@@ -380,6 +390,7 @@ impl Hw {
+             i2s.r32(0x08),
+             i2s.r32(0x10)
+         );
++        Ok(())
+     }
+ 
+     /// Enable TX and RX DMA requests and start the I2S clocks.
+diff --git a/drivers/audio/rk3399-audiod/src/main.rs b/drivers/audio/rk3399-audiod/src/main.rs
+index 169fd59dfa7e73455b3176af0da9e5e073dd0658..3c88bd945283ff4856e7b84e6ce78aa25f3c0174 100644
+--- a/drivers/audio/rk3399-audiod/src/main.rs
++++ b/drivers/audio/rk3399-audiod/src/main.rs
+@@ -38,6 +38,7 @@ mod mmio;
+ mod headset;
+ mod hw;
+ mod pl330;
++mod restart;
+ 
+ const DMAC_BUS: usize = 0xff6d_0000;
+ /// I2S1 TX and RX request lines on dmac_bus (rk3399.dtsi:
+@@ -59,6 +60,8 @@ const POLL_ACTIVE: Duration = Duration::from_millis(5);
+ const POLL_IDLE: Duration = Duration::from_secs(1);
+ 
+ struct Audio {
++    online: bool,
++    disable_mic: bool,
+     hw: hw::Hw,
+     dma: pl330::Pl330,
+     ring: common::dma::Dma<[u8; RING]>,
+@@ -179,42 +182,40 @@ impl Audio {
+     /// The I2S controller (SDIOAUDIO power domain) lost its registers while
+     /// the system was suspended, and the codec may have lost power: set
+     /// both up again and restart the DMA channels, keeping the buffers.
+-    fn restart_after_resume(&mut self) {
++    fn restart_after_resume(&mut self) -> std::io::Result<()> {
+         info!("system resumed: restarting codec, I2S and DMA");
+-        let _ = self.dma.stop();
+-        if let Some(capture) = &self.capture {
+-            let _ = capture.dma.stop();
+-        }
+-        if let Err(err) = self.hw.codec_init() {
+-            error!("codec init after resume failed: {err}");
+-        }
+-        self.hw.i2s_init();
+-        self.ring.fill(0);
+-        if let Err(err) = self.dma.start(self._prog.physical() as u32) {
+-            error!("restarting playback DMA failed: {err}");
+-        }
+-        // A new capture ring starts counting from zero again.
+-        self.capture = capture_setup()
+-            .map_err(|err| warn!("capture unavailable after resume: {err}"))
+-            .ok();
+-        if self.headset.is_none() {
++        // Reapply the SDIOAUDIO domain, pins, clocks and I2C timings.
++        let hw = hw::Hw::new().map_err(std::io::Error::other)?;
++        let tx = restart::Channel {
++            dma: &self.dma,
++            program: self._prog.physical() as u32,
++            ring: &mut self.ring[..],
++        };
++        let rx = self.capture.as_mut().map(|c| restart::Channel {
++            dma: &c.dma,
++            program: c._prog.physical() as u32,
++            ring: &mut c.ring[..],
++        });
++        let recording = !self.capture_handles.is_empty() && self.headset.is_none();
++        restart::restart(&hw, tx, rx, recording).map_err(std::io::Error::other)?;
++        self.hw = hw;
++        if let Some(c) = self.capture.as_mut() {
++            c.total = 0;
++            c.last_off = 0;
++            c.fault_reported = false;
++        }
++        if recording {
+             for pos in self.capture_handles.values_mut() {
+                 *pos = 0;
+             }
+         }
+-        if !self.capture_handles.is_empty() && self.headset.is_none() {
+-            if let Err(err) = self.hw.set_capture_enabled(true) {
+-                warn!("re-enabling capture failed: {err}");
+-            }
+-        }
+-        self.hw.i2s_start();
+         self.queued = 0;
+         self.dma_fault_reported = false;
+         self.last_play = self.play_block();
+         self.write = (self.last_play + 1) % BLOCKS;
+         self.outputs_on = false;
+-        self.hw.set_outputs_enabled(false);
+         self.hw.update_outputs();
++        Ok(())
+     }
+ 
+     fn play_block(&self) -> usize {
+@@ -255,6 +256,17 @@ impl Audio {
+ 
+     /// Whether the DMA position must be followed closely: something is
+     /// queued or audible, or a Bluetooth or capture stream is open.
++    // A close must release its handle even while the device is offline.
++    // Defer the associated register write until access is available.
++    fn mute_if_idle(&mut self) {
++        if self.online && self.disable_mic && self.capture_handles.is_empty() {
++            match self.hw.set_capture_enabled(false) {
++                Ok(()) => self.disable_mic = false,
++                Err(err) => warn!("cannot power down the microphone: {err}"),
++            }
++        }
++    }
++
+     fn active(&self) -> bool {
+         self.outputs_on
+             || self.queued > 0
+@@ -362,6 +374,9 @@ impl SchemeSync for Audio {
+         if ctx.uid != 0 {
+             return Err(Error::new(EACCES));
+         }
++        if !self.online && path.trim_matches('/') == "capture" {
++            return Err(Error::new(EWOULDBLOCK));
++        }
+         self.next_handle += 1;
+         match path.trim_matches('/') {
+             "" => {}
+@@ -415,6 +430,11 @@ impl SchemeSync for Audio {
+         _flags: u32,
+         _ctx: &CallerCtx,
+     ) -> Result<usize> {
++        // audiod uses a blocking stream. Keep pending PCM writes for
++        // readiness polling while recovery is retried.
++        if !self.online {
++            return Err(Error::new(EWOULDBLOCK));
++        }
+         if self.codec_handles.contains(&id) {
+             return self.codec_command(buf);
+         }
+@@ -435,6 +455,9 @@ impl SchemeSync for Audio {
+         if buf.len() < 4 {
+             return Err(Error::new(EINVAL));
+         }
++        if !self.online {
++            return Err(Error::new(EWOULDBLOCK));
++        }
+         let n = if let Some(headset) = &self.headset {
+             headset.mic.lock().unwrap_or_else(|e| e.into_inner()).read(pos, buf, BLOCK)
+         } else if let Some(capture) = self.capture.as_mut() {
+@@ -468,8 +491,9 @@ impl SchemeSync for Audio {
+         if self.capture_handles.remove(&id).is_some() && self.capture_handles.is_empty() {
+             if self.headset.take().is_some() {
+                 info!("recording and playback: built-in");
+-            } else if let Err(err) = self.hw.set_capture_enabled(false) {
+-                warn!("{err}");
++            } else {
++                self.disable_mic = true;
++                self.mute_if_idle();
+             }
+         }
+     }
+@@ -489,7 +513,7 @@ fn setup() -> std::result::Result<Audio, String> {
+         return Err("ES8316 does not answer on i2c1".into());
+     }
+     hw.codec_init()?;
+-    hw.i2s_init();
++    hw.i2s_init()?;
+ 
+     let ring = common::dma::Dma::<[u8; RING]>::zeroed()
+         .map_err(|err| format!("ring buffer: {err}"))?;
+@@ -531,6 +555,8 @@ fn setup() -> std::result::Result<Audio, String> {
+     }
+ 
+     let mut audio = Audio {
++        online: true,
++        disable_mic: false,
+         hw,
+         dma,
+         ring,
+@@ -574,6 +600,14 @@ fn daemon(daemon: daemon::Daemon) -> ! {
+         daemon.ready();
+         process::exit(0);
+     }
++    let (mut power, initial) = match common::resume::ResumeGate::open() {
++        Ok(power) => power,
++        Err(err) => {
++            error!("rk3399-audiod: cannot monitor device power: {err}");
++            daemon.ready();
++            process::exit(1);
++        }
++    };
+     let mut audio = match setup() {
+         Ok(a) => a,
+         Err(err) => {
+@@ -606,9 +640,7 @@ fn daemon(daemon: daemon::Daemon) -> ! {
+ 
+     daemon.ready();
+     info!("rk3399-audiod: serving /scheme/audiohw");
+-    let mut resume = common::resume::ResumeWatch::open()
+-        .inspect_err(|err| info!("no resume notification: {err}"))
+-        .ok();
++    drop(initial);
+ 
+     let mut ticks: u64 = 0;
+     for event in event_queue {
+@@ -619,11 +651,18 @@ fn daemon(daemon: daemon::Daemon) -> ! {
+                 process::exit(1);
+             }
+         };
++        let access = power.acquire(|_| audio.restart_after_resume());
++        audio.online = access.is_ok();
++        if let Err(err) = &access {
++            if err.kind() != std::io::ErrorKind::WouldBlock {
++                error!("rk3399-audiod: hardware unavailable: {err}");
++            }
++        }
++        audio.mute_if_idle();
+         if event.user_data == 1 {
+             ticker.fired(&timer);
+-            if resume.as_mut().is_some_and(|r| r.resumed() > 0) {
+-                audio.restart_after_resume();
+-            }
++        }
++        if event.user_data == 1 && audio.online {
+             audio.poll();
+             if let Some(capture) = audio.capture.as_mut() {
+                 capture.poll();
+@@ -638,9 +677,11 @@ fn daemon(daemon: daemon::Daemon) -> ! {
+             if ticks % 200 == 0 || !audio.active() {
+                 audio.hw.update_outputs();
+             }
+-        } else if let Err(err) = readiness.read_and_process_requests(&mut audio) {
+-            error!("rk3399-audiod: scheme: {err}");
+-            process::exit(1);
++        } else if event.user_data != 1 {
++            if let Err(err) = readiness.read_and_process_requests(&mut audio) {
++                error!("rk3399-audiod: scheme: {err}");
++                process::exit(1);
++            }
+         }
+         if let Err(err) = readiness.poll_all_requests(&mut audio) {
+             error!("rk3399-audiod: scheme: {err}");
+@@ -650,7 +691,14 @@ fn daemon(daemon: daemon::Daemon) -> ! {
+             error!("rk3399-audiod: scheme: {err}");
+             process::exit(1);
+         }
+-        ticker.arm(&timer, if audio.active() { POLL_ACTIVE } else { POLL_IDLE });
++        ticker.arm(
++            &timer,
++            if audio.online && audio.active() {
++                POLL_ACTIVE
++            } else {
++                POLL_IDLE
++            },
++        );
+     }
+     process::exit(0)
+ }
+diff --git a/drivers/audio/rk3399-audiod/src/pl330.rs b/drivers/audio/rk3399-audiod/src/pl330.rs
+index 68b05f5f72d575aeeafbb80fdcd207061b4ccefb..7b407b27280d07d11eca8e67b37898eca7517c5d 100644
+--- a/drivers/audio/rk3399-audiod/src/pl330.rs
++++ b/drivers/audio/rk3399-audiod/src/pl330.rs
+@@ -114,6 +114,8 @@ impl Pl330 {
+     }
+ 
+     pub fn stop(&self) -> Result<(), String> {
++        // A previous DMAGO could still be in the debug interface.
++        self.wait_dbg_idle()?;
+         if self.channel_state() != 0 {
+             // DMAKILL on the channel thread.
+             self.exec(&[0x01, 0x00], true)?;
+@@ -188,16 +190,24 @@ impl Pl330 {
+         go.extend_from_slice(&prog.to_le_bytes());
+         self.exec(&go, false)?;
+         let start = Instant::now();
+-        while self.channel_state() == 0 {
+-            if start.elapsed() > Duration::from_millis(10) {
+-                return Err(format!(
+-                    "pl330: channel {} did not start (DS {:#x})",
+-                    self.chan,
+-                    self.regs.r32(DS)
+-                ));
++        loop {
++            // RK3399 TRM DMAC_CS: waiting for a peripheral is normal
++            // before I2S starts. A faulting channel has not started.
++            match self.channel_state() {
++                1..=5 | 7 => return Ok(()),
++                0xe | 0xf => {
++                    let status = self.status();
++                    self.stop()?;
++                    return Err(format!("pl330: fault on start: {status}"));
++                }
++                _ if start.elapsed() > Duration::from_millis(10) => {
++                    let status = self.status();
++                    self.stop()?;
++                    return Err(format!("pl330: failed to start: {status}"));
++                }
++                _ => {}
+             }
+         }
+-        Ok(())
+     }
+ 
+     /// Current source address of the channel.
+diff --git a/drivers/audio/rk3399-audiod/src/restart.rs b/drivers/audio/rk3399-audiod/src/restart.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..b0f644e7ee2c9b6dd25235a494e3219abee17dea
+--- /dev/null
++++ b/drivers/audio/rk3399-audiod/src/restart.rs
+@@ -0,0 +1,59 @@
++//! Restore both streams without releasing memory still owned by DMA.
++
++use crate::hw::Hw;
++use crate::pl330::Pl330;
++
++pub struct Channel<'a> {
++    pub dma: &'a Pl330,
++    pub program: u32,
++    pub ring: &'a mut [u8],
++}
++
++fn stop(tx: &Channel, rx: Option<&Channel>) -> Result<(), String> {
++    // Attempt both even if the first channel is stuck.
++    let playback = tx.dma.stop();
++    if let Some(rx) = rx {
++        rx.dma.stop()?;
++    }
++    playback
++}
++
++/// The caller keeps both mappings and both programs on any error.
++/// Only publish the new stream positions after this function succeeds.
++pub fn restart(
++    hw: &Hw,
++    tx: Channel,
++    mut rx: Option<Channel>,
++    recording: bool,
++) -> Result<(), String> {
++    hw.i2s_stop();
++    stop(&tx, rx.as_ref())?;
++    hw.codec_init()?;
++    hw.i2s_init()?;
++
++    // Flush stale samples before the first DMAGO. Keep the microphone
++    // disabled until the capture program is running.
++    tx.ring.fill(0);
++    if let Some(rx) = rx.as_mut() {
++        rx.ring.fill(0);
++    }
++    let start = || {
++        tx.dma.start(tx.program)?;
++        if let Some(rx) = &rx {
++            rx.dma.start(rx.program)?;
++            if recording {
++                hw.set_capture_enabled(true)?;
++            }
++        }
++        Ok(())
++    };
++    if let Err(err) = start() {
++        if recording {
++            let _ = hw.set_capture_enabled(false);
++        }
++        stop(&tx, rx.as_ref())?;
++        return Err(err);
++    }
++    hw.i2s_start();
++    Ok(())
++}
+diff --git a/drivers/audio/rk3399-audiod/tests/host/restart.rs b/drivers/audio/rk3399-audiod/tests/host/restart.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..d8e7faa69a88b8f07c78dbaec30a9abd1c4189df
+--- /dev/null
++++ b/drivers/audio/rk3399-audiod/tests/host/restart.rs
+@@ -0,0 +1,285 @@
++//! Run the production I2S and PL330 recovery against simulated registers.
++//! rustc --edition=2021 --test tests/host/restart.rs -o /tmp/audio-restart
++#![allow(dead_code, unused_imports)]
++
++extern crate self as log;
++#[macro_export]
++macro_rules! info { ($($arg:tt)*) => { eprintln!($($arg)*) } }
++pub use info as warn;
++
++use std::cell::RefCell;
++use std::collections::HashMap;
++
++#[path = "../../src/hw.rs"]
++mod hw;
++#[path = "../../src/pl330.rs"]
++mod pl330;
++#[path = "../../src/restart.rs"]
++mod restart;
++
++const DMAC: usize = 0xff6d_0000;
++const REQUESTS: u32 = (1 << 8) | (1 << 24);
++
++#[derive(Debug, PartialEq)]
++enum Event {
++    Kill(usize),
++    Clear,
++    Go(usize, u32),
++    Capture,
++    Start,
++}
++use Event::*;
++
++#[derive(Default)]
++struct Board {
++    regs: HashMap<usize, u32>,
++    codec: HashMap<u8, u8>,
++    events: Vec<Event>,
++    stuck: Option<usize>,
++    fault: Option<usize>,
++    rx_busy: bool,
++    no_codec: bool,
++    mic_error: bool,
++}
++thread_local! {
++    static BOARD: RefCell<Board> = RefCell::default();
++}
++fn board<T>(f: impl FnOnce(&mut Board) -> T) -> T {
++    BOARD.with(|b| f(&mut b.borrow_mut()))
++}
++
++mod mmio {
++    use super::*;
++    pub fn hiword_update(val: u32, mask: u32, shift: u32) -> u32 {
++        ((mask << 16) | (val & mask)) << shift
++    }
++    pub struct Mmio(usize);
++    impl Mmio {
++        pub fn map(base: usize, _: usize, _: bool) -> Result<Self, String> {
++            Ok(Self(base))
++        }
++        pub fn r32(&self, off: usize) -> u32 {
++            board(|b| *b.regs.get(&(self.0 + off)).unwrap_or(&0))
++        }
++        pub fn w32(&self, off: usize, v: u32) {
++            board(|b| {
++                b.regs.insert(self.0 + off, v);
++                match (self.0, off) {
++                    (DMAC, 0xd04) => {
++                        assert_eq!(b.regs[&(hw::I2S1 + 0x10)] & REQUESTS, 0);
++                        assert_eq!(b.regs[&(hw::I2S1 + 0x1c)], 0);
++                        let insn = b.regs[&(DMAC + 0xd08)];
++                        match (insn >> 16) & 255 {
++                            1 => {
++                                let ch = (insn as usize >> 8) & 7;
++                                b.events.push(Kill(ch));
++                                if b.stuck != Some(ch) {
++                                    b.regs.insert(DMAC + 0x100 + ch * 8, 0);
++                                }
++                            }
++                            0xa0 | 0xa2 => {
++                                let ch = (insn >> 24) as usize;
++                                b.events.push(Go(ch, b.regs[&(DMAC + 0xd0c)]));
++                                let state = if b.fault == Some(ch) { 15 } else { 7 };
++                                b.regs.insert(DMAC + 0x100 + ch * 8, state);
++                            }
++                            _ => panic!("unexpected instruction {insn:#x}"),
++                        }
++                    }
++                    (hw::I2S1, 0x20) => {
++                        assert_eq!(v, 3);
++                        b.events.push(Clear);
++                        b.regs
++                            .insert(hw::I2S1 + 0x20, if b.rx_busy { 2 } else { 0 });
++                    }
++                    (hw::I2S1, 0x1c) if v != 0 => {
++                        assert_eq!(v, 3);
++                        assert_eq!(b.regs[&(hw::I2S1 + 0x10)] & REQUESTS, REQUESTS);
++                        b.events.push(Start);
++                    }
++                    _ => {}
++                }
++            });
++        }
++    }
++}
++
++mod i2c {
++    use super::*;
++    pub struct Timings {
++        pub bus_hz: u64,
++        pub scl_rise_ns: u64,
++        pub scl_fall_ns: u64,
++    }
++    pub struct I2c;
++    impl I2c {
++        pub fn new(_: &str, _: usize) -> Result<Self, String> {
++            Ok(Self)
++        }
++        pub fn set_timings(&self, _: u64, _: &Timings) {}
++        pub fn read_reg(&self, _: u8, r: u8) -> Result<u8, String> {
++            Ok(board(|b| *b.codec.get(&r).unwrap_or(&0)))
++        }
++        pub fn write_reg(&self, _: u8, r: u8, v: u8) -> Result<(), String> {
++            board(|b| {
++                if b.no_codec {
++                    return Err("missing codec".into());
++                }
++                if r == 0x27 {
++                    b.events.push(Capture);
++                    if b.mic_error {
++                        return Err("microphone setup".into());
++                    }
++                }
++                b.codec.insert(r, v);
++                Ok(())
++            })
++        }
++    }
++}
++
++fn prepare() {
++    board(|b| {
++        b.regs.insert(0xff76_0080, 50); // GPLL 1.2 GHz
++        b.regs.insert(0xff76_008c, 1 << 8);
++        b.regs.insert(hw::I2S1 + 0x10, REQUESTS);
++        b.regs.insert(hw::I2S1 + 0x1c, 3);
++        b.regs.insert(DMAC + 0x100, 7);
++        b.regs.insert(DMAC + 0x108, 7);
++    })
++}
++
++fn run(tx: &mut [u8], rx: &mut [u8], recording: bool) -> Result<(), String> {
++    let hw = hw::Hw::new()?;
++    let playback = pl330::Pl330::new(DMAC, 0)?;
++    let capture = pl330::Pl330::new(DMAC, 1)?;
++    restart::restart(
++        &hw,
++        restart::Channel {
++            dma: &playback,
++            program: 0x1000,
++            ring: tx,
++        },
++        Some(restart::Channel {
++            dma: &capture,
++            program: 0x2000,
++            ring: rx,
++        }),
++        recording,
++    )
++}
++
++#[test]
++fn active_capture_restores_only_after_both_channels_are_ready() {
++    prepare();
++    let (mut tx, mut rx) = ([1; 64], [2; 64]);
++    run(&mut tx, &mut rx, true).unwrap();
++    assert_eq!(tx, [0; 64]);
++    assert_eq!(rx, [0; 64]);
++    board(|b| {
++        assert_eq!(
++            b.events,
++            [
++                Kill(0),
++                Kill(1),
++                Clear,
++                Go(0, 0x1000),
++                Go(1, 0x2000),
++                Capture,
++                Start
++            ]
++        )
++    });
++}
++
++#[test]
++fn failed_kill_keeps_both_buffers_untouched_and_retry_succeeds() {
++    prepare();
++    board(|b| b.stuck = Some(1));
++    let (mut tx, mut rx) = ([1; 64], [2; 64]);
++    assert!(run(&mut tx, &mut rx, false)
++        .unwrap_err()
++        .contains("does not stop"));
++    assert_eq!(tx, [1; 64]);
++    assert_eq!(rx, [2; 64]);
++    board(|b| {
++        assert_eq!(b.events, [Kill(0), Kill(1)]);
++        b.stuck = None;
++        b.events.clear();
++    });
++    run(&mut tx, &mut rx, false).unwrap();
++    board(|b| {
++        assert_eq!(
++            b.events,
++            [Kill(1), Clear, Go(0, 0x1000), Go(1, 0x2000), Start]
++        )
++    });
++}
++
++#[test]
++fn rx_clear_timeout_starts_neither_channel() {
++    prepare();
++    board(|b| b.rx_busy = true);
++    assert!(run(&mut [0; 64], &mut [0; 64], false)
++        .unwrap_err()
++        .contains("FIFO clear"));
++    board(|b| assert_eq!(b.events, [Kill(0), Kill(1), Clear]));
++}
++
++#[test]
++fn capture_fault_quiesces_playback() {
++    prepare();
++    board(|b| b.fault = Some(1));
++    assert!(run(&mut [0; 64], &mut [0; 64], true)
++        .unwrap_err()
++        .contains("fault on start"));
++    board(|b| {
++        assert_eq!(
++            b.events,
++            [
++                Kill(0),
++                Kill(1),
++                Clear,
++                Go(0, 0x1000),
++                Go(1, 0x2000),
++                Kill(1),
++                Kill(0)
++            ]
++        )
++    });
++}
++
++#[test]
++fn failed_codec_init_does_not_restart_dma() {
++    prepare();
++    board(|b| b.no_codec = true);
++    assert!(run(&mut [0; 64], &mut [0; 64], false)
++        .unwrap_err()
++        .contains("missing codec"));
++    board(|b| assert_eq!(b.events, [Kill(0), Kill(1)]));
++}
++
++#[test]
++fn microphone_error_disables_capture_and_stops_both_programs() {
++    prepare();
++    board(|b| b.mic_error = true);
++    assert!(run(&mut [0; 64], &mut [0; 64], true)
++        .unwrap_err()
++        .contains("microphone setup"));
++    board(|b| {
++        assert_eq!(
++            b.events,
++            [
++                Kill(0),
++                Kill(1),
++                Clear,
++                Go(0, 0x1000),
++                Go(1, 0x2000),
++                Capture,
++                Kill(0),
++                Kill(1)
++            ]
++        );
++        assert_eq!(b.codec[&0x0a] & 0x40, 0x40);
++    });
++}

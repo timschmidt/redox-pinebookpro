@@ -1,6 +1,6 @@
 {
   "base": "9aa20b1a39cdbc55b7db23a798ef16e97ea1a198",
-  "tree": "7f9ed75c8c97dc639ab0141951e249222673586c",
+  "tree": "27a816a1ced95c42bf39f0eff950e7155b3bf0aa",
   "patches": [
     {
       "file": "001-hwd-only-start-pcid-when-the-device-tree-has-an-ecam-pci-host.patch",
@@ -2348,6 +2348,12 @@
       "file": "386-wifi-resume.patch",
       "source": [
         "e4d6a2afe1e8baa69d1931d45f103f1f2066cc0e"
+      ]
+    },
+    {
+      "file": "387-audio-resume.patch",
+      "source": [
+        "a58dc4369398a75b177490a554e65d3171e8dad6"
       ]
     }
   ]

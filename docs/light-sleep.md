@@ -72,6 +72,22 @@ scripts/test-redox-qemu.py --image "$work/inhibit.img" --cpus 6 \
     --park-test --inhibit-test --output "$work/inhibit-test"
 ```
 
+## Audio
+
+`rk3399-audiod` checks the generation on scheme requests and timer
+events. Pending blocking PCM writes and reads wait for recovery through
+the usual Redox scheme readiness mechanism. Closing the last microphone
+handle defers any required codec access until the device is available.
+
+The driver reapplies clocks and pins, disables both I²S DMA request lines,
+stops both PL330 channels, resets the codec and clears both FIFOs before
+reusing the original buffers. Recording resumes on the internal microphone
+only if it was in use. A failed stop leaves both buffers allocated and
+untouched. The register tests in `scripts/test-bringup.sh` cover a stuck
+channel, a receive FIFO timeout, codec and microphone errors and a
+fault after playback starts. These tests do not exercise physical I²S
+timing or the analogue path.
+
 ## Wi-Fi
 
 `rk3399-wifid` can receive an SDIO interrupt or a request on either
