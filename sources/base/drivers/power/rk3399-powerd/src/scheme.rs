@@ -315,6 +315,9 @@ impl Hw {
             Err(std::io::Error::from_raw_os_error(EBUSY))
         };
         drop(armed);
+        if let Some(typec) = self.typec.as_mut() {
+            typec.resume();
+        }
         if result.is_ok() {
             crate::note_resume();
             if let Some(display) = self.display.as_ref() {

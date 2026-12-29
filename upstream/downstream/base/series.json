@@ -1,6 +1,6 @@
 {
   "base": "9aa20b1a39cdbc55b7db23a798ef16e97ea1a198",
-  "tree": "cb6f8d3a42fa3e7cd397a720ba1b29f7aed629c4",
+  "tree": "d96df72c4b3352f7c998a9d46d341bc2b58b25bd",
   "patches": [
     {
       "file": "001-hwd-only-start-pcid-when-the-device-tree-has-an-ecam-pci-host.patch",
@@ -1844,6 +1844,12 @@
       "file": "302-pmu-power-key-wake.patch",
       "source": [
         "ae279e9a4275271f47b0f01b727cf3fc5167f113"
+      ]
+    },
+    {
+      "file": "303-typec-resume.patch",
+      "source": [
+        "dccb4f46fac1dcd1f42c5d2ffdeb45d391b4913b"
       ]
     }
   ]

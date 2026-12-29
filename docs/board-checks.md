@@ -93,6 +93,11 @@ rustc --edition=2021 --test tests/rk3399_wake.rs -o /tmp/pbp-wake
    [suspend limitations](../README.md#current-state-verified-on-hardware).
    Even `mem edge` can leave the board asleep. Record the power key
    response and `/scheme/sys/resume_count` before and after any cycle.
+   If resume works, leave the Ethernet adapter attached for a cycle.
+   Check that `/scheme/power/typec` reports the correct orientation
+   and `vbus_out=1` again, then verify a transfer. In a separate cycle
+   replace the adapter with a charger during sleep. Check that the
+   laptop keeps `vbus_out=0` and recognises the external supply.
 
 ## Checks on the updated image
 
@@ -112,6 +117,12 @@ bootloader banner, eight in READ and nine in STOP. The host regression
 reproduces a deadline race. Only a comparable board soak can establish
 the effect on disconnects. Exercise the built-in audio codec as well,
 since its daemon shares the I²C implementation.
+
+Run `scripts/test-powerd.sh` for the I²C, wake and USB-C host regressions.
+The FUSB302 simulation checks both CC lines, retaining the pull-downs
+for an attached charger, loss of chip state, an I²C timeout and rejecting
+a source or accessory in place of a sink. After any suspend attempt
+the daemon checks the controller again before it can supply VBUS.
 
 ## Remaining development
 

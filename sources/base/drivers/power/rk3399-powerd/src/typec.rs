@@ -64,6 +64,8 @@ const POLL_TICKS: u32 = 5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum State {
+    /// Output off, the controller must be configured before reading TOGSS.
+    Recovering,
     /// Toggling between source and sink, nothing attached.
     Toggling,
     /// Supplying VBUS to a sink on CC1 (false) or CC2 (true).
@@ -92,17 +94,26 @@ impl TypeC {
             return Err(format!("unexpected FUSB302 device id {device_id:#04x}"));
         }
         let gpio = Mmio::map(GPIO1_BASE, 0x100, true)?;
-        let mut this = Self { i2c, gpio, state: State::Toggling, ticks: 0, rejects: 0, device_id };
+        let mut this = Self { i2c, gpio, state: State::Recovering, ticks: 0, rejects: 0, device_id };
         this.vbus(false);
-        this.w(RESET, 0x01)?; // software reset: registers to defaults
-        this.w(POWER, 0x07)?; // bandgap, receiver, measure block
-        this.w(CONTROL0, 0x24)?; // default USB current, interrupts masked (polled)
-        this.w(MASK, 0xff)?;
-        this.w(MASKA, 0xff)?;
-        this.w(MASKB, 0x01)?;
-        this.start_toggling()?;
+        this.configure()?;
         info!("USB-C: FUSB302 (id {device_id:#04x}) toggling between source and sink");
         Ok(this)
+    }
+
+    fn configure(&mut self) -> Result<(), String> {
+        self.state = State::Recovering;
+        self.w(RESET, 0x01)?; // software reset: registers to defaults
+        self.w(POWER, 0x07)?; // bandgap, receiver, measure block
+        self.w(CONTROL0, 0x24)?; // default USB current, interrupts masked (polled)
+        self.w(MASK, 0xff)?;
+        self.w(MASKA, 0xff)?;
+        self.w(MASKB, 0x01)?;
+        self.start_toggling()
+    }
+
+    fn sink_switches(cc2: bool) -> u8 {
+        SW0_PDWN1 | SW0_PDWN2 | if cc2 { SW0_MEAS_CC2 } else { SW0_MEAS_CC1 }
     }
 
     fn w(&self, reg: u8, val: u8) -> Result<(), String> {
@@ -153,12 +164,17 @@ impl TypeC {
         if let Err(err) = self.poll() {
             warn!("USB-C: {err}; VBUS off, restarting detection");
             self.vbus(false);
-            let _ = self.start_toggling();
+            // A failed reset or toggle write must not leave us polling
+            // a stale attachment, possibly with the controller powered off.
+            self.state = State::Recovering;
         }
     }
 
     fn poll(&mut self) -> Result<(), String> {
         match self.state {
+            // Keep persistent I²C faults from resetting the chip on every poll.
+            State::Recovering if self.ticks % (10 * POLL_TICKS) != 0 => Ok(()),
+            State::Recovering => self.configure(),
             State::Toggling => {
                 if self.rejects > 3 && self.ticks % (POLL_TICKS * 20) != 0 {
                     return Ok(());
@@ -169,8 +185,7 @@ impl TypeC {
                     5 | 6 => {
                         let cc2 = togss == 6;
                         self.w(CONTROL2, 0x00)?;
-                        let meas = if cc2 { SW0_MEAS_CC2 } else { SW0_MEAS_CC1 };
-                        self.w(SWITCHES0, SW0_PDWN1 | SW0_PDWN2 | meas)?;
+                        self.w(SWITCHES0, Self::sink_switches(cc2))?;
                         info!("USB-C: power source attached (CC{})", if cc2 { 2 } else { 1 });
                         self.state = State::Sink { cc2, missing: 0 };
                         self.rejects = 0;
@@ -239,6 +254,7 @@ impl TypeC {
     pub fn replug(&mut self) -> Result<(), String> {
         info!("USB-C: replug requested, port off for 1 s");
         self.vbus(false);
+        self.state = State::Recovering;
         self.w(CONTROL2, 0x00)?;
         self.w(SWITCHES0, 0x00)?;
         sleep(Duration::from_secs(1));
@@ -254,9 +270,30 @@ impl TypeC {
         self.vbus(false);
     }
 
+    /// Resume after stop(), including a failed suspend. A charger that
+    /// stayed attached should keep seeing Rd. Otherwise negotiate the role
+    /// from scratch: the partner may have changed while we were asleep.
+    pub fn resume(&mut self) {
+        self.vbus(false);
+        self.rejects = 0;
+        if let State::Sink { cc2, .. } = self.state {
+            if self.r(POWER) == Ok(0x07)
+                && self.r(SWITCHES0) == Ok(Self::sink_switches(cc2))
+                && self.r(STATUS0).is_ok_and(|s| s & STATUS0_VBUSOK != 0)
+            {
+                self.state = State::Sink { cc2, missing: 0 };
+                return;
+            }
+        }
+        if let Err(err) = self.configure() {
+            warn!("USB-C resume: {err}, retrying with VBUS off");
+        }
+    }
+
     pub fn text(&self) -> String {
         let mut s = String::new();
         let state = match self.state {
+            State::Recovering => "restarting detection".to_string(),
             State::Toggling => "nothing attached".to_string(),
             State::Source { cc2 } => format!("device attached (CC{}), supplying VBUS", if cc2 { 2 } else { 1 }),
             State::Sink { cc2, .. } => format!("power source attached (CC{})", if cc2 { 2 } else { 1 }),
