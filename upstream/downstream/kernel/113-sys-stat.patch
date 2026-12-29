@@ -1,0 +1,84 @@
+diff --git a/src/scheme/sys/mod.rs b/src/scheme/sys/mod.rs
+index a3c24c68ade0403a8c6e9dc7fa458c66223a44e9..c1163ec0f29a51f34a19637661af1d3c329228f9 100644
+--- a/src/scheme/sys/mod.rs
++++ b/src/scheme/sys/mod.rs
+@@ -75,6 +75,28 @@ impl Kind {
+             Wr(_) => Err(Error::new(EISDIR)),
+         }
+     }
++
++    fn size(
++        &self,
++        data_lock: &RwLock<L1, Option<Vec<u8>>>,
++        token: &mut CleanLockToken,
++    ) -> Result<u64> {
++        if matches!(self, Kind::Wr(_)) {
++            return Ok(0);
++        }
++        let is_data_none = data_lock.read(token.token()).is_none();
++        if is_data_none {
++            let new_data = self.generate_data(token)?;
++            let mut data_guard = data_lock.write(token.token());
++            if data_guard.is_none() {
++                *data_guard = Some(new_data);
++            }
++        }
++        let data_guard = data_lock.read(token.token());
++        let data = data_guard.as_ref().ok_or(Error::new(EIO))?;
++
++        Ok(data.len() as u64)
++    }
+ }
+ 
+ /// System information scheme
+@@ -189,21 +211,7 @@ impl KernelScheme for SysScheme {
+                 Handle::SchemeRoot => return Err(Error::new(EBADF)),
+             }
+         };
+-        if matches!(kind, Kind::Wr(_)) {
+-            return Ok(0);
+-        }
+-        let is_data_none = data_lock.read(token.token()).is_none();
+-        if is_data_none {
+-            let new_data = kind.generate_data(token)?;
+-            let mut data_guard = data_lock.write(token.token());
+-            if data_guard.is_none() {
+-                *data_guard = Some(new_data);
+-            }
+-        }
+-        let data_guard = data_lock.read(token.token());
+-        let data = data_guard.as_ref().ok_or(Error::new(EIO))?;
+-
+-        Ok(data.len() as u64)
++        kind.size(&data_lock, token)
+     }
+ 
+     fn close(&self, id: usize, token: &mut CleanLockToken) -> Result<()> {
+@@ -327,22 +335,13 @@ impl KernelScheme for SysScheme {
+             }
+         };
+         let stat = if let Some((kind, data_lock)) = stat_base {
+-            let is_data_none = data_lock.read(token.token()).is_none();
+-            if is_data_none {
+-                let new_data = kind.generate_data(token)?;
+-                let mut data_guard = data_lock.write(token.token());
+-                if data_guard.is_none() {
+-                    *data_guard = Some(new_data);
+-                }
+-            }
+-            let data_guard = data_lock.read(token.token());
+-            let data = data_guard.as_ref().ok_or(Error::new(EIO))?;
+-            let size = match kind {
+-                Kind::Rd(_) | Kind::Live(_) => data.len() as u64,
+-                Kind::Wr(_) => 0,
++            let size = kind.size(&data_lock, token)?;
++            let permissions = match kind {
++                Kind::Wr(_) => 0o200,
++                Kind::Rd(_) | Kind::Live(_) => 0o444,
+             };
+             Stat {
+-                st_mode: 0o666 | MODE_FILE,
++                st_mode: permissions | MODE_FILE,
+                 st_uid: 0,
+                 st_gid: 0,
+                 st_size: size,

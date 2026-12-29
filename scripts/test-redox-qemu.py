@@ -515,9 +515,11 @@ def boot(args, *, change=None):
                         if args.irq_test:
                             prefix = f"port-check-irq --qemu-v{args.gic_version} && ".encode()
                         if args.freeze_test:
+                            controls = (b"test -f /scheme/sys/freeze && test -f /scheme/sys/suspend && "
+                                        b"test -f /scheme/sys/trial_ok && test -s /scheme/sys/resume_count && ")
                             timer = b"printf 'timeout=1' | cat > /scheme/sys/freeze && "
                             early_wake = b"printf 'timeout=5 wake-spi=287' | cat > /scheme/sys/freeze && "
-                            prefix = (timer + early_wake + timer
+                            prefix = (controls + timer + early_wake + timer
                                       + b"printf '%s_%s\\n' PBP RESUMES && cat /scheme/sys/resume_count && ")
                         if slot_probe:
                             prefix = slot_probe.command()

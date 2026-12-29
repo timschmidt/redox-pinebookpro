@@ -117,6 +117,7 @@ Base `8f0e965e99856fc6215294663fa1a9d1018a7eb2`. [Replay manifest](series.json).
 | [110](110-park-ipi-admission.patch) | Close admission on a missed CPU park request (Codex) | 1200bccb7 |
 | [111](111-late-cpu-off.patch) | Restart CPUs that finish powering down during error recovery (Codex) | 2c58ec48a |
 | [112](112-timed-light-sleep.patch) | Wait in WFI with a bounded timer and optional SPI wake (Codex) | a15bd4853 |
+| [113](113-sys-stat.patch) | Support metadata lookups on write-only sys files (Codex) | 40bf6b046 |
 
 ### Review note for 100
 
@@ -297,3 +298,16 @@ The system does not quiesce DMA or userspace before parking. Keep
 this opt-in and short. Energy use, actual board wake and a wedged
 firmware call are outside the coverage of this test. An older kernel
 can enter deep sleep on unknown sys/suspend input, hence sys/freeze.
+
+### Review note for 113
+
+On a Pinebook Pro, test -e failed on an existing control that root
+could write. The same problem affects update_time_offset and kstop
+on other architectures. The change leaves reads and access control
+alone and keeps lazy snapshots for readable files.
+
+On AArch64, verify as root that stat /scheme/sys/kstop succeeds with
+mode 0200 and size zero. Do not write to it. An automated test on this
+port checks three other write-only resources and a live counter before
+timed sleep. It failed before the patch and passed on both GIC versions
+with six virtual CPUs.
