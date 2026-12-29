@@ -1,0 +1,132 @@
+diff --git a/src/context/arch/aarch64.rs b/src/context/arch/aarch64.rs
+index 97a56efa180621a3c243b9ecf0e6ef930ac024ae..f8884ab74e3627cdeca602a535d0ddc0bb22dfad 100644
+--- a/src/context/arch/aarch64.rs
++++ b/src/context/arch/aarch64.rs
+@@ -10,6 +10,7 @@ use syscall::{EnvRegisters, Result};
+ 
+ // 512 bytes for registers, extra bytes for fpcr and fpsr
+ pub const KFX_ALIGN: usize = 16;
++const _: () = assert!(size_of::<FloatRegisters>() <= crate::arch::KFX_SIZE);
+ 
+ #[derive(Clone, Debug)]
+ pub struct Context {
+@@ -19,7 +20,6 @@ pub struct Context {
+     pub(crate) tpidrro_el0: usize, /* Pointer to TLS (read-only) region for this Context   */
+     spsr_el1: usize,
+     esr_el1: usize,
+-    fx_loadable: bool,
+     sp: usize,  /* Stack Pointer (x31)                                  */
+     lr: usize,  /* Link Register (x30)                                  */
+     fp: usize,  /* Frame pointer Register (x29)                         */
+@@ -52,7 +52,6 @@ impl Context {
+             tpidrro_el0: 0,
+             spsr_el1: 0,
+             esr_el1: 0,
+-            fx_loadable: false,
+             sp: 0,
+             lr: 0,
+             fp: 0,
+@@ -139,18 +138,10 @@ impl Context {
+ 
+ impl super::Context {
+     pub fn get_fx_regs(&self) -> FloatRegisters {
+-        if !self.arch.fx_loadable {
+-            panic!("TODO: make get_fx_regs always work");
+-        }
+-
+         unsafe { ptr::read(self.kfx.as_ptr() as *const FloatRegisters) }
+     }
+ 
+     pub fn set_fx_regs(&mut self, new: FloatRegisters) {
+-        if !self.arch.fx_loadable {
+-            panic!("TODO: make set_fx_regs always work");
+-        }
+-
+         unsafe {
+             ptr::write(self.kfx.as_mut_ptr() as *mut FloatRegisters, new);
+         }
+@@ -208,10 +199,13 @@ pub unsafe fn empty_cr3() -> rmm::PhysicalAddress {
+     }
+ }
+ 
+-#[target_feature(enable = "neon")]
+-unsafe extern "C" fn fp_save(float_regs: &mut FloatRegisters) {
++// The kernel uses the soft-float ABI. Enable the instructions only in
++// the assembler, keeping compiler-generated code out of the FP registers.
++unsafe fn fp_save(float_regs: &mut FloatRegisters) {
+     unsafe {
+         core::arch::asm!(
++        ".arch_extension fp",
++        ".arch_extension simd",
+         "stp q0, q1, [{3}, {0} + 16 * 0]",
+         "stp q2, q3, [{3}, {0} + 16 * 2]",
+         "stp q4, q5, [{3}, {0} + 16 * 4]",
+@@ -229,23 +223,24 @@ unsafe extern "C" fn fp_save(float_regs: &mut FloatRegisters) {
+         "stp q28, q29, [{3}, {0} + 16 * 28]",
+         "stp q30, q31, [{3}, {0} + 16 * 30]",
+         "mrs x9, fpcr",
+-        "add {3}, {3}, {1}",
+-        "str w9, [{3}]",
++        "str w9, [{3}, {1}]",
+         "mrs x9, fpsr",
+-        "str w9, [{3}, {2} - {1}]",
++        "str w9, [{3}, {2}]",
+         const offset_of!(FloatRegisters, fp_simd_regs),
+         const offset_of!(FloatRegisters, fpcr),
+         const offset_of!(FloatRegisters, fpsr),
+-        inout(reg) float_regs => _,
+-        lateout("x9") _,
++        in(reg) float_regs,
++        out("x9") _,
++        options(nostack, preserves_flags),
+         );
+     }
+ }
+ 
+-#[target_feature(enable = "neon")]
+-unsafe extern "C" fn fp_load(float_regs: &mut FloatRegisters) {
++unsafe fn fp_load(float_regs: &FloatRegisters) {
+     unsafe {
+         core::arch::asm!(
++        ".arch_extension fp",
++        ".arch_extension simd",
+         "ldp q0, q1, [{3}, {0} + 16 * 0]",
+         "ldp q2, q3, [{3}, {0} + 16 * 2]",
+         "ldp q4, q5, [{3}, {0} + 16 * 4]",
+@@ -262,16 +257,16 @@ unsafe extern "C" fn fp_load(float_regs: &mut FloatRegisters) {
+         "ldp q26, q27, [{3}, {0} + 16 * 26]",
+         "ldp q28, q29, [{3}, {0} + 16 * 28]",
+         "ldp q30, q31, [{3}, {0} + 16 * 30]",
+-        "add {3}, {3}, {1}",
+-        "ldr w9, [{3}]",
++        "ldr w9, [{3}, {1}]",
+         "msr fpcr, x9",
+-        "ldr w9, [{3}, {2} - {1}]",
++        "ldr w9, [{3}, {2}]",
+         "msr fpsr, x9",
+         const offset_of!(FloatRegisters, fp_simd_regs),
+         const offset_of!(FloatRegisters, fpcr),
+         const offset_of!(FloatRegisters, fpsr),
+-        inout(reg) float_regs => _,
+-        lateout("x9") _,
++        in(reg) float_regs,
++        out("x9") _,
++        options(nostack, preserves_flags),
+         );
+     }
+ }
+@@ -280,11 +275,9 @@ pub unsafe fn switch_to(prev: &mut super::Context, next: &mut super::Context) {
+     unsafe {
+         fp_save(&mut *(prev.kfx.as_mut_ptr() as *mut FloatRegisters));
+ 
+-        prev.arch.fx_loadable = true;
+-
+-        if next.arch.fx_loadable {
+-            fp_load(&mut *(next.kfx.as_mut_ptr() as *mut FloatRegisters));
+-        }
++        // Context::new zeroes kfx, so even a thread's first switch
++        // receives its own FP state, including any pre-start writes.
++        fp_load(&*(next.kfx.as_ptr() as *const FloatRegisters));
+ 
+         PercpuBlock::current()
+             .new_addrsp_tmp

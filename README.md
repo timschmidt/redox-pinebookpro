@@ -175,6 +175,24 @@ The added tests locate code in the main executable using
 program captures a backtrace and unwinds through a caught panic on
 two threads. The diagnostic copy is for the emulator only.
 
+To check the context switch itself, use Clang and LLD on the host
+after the image check. This builds a separate, static assembly probe
+and reads it back from a copy of the disk.
+
+```sh
+python3 scripts/prepare-yield-probe-image.py \
+    --image redox/build/aarch64/minimal/harddrive.img --output .build/yield
+python3 scripts/test-redox-qemu.py --cpus 6 --yield-probe \
+    --firmware /usr/share/edk2/aarch64/QEMU_EFI.silent.fd \
+    --image .build/yield/redox-yield-probe.img --output .build/qemu-yield
+```
+
+The probe checks the integer registers and stack, both 64-bit halves
+of each of the 32 SIMD registers, FPCR and FPSR across 1,000 yields.
+It checks NZCV separately with timer interrupts enabled. Its deliberate
+`BRK 0x600d` signals success. Exception codes `0xbad0` through `0xbad7`
+identify the failed check in [the assembly](tests/aarch64-yield-probe.S).
+
 ## Source layout and updates
 
 See [patch staging](upstream/README.md) for component histories and upstream eligibility.

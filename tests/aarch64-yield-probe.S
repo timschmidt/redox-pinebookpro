@@ -1,7 +1,7 @@
 /* Run against the real Redox syscall/interrupt return path without libc.
  * BRK 0x600d means 1000 yields and an IRQ-preemptible NZCV loop passed.
- * BRK 0xbad0..4 identifies return value, scratch GPR, preserved GPR,
- * NZCV, or stack corruption. These deliberate traps are diagnostic only.
+ * BRK 0xbad0..7 identifies return value, scratch GPR, preserved GPR,
+ * NZCV, stack, SIMD, FPCR, or FPSR corruption. These traps are diagnostic only.
  */
 .text
 .global _start
@@ -15,6 +15,18 @@ _start:
     mov x22, #0x9876
     mov x23, #0xabcd
     mov x30, #0x4321
+    // Give each half of each SIMD register its own value. This is a
+    // syscall boundary, so even caller-saved registers must survive.
+    .irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+        mov x12, #(0x100 + \n)
+        mov v\n\().d[0], x12
+        mov x12, #(0x200 + \n)
+        mov v\n\().d[1], x12
+    .endr
+    mov x12, #0x400000
+    msr fpcr, x12
+    mov x12, #0x10
+    msr fpsr, x12
 yield_loop:
     mov x8, #158
     mov x0, #-1
@@ -63,6 +75,20 @@ yield_loop:
     ldr x11, [sp, #8]
     cmp x11, x21
     b.ne bad_stack
+    .irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+        mov x12, v\n\().d[0]
+        cmp x12, #(0x100 + \n)
+        b.ne bad_simd
+        mov x12, v\n\().d[1]
+        cmp x12, #(0x200 + \n)
+        b.ne bad_simd
+    .endr
+    mrs x12, fpcr
+    cmp x12, #0x400000
+    b.ne bad_fpcr
+    mrs x12, fpsr
+    cmp x12, #0x10
+    b.ne bad_fpsr
     sub x19, x19, #1
     cbnz x19, yield_loop
 
@@ -92,3 +118,9 @@ bad_flags:
     brk #0xbad3
 bad_stack:
     brk #0xbad4
+bad_simd:
+    brk #0xbad5
+bad_fpcr:
+    brk #0xbad6
+bad_fpsr:
+    brk #0xbad7

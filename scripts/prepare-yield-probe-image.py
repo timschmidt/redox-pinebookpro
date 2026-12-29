@@ -56,7 +56,7 @@ def main():
         "base_image": str(image), "base_image_sha256": sha256(image),
         "probe_sha256": sha256(probe), "image_sha256": sha256(target),
         "source_sha256": sha256(ROOT / "tests/aarch64-yield-probe.S"),
-        "success": "deliberate BRK 0x600d after 1000 yields and timed NZCV loop",
+        "success": "BRK 0x600d after 1000 yields checking GPRs, SIMD, FPCR, FPSR and a timed NZCV loop",
         "scope": "syscall/register diagnostic; does not verify libc or a usable port",
     }, indent=2) + "\n")
     print(f"Prepared {target}; use test-redox-qemu.py --yield-probe --image {target}")

@@ -108,6 +108,7 @@ Base `8f0e965e99856fc6215294663fa1a9d1018a7eb2`. [Replay manifest](series.json).
 | [101](101-gicv2-driver-completion.patch) | Complete GICv2 user interrupts locally (Codex) | 0728882fc |
 | [102](102-psci-boot-mpidr.patch) | Restart suspended CPUs at their firmware MPIDRs (Codex) | 57879d012 |
 | [103](103-guard-suspend-requests.patch) | Require explicit sleep and test CPU parking independently (Codex) | 530f4522e |
+| [104](104-soft-float-context.patch) | Keep the soft-float ABI while switching AArch64 FP state (Codex) | c97447bf6 |
 
 ### Review note for 100
 
@@ -155,3 +156,17 @@ suspend. On QEMU virt with the companion MPIDR fix both GIC versions
 completed two rounds with five of five secondary CPUs restarted and
 resume_count still zero. The kernel request parser includes host tests.
 This checks the CPU path only. Device wake needs a board test.
+
+### Review note for 104
+
+Please review the compiler boundary around FP save and restore.
+Assembler-local FP and SIMD instructions keep generated code on the
+kernel's soft-float ABI. The existing zeroed context buffer provides
+valid initial FP state and removes the pre-start inspection panics.
+
+The target-feature ABI warnings disappeared. In the generated code,
+FPCR and FPSR use offsets 516 and 512. A static userspace probe checked
+both halves of Q0 through Q31 and nonzero FPCR/FPSR across 1,000 yields.
+It reached BRK 0x600d on six-CPU GICv3 DT and GICv2 ACPI guests. The old
+kernel also passed the yield probe. It tests preservation on return,
+not initial state before a thread runs.
