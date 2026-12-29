@@ -38,9 +38,11 @@ def compare(actual, expected, name):
     return digest
 
 
-def check(redox, image, offsets, tool, full=False):
+def check(redox, image, offsets, tool, profile):
     paths = dict(FILES)
-    if full:
+    if profile in ("desktop", "full"):
+        paths["orbutils"] = ["usr/bin/launcher", "usr/bin/wifi-picker", "usr/bin/camera"]
+    if profile == "full":
         paths["profiled"] = ["usr/bin/profiled"]
     hashes = {}
     with tempfile.TemporaryDirectory() as tmp:
@@ -135,7 +137,7 @@ def main():
     table = json.loads(subprocess.check_output(["sfdisk", "--json", image]))["partitiontable"]
     offsets = partitions(table, image.stat().st_size)
     tool = image_tool()
-    hashes = check(redox, image, offsets, tool, args.profile == "full")
+    hashes = check(redox, image, offsets, tool, args.profile)
     if args.runtime_copy:
         prepare_runtime(redox, image, offsets["REDOX"], tool, args.runtime_copy)
     if args.irq_copy:

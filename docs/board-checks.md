@@ -202,6 +202,25 @@ does not program a battery profile or control charging. Host tests
 replay both sets of samples. The initial readings came from the older
 daemon in B. The A trial used the updated reporting logic.
 
+### Orbital battery display
+
+Both graphical profiles build the launcher from the same pinned
+Orbutils source. The normal user's login namespace includes `power`
+for status reads. The daemon checks for root before accepting writes.
+The launcher polls `/scheme/power/battery` every five seconds on one
+worker. An unprofiled gauge shows voltage instead of a percentage.
+The taskbar highlights high voltage, a gauge alert or at most 10%
+remaining. A failed read or 15 seconds without a fresh reading replaces
+the previous measurement with `Battery ?`. Systems that have never
+reported a battery show no indicator.
+
+Run `scripts/test-powerd.sh` to exercise the parser and stale readings.
+The QEMU desktop without a power scheme showed no battery label. On the
+board compare the displayed value with `cat /scheme/power/battery`
+from the user account once the power issue has been resolved. Use the
+recorded inputs for warning tests. Do not try to recreate a high
+voltage condition on hardware.
+
 ## Power-key wake
 
 On December 29 the live DT identified an active-low power key on

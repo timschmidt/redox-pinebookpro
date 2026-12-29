@@ -279,7 +279,8 @@ The Pinebook Pro uses the device-tree path.
 
 With Cargo, `sfdisk` and mtools installed, compare the image's EFI loader,
 kernel, initfs, libc, shared libgcc, filesystem server, package manager, slot tool, board drivers and audio
-service with the staged recipe outputs. This reads the original disk
+service with the staged recipe outputs. The graphical profiles also
+check the launcher, Wi-Fi picker and camera. This reads the original disk
 image without mounting it. Omit `--runtime-copy` for just the comparison.
 The optional copy needs an unused path and enough space for another image.
 

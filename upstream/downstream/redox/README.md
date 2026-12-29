@@ -147,6 +147,7 @@ Base `f71658dfca2b978bee55a4c19d95ab926a948c21`. [Replay manifest](series.json).
 | [140](140-application-locks.patch) | Retain the tested lci, perg and rusty-checkers dependencies (Codex) | dd39a5125 |
 | [141](141-rust-demo-locks.patch) | Lock the remaining Rust examples in the full system (Codex) | f52d1af20 |
 | [142](142-shared-cxx-unwind.patch) | Use the cross toolchain unwinder in every Pinebook Pro profile (Codex) | b7bbf3fae |
+| [143](143-launcher-battery.patch) | Display power scheme measurements without blocking Orbital (Codex) | b6527f54c |
 
 ### Review note for 119
 
@@ -413,3 +414,17 @@ source recipe as full. Both rebuilt disks passed the exception and
 destructor test with six CPUs in QEMU. When a refreshed binary passes
 this test the profile overrides can be reconsidered. Board testing of
 the C++ probe is outstanding.
+
+### Review note for 143
+
+The launcher can consume the read-only status exposed by the board
+power daemon without importing hardware-specific code. Please review
+the scheme field names, the warning display and the new login scheme
+entry. A single worker samples every five seconds and a stalled read
+cannot start more workers.
+
+To review the UI in isolation, apply battery.patch to the pinned
+Orbutils after the Wi-Fi changes. Its Rust tests cover unprofiled
+gauges, high voltage, unavailable measurements and stale data. The
+desktop cross-build and a graphical QEMU login passed. QEMU has no
+gauge. Visual verification of physical readings is still pending.

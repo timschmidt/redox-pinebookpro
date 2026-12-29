@@ -10,7 +10,8 @@ rev = "380995d3e29453dbc6e8a30b39fccf085b07f6ee"
 # camera.patch: the Camera app for /scheme/camera (uvcd).
 # utmp.patch: orblogin writes login records (who, w, last) for graphical
 # sessions, on the line "orbital".
-patches = ["wifi.patch", "camera.patch", "utmp.patch"]
+# battery.patch: optional taskbar status from /scheme/power/battery.
+patches = ["wifi.patch", "camera.patch", "utmp.patch", "battery.patch"]
 
 [build]
 template = "custom"

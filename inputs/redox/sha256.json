@@ -107,8 +107,6 @@
   "pkg/aarch64-unknown-redox/orbital.toml": "2ff9df5146e3fa676f7aaaf94224e03d623accaf932825e1f7420d3a9231b48b",
   "pkg/aarch64-unknown-redox/orbterm.pkgar": "e08f8130e3de62369716b1704f54f508ca661d6b2d6712e940a38e03ed146026",
   "pkg/aarch64-unknown-redox/orbterm.toml": "7c810feea8f4262cfa44941ba889dc48b2d58bf90b1551a10b1f2b992c3ffec0",
-  "pkg/aarch64-unknown-redox/orbutils.pkgar": "a6d4b575a8d796eed8183143d6659d67cf7c39d0ff16531b681371ffc5e3fc05",
-  "pkg/aarch64-unknown-redox/orbutils.toml": "69aae689b1d3443479ddacb8fa58b7c056c6086c3e5c3c66fd364b407ebe79e5",
   "pkg/aarch64-unknown-redox/patch.pkgar": "0362125d212b4f9f7a5da69856e9db69993022ba38b58484d0009683d501370d",
   "pkg/aarch64-unknown-redox/patch.toml": "438b4afc86711525c86b23f0719aaf030981bde5b030ba27ac9dc81baea39dc3",
   "pkg/aarch64-unknown-redox/patchelf.pkgar": "18dc301bb8a90a32dbbf988869f728d66df42a974ddabc2ca5665e011720e184",

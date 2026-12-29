@@ -1,6 +1,6 @@
 {
   "base": "f71658dfca2b978bee55a4c19d95ab926a948c21",
-  "tree": "d8e68d946ed62a6850fd328d525c62f2d7db34c6",
+  "tree": "f6b4720eb72a26657a7b391d33621c1330b9e2ec",
   "patches": [
     {
       "file": "001-src-cook-script-rs.patch",
@@ -1011,6 +1011,12 @@
       "file": "142-shared-cxx-unwind.patch",
       "source": [
         "b7bbf3fae27fe9d8abae2a39e91271ef78e4da82"
+      ]
+    },
+    {
+      "file": "143-launcher-battery.patch",
+      "source": [
+        "b6527f54c7385dd6fc43268c1b69c2962ee25bea"
       ]
     }
   ]

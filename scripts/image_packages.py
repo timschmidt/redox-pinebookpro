@@ -23,7 +23,7 @@ class RecipeFiles:
         self.scratch = scratch
 
     def directory(self, recipe):
-        category = "libs" if recipe == "libgcc" else "core"
+        category = {"libgcc": "libs", "orbutils": "gui"}.get(recipe, "core")
         return self.redox / "recipes" / category / recipe / "target" / self.target
 
     def file(self, recipe, relative):

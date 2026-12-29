@@ -70,6 +70,8 @@ schemes = [
   "media*",
   # Wi-Fi status and network choice (rk3399-wifid; the taskbar's picker)
   "wifi",
+  # Launcher battery status. rk3399-powerd requires root for all writes.
+  "power",
   # Webcams (uvcd: camera, or camera1... when the name is taken)
   "camera*",
   # GPU render node (rk3399-gpud; Mesa Panfrost through EGL)

@@ -1,0 +1,226 @@
+diff --git a/launcher/src/battery.rs b/launcher/src/battery.rs
+new file mode 100644
+index 0000000..8b6184f
+--- /dev/null
++++ b/launcher/src/battery.rs
+@@ -0,0 +1,154 @@
++//! Optional /scheme/power/battery status for the taskbar.
++use std::sync::mpsc::{self, Receiver};
++use std::time::{Duration, Instant};
++
++const INTERVAL: Duration = Duration::from_secs(5);
++
++#[derive(Debug, PartialEq)]
++pub struct Label {
++    pub text: String,
++    pub warning: bool,
++}
++
++fn parse(report: &str) -> Option<Label> {
++    let field = |name: &str| {
++        report
++            .lines()
++            .filter_map(|line| line.split_once('='))
++            .find(|(key, _)| *key == name)
++            .map(|(_, value)| value)
++    };
++    let number = |name| field(name)?.parse::<u32>().ok();
++    let voltage = number("voltage_uv").filter(|&v| v > 0);
++    let high = field("error") == Some("voltage above design maximum")
++        || voltage
++            .zip(number("voltage_max_design_uv"))
++            .is_some_and(|(v, max)| v > max);
++    let alert = field("alert") == Some("1");
++    // The raw gauge_soc can stay at 100 on an uncalibrated gauge.
++    // Only the scheme's validated capacity is suitable for display.
++    let capacity = number("capacity").filter(|&n| {
++        n <= 100 && !high && field("error").is_none() && field("profile_loaded") != Some("0")
++    });
++    let value = if let Some(percent) = capacity {
++        format!("{percent}%")
++    } else if let Some(uv) = voltage {
++        format!("{:.2} V", f64::from(uv) / 1_000_000.0)
++    } else if high || alert {
++        "?".to_owned()
++    } else {
++        return None;
++    };
++    let prefix = if high {
++        "Battery high voltage"
++    } else if alert {
++        "Battery alert"
++    } else {
++        "Battery"
++    };
++    Some(Label {
++        text: format!("{prefix} {value}"),
++        warning: high || alert || capacity.is_some_and(|n| n <= 10),
++    })
++}
++
++pub struct Monitor {
++    updates: Receiver<(Instant, Option<Label>)>,
++    last: Option<(Instant, Label)>,
++}
++
++impl Monitor {
++    pub fn new() -> Self {
++        // A stalled driver must neither block the event loop nor cause
++        // additional readers to accumulate.
++        let (tx, updates) = mpsc::sync_channel(1);
++        let _ = std::thread::Builder::new()
++            .name("battery".into())
++            .spawn(move || loop {
++                let at = Instant::now();
++                let label = std::fs::read_to_string("/scheme/power/battery")
++                    .ok()
++                    .and_then(|report| parse(&report));
++                if tx.send((at, label)).is_err() {
++                    return;
++                }
++                std::thread::sleep(INTERVAL);
++            });
++        Self {
++            updates,
++            last: None,
++        }
++    }
++
++    pub fn poll(&mut self) -> Option<&Label> {
++        let mut failed = false;
++        if let Ok((at, label)) = self.updates.try_recv() {
++            if let Some(label) = label {
++                self.last = Some((at, label));
++            } else {
++                failed = true;
++            }
++        }
++        // Machines without a power scheme or gauge get no extra UI.
++        let (at, label) = self.last.as_mut()?;
++        if failed || at.elapsed() >= INTERVAL * 3 {
++            label.text = "Battery ?".into();
++            label.warning = true;
++        }
++        Some(label)
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn unprofiled_voltage_and_design_warning() {
++        let data = "profile_loaded=0\ncapacity=100\ngauge_soc=100\nalert=0\nvoltage_max_design_uv=4350000\n";
++        let normal = parse(&format!("{data}voltage_uv=4301720")).unwrap();
++        assert_eq!(normal.text, "Battery 4.30 V");
++        assert!(!normal.warning);
++        let high = parse(&format!("{data}voltage_uv=4902570")).unwrap();
++        assert_eq!(high.text, "Battery high voltage 4.90 V");
++        assert!(high.warning);
++        assert!(
++            parse("capacity=100\nerror=voltage above design maximum")
++                .unwrap()
++                .warning
++        );
++    }
++
++    #[test]
++    fn percentage_and_alert() {
++        assert_eq!(
++            parse("capacity=65\nstatus=unknown").unwrap().text,
++            "Battery 65%"
++        );
++        assert!(parse("alert=1\ncapacity=42").unwrap().warning);
++        assert!(parse("capacity=0").unwrap().warning);
++        assert!(parse("status=unknown\nerror=no fuel gauge").is_none());
++        assert!(parse("capacity=255\ngauge_soc=100").is_none());
++        assert!(parse("capacity=unknown\nvoltage_uv=bad").is_none());
++    }
++
++    #[test]
++    fn failed_and_stale_reads_do_not_display_an_old_charge() {
++        let (tx, updates) = mpsc::sync_channel(1);
++        let mut monitor = Monitor {
++            updates,
++            last: None,
++        };
++        let now = Instant::now();
++        tx.send((now, None)).unwrap();
++        assert!(monitor.poll().is_none());
++        tx.send((now - INTERVAL * 4, parse("capacity=71"))).unwrap();
++        assert_eq!(monitor.poll().unwrap().text, "Battery ?");
++        tx.send((now, parse("capacity=52"))).unwrap();
++        assert_eq!(monitor.poll().unwrap().text, "Battery 52%");
++        tx.send((now, None)).unwrap();
++        assert_eq!(monitor.poll().unwrap().text, "Battery ?");
++        tx.send((now, parse("capacity=51"))).unwrap();
++        assert_eq!(monitor.poll().unwrap().text, "Battery 51%");
++    }
++}
+diff --git a/launcher/src/main.rs b/launcher/src/main.rs
+index 51710cb..7bb1f68 100644
+--- a/launcher/src/main.rs
++++ b/launcher/src/main.rs
+@@ -26,8 +26,9 @@ use orbfont::Font;
+
+ use package::{IconSource, Package};
+ use theme::{BAR_COLOR, BAR_HIGHLIGHT_COLOR, TEXT_COLOR, TEXT_HIGHLIGHT_COLOR};
+
++mod battery;
+ mod package;
+ mod theme;
+
+ static SCALE: AtomicIsize = AtomicIsize::new(1);
+@@ -278,8 +279,9 @@ struct Bar {
+     window: Window,
+     selected: i32,
+     selected_window: Window,
+     time: String,
++    battery: battery::Monitor,
+     /// Wi-Fi link from /scheme/wifi (None without a Wi-Fi driver).
+     wifi: Option<WifiStatus>,
+     /// Left edge of the Wi-Fi icon on the bar, or -1 when not shown.
+     wifi_x: i32,
+@@ -474,8 +476,9 @@ impl Bar {
+                 ],
+             )
+             .expect("launcher: failed to open selected window"),
+             time: String::new(),
++            battery: battery::Monitor::new(),
+             wifi: read_wifi_status().flatten(),
+             wifi_x: -1,
+             wifi_hover: false,
+         }
+@@ -632,15 +635,31 @@ impl Bar {
+             x += image.width() as i32;
+             i += 1;
+         }
+
++        let left = x;
+         let text = self.font.render(&self.time, (font_size() * 2) as f32);
+         x = self.width as i32 - text.width() as i32 - 8;
+         y = (icon_size() - text.height() as i32) / 2;
+         text.draw(&mut self.window, x, y, TEXT_HIGHLIGHT_COLOR);
+
+         self.draw_wifi(x - 8);
+
++        if let Some(label) = self.battery.poll() {
++            let right = if self.wifi_x >= 0 { self.wifi_x } else { x };
++            let text = self.font.render(&label.text, font_size() as f32);
++            let bx = right - text.width() as i32 - 12;
++            if bx >= left + 8 {
++                let color = if label.warning {
++                    Color::rgb(0xff, 0xa2, 0x72)
++                } else {
++                    TEXT_COLOR
++                };
++                let by = (icon_size() - text.height() as i32) / 2;
++                text.draw(&mut self.window, bx, by, color);
++            }
++        }
++
+         self.window.sync();
+     }
+
+     fn start_window(&mut self, category_opt: Option<&String>) -> Option<String> {
