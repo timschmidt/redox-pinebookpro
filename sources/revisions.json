@@ -1,8 +1,8 @@
 {
   "base": {
     "branch": "pinebookpro",
-    "revision": "bd99e5cd213ca92950f70d20dcdc96ddf1ff064b",
-    "tree": "dc8868d61740f93eb3c6febb18098ef6298cef8c"
+    "revision": "bfb472964df5d3c2b23a7d9b67a2a279f34a547f",
+    "tree": "b18c4486adb235aa081d0990d32868582db97e13"
   },
   "bootloader": {
     "branch": "pinebookpro",

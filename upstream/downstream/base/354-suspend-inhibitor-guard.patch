@@ -1,0 +1,105 @@
+diff --git a/drivers/common/src/resume.rs b/drivers/common/src/resume.rs
+index cda25876edc3020209322f32f4e21e31c1321839..cbad81711b01d440ae1b944819b67087ba6c3d29 100644
+--- a/drivers/common/src/resume.rs
++++ b/drivers/common/src/resume.rs
+@@ -7,8 +7,9 @@
+ //! whether a suspend happened since the last check (one `pread`).
+ 
+ use std::fs::File;
+-use std::io;
++use std::io::{self, Write};
+ use std::os::unix::fs::FileExt;
++use std::sync::Arc;
+ 
+ pub struct ResumeWatch {
+     file: File,
+@@ -52,10 +53,89 @@ impl ResumeWatch {
+     }
+ }
+ 
++/// Open before entering the null namespace. Use a separate file for
++/// each independently active driver or queue. Older kernels have no
++/// inhibitor file, so retain generation checks on every kernel.
++pub struct SuspendLock(Option<Arc<File>>);
++
++#[must_use = "dropping the guard permits suspend again"]
++pub struct SuspendGuard(Option<Arc<File>>);
++
++fn command(mut file: &File, bytes: &[u8]) -> io::Result<()> {
++    loop {
++        match file.write(bytes) {
++            Ok(n) if n == bytes.len() => return Ok(()),
++            Ok(_) => return Err(io::ErrorKind::WriteZero.into()),
++            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
++            Err(e) => return Err(e),
++        }
++    }
++}
++
++impl SuspendLock {
++    pub fn open() -> io::Result<Self> {
++        Self::open_path("/scheme/sys/suspend_inhibit")
++    }
++
++    fn open_path(path: &str) -> io::Result<Self> {
++        match File::options().write(true).open(path) {
++            Ok(file) => Ok(Self(Some(Arc::new(file)))),
++            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self(None)),
++            Err(e) => Err(e),
++        }
++    }
++
++    pub fn supported(&self) -> bool {
++        self.0.is_some()
++    }
++
++    /// Acquire before reading resume_count, and retain through the last
++    /// device access. The kernel never waits for drivers. If parking is
++    /// already underway, allow its caller to finish and release the gate.
++    pub fn hold(&self) -> io::Result<SuspendGuard> {
++        if let Some(file) = &self.0 {
++            let mut attempts = 0;
++            loop {
++                match command(file, b"hold") {
++                    Err(e) if e.kind() == io::ErrorKind::ResourceBusy && attempts < 1000 => {
++                        attempts += 1;
++                        std::thread::sleep(std::time::Duration::from_millis(1));
++                    }
++                    result => {
++                        result?;
++                        break;
++                    }
++                }
++            }
++        }
++        Ok(SuspendGuard(self.0.clone()))
++    }
++}
++
++impl Drop for SuspendGuard {
++    fn drop(&mut self) {
++        if let Some(file) = &self.0 {
++            if let Err(e) = command(file, b"release") {
++                // Do not panic on an error path. Last close also releases.
++                let _ = writeln!(io::stderr(), "failed to release suspend inhibitor: {e}");
++            }
++        }
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn only_a_missing_control_means_a_legacy_kernel() {
++        let lock = SuspendLock::open_path("/dev/null/missing").err().unwrap();
++        assert_ne!(lock.kind(), io::ErrorKind::NotFound);
++        let lock = SuspendLock::open_path("/scheme/sys/nonexistent-inhibitor-test").unwrap();
++        assert!(!lock.supported());
++        drop(lock.hold().unwrap());
++    }
++
+     #[test]
+     fn an_unreadable_count_does_not_acknowledge_a_resume() {
+         let path = std::env::temp_dir().join(format!("resume-watch-{}", std::process::id()));

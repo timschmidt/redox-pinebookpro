@@ -2,6 +2,10 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 
+#[allow(dead_code)]
+#[path = "../sources/base/drivers/common/src/resume.rs"]
+mod resume;
+
 const CONTROL: &str = "/scheme/sys/suspend_inhibit";
 const EBUSY: i32 = 16;
 const EINVAL: i32 = 22;
@@ -27,6 +31,16 @@ fn main() -> io::Result<()> {
     assert_eq!(std::env::args().nth(1).as_deref(), Some("--qemu"));
     let counter = || fs::read_to_string("/scheme/sys/resume_count").unwrap();
     let before = counter();
+    let lock = resume::SuspendLock::open()?;
+    assert!(lock.supported());
+    let guard = lock.hold()?;
+    blocked();
+    assert_eq!(lock.hold().err().unwrap().raw_os_error(), Some(EINVAL));
+    drop(guard);
+    let guard = lock.hold()?;
+    drop(lock);
+    blocked();
+    drop(guard);
     let a = open(CONTROL);
     let b = open(CONTROL);
     for invalid in [&b"release"[..], b"hold\n", b"mem", &[b'x'; 300]] {

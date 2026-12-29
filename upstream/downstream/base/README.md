@@ -358,6 +358,7 @@ Base `9aa20b1a39cdbc55b7db23a798ef16e97ea1a198`. [Replay manifest](series.json).
 | [351](351-resume-watch-errors.patch) | Expose failed reads of the kernel resume counter (Codex) | c4969e2ea |
 | [352](352-mmc-resume-recheck.patch) | Only resume MMC transfers after verified recovery (Codex) | 151feb110 |
 | [353](353-sd-recover-card.patch) | Resume the DesignWare SD host and handle card exchanges (Codex) | bd99e5cd2 |
+| [354](354-suspend-inhibitor-guard.patch) | A driver guard for short operations that cannot span suspend (Codex) | bfb472964 |
 
 ### Review note for 298
 
@@ -934,3 +935,7 @@ Review the failure paths after PHY power loss, particularly a failed timing setu
 ### Review note for 353
 
 Please review the read-only DiskScheme accessor and stale-handle behavior during an exchange without a visible detect transition. The register model checks that no writes reach a swapped card. An attended resume with an idle test card remains necessary.
+
+### Review note for 354
+
+Pair with the AArch64 sys/suspend_inhibit change. The control is optional for older kernels. Review the retry window for EBUSY and error handling on drop. The host tests cover missing controls and the QEMU test exercises the driver guard with the new kernel.
