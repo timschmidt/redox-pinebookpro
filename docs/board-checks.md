@@ -42,9 +42,26 @@ or terminal output reached the serial log. SSH was off. See the
 On December 29 the installed image reported AC online, 100% charge
 and 4,815,950 to 4,873,290 µV across four readings. The CW2015
 reported version 0x70, mode 0x00 and config 0x18. The profile flag
-was clear. These are **gauge readings**. The presence of a battery,
-the bypass wiring and actual cell voltage cannot be determined
-from this remote check.
+was clear. The owner reported an unmodified machine on the 5 V barrel
+supply. With that supply disconnected the same boot stayed reachable
+over Wi-Fi. These are **gauge readings**. Actual cell voltage has not
+been independently measured.
+
+| Supply | Reported voltage (µV) | GPIO4_D0 | Reported capacity |
+| --- | ---: | --- | --- |
+| Barrel adapter | 4,815,950–4,873,290 | Low | 100% |
+| Disconnected, 09:28 UTC | 4,145,255 | Low on subsequent reads | 100% |
+| Disconnected, 09:29 UTC | 4,140,070 | Low | 100% |
+| Disconnected, 09:30 UTC | 4,130,615 | Low | 100% |
+
+USB-C reported no attachment or VBUS. With the barrel supply disconnected,
+`GPIO4_SWPORTA_DDR` was `0x0c000000`, `GPIO4_EXT_PORTA` was `0x048f3f0f`
+then `0x049f3f06`, `GRF_GPIO4D_IOMUX` was zero and `GRF_GPIO4D_P` was
+`0xaa89`. Pin 24 was a GPIO input with pull-up as specified by the
+[device tree](https://github.com/torvalds/linux/blob/666539eecdf4db623f5e3c3e55cf9f2dfad24aa4/arch/arm64/boot/dts/rockchip/rk3399-pinebook-pro.dts#L793-L796).
+The pin was low both at boot and after unplugging. The scheme's
+`online=1` follows this active-low signal. Do not rely on it to decide
+whether external power is available for an update.
 
 The driver uses the CW2015's 305 µV per step, consistent with the
 [Linux gauge driver](https://github.com/torvalds/linux/blob/master/drivers/power/supply/cw2015_battery.c#L285-L308).
@@ -53,13 +70,19 @@ specifies a maximum design voltage of 4,350,000 µV. The updated driver
 resolves the gauge's `monitored-battery` phandle and uses the original
 board value when older Pinebook Pro firmware lacks the link.
 
-`/scheme/power/battery` now includes `profile_loaded` and the design
-maximum when known. Above that maximum it reports unknown capacity
-and status, keeps the measured voltage and alert, and discards the
-cached charge estimate. It does not program a battery profile or
-control charging. Host tests replayed the first sample and verified
-the linked maximum in the pinned DTB. The physical laptop still
-runs the previous daemon.
+The [V2.1 schematic, pages 11–12](https://files.pine64.org/doc/PinebookPro/pinebookpro_schematic_v21a_20220419.pdf#page=11)
+shows the gauge's CELL pin connected through R89 to VCC_BAT+.
+[PINE64's charging notes](https://pine64.org/documentation/Pinebook_Pro/_full/)
+describe hardware charge control. Investigate the unexpectedly high
+reading independently before resuming charging.
+
+`/scheme/power/battery` now includes the raw `gauge_soc` byte,
+`profile_loaded` and the design maximum when known. Above that maximum
+or with no profile flag it reports unknown capacity and status, keeps
+the measured voltage and alert, and discards the cached estimate. It
+does not program a battery profile or control charging. Host tests
+replay both sets of samples. The physical readings above came from the
+previous daemon.
 
 ## Power-key wake
 
@@ -131,8 +154,8 @@ elapsed time has been established on the board.
 
 1. Verify the power setup first. [PINE64's hardware guide](https://pine64.org/documentation/Pinebook_Pro/Guides/Caring/)
    requires the battery to be disconnected when the bypass is in use.
-   Confirm whether a battery is fitted and investigate the high reading
-   before testing on battery power. Save any open work.
+   Check the actual battery voltage and DC detection with qualified
+   help before further charging or high-load testing. Save any open work.
    Check the UART return path with a known-good
    debug cable. Keep the USB Wi-Fi hotspot active. A working return
    path is particularly useful for early boot and suspend diagnostics.

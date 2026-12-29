@@ -1,0 +1,38 @@
+diff --git a/drivers/power/rk3399-powerd/src/cw2015.rs b/drivers/power/rk3399-powerd/src/cw2015.rs
+index 4c9990a9e1cdc83f3f2e61275962b7384dec03c7..d630032ecde9c55c918bc7308a082737e3d3d1d7 100644
+--- a/drivers/power/rk3399-powerd/src/cw2015.rs
++++ b/drivers/power/rk3399-powerd/src/cw2015.rs
+@@ -128,12 +128,17 @@ impl BatteryStatus {
+             self.above_design = true;
+         } else {
+             self.above_design = false;
+-            // The gauge can report 255 for a while after waking. Keep
+-            // the last valid value only while voltage remains plausible.
+-            if r.soc <= 100 {
++            // A reset can lose the configured cell profile. Raw SOC can
++            // remain at 100 on battery power with the update flag clear.
++            // Never carry a cached percentage across a profile loss.
++            if !r.profile_loaded {
++                self.last_soc = None;
++                self.invalid_soc = false;
++            } else if r.soc <= 100 {
+                 self.last_soc = Some(r.soc);
+                 self.invalid_soc = false;
+             } else if !self.invalid_soc {
++                // The gauge can report 255 for a while after waking.
+                 warn!("CW2015 reports invalid SoC {}%", r.soc);
+                 self.invalid_soc = true;
+             }
+@@ -153,9 +158,10 @@ impl BatteryStatus {
+             text.push_str(&format!("time_to_empty_min={}\n", r.rrt_min));
+         }
+         text.push_str(&format!(
+-            "alert={}\nprofile_loaded={}\n",
++            "alert={}\nprofile_loaded={}\ngauge_soc={}\n",
+             u8::from(r.alert),
+-            u8::from(r.profile_loaded)
++            u8::from(r.profile_loaded),
++            r.soc
+         ));
+         if let Some(limit) = max_design_uv {
+             text.push_str(&format!("voltage_max_design_uv={limit}\n"));

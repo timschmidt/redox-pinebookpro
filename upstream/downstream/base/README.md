@@ -330,6 +330,7 @@ Base `9aa20b1a39cdbc55b7db23a798ef16e97ea1a198`. [Replay manifest](series.json).
 | [323](323-pci-enumeration.patch) | Tolerate missing PCI configuration responses (Codex) | 527496ec8 |
 | [324](324-pcie-guard.patch) | Guard the full RK3399 configuration scan (Codex) | 814124675 |
 | [325](325-pcie-board.patch) | Check RK3399 PCIe device-tree resources (Codex) | 97fac7454 |
+| [326](326-cw2015-soc.patch) | Separate raw state of charge from trusted capacity (Codex) | a2be9ff89 |
 
 ### Review note for 298
 
@@ -701,3 +702,14 @@ The host tests use both the Linux and U-Boot Pinebook Pro trees and
 synthetic negative cases. The AArch64 build and QEMU NVMe boot passed.
 QEMU exercises the generic PCI path. Physical link training with these
 changes still needs a supervised board run.
+
+### Review note for 326
+
+Please check whether other CW2015 boards can rely on the capacity
+estimate with the profile flag clear. The power scheme now reports
+unknown status, keeps the voltage and exposes the raw gauge byte.
+
+Replayed the measurements with the adapter removed, including the
+case where GPIO4_D0 remained low. The original report said full.
+The updated driver passes the host tests and cross-build. Actual
+cell voltage and the persistent DC indication need separate checks.

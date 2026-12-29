@@ -1,6 +1,6 @@
 {
   "base": "9aa20b1a39cdbc55b7db23a798ef16e97ea1a198",
-  "tree": "4072f53b99e27b4fc6c6545af5af764bc5fadaf7",
+  "tree": "bdd4c5de2599d09614dcea5cec552f8904026920",
   "patches": [
     {
       "file": "001-hwd-only-start-pcid-when-the-device-tree-has-an-ecam-pci-host.patch",
@@ -1982,6 +1982,12 @@
       "file": "325-pcie-board.patch",
       "source": [
         "97fac745485c9aea501bb6aa1c87d8fea11cff95"
+      ]
+    },
+    {
+      "file": "326-cw2015-soc.patch",
+      "source": [
+        "a2be9ff89763aa05a31c33354098e19ed265d378"
       ]
     }
   ]

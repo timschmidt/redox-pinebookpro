@@ -71,7 +71,8 @@ fn measured_high_voltage_overrides_full_charge_but_preserves_evidence() {
     for ac in [Some(true), Some(false), None] {
         let report = state.report(sample, ac, MAX);
         assert!(report.starts_with("capacity=unknown\nvoltage_uv=4815950\nstatus=unknown\n"));
-        assert!(report.contains("alert=1\nprofile_loaded=0\nvoltage_max_design_uv=4350000\n"));
+        assert!(report
+            .contains("alert=1\nprofile_loaded=0\ngauge_soc=100\nvoltage_max_design_uv=4350000\n"));
         assert!(report.contains("error=voltage above design maximum\n"));
         assert!(!report.contains("time_to_empty"));
     }
@@ -89,6 +90,40 @@ fn invalid_voltage_breaks_the_cached_capacity_chain() {
     let back = report(&mut state, 4_000_000, 82);
     assert!(back.contains("capacity=82\n") && back.contains("status=charging\n"));
     assert!(!back.contains("error="));
+}
+
+#[test]
+fn missing_profile_does_not_turn_dc_detect_into_a_full_charge() {
+    let mut state = BatteryStatus::default();
+    let previous = reading(4_140_000, 90);
+    assert!(state
+        .report(previous, Some(false), MAX)
+        .contains("capacity=90\n"));
+
+    // GPIO4_D0 stayed low with the barrel jack disconnected. The unprofiled
+    // gauge still indicated 100 percent with the voltage falling.
+    for (uv, ac) in [(4_145_255, true), (4_140_070, false), (4_130_615, true)] {
+        let r = Reading {
+            profile_loaded: false,
+            ..reading(uv, 100)
+        };
+        let text = state.report(r, Some(ac), MAX);
+        assert!(
+            text.starts_with(&format!(
+                "capacity=unknown\nvoltage_uv={uv}\nstatus=unknown\n"
+            )),
+            "{text}"
+        );
+        assert!(text.contains("profile_loaded=0\n"));
+        assert!(text.contains("gauge_soc=100\n"));
+        assert!(!text.contains("time_to_empty"));
+    }
+    // A transient 255 after a new profile loads cannot reuse pre-reset data.
+    let invalid = state.report(reading(4_100_000, 255), Some(false), MAX);
+    assert!(invalid.contains("capacity=unknown\n"));
+    assert!(state
+        .report(previous, Some(false), MAX)
+        .contains("capacity=90\n"));
 }
 
 #[test]
