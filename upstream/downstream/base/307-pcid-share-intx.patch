@@ -1,0 +1,27 @@
+diff --git a/drivers/pcid/src/driver_interface/mod.rs b/drivers/pcid/src/driver_interface/mod.rs
+index 8ab73d1e680e464817cbc984eee7663bd4ee04cf..03e308cc90a00db2b03c06ff36c40ef73559c4b4 100644
+--- a/drivers/pcid/src/driver_interface/mod.rs
++++ b/drivers/pcid/src/driver_interface/mod.rs
+@@ -46,7 +46,21 @@ impl LegacyInterruptLine {
+                     "unexpected number of IRQ description cells for phandle {phandle}: {cells}"
+                 ),
+             };
+-            File::create(path)
++            // Several PCI functions can route their level-triggered INTx
++            // pins to the same line. Older kernels only accept the plain
++            // (exclusive) phandle path.
++            File::options()
++                .read(true)
++                .write(true)
++                .create(true)
++                .open(format!("{path}/shared"))
++                .or_else(|err| {
++                    if err.kind() == std::io::ErrorKind::NotFound {
++                        File::create(path)
++                    } else {
++                        Err(err)
++                    }
++                })
+                 .unwrap_or_else(|err| panic!("{driver}: failed to open IRQ file: {err}"))
+         } else {
+             File::open(format!("/scheme/irq/{}", self.irq))

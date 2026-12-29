@@ -311,6 +311,7 @@ Base `9aa20b1a39cdbc55b7db23a798ef16e97ea1a198`. [Replay manifest](series.json).
 | [304](304-acpi-pci-route.patch) | Expose ACPI PCI root bus interrupt routing (Codex) | f6bb2ac15 |
 | [305](305-acpi-arm-pci-intx.patch) | Use ACPI interrupt routes for AArch64 PCI clients (Codex) | a3eda4eb8 |
 | [306](306-virtio-pci-intx.patch) | Use PCI INTx for virtio devices without MSI-X (Codex) | e281e4448 |
+| [307](307-pcid-share-intx.patch) | Allow PCI functions on the same level-triggered line (Codex) | 1c063d206 |
 
 ### Review note for 298
 
@@ -423,3 +424,16 @@ passed with DT/GICv3 and ACPI/GICv2. The latter used disk slot 7.
 This run used distinct interrupt lines. Sharing one line between
 PCI functions also needs IRQ scheme support. No x86 runtime or fsd
 mount test is included in this result.
+
+### Review note for 307
+
+Use the opt-in phandle interface from kernel patch 105. A PCI
+function may be routed to the same line as a different PCI slot.
+Drivers using INTx must return the IRQ count even if another
+function issued the interrupt.
+
+Under QEMU virt with six CPUs, the ACPI route for slots 1 and 5
+was GSI 36, shared by virtio-gpu and virtio-blk on GICv3. Slots
+2 and 6 shared GSI 37 for virtio-net and NVMe on GICv2. Verified
+display, DHCP, persistent root and a timed shell wakeup in each.
+Also tested DT on both controllers. No board hot-unplug test.

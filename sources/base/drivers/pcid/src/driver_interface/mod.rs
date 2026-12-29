@@ -46,7 +46,21 @@ impl LegacyInterruptLine {
                     "unexpected number of IRQ description cells for phandle {phandle}: {cells}"
                 ),
             };
-            File::create(path)
+            // Several PCI functions can route their level-triggered INTx
+            // pins to the same line. Older kernels only accept the plain
+            // (exclusive) phandle path.
+            File::options()
+                .read(true)
+                .write(true)
+                .create(true)
+                .open(format!("{path}/shared"))
+                .or_else(|err| {
+                    if err.kind() == std::io::ErrorKind::NotFound {
+                        File::create(path)
+                    } else {
+                        Err(err)
+                    }
+                })
                 .unwrap_or_else(|err| panic!("{driver}: failed to open IRQ file: {err}"))
         } else {
             File::open(format!("/scheme/irq/{}", self.irq))

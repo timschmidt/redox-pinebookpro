@@ -1,6 +1,6 @@
 {
   "base": "9aa20b1a39cdbc55b7db23a798ef16e97ea1a198",
-  "tree": "378eb35e84ed37efe78ea22e6005d230399e1217",
+  "tree": "af6971dac12a36fb0cfcf62896d4017333c065f0",
   "patches": [
     {
       "file": "001-hwd-only-start-pcid-when-the-device-tree-has-an-ecam-pci-host.patch",
@@ -1868,6 +1868,12 @@
       "file": "306-virtio-pci-intx.patch",
       "source": [
         "e281e4448323c7d334810064779040518289e1c4"
+      ]
+    },
+    {
+      "file": "307-pcid-share-intx.patch",
+      "source": [
+        "1c063d20672501a780e18fea29645f1faadc7f35"
       ]
     }
   ]

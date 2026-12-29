@@ -27,7 +27,7 @@ def park_verified(serial, cpus):
 
 
 def acpi_disk_gsi(serial, slot):
-    """Return the firmware route reported by the disk driver on QEMU virt."""
+    """Return the unambiguous firmware route for a PCI function on QEMU virt."""
     address = f"0000:00:{slot:02x}.0".encode()
     pattern = rb"ACPI: PCI " + re.escape(address) + rb" pin [1-4] uses GSI (\d+)\b"
     routes = {int(m) for m in re.findall(pattern, serial)}
@@ -36,6 +36,12 @@ def acpi_disk_gsi(serial, slot):
         if 32 <= gsi < 1020:
             return gsi
     return None
+
+
+def shared_peers(serial, disk_slot, slots):
+    gsi = acpi_disk_gsi(serial, disk_slot)
+    return [name for name, slot in slots.items() if slot != disk_slot and gsi is not None
+            and acpi_disk_gsi(serial, slot) == gsi]
 
 
 def virtio_failures(serial, slots):
@@ -87,6 +93,8 @@ def main():
                         help="require DHCP on a restricted user-mode virtio NIC")
     parser.add_argument("--virtio-gpu", action="store_true",
                         help="require the virtio GPU driver to report an active display")
+    parser.add_argument("--require-shared-intx", action="store_true",
+                        help="require ACPI to route a second device to the disk's interrupt")
     parser.add_argument("--cpus", type=int, default=1, help="requested and required online CPU count")
     debugger = parser.add_mutually_exclusive_group()
     debugger.add_argument("--gdb-port", type=int, help="optional GDB server on 127.0.0.1")
@@ -106,6 +114,8 @@ def main():
         parser.error("CPU count must be positive")
     if not 1 <= args.pci_slot <= 31:
         parser.error("--pci-slot must be between 1 and 31")
+    if args.require_shared_intx and (args.acpi != "on" or not (args.virtio_gpu or args.virtio_net)):
+        parser.error("--require-shared-intx needs --acpi on and a virtio GPU or NIC")
     if args.park_test and args.cpus < 2:
         parser.error("--park-test needs at least two CPUs")
     if args.gdb_port is not None and not 1 <= args.gdb_port <= 65535:
@@ -235,6 +245,9 @@ def main():
     limitations = boot_failures(data, args.yield_probe)
     limitations.extend(virtio_failures(clean, slots))
     disk_gsi = acpi_disk_gsi(clean, args.pci_slot)
+    peers = shared_peers(clean, args.pci_slot, slots)
+    if args.require_shared_intx and not peers:
+        limitations.append("No other active PCI device shares the disk's ACPI interrupt.")
     if args.acpi == "on":
         if b"using ACPI backend" not in clean or disk_gsi is None:
             limitations.append("Missing ACPI PCI interrupt route for the disk.")
@@ -267,6 +280,7 @@ def main():
         "pci_slot": args.pci_slot,
         "virtio_slots": slots,
         "acpi_disk_gsi": disk_gsi,
+        "acpi_disk_irq_peers": peers,
         "requested_cpus": args.cpus,
         "online_cpus": online_cpus,
         "ap_sgi_timer_self_tests": ap_self_tests,

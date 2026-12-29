@@ -13,6 +13,17 @@ selected_packages = recorder["selected_packages"]
 
 
 class BootReports(unittest.TestCase):
+    def test_shared_intx_needs_two_different_routes_to_the_same_line(self):
+        peers = runner["shared_peers"]
+        slots = dict(blk=5, gpu=1, net=2)
+        disk = b"ACPI: PCI 0000:00:05.0 pin 1 uses GSI 36\n"
+        gpu = b"ACPI: PCI 0000:00:01.0 pin 1 uses GSI 36\n"
+        nic = b"ACPI: PCI 0000:00:02.0 pin 1 uses GSI 37\n"
+        self.assertEqual(peers(gpu + nic + disk, 5, slots), ["gpu"])
+        for invalid in (b"", disk * 2, disk + nic, gpu + nic,
+                        disk + gpu + gpu.replace(b"36", b"37")):
+            self.assertEqual(peers(invalid, 5, slots), [])
+
     def test_virtio_requires_each_interrupt_and_live_devices(self):
         verify = runner["virtio_failures"]
         slots = dict(blk=7, net=2, gpu=1)

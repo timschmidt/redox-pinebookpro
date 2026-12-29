@@ -141,6 +141,14 @@ modules on split QEMU installations. The test passed on GICv3 with
 device-tree discovery, and on GICv2 with `--acpi on --pci-slot 7`.
 QEMU does not exercise RK3399 peripherals or verify graphical login.
 
+To test IRQ sharing, use `--acpi on --require-shared-intx --virtio-gpu
+--virtio-net` with `--disk virtio --pci-slot 5` (GPU and disk on GSI
+36) or `--disk nvme --pci-slot 6` (NIC and disk on GSI 37). The runner
+checks the two firmware routes as well as driver activity. PCI clients
+open `/scheme/irq/phandle-<controller>/<cells>/shared`. All participating
+drivers must acknowledge every interrupt, including those raised by
+another device. Without the suffix, the reservation remains exclusive.
+
 Add `--park-test` to run two CPU parking cycles on a fresh guest.
 The test calls PSCI CPU_OFF on each secondary CPU, restarts it with
 CPU_ON and checks the kernel log and a zero system resume count. The
