@@ -307,6 +307,8 @@ def main():
                        help="convert a private copy of a single-system board image and boot slot B")
     probe.add_argument("--install-test", type=Path, metavar="UPDATE.img",
                        help="install a separate fresh root on a private A/B copy and boot it")
+    parser.add_argument("--stage-first", action="store_true",
+                        help="use stage, verify and explicitly schedule the --install-test trial")
     parser.add_argument("--interrupt-copy", action="store_true",
                         help="interrupt --migration-test after the GPT change, then resume")
     scenario = parser.add_mutually_exclusive_group()
@@ -333,6 +335,8 @@ def main():
         parser.error("slot options need --slot-test")
     if args.interrupt_copy and not args.migration_test:
         parser.error("--interrupt-copy needs --migration-test")
+    if args.stage_first and not args.install_test:
+        parser.error("--stage-first needs --install-test")
     if (args.slot_rollback or args.migration_test or args.install_test) and (args.gdb_port or args.gdb_pipe):
         parser.error("Multi-boot checks run unattended and cannot use a debugger")
     if (args.slot_test or args.migration_test or args.install_test) and args.disk != "nvme":

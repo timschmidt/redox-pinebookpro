@@ -93,7 +93,7 @@ def change_and_boot(args, boot):
     args.output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=args.output) as tmp:
         if args.install_test:
-            change = Install(args.image, Path(tmp), args.install_test)
+            change = Install(args.image, Path(tmp), args.install_test, stage_first=args.stage_first)
         else:
             change = Migration(args.image, Path(tmp))
         first = copy.copy(args)

@@ -432,6 +432,11 @@ the ESP. A single older untagged disk still works. See
 `redox-slot` (base) manages it:
 
 - `redox-slot status`
+- `redox-slot stage IMAGE` replaces and verifies the inactive system
+  without changing the boot partition. It keeps the same paths as
+  `install`. After checking the result, schedule it separately with
+  `redox-slot try SLOT --tries 1`. Use the new subcommand with a
+  current manager. Older managers can ignore unknown install flags.
 - `redox-slot install IMAGE`: copies the RedoxFS in IMAGE (a RedoxFS
   image, or a disk image such as `harddrive.img`) into the slot that is
   not running, keeps `/home`, users, hostname, Wi-Fi networks and
@@ -439,7 +444,9 @@ the ESP. A single older untagged disk still works. See
   To prepare a small image on the host: cut partition 3 out of
   `harddrive.img`, `redoxfs-resize root.img min`, and truncate the file to
   just above the reported size. 1.2 GiB installs in about 2–3 minutes.
-- `redox-slot try SLOT [--tries N]`, `set-default SLOT`, `mark-good`
+- `redox-slot try SLOT [--tries N]`, `set-default SLOT`, `mark-good`.
+  Explicitly setting the default cancels a pending trial. Run `stage`,
+  `install` and `put` from the default slot with no pending trial.
 - `redox-slot compare SLOT FILE PATH` compares a regular file with an
   absolute path on the unmounted slot. For example, on B use
   `redox-slot compare a /usr/lib/boot/kernel /usr/lib/boot/kernel`.

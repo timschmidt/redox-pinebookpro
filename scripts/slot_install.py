@@ -40,7 +40,8 @@ class Install:
     label = "install"
     marker = "/home/user/slot-install-test"
 
-    def __init__(self, image, scratch, update):
+    def __init__(self, image, scratch, update, *, stage_first=False):
+        self.stage_first = stage_first
         self.report = metadata(image)
         slots = self.report["slots"]
         if slots["trial_attempts"]:
@@ -62,21 +63,33 @@ class Install:
 
     def command(self, slot):
         device = f"{nvme(slot)}p{self.number}"
+        install = f"redox-slot install {device} --tries 1 && "
+        schedule = ""
+        if self.stage_first:
+            install = f"redox-slot stage {device} && redox-slot status && "
+            schedule = f"redox-slot try {self.target} --tries 1 && "
         # Exercise the offline writer before replacing that filesystem.
         # The second compare reads the kept file from the fresh install.
         return (f"printf keepme > {self.marker} && "
                 f"redox-slot put {self.target} {self.marker} /slot-put-test && "
                 f"redox-slot compare {self.target} {self.marker} /slot-put-test && "
-                f"redox-slot install {device} --tries 1 && "
+                f"{install}"
                 f"redox-slot compare {self.target} {self.marker} {self.marker} && "
-                "redox-slot status && ").encode()
+                f"{schedule}redox-slot status && ").encode()
 
     def verify(self, args):
         log = (args.output / "serial.log").read_bytes().replace(b"\r", b"")
         if (log.count(f"verified /slot-put-test in slot {self.target}".encode()) != 2
                 or f"verified {self.marker} in slot {self.target}".encode() not in log):
             raise ValueError("Missing slot file readback before or after install")
-        if (f"redox-slot: slot {self.target} installed".encode() not in log
+        if self.stage_first:
+            message = f"redox-slot: slot {self.target} staged, boot selection unchanged".encode()
+            before = log.partition(message)[2].partition(f"verified {self.marker}".encode())[0]
+            if f"default: slot {self.default}\n".encode() not in before or b"next boot: trial" in before:
+                raise ValueError("Staging changed boot selection before the explicit try")
+        else:
+            message = f"redox-slot: slot {self.target} installed".encode()
+        if (message not in log
                 or f"default: slot {self.default}\n".encode() not in log
                 or f"next boot: trial of slot {self.target} (1 boots left)".encode() not in log):
             raise ValueError("Install did not leave the original root as the fallback")
@@ -110,7 +123,7 @@ class Install:
             if sha256(copied) != sha256(expected):
                 raise ValueError(f"Installed {name} differs from the update")
         result = dict(format=1, image_sha256=sha256(self.image), partitions=parts,
-                      update_sha256=self.update_sha,
+                      update_sha256=self.update_sha, stage_first=self.stage_first,
                       slots=dict(default=self.default.lower(), trial_attempts=1, disk_id=disk_id))
         self.image.with_name(self.image.name + ".json").write_text(json.dumps(result))
         return result

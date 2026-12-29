@@ -2,8 +2,8 @@
   "base": {
     "snapshot": "base",
     "base": "9aa20b1a39cdbc55b7db23a798ef16e97ea1a198",
-    "tip": "3377e954bbc0e4fb03c1ffddc592bc54d3d54f83",
-    "changes": 296,
+    "tip": "4be323398769185db537aa5ca198866ee737705d",
+    "changes": 297,
     "claude_trailers": 264,
     "group": "downstream"
   },

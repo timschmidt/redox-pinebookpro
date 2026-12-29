@@ -1,6 +1,6 @@
 {
   "base": "9aa20b1a39cdbc55b7db23a798ef16e97ea1a198",
-  "tree": "24313fc0f9aa18983efed255a3d987c206b4ce22",
+  "tree": "20e4d00622b7f08f7d36b2962214703739578595",
   "patches": [
     {
       "file": "001-hwd-only-start-pcid-when-the-device-tree-has-an-ecam-pci-host.patch",
@@ -2006,6 +2006,12 @@
       "file": "329-cpufreq-selector-retry.patch",
       "source": [
         "3377e954bbc0e4fb03c1ffddc592bc54d3d54f83"
+      ]
+    },
+    {
+      "file": "330-stage-slot.patch",
+      "source": [
+        "4be323398769185db537aa5ca198866ee737705d"
       ]
     }
   ]

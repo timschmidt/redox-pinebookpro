@@ -334,6 +334,7 @@ Base `9aa20b1a39cdbc55b7db23a798ef16e97ea1a198`. [Replay manifest](series.json).
 | [327](327-slot-readback.patch) | Compare regular files on an unmounted slot (Codex) | dbcbeb914 |
 | [328](328-slot-options.patch) | Reject unrecognised migration and install options (Codex) | b7c7c5a4c |
 | [329](329-cpufreq-selector-retry.patch) | Recover one transient RK3399 selector read timeout (Codex) | 3377e954b |
+| [330](330-stage-slot.patch) | Stage an A/B root without writing the boot partition (Codex) | 4be323398 |
 
 ### Review note for 298
 
@@ -750,3 +751,15 @@ The simulated register tests cover a timeout before and after writing,
 a persistent timeout, NAK, failed write, wrong readback and a later
 thermal limit. All passed and the AArch64 driver built. A longer board
 run is still needed.
+
+### Review note for 330
+
+This supports checking an update before putting it in the boot order.
+Stage is a command so an older tool rejects it. Install still schedules
+the trial after verifying the new root. Both require the default system
+and no pending trial, as does put.
+
+All 14 host tests passed. In separate AArch64 QEMU guests I ran
+install and stage followed by compare and try. The staged guest still
+reported the original default without a pending trial before try.
+Both guests booted their new root and confirmed it.

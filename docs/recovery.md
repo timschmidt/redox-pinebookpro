@@ -122,6 +122,9 @@ BootROM, DRAM initialization, TF-A, U-Boot or physical MMC work together.
   booting the trial. Inspect `install.json` and the `install` and `trial`
   subdirectories. Set `--default b` when assembling the A/B image to
   test installing A instead. Allow extra time for copying larger roots.
+  Repeat with `--stage-first` to use `redox-slot stage`, read back
+  the original default and absence of a trial, compare the marker,
+  then use a separate `redox-slot try` before the test reboot.
 * To exercise two disks, supply `--pci-slot 2 --peer-image OTHER.img` to
   any `--slot-test` command. Use an independent A/B image with its own
   manifest. The peer sorts first in Redox. The test verifies that the

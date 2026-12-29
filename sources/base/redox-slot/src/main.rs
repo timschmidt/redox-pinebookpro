@@ -47,6 +47,9 @@ commands:
                               until it is confirmed with mark-good
   set-default SLOT            boot SLOT from now on
   mark-good                   confirm the running trial slot as the default
+  stage IMAGE [--no-keep] [--keep-from DIR]
+                              replace and verify the inactive slot as below,
+                              leaving the boot partition unchanged
   install IMAGE [--tries N] [--no-keep] [--keep-from DIR]
                               put the system in IMAGE (a RedoxFS image or a
                               disk image with one) into the slot that is not
@@ -74,7 +77,7 @@ commands:
                               set (to 1, or to dry-run)
 
 DISK: the whole disk, e.g. /scheme/disk.emmc/0 (default: match the boot ESP).
-      install and mark-good require the running system's disk.";
+      stage, install, put and mark-good require the running system's disk.";
 
 /// Paths of the running system that `install` copies into the new slot.
 const KEEP: &[&str] = &[
@@ -155,7 +158,7 @@ fn run() {
         "set-default" => set_default(disk, rest),
         "mark-good" if rest.is_empty() => mark_good(disk),
         "status" | "mark-good" => Err(format!("{cmd} takes no arguments")),
-        "install" => install(disk, rest),
+        "stage" | "install" => install(disk, rest, cmd == "install"),
         "migrate" => migrate(disk, rest),
         "put" => put(disk, rest),
         "compare" => compare(disk, rest),
@@ -492,10 +495,9 @@ fn set_default(disk: Option<PathBuf>, args: &[String]) -> Result<()> {
     let sd = slot_disk(disk)?;
     let mut state = sd.state()?;
     state.default = slot;
-    if state.try_slot == Some(slot) {
-        state.try_slot = None;
-        state.tries = 0;
-    }
+    // Explicitly choosing a default also cancels an outstanding trial.
+    state.try_slot = None;
+    state.tries = 0;
     if state.failed == Some(slot) {
         state.failed = None;
     }
@@ -638,10 +640,23 @@ fn clone_into<D: redoxfs::Disk>(src: &mut FileSystem<D>, dst: Part, what: &str) 
     Ok(fs)
 }
 
-fn install(disk: Option<PathBuf>, args: &[String]) -> Result<()> {
-    let paths = operands(args, &["--keep-from", "--tries"], &["--no-keep"])?;
+/// Only replace a slot that is neither running nor selected for boot.
+/// In particular, a menu switch is not permission to erase the default.
+fn inactive(state: &SlotState, running: Slot) -> Result<Slot> {
+    if state.default != running {
+        return Err(format!("boot slot {} or make {running} the default before updating", state.default));
+    }
+    if state.try_slot.is_some() {
+        return Err(format!("pending trial: use set-default {running} to cancel it first"));
+    }
+    Ok(running.other())
+}
+
+fn install(disk: Option<PathBuf>, args: &[String], schedule: bool) -> Result<()> {
+    let options: &[&str] = if schedule { &["--keep-from", "--tries"] } else { &["--keep-from"] };
+    let paths = operands(args, options, &["--no-keep"])?;
     let &[image] = paths.as_slice() else {
-        return Err("install needs one image".into());
+        return Err("expected one image".into());
     };
     let keep_from = opt_value(args, "--keep-from")?;
     let tries = tries_arg(args)?;
@@ -650,12 +665,9 @@ fn install(disk: Option<PathBuf>, args: &[String]) -> Result<()> {
         return Err("--keep-from conflicts with --no-keep".into());
     }
     let running = running_slot().ok_or("not booted from a slot: cannot tell which one is free")?;
-    let target = running.other();
     let sd = running_disk(disk)?;
     let mut state = sd.state()?;
-    if trial_boot() && state.default != running {
-        return Err("confirm the trial before replacing the fallback slot".into());
-    }
+    let target = inactive(&state, running)?;
 
     let src = open_image(Path::new(image))?;
     let mut src_fs = pollster::block_on(FileSystem::open(src, None, None, false))
@@ -665,15 +677,6 @@ fn install(disk: Option<PathBuf>, args: &[String]) -> Result<()> {
         .open_part(target.partition(), true)
         .map_err(|e| format!("slot {target}: {e}"))?;
 
-    // From here on the target slot is unusable until the copy completes:
-    // never leave it as the default.
-    if state.default == target {
-        state.default = running;
-    }
-    state.try_slot = None;
-    state.tries = 0;
-    sd.store(&state)?;
-
     let mut fs = clone_into(&mut src_fs, dst, &format!("slot {target}"))?;
     drop(src_fs);
     if keep {
@@ -682,6 +685,13 @@ fn install(disk: Option<PathBuf>, args: &[String]) -> Result<()> {
     }
     verify_slot(fs, &format!("slot {target}"))?;
 
+    if sd.state()? != state {
+        return Err("boot selection changed during the update".into());
+    }
+    if !schedule {
+        say!("redox-slot: slot {target} staged, boot selection unchanged");
+        return Ok(());
+    }
     state.try_slot = Some(target);
     state.tries = tries;
     state.failed = None;
@@ -717,13 +727,14 @@ fn put(disk: Option<PathBuf>, args: &[String]) -> Result<()> {
         return Err("put needs SLOT FILE PATH".into());
     };
     let slot = slot_arg(args)?;
-    if running_slot() == Some(slot) {
-        return Err(format!("slot {slot} is running: put only changes the other slot"));
-    }
     if !dest.starts_with('/') {
         return Err(format!("{dest}: PATH must be absolute"));
     }
-    let sd = slot_disk(disk)?;
+    let running = running_slot().ok_or("not booted from a slot")?;
+    let sd = running_disk(disk)?;
+    if inactive(&sd.state()?, running)? != slot {
+        return Err(format!("slot {slot} is running: put only changes the other slot"));
+    }
     let part = sd
         .open_part(slot.partition(), true)
         .map_err(|e| format!("slot {slot}: {e}"))?;
@@ -1012,7 +1023,25 @@ mod tests {
         }
         let error = migrate(None, &["--dru-run".into()]).unwrap_err();
         assert!(error.contains("unknown option"));
-        assert!(install(None, &["first".into(), "second".into()]).unwrap_err().contains("one image"));
+        assert!(install(None, &["first".into(), "second".into()], true).unwrap_err().contains("one image"));
+        assert!(install(None, &["disk".into(), "--tries".into(), "1".into()], false)
+            .unwrap_err().contains("unknown option"));
+    }
+
+    #[test]
+    fn only_the_unscheduled_inactive_slot_can_be_overwritten() {
+        for default in [Slot::A, Slot::B] {
+            let mut state = SlotState::new(default);
+            let other = default.other();
+            assert_eq!(inactive(&state, default).unwrap(), other);
+            assert!(inactive(&state, other).is_err());
+            state.try_slot = Some(other);
+            for tries in [0, 1, 3] {
+                state.tries = tries;
+                assert!(inactive(&state, default).is_err());
+                assert!(inactive(&state, other).is_err());
+            }
+        }
     }
 
     #[test]
