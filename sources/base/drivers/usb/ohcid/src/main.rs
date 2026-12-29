@@ -416,8 +416,10 @@ fn serve<H: hcd::HostController>(
             .ok()
     });
     if let Some(line) = pci.as_ref().and_then(|h| h.config().func.legacy_interrupt_line) {
-        info!("using PCI interrupt {line}");
-        irq_file = Some(line.irq_handle("ohcid"));
+        irq_file = line
+            .try_irq_handle(&scheme_name)
+            .inspect_err(|err| warn!("cannot open PCI interrupt: {err}; polling"))
+            .ok();
     }
     if irq_file.is_some() {
         scheme.ohci.hc.enable_completion_interrupt();

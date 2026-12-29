@@ -245,7 +245,7 @@ unfinished DMA memory or acknowledge the interrupt for a peer. A timer
 already armed may fire once after the queue empties. No timer is
 rearmed while idle. MSI and MSI-X do not use this fallback.
 
-To reproduce, add `--pci-slot 5` to the
+To reproduce, add `--pci-slot 5 --require-shared-intx` to the
 [USB host test](light-sleep.md#usb-input-and-storage-over-two-firmware-cycles).
 The disk in slot 5 uses pin A. OHCI in slot 1 uses A and EHCI in slot
 2 uses D. On QEMU virt all three routed to interrupt 36. Two boots
@@ -255,6 +255,14 @@ two firmware suspend cycles and the USB and NVMe I/O checks to finish
 in 32.05 seconds. A second run with normal NVMe queue sizes took
 37.65 seconds. The first timer-assisted completion is logged if one
 occurs. Its timing depends on the host load.
+
+The test checks the routes that each driver actually opened. All three
+must report the same interrupt controller, SPI and level-high trigger.
+A missing or repeated report fails the check. The 33.22 s run with
+restricted queue sizes and the 34.00 s run with normal queues recorded
+`shared_usb_nvme_irq` equal to 36. As a control, slot 1 for NVMe and
+slots 2 and 3 for USB gave separate interrupts 36 and 37. The 33.87 s
+control passed the I/O tests and returned `null` for the common IRQ.
 
 ## Register checks
 

@@ -47,6 +47,22 @@ class UsbCycles(unittest.TestCase):
                     self.assertEqual(f.read(512), bytes(512))
             self.assertFalse(disk.exists())
 
+    def test_shared_irq_needs_all_owners(self):
+        def event(owner):
+            return (f"2026-12-29 [@pcid_interface::driver_interface INFO] {owner}: "
+                    "using PCI interrupt (phandle 32775, [0, 4, 4])\n").encode()
+
+        owners = ("nvmed", "usb.pci-0000-00-02.0_ohci", "usb.pci-0000-00-03.0_ehci")
+        log = b"".join(map(event, owners))
+        self.assertEqual(self.usb.shared_irq(log), 36)
+        for name in owners:
+            line = event(name)
+            for replacement in (b"", line * 2, line.replace(b"32775", b"32776"),
+                                line.replace(b"[0, 4", b"[0, 3"),
+                                line.replace(b"4]", b"1]"), line.replace(b"[0", b"[1")):
+                with self.subTest(name=name, route=replacement):
+                    self.assertIsNone(self.usb.shared_irq(log.replace(line, replacement)))
+
     def test_one_missing_irq_or_a_reused_marker_fails_the_whole_boot(self):
         self.usb.phase = "done"
         cycles = [self.enumeration(i) + ON + b"\n" + OFF + b"\nunique-media" + READ

@@ -1,5 +1,6 @@
 """Use fresh keyboard and disk traffic to check USB hosts across PSCI wake."""
 from pathlib import Path
+import re
 import secrets
 import tempfile
 import time
@@ -111,6 +112,21 @@ class UsbHosts(Monitor):
         return (log.index(hid) < log.index(INITIAL) < log.index(ON) < log.index(OFF)
                 < log.index(self.marker) < log.index(READ)
                 and log.index(disk) < log.index(b"SCSI initialized") < log.index(self.marker))
+
+    def shared_irq(self, serial):
+        """Require three successful opens of the same level-high GIC SPI."""
+        routes = []
+        for owner in ("nvmed", f"usb.pci-0000-00-{self.ohci:02x}.0_ohci",
+                      f"usb.pci-0000-00-{self.ehci:02x}.0_ehci"):
+            label = re.escape(owner.encode())
+            entries = re.findall(rb"(?:^| )" + label + rb": using PCI interrupt "
+                                 rb"\(phandle (\d+), \[0, (\d+), 4\]\)\n", serial, re.M)
+            if len(entries) != 1:
+                return None
+            routes.append(entries[0])
+        if len(set(routes)) == 1:
+            return 32 + int(routes[0][1])
+        return None
 
     def verified(self, serial):
         logs = serial.split(RETURN)

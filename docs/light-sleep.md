@@ -176,6 +176,9 @@ fresh class drivers on both wakes.
 
 The December 29 trial passed in 24.02 s. See `usb2_resume_verified`,
 `nvme_resume_verified` and `system_suspend_ms` in `result.json`.
+Add `--pci-slot 5 --require-shared-intx` to exercise [three drivers sharing
+one interrupt](storage.md#a-disk-sharing-its-interrupt) and check
+`shared_usb_nvme_irq` in the report.
 These PCI controllers do not emulate the board's companion-port handoff
 or UTMI clock gates.
 

@@ -34,7 +34,13 @@ pub struct LegacyInterruptLine {
 impl LegacyInterruptLine {
     /// Get an IRQ handle for this interrupt line.
     pub fn irq_handle(self, driver: &str) -> File {
-        if let Some((phandle, addr, cells)) = self.phandled {
+        self.try_irq_handle(driver)
+            .unwrap_or_else(|err| panic!("{driver}: failed to open IRQ file: {err}"))
+    }
+
+    /// For drivers which support polling when the interrupt is unavailable.
+    pub fn try_irq_handle(self, driver: &str) -> io::Result<File> {
+        let file = if let Some((phandle, addr, cells)) = self.phandled {
             let path = match cells {
                 1 => format!("/scheme/irq/phandle-{}/{}", phandle, addr[0]),
                 2 => format!("/scheme/irq/phandle-{}/{},{}", phandle, addr[0], addr[1]),
@@ -42,30 +48,26 @@ impl LegacyInterruptLine {
                     "/scheme/irq/phandle-{}/{},{},{}",
                     phandle, addr[0], addr[1], addr[2]
                 ),
-                _ => panic!(
-                    "unexpected number of IRQ description cells for phandle {phandle}: {cells}"
-                ),
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("invalid IRQ cell count for phandle {phandle}: {cells}"),
+                    ));
+                }
             };
             // Several PCI functions can route their level-triggered INTx
             // pins to the same line. Older kernels only accept the plain
             // (exclusive) phandle path.
-            File::options()
-                .read(true)
-                .write(true)
-                .create(true)
-                .open(format!("{path}/shared"))
-                .or_else(|err| {
-                    if err.kind() == std::io::ErrorKind::NotFound {
-                        File::create(path)
-                    } else {
-                        Err(err)
-                    }
-                })
-                .unwrap_or_else(|err| panic!("{driver}: failed to open IRQ file: {err}"))
+            let open = |path: &str| File::options().read(true).write(true).create(true).open(path);
+            match open(&format!("{path}/shared")) {
+                Err(err) if err.kind() == io::ErrorKind::NotFound => open(&path)?,
+                result => result?,
+            }
         } else {
-            File::open(format!("/scheme/irq/{}", self.irq))
-                .unwrap_or_else(|err| panic!("{driver}: failed to open IRQ file: {err}"))
-        }
+            File::open(format!("/scheme/irq/{}", self.irq))?
+        };
+        log::info!("{driver}: using PCI interrupt {self}");
+        Ok(file)
     }
 }
 
@@ -693,6 +695,20 @@ mod tests {
         check(Some(1)).unwrap();
         assert!(check(Some(0)).is_err());
         assert_eq!(check(None).unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+    }
+
+    #[test]
+    fn invalid_irq_cell_count_is_fallible() {
+        for cells in [0, 4, usize::MAX] {
+            let line = LegacyInterruptLine {
+                irq: 0,
+                phandled: Some((8, [0, 4, 4], cells)),
+            };
+            assert_eq!(
+                line.try_irq_handle("test").unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
     }
 
     #[test]

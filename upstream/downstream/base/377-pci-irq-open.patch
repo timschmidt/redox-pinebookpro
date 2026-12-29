@@ -1,0 +1,103 @@
+diff --git a/drivers/pcid/src/driver_interface/mod.rs b/drivers/pcid/src/driver_interface/mod.rs
+index 11a76492f6a0b2a074b967ae82b27063ea1db0d7..d51873f082ef672a6eed14bb08770f4fc6c47f2a 100644
+--- a/drivers/pcid/src/driver_interface/mod.rs
++++ b/drivers/pcid/src/driver_interface/mod.rs
+@@ -34,7 +34,13 @@ pub struct LegacyInterruptLine {
+ impl LegacyInterruptLine {
+     /// Get an IRQ handle for this interrupt line.
+     pub fn irq_handle(self, driver: &str) -> File {
+-        if let Some((phandle, addr, cells)) = self.phandled {
++        self.try_irq_handle(driver)
++            .unwrap_or_else(|err| panic!("{driver}: failed to open IRQ file: {err}"))
++    }
++
++    /// For drivers which support polling when the interrupt is unavailable.
++    pub fn try_irq_handle(self, driver: &str) -> io::Result<File> {
++        let file = if let Some((phandle, addr, cells)) = self.phandled {
+             let path = match cells {
+                 1 => format!("/scheme/irq/phandle-{}/{}", phandle, addr[0]),
+                 2 => format!("/scheme/irq/phandle-{}/{},{}", phandle, addr[0], addr[1]),
+@@ -42,30 +48,26 @@ impl LegacyInterruptLine {
+                     "/scheme/irq/phandle-{}/{},{},{}",
+                     phandle, addr[0], addr[1], addr[2]
+                 ),
+-                _ => panic!(
+-                    "unexpected number of IRQ description cells for phandle {phandle}: {cells}"
+-                ),
++                _ => {
++                    return Err(io::Error::new(
++                        io::ErrorKind::InvalidData,
++                        format!("invalid IRQ cell count for phandle {phandle}: {cells}"),
++                    ));
++                }
+             };
+             // Several PCI functions can route their level-triggered INTx
+             // pins to the same line. Older kernels only accept the plain
+             // (exclusive) phandle path.
+-            File::options()
+-                .read(true)
+-                .write(true)
+-                .create(true)
+-                .open(format!("{path}/shared"))
+-                .or_else(|err| {
+-                    if err.kind() == std::io::ErrorKind::NotFound {
+-                        File::create(path)
+-                    } else {
+-                        Err(err)
+-                    }
+-                })
+-                .unwrap_or_else(|err| panic!("{driver}: failed to open IRQ file: {err}"))
++            let open = |path: &str| File::options().read(true).write(true).create(true).open(path);
++            match open(&format!("{path}/shared")) {
++                Err(err) if err.kind() == io::ErrorKind::NotFound => open(&path)?,
++                result => result?,
++            }
+         } else {
+-            File::open(format!("/scheme/irq/{}", self.irq))
+-                .unwrap_or_else(|err| panic!("{driver}: failed to open IRQ file: {err}"))
+-        }
++            File::open(format!("/scheme/irq/{}", self.irq))?
++        };
++        log::info!("{driver}: using PCI interrupt {self}");
++        Ok(file)
+     }
+ }
+ 
+@@ -695,6 +697,20 @@ mod tests {
+         assert_eq!(check(None).unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+     }
+ 
++    #[test]
++    fn invalid_irq_cell_count_is_fallible() {
++        for cells in [0, 4, usize::MAX] {
++            let line = LegacyInterruptLine {
++                irq: 0,
++                phandled: Some((8, [0, 4, 4], cells)),
++            };
++            assert_eq!(
++                line.try_irq_handle("test").unwrap_err().kind(),
++                io::ErrorKind::InvalidData
++            );
++        }
++    }
++
+     #[test]
+     fn send_buf_too_small() {
+         let mut buf = std::io::Cursor::new([0u8; 0]);
+diff --git a/drivers/usb/ohcid/src/main.rs b/drivers/usb/ohcid/src/main.rs
+index a04ec51f980cecb63ca1350a1b0c9ae69e442cf0..ed3114c0f63c3909c1575c2f40b4f9990a37c451 100644
+--- a/drivers/usb/ohcid/src/main.rs
++++ b/drivers/usb/ohcid/src/main.rs
+@@ -416,8 +416,10 @@ fn serve<H: hcd::HostController>(
+             .ok()
+     });
+     if let Some(line) = pci.as_ref().and_then(|h| h.config().func.legacy_interrupt_line) {
+-        info!("using PCI interrupt {line}");
+-        irq_file = Some(line.irq_handle("ohcid"));
++        irq_file = line
++            .try_irq_handle(&scheme_name)
++            .inspect_err(|err| warn!("cannot open PCI interrupt: {err}; polling"))
++            .ok();
+     }
+     if irq_file.is_some() {
+         scheme.ohci.hc.enable_completion_interrupt();

@@ -405,7 +405,7 @@ def main():
     parser.add_argument("--virtio-gpu", action="store_true",
                         help="require the virtio GPU driver to report an active display")
     parser.add_argument("--require-shared-intx", action="store_true",
-                        help="require ACPI to route a second device to the disk's interrupt")
+                        help="require shared disk and USB host INTx, or shared ACPI disk and virtio INTx")
     parser.add_argument("--cpus", type=int, default=1, help="requested and required online CPU count")
     debugger = parser.add_mutually_exclusive_group()
     debugger.add_argument("--gdb-port", type=int, help="optional GDB server on 127.0.0.1")
@@ -476,8 +476,9 @@ def main():
         parser.error("CPU count must be positive")
     if not 1 <= args.pci_slot <= 31:
         parser.error("--pci-slot must be between 1 and 31")
-    if args.require_shared_intx and (args.acpi != "on" or not (args.virtio_gpu or args.virtio_net)):
-        parser.error("--require-shared-intx needs --acpi on and a virtio GPU or NIC")
+    if args.require_shared_intx and not args.usb2_test:
+        if args.acpi != "on" or not (args.virtio_gpu or args.virtio_net):
+            parser.error("--require-shared-intx needs --usb2-test or --acpi on with a virtio GPU or NIC")
     if args.usb2_test and not args.suspend_test:
         parser.error("--usb2-test requires --suspend-test")
     if args.inhibit_test and not args.park_test:
@@ -847,8 +848,12 @@ def boot(args, *, change=None):
     limitations.extend(virtio_failures(clean, slots))
     disk_gsi = acpi_disk_gsi(clean, args.pci_slot)
     peers = shared_peers(clean, args.pci_slot, slots)
-    if args.require_shared_intx and not peers:
-        limitations.append("No other active PCI device shares the disk's ACPI interrupt.")
+    usb_irq = usb.shared_irq(clean) if usb else None
+    if args.require_shared_intx:
+        if usb and usb_irq is None:
+            limitations.append("NVMe, OHCI and EHCI did not open the same GIC interrupt.")
+        elif not usb and not peers:
+            limitations.append("No other active PCI device shares the disk's ACPI interrupt.")
     if args.acpi == "on":
         if b"using ACPI backend" not in clean or disk_gsi is None:
             limitations.append("Missing ACPI PCI interrupt route for the disk.")
@@ -912,6 +917,7 @@ def boot(args, *, change=None):
         "virtio_slots": slots,
         "acpi_disk_gsi": disk_gsi,
         "acpi_disk_irq_peers": peers,
+        "shared_usb_nvme_irq": usb_irq,
         "requested_cpus": args.cpus,
         "online_cpus": online_cpus,
         "ap_sgi_timer_self_tests": ap_self_tests,
