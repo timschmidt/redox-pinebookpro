@@ -134,6 +134,7 @@ Base `f71658dfca2b978bee55a4c19d95ab926a948c21`. [Replay manifest](series.json).
 | [127](127-plan-binary-inputs.patch) | List and prefetch the binary inputs of a filesystem build (Codex) | e579be357 |
 | [128](128-pkgutils-source.patch) | Use the source-built package manager in each Pinebook profile (Codex) | 31289b2ba |
 | [129](129-use-board-pkgar.patch) | Use the board package reader in the host build (Codex) | 9c26debd1 |
+| [130](130-gitoxide-target-zlib.patch) | Find the target zlib in the Gitoxide link probe (Codex) | 5b9536fe8 |
 
 ### Review note for 119
 
@@ -268,3 +269,12 @@ metadata, another signed archive, a missing file and a missing
 repository index. See the pkgutils series for the memory comparison.
 These relative paths are for the port. A future upstream integration
 would use a suitable release of the pkgutils libraries.
+
+### Review note for 130
+
+Please review the target-only CFLAGS in the Gitoxide recipe. With
+libz-sys 1.1.28, the cc-rs smoke test failed to find -lz and the
+linker reported duplicate allocations and panic symbols in gix.
+Adding the target -L path made the same C test link. A fresh
+aarch64 full build got past Gitoxide 0.54.0 and readelf reports
+libz.so.1 on both gix and ein. Static builds were not exercised.

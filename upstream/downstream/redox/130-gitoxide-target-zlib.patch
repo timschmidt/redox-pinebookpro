@@ -1,0 +1,22 @@
+diff --git a/recipes/dev/gitoxide/recipe.toml b/recipes/dev/gitoxide/recipe.toml
+index d074e8affbc7275f40b30250a2996c899630f715..23f5ae87aa20366803847b5d2a545791f3775356 100644
+--- a/recipes/dev/gitoxide/recipe.toml
++++ b/recipes/dev/gitoxide/recipe.toml
+@@ -12,5 +12,16 @@ patches = [
+ [build]
+ dependencies = [
+     "openssl3",
++    "zlib",
+ ]
+-template = "cargo"
++template = "custom"
++script = """
++DYNAMIC_INIT
++# curl-sys brings in libz-sys. Its cc-rs link probe invokes $CC with
++# CFLAGS but no LDFLAGS. If -lz is missed it requests a static archive,
++# which can pull a second Rust runtime out of the sysroot's libz.a.
++if [ "${COOKBOOK_DYNAMIC}" = 1 ]; then
++    export "CFLAGS_${TARGET//-/_}+= -L${COOKBOOK_SYSROOT}/lib"
++fi
++cookbook_cargo
++"""

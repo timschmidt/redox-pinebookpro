@@ -1,6 +1,6 @@
 {
   "base": "f71658dfca2b978bee55a4c19d95ab926a948c21",
-  "tree": "695bde6d37df2f4b95cef68a006bf7fe708826f9",
+  "tree": "19ebc93ffded9ee8271e0ed715b0a4c3cd901b27",
   "patches": [
     {
       "file": "001-src-cook-script-rs.patch",
@@ -933,6 +933,12 @@
       "file": "129-use-board-pkgar.patch",
       "source": [
         "9c26debd160b9b3b07ca91af06b1f77781d9d441"
+      ]
+    },
+    {
+      "file": "130-gitoxide-target-zlib.patch",
+      "source": [
+        "5b9536fe849a96b3d5b78f9e94d12ab5f28c7fa8"
       ]
     }
   ]
