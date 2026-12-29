@@ -1,6 +1,6 @@
 {
   "base": "9aa20b1a39cdbc55b7db23a798ef16e97ea1a198",
-  "tree": "af6971dac12a36fb0cfcf62896d4017333c065f0",
+  "tree": "b77168001f6d06dbb4593325c29153c3fca88ea8",
   "patches": [
     {
       "file": "001-hwd-only-start-pcid-when-the-device-tree-has-an-ecam-pci-host.patch",
@@ -1874,6 +1874,12 @@
       "file": "307-pcid-share-intx.patch",
       "source": [
         "1c063d20672501a780e18fea29645f1faadc7f35"
+      ]
+    },
+    {
+      "file": "308-pmu-wake-timeout.patch",
+      "source": [
+        "2252aa5d3f0d3f3a40ebecbf37004ea4e2c434b2"
       ]
     }
   ]

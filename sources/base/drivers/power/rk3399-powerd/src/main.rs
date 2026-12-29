@@ -1,6 +1,6 @@
 //! Pinebook Pro (Rockchip RK3399) power daemon.
 //!
-//! `rk3399-powerd [--no-set-clock]` or `rk3399-powerd --check-wake`
+//! `rk3399-powerd [--no-set-clock]` or a foreground `--check-wake` / `--check-timeout` test
 //!
 //! - Drives the rk3x I2C controllers by polling.
 //! - Reads the RK808 PMIC RTC at startup and sets the system clock from it
@@ -69,12 +69,23 @@ const PBP_DC_DET: dt::GpioLine = dt::GpioLine {
 const BUS_HZ: u64 = 100_000;
 
 fn main() {
-    if std::env::args_os().skip(1).any(|a| a == "--check-wake") {
+    if let Some(check) = std::env::args_os()
+        .skip(1)
+        .find(|a| a.to_string_lossy().starts_with("--check-"))
+    {
         if std::env::args_os().len() != 2 {
-            eprintln!("--check-wake must be used alone");
+            eprintln!("a foreground check must be used alone");
             process::exit(2);
         }
-        if let Err(err) = check_wake() {
+        let check = match check.to_str() {
+            Some("--check-wake") => wake::check,
+            Some("--check-timeout") => wake::check_timeout,
+            _ => {
+                eprintln!("expected --check-wake or --check-timeout");
+                process::exit(2);
+            }
+        };
+        if let Err(err) = check_wake(check) {
             eprintln!("rk3399-powerd: {err}");
             process::exit(1);
         }
@@ -91,7 +102,7 @@ fn has_power_key(keys: &[dt::GpioKey]) -> bool {
     })
 }
 
-fn check_wake() -> Result<(), String> {
+fn check_wake(check: fn() -> Result<(), String>) -> Result<(), String> {
     let dtb = dt::read_dtb().ok_or("missing device tree")?;
     let fdt = Fdt::new_unaligned(&dtb).map_err(|err| format!("bad device tree: {err}"))?;
     if !dt::machine_is(&fdt, RK3399_COMPATIBLE)
@@ -101,7 +112,7 @@ fn check_wake() -> Result<(), String> {
         return Err("expected a Pinebook Pro with a GPIO0_A5 power key".into());
     }
     common::init();
-    wake::check()
+    check()
 }
 
 fn exit_quietly(daemon: daemon::Daemon) -> ! {

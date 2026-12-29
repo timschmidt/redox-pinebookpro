@@ -17,11 +17,19 @@ mod mmio {
     use std::cell::{Cell, RefCell};
     use std::rc::Rc;
 
-    #[derive(Default)]
     pub struct Bank {
-        words: RefCell<[u32; 32]>,
+        words: RefCell<[u32; 64]>,
         pub writes: RefCell<Vec<(usize, u32)>>,
         pub ignore: Cell<Option<usize>>,
+    }
+    impl Default for Bank {
+        fn default() -> Self {
+            Self {
+                words: RefCell::new([0; 64]),
+                writes: RefCell::default(),
+                ignore: Cell::default(),
+            }
+        }
     }
     impl Bank {
         pub fn get(&self, off: usize) -> u32 {
@@ -84,10 +92,10 @@ fn foreground_check_touches_only_one_wake_bit() {
 #[test]
 fn reject_a_held_key_or_output_before_any_write() {
     let mut wake = Wake::new(None).unwrap();
-    assert!(wake.arm(KeyMode::Level).is_err());
+    assert!(wake.arm(KeyMode::Level, None).is_err());
     gpio().set(0x04, KEY);
     gpio().set(0x50, KEY);
-    assert!(wake.arm(KeyMode::Level).is_err());
+    assert!(wake.arm(KeyMode::Level, None).is_err());
     assert!(gpio().writes.borrow().is_empty());
     assert!(pmu().writes.borrow().is_empty());
 }
@@ -97,7 +105,7 @@ fn failed_readback_rolls_back_before_touching_gpio() {
     gpio().set(0x50, KEY);
     pmu().set(4, PEER);
     pmu().ignore.set(Some(4));
-    assert!(Wake::new(None).unwrap().arm(KeyMode::Level).is_err());
+    assert!(Wake::new(None).unwrap().arm(KeyMode::Level, None).is_err());
     assert!(gpio().writes.borrow().is_empty());
     assert_eq!(&*pmu().writes.borrow(), &[(4, PEER | KEY), (4, PEER)]);
 }
@@ -117,7 +125,7 @@ fn every_mode_preserves_peers_and_restores_existing_enables_and_led() {
             }
             pmu().set(4, enabled);
             {
-                let armed = wake.arm(mode).unwrap();
+                let armed = wake.arm(mode, None).unwrap();
                 assert!(armed.released());
                 assert_eq!(pmu().get(4), KEY);
                 assert_eq!(g.get(0), 4);
@@ -163,6 +171,15 @@ fn only_complete_suspend_commands_are_accepted() {
         "mem debounce debounce",
         "mem rails-off rails-off",
         "mem led=0,2,3",
+        "mem timeout=",
+        "mem timeout=0",
+        "mem timeout=32",
+        "mem timeout=+1",
+        "mem timeout=-1",
+        "mem timeout=131073",
+        "mem timeout=9999999999",
+        "mem timeout=1 timeout=2",
+        "mem timeout=1s",
     ] {
         assert!(Request::parse(cmd.as_bytes()).is_none(), "{cmd}");
     }
@@ -173,4 +190,83 @@ fn only_complete_suspend_commands_are_accepted() {
     assert_eq!(req.kernel, b"mem");
     let led = Request::parse(b"mem led=0xff720000,2,11 edge").unwrap();
     assert_eq!(led.kernel, b"mem led=0xff720000,2,11");
+}
+
+const CFG4: usize = 0x10;
+const CNT: usize = 0xbc;
+const ENABLE: u32 = 1 << 10;
+
+#[test]
+fn timeout_check_sets_count_before_enable_and_restores_both() {
+    pmu().set(CFG4, 4);
+    pmu().set(CNT, 0x5dc0);
+    wake::check_timeout().unwrap();
+    assert!(gpio().writes.borrow().is_empty());
+    assert_eq!(
+        &*pmu().writes.borrow(),
+        &[
+            (CNT, 10 * 32768),
+            (CFG4, 4 | ENABLE),
+            (CFG4, 4),
+            (CNT, 0x5dc0)
+        ]
+    );
+}
+
+#[test]
+fn timeout_handles_both_failed_entry_and_firmware_clearing_the_enable() {
+    gpio().set(0x50, KEY);
+    let mut wake = Wake::new(None).unwrap();
+    for seconds in [1, 31] {
+        let args = format!("mem edge timeout={seconds} led=0xff720000,2,11");
+        let req = Request::parse(args.as_bytes()).unwrap();
+        assert_eq!(req.kernel, b"mem led=0xff720000,2,11");
+        pmu().set(CFG4, 4);
+        pmu().set(CNT, 0x8000_1234);
+        {
+            let _armed = wake.arm(req.mode, req.timeout).unwrap();
+            assert_eq!(pmu().get(CNT), 0x8000_0000 | (seconds * 32768));
+            assert_eq!(pmu().get(CFG4), 4 | ENABLE);
+            pmu().set(CFG4, if seconds == 1 { 4 | PEER | ENABLE } else { 0 });
+        }
+        assert_eq!(pmu().get(4), 0);
+        assert_eq!(pmu().get(CFG4), if seconds == 1 { 4 | PEER } else { 0 });
+        assert_eq!(pmu().get(CNT), 0x8000_1234);
+    }
+}
+
+#[test]
+fn timer_in_use_is_untouched_and_requests_without_timeout_remain_valid() {
+    gpio().set(0x50, KEY);
+    pmu().set(CFG4, ENABLE | PEER);
+    pmu().set(CNT, 65536);
+    assert!(wake::check_timeout().is_err());
+    assert!(pmu().writes.borrow().is_empty());
+    let mut wake = Wake::new(None).unwrap();
+    let req = Request::parse(b"mem timeout=10").unwrap();
+    assert!(wake.arm(req.mode, req.timeout).is_err());
+    assert!(gpio().writes.borrow().is_empty());
+    let req = Request::parse(b"mem").unwrap();
+    drop(wake.arm(req.mode, req.timeout).unwrap());
+    assert_eq!(pmu().get(CFG4), ENABLE | PEER);
+    assert_eq!(pmu().get(CNT), 65536);
+    assert!(pmu().writes.borrow().iter().all(|&(reg, _)| reg == 4));
+}
+
+#[test]
+fn timeout_readback_failure_unwinds_edge_and_never_changes_gpio() {
+    gpio().set(0x50, KEY);
+    pmu().set(4, PEER);
+    pmu().set(CFG4, 4);
+    pmu().set(CNT, 3);
+    let mut wake = Wake::new(None).unwrap();
+    let req = Request::parse(b"mem timeout=10").unwrap();
+    for reg in [CNT, CFG4] {
+        pmu().ignore.set(Some(reg));
+        assert!(wake.arm(req.mode, req.timeout).is_err());
+        assert_eq!(pmu().get(4), PEER);
+        assert_eq!(pmu().get(CFG4), 4);
+        assert_eq!(pmu().get(CNT), 3);
+        assert!(gpio().writes.borrow().is_empty());
+    }
 }

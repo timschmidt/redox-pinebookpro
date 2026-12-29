@@ -270,7 +270,8 @@ impl Hw {
     }
 
     /// Suspend to RAM (`mem`, optionally followed by `edge` or `debounce`
-    /// for the power key interrupt, `rails-off` (test aid, see
+    /// for the power key interrupt, `timeout=1` through `timeout=31`
+    /// for a PMU wake timer in seconds, `rails-off` (test aid, see
     /// `Rk808::prepare_suspend_rails_off`) and kernel options such as
     /// `led=...`): prepare the PMIC, suspend through the kernel, and set the
     /// system clock from the RTC afterwards (the CPU counters stop while
@@ -282,11 +283,11 @@ impl Hw {
         }
         let pmic = self.pmic.as_ref().ok_or(Error::new(ENODEV))?;
         let wake = self.wake.as_mut().ok_or(Error::new(ENODEV))?;
-        let armed = wake.arm(request.mode).map_err(|err| {
-            warn!("cannot arm power key: {err}");
+        let armed = wake.arm(request.mode, request.timeout).map_err(|err| {
+            warn!("cannot arm wake sources: {err}");
             Error::new(EIO)
         })?;
-        info!("power key wake: {:?}, PMU falling edge", request.mode);
+        info!("power key wake: {:?}, PMU falling edge, timer {:?}", request.mode, request.timeout);
         let prepared = if request.rails_off {
             pmic.chip.prepare_suspend_rails_off(&pmic.i2c)
         } else {

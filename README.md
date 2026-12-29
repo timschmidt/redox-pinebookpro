@@ -407,13 +407,22 @@ dynamic probe exercises the laptop's installed loader and libc. Each
 successful check prints the SHA-256 of the program it ran. The same
 UART digest check and temporary-directory cleanup apply.
 
-To exercise the power-key wake register while the board stays awake,
-build the standalone driver and use its [foreground check](docs/board-checks.md#power-key-wake).
+To exercise the power-key and optional timer wake registers while the
+board stays awake, build the standalone driver and run the
+[foreground checks](docs/board-checks.md#power-key-wake) separately.
+Leave the power key released and avoid concurrent suspend requests.
 
 ```sh
 (cd base && ../scripts/redox-cargo.sh build --release --locked -p rk3399-powerd)
 scripts/pbp-status.py --test-wake
+scripts/pbp-status.py --test-timeout
 ```
+
+The updated power daemon accepts `mem timeout=10` on
+`/scheme/power/suspend` for an attended experiment. This requests an
+additional PMU wake after about ten seconds. The board passed the
+awake register checks. Actual timer wake is unverified and a forced
+power-off may still be necessary. See the [board checklist](docs/board-checks.md#one-attended-session).
 
 ## Firmware
 

@@ -28,6 +28,11 @@ const PMU_BASE: usize = 0xff31_0000;
 // RK3399 TRM part 1, PMU_WAKEUP_CFG1: one falling-edge enable per GPIO0 pin.
 // This is an ordinary RW register, not a GRF hiword-mask register.
 const WAKEUP_CFG1: usize = 0x04;
+const WAKEUP_CFG4: usize = 0x10;
+const TIMEOUT_EN: u32 = 1 << 10;
+const TIMEOUT_CNT: usize = 0xbc;
+const COUNT_MASK: u32 = (1 << 20) - 1;
+const LF_HZ: u32 = 32_768;
 pub const POWER_PIN: u32 = 5;
 const POWER_KEY: u32 = 1 << POWER_PIN;
 const LED_GREEN: u32 = 1 << 11;
@@ -49,6 +54,7 @@ pub enum KeyMode {
 
 pub struct Request {
     pub mode: KeyMode,
+    pub timeout: Option<Timeout>,
     pub rails_off: bool,
     pub kernel: &'static [u8],
 }
@@ -62,12 +68,16 @@ impl Request {
             return None;
         }
         let mut mode = KeyMode::Level;
+        let mut timeout = None;
         let mut rails_off = false;
         let mut led = false;
         for word in words {
             match word {
                 "edge" if mode == KeyMode::Level => mode = KeyMode::Edge,
                 "debounce" if mode == KeyMode::Level => mode = KeyMode::LevelDebounce,
+                s if s.starts_with("timeout=") && timeout.is_none() => {
+                    timeout = Some(Timeout::parse(s.strip_prefix("timeout=")?)?);
+                }
                 "rails-off" if !rails_off => rails_off = true,
                 "led=0xff720000,2,11" if !led => led = true,
                 _ => return None,
@@ -75,6 +85,7 @@ impl Request {
         }
         Some(Self {
             mode,
+            timeout,
             rails_off,
             kernel: if led {
                 b"mem led=0xff720000,2,11"
@@ -87,6 +98,61 @@ impl Request {
 
 fn replace(regs: &Mmio, off: usize, mask: u32, value: u32) {
     regs.w32(off, (regs.r32(off) & !mask) | (value & mask));
+}
+
+/// Whole seconds on the external 32 kHz clock selected by RK3399 TF-A
+/// in power mode. The actual elapsed time depends on the firmware.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Timeout(u32);
+
+impl Timeout {
+    fn parse(seconds: &str) -> Option<Self> {
+        if !seconds.bytes().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        let count = seconds.parse::<u32>().ok()?.checked_mul(LF_HZ)?;
+        (1..=COUNT_MASK).contains(&count).then_some(Self(count))
+    }
+
+    fn arm(self, pmu: &Mmio) -> Result<ArmedTimeout<'_>, &'static str> {
+        if pmu.r32(WAKEUP_CFG4) & TIMEOUT_EN != 0 {
+            return Err("PMU wake timeout is already in use");
+        }
+        let guard = ArmedTimeout {
+            pmu,
+            saved: pmu.r32(TIMEOUT_CNT),
+        };
+        replace(pmu, TIMEOUT_CNT, COUNT_MASK, self.0);
+        if pmu.r32(TIMEOUT_CNT) & COUNT_MASK != self.0 {
+            return Err("PMU timeout count did not latch");
+        }
+        replace(pmu, WAKEUP_CFG4, TIMEOUT_EN, TIMEOUT_EN);
+        if pmu.r32(WAKEUP_CFG4) & TIMEOUT_EN == 0 {
+            return Err("PMU timeout enable did not latch");
+        }
+        Ok(guard)
+    }
+}
+
+struct ArmedTimeout<'a> {
+    pmu: &'a Mmio,
+    saved: u32,
+}
+
+impl Drop for ArmedTimeout<'_> {
+    fn drop(&mut self) {
+        // TF-A clears CFG4 on resume. On a failed entry we must disarm
+        // the timeout ourselves before putting the old count back.
+        if self.pmu.r32(WAKEUP_CFG4) & TIMEOUT_EN != 0 {
+            replace(self.pmu, WAKEUP_CFG4, TIMEOUT_EN, 0);
+        }
+        replace(self.pmu, TIMEOUT_CNT, COUNT_MASK, self.saved);
+        if self.pmu.r32(WAKEUP_CFG4) & TIMEOUT_EN != 0
+            || (self.pmu.r32(TIMEOUT_CNT) ^ self.saved) & COUNT_MASK != 0
+        {
+            warn!("wake: PMU timeout failed to restore");
+        }
+    }
 }
 
 fn released(gpio0: &Mmio) -> bool {
@@ -143,6 +209,24 @@ pub fn check() -> Result<(), String> {
     Ok(())
 }
 
+/// Exercise the optional timer without touching the PMIC or entering sleep.
+pub fn check_timeout() -> Result<(), String> {
+    let pmu = Mmio::map(PMU_BASE, 0x100, true)?;
+    let read = || (pmu.r32(WAKEUP_CFG4), pmu.r32(TIMEOUT_CNT));
+    let before = read();
+    let timeout = Timeout(10 * LF_HZ);
+    let guard = timeout.arm(&pmu)?;
+    let armed = read();
+    drop(guard);
+    let after = read();
+    let report = format!("PMU_WAKEUP_CFG4,TIMEOUT_CNT {before:x?} -> {armed:x?} -> {after:x?}");
+    if armed != (before.0 | TIMEOUT_EN, (before.1 & !COUNT_MASK) | timeout.0) || after != before {
+        return Err(report);
+    }
+    println!("PBP_TIMEOUT_OK {report}");
+    Ok(())
+}
+
 pub struct Wake {
     gpio0: Mmio,
     pmu: Mmio,
@@ -156,6 +240,7 @@ pub struct Armed<'a> {
     gpio0: &'a Mmio,
     irq: Option<&'a mut File>,
     _edge: PmuEdge<'a>,
+    _timeout: Option<ArmedTimeout<'a>>,
     saved: [u32; KEY_REGS.len()],
     led: u32,
 }
@@ -183,12 +268,17 @@ impl Wake {
         })
     }
 
-    pub fn arm(&mut self, mode: KeyMode) -> Result<Armed<'_>, &'static str> {
+    pub fn arm(
+        &mut self,
+        mode: KeyMode,
+        timeout: Option<Timeout>,
+    ) -> Result<Armed<'_>, &'static str> {
         let g = &self.gpio0;
         let mut armed = Armed {
             gpio0: g,
             irq: self.irq.as_mut(),
             _edge: PmuEdge::arm(&self.pmu, g)?,
+            _timeout: timeout.map(|t| t.arm(&self.pmu)).transpose()?,
             saved: KEY_REGS.map(|off| g.r32(off)),
             led: g.r32(SWPORTA_DR),
         };

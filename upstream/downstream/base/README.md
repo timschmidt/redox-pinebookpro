@@ -312,6 +312,7 @@ Base `9aa20b1a39cdbc55b7db23a798ef16e97ea1a198`. [Replay manifest](series.json).
 | [305](305-acpi-arm-pci-intx.patch) | Use ACPI interrupt routes for AArch64 PCI clients (Codex) | a3eda4eb8 |
 | [306](306-virtio-pci-intx.patch) | Use PCI INTx for virtio devices without MSI-X (Codex) | e281e4448 |
 | [307](307-pcid-share-intx.patch) | Allow PCI functions on the same level-triggered line (Codex) | 1c063d206 |
+| [308](308-pmu-wake-timeout.patch) | Offer an additional timer wake source for RK3399 suspend (Codex) | 2252aa5d3 |
 
 ### Review note for 298
 
@@ -437,3 +438,18 @@ was GSI 36, shared by virtio-gpu and virtio-blk on GICv3. Slots
 2 and 6 shared GSI 37 for virtio-net and NVMe on GICv2. Verified
 display, DHCP, persistent root and a timed shell wakeup in each.
 Also tested DT on both controllers. No board hot-unplug test.
+
+### Review note for 308
+
+This permits attended testing of the GPIO power key with a second
+wake source. Keep the timer opt-in. Validate the count before
+touching registers, check writes and undo changes on every return
+path. TF-A uses the low frequency source in power mode, so one
+second corresponds to about 32768 ticks.
+
+Host register tests cover invalid counts, an occupied timer, failed
+writes, other bits changing and TF-A clearing CFG4. A temporary
+foreground check on a Pinebook Pro set the count from 0x5dc0 to
+0x50000 and CFG4 from 0 to 0x400. Independent reads confirmed both
+original values afterwards. No actual sleep was attempted. Timing
+and wake under TF-A still need an attended hardware test.

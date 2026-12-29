@@ -68,6 +68,35 @@ rustc --edition=2021 --test tests/rk3399_wake.rs -o /tmp/pbp-wake
 /tmp/pbp-wake
 ```
 
+## PMU timer wake
+
+The power scheme accepts one optional `timeout=N` on a `mem` request.
+N is a whole number of seconds from 1 to 31. The driver programs the
+20-bit timeout counter at `0xff3100bc` before enabling bit 10 of
+WAKEUP_CFG4 at `0xff310010`. It declines to take over an active timer,
+checks both writes and restores the original count after a failed
+attempt or resume. Without this argument it leaves the timer alone.
+The option belongs to the power daemon. The kernel receives only the
+validated kernel arguments.
+
+The [RK3399 TRM, part 1, pp. 499 and 542](https://opensource.rock-chips.com/images/e/ee/Rockchip_RK3399TRM_V1.4_Part1-20170408.pdf#page=499)
+defines these fields. The timing estimate uses 32,768 ticks per second
+based on [TF-A's power mode clock selection](https://github.com/ARM-software/arm-trusted-firmware/blob/v2.16.0/plat/rockchip/rk3399/drivers/pmu/pmu.c#L887).
+The firmware [initializes the count at boot](https://github.com/ARM-software/arm-trusted-firmware/blob/v2.16.0/plat/rockchip/rk3399/drivers/pmu/pmu.c#L801).
+
+The December 29 awake check used `scripts/pbp-status.py --test-timeout`
+with the temporary `rk3399-powerd --check-timeout` program. The values
+below are hexadecimal. Independent reads before and after agreed, and
+`/scheme/sys/resume_count` stayed at zero.
+
+```text
+0:PBP_TIMEOUT_OK PMU_WAKEUP_CFG4,TIMEOUT_CNT (0, 5dc0) -> (400, 50000) -> (0, 5dc0)
+rk3399-powerd 29376c36a3918dd62664fcc18214853a751db48fc0baa62ba665de947a3972c7
+```
+
+This verifies register access only. Neither wake from sleep nor the
+elapsed time has been established on the board.
+
 ## One attended session
 
 1. Save any open work. Check the UART return path with a known-good
@@ -95,8 +124,10 @@ rustc --edition=2021 --test tests/rk3399_wake.rs -o /tmp/pbp-wake
    Look for five of five CPUs restarted, unchanged `resume_count` and
    a responsive keyboard. For actual sleep use the power scheme so it
    can prepare the wake source and restore the peripherals.
-   Even `mem edge` can leave the board asleep. Record the power key
-   response and `/scheme/sys/resume_count` before and after any cycle.
+   Even `mem edge` can leave the board asleep. On the updated image
+   try `mem timeout=10` first and wait without touching the key.
+   If the timer works, repeat and press the key early. Record elapsed
+   time, key response and `/scheme/sys/resume_count` for each cycle.
    If resume works, leave the Ethernet adapter attached for a cycle.
    Check that `/scheme/power/typec` reports the correct orientation
    and `vbus_out=1` again, then verify a transfer. In a separate cycle
