@@ -1,6 +1,8 @@
 //! rustc --edition=2021 --test tests/cadence.rs -o /tmp/dpd && /tmp/dpd
 #[path = "../src/controller.rs"]
 mod controller;
+#[path = "../src/video.rs"]
+mod video;
 
 use controller::{Bus, Controller, Link, FIRMWARE_SIZE};
 use std::cell::{Cell, RefCell};
@@ -219,4 +221,166 @@ fn training_requires_sink_alignment_and_an_intact_lease() {
     }
     assert!(tx.train(|| Ok(())).is_err());
     assert_eq!(bus.time.get(), 520_000);
+}
+
+fn panel() -> video::Raster {
+    video::Raster {
+        htotal: 2200,
+        vtotal: 1125,
+        pixel_khz: 148_500,
+    }
+}
+
+fn digital() -> [u8; 128] {
+    let mut data = [0; 128];
+    data[18..=20].copy_from_slice(&[1, 4, 0xa5]);
+    data
+}
+
+fn detailed() -> [u8; 18] {
+    // 148.50 MHz, 1920 + 88/44/148, 1080 + 4/5/36, positive sync.
+    [
+        0x02, 0x3a, 0x80, 0x18, 0x71, 0x38, 0x2d, 0x40, 88, 44, 0x45, 0, 0, 0, 0, 0, 0, 0x1e,
+    ]
+}
+
+fn mode() -> video::Mode {
+    let mut edid = digital();
+    edid[54..72].copy_from_slice(&detailed());
+    panel().select(&edid, |_| unreachable!()).unwrap()
+}
+
+#[test]
+fn progressive_timing_requires_a_matching_raster_and_separate_sync() {
+    let mut edid = digital();
+    edid[108..126].copy_from_slice(&detailed());
+    let choose = |data: &[u8; 128]| panel().select(data, |_| unreachable!());
+    assert_eq!(choose(&edid).unwrap().positive, 3);
+    for (field, value) in [
+        (18, 2),
+        (20, 0),
+        (20, 0x95),
+        (108, 255),
+        (110, 0),
+        (111, 3),
+        (113, 0),
+        (114, 0),
+        (116, 0),
+        (116, 255),
+        (117, 0),
+        (118, 0x05),
+        (119, 0x0f),
+        (124, 1),
+        (125, 0x9e),
+        (125, 0),
+    ] {
+        let mut bad = edid;
+        bad[field] = value;
+        assert!(choose(&bad).is_err(), "byte {field}");
+    }
+    let mut raster = panel();
+    raster.pixel_khz = 148_352;
+    assert!(raster.select(&edid, |_| unreachable!()).is_ok());
+    raster.pixel_khz = 139_000;
+    assert!(raster.select(&edid, |_| unreachable!()).is_err());
+    edid[125] = 0x18;
+    assert_eq!(choose(&edid).unwrap().positive, 0);
+}
+
+#[test]
+fn parse_cta_vic16_and_detailed_timings_with_bounded_extension_reads() {
+    let mut base = digital();
+    base[126] = 1;
+    let mut cta = [0; 128];
+    cta[..7].copy_from_slice(&[2, 3, 7, 0, 0x42, 4, 144]);
+    assert_eq!(
+        panel()
+            .select(&base, |n| {
+                assert_eq!(n, 1);
+                Ok(cta)
+            })
+            .unwrap()
+            .positive,
+        3
+    );
+    cta[4] = 0xe2; // extended block, not a regular video descriptor
+    assert!(panel().select(&base, |_| Ok(cta)).is_err());
+    cta[7..25].copy_from_slice(&detailed());
+    assert!(panel().select(&base, |_| Ok(cta)).is_ok());
+    for end in [1, 2, 3, 5, 6, 128, 255] {
+        cta[2] = end;
+        assert!(panel().select(&base, |_| Ok(cta)).is_err());
+    }
+    base[126] = 255;
+    let mut calls = 0;
+    assert!(panel()
+        .select(&base, |_| {
+            calls += 1;
+            Ok([0; 128])
+        })
+        .is_err());
+    assert_eq!(calls, 4);
+}
+
+#[test]
+fn check_link_budget_before_programming_a_single_video_register() {
+    let dev = Device::default();
+    let mut tx = dev.start();
+    for (symbol_khz, lanes) in [(0, 0), (162_000, 2), (270_000, 1), (540_000, 4)] {
+        assert!(mode()
+            .configure(&mut tx, Link { symbol_khz, lanes })
+            .is_err());
+        assert!(dev.tx.take().is_empty());
+    }
+}
+
+#[test]
+fn assert_exact_rgb8_stream_timing_transfer_units_and_idle_order() {
+    for (symbol_khz, lanes, unit, fifo) in [
+        (540_000, 2, 0xa00d, 4),
+        (270_000, 2, 0xa01a, 4),
+        (540_000, 1, 0xa01a, 3),
+    ] {
+        let dev = Device::default();
+        let mut tx = dev.start();
+        mode()
+            .configure(&mut tx, Link { symbol_khz, lanes })
+            .unwrap();
+        let bytes = dev.tx.take();
+        assert_eq!(&bytes[..5], &[12, 1, 0, 1, 0]);
+        let mut words = Vec::new();
+        for packet in bytes[5..bytes.len() - 12].chunks(10) {
+            assert_eq!(&packet[..4], &[6, 1, 0, 6]);
+            words.push((
+                u16::from_be_bytes(packet[4..6].try_into().unwrap()),
+                u32::from_be_bytes(packet[6..].try_into().unwrap()),
+            ));
+        }
+        assert_eq!(
+            words,
+            [
+                (0xb00, 8192),
+                (0xb10, 0),
+                (0x2208, unit),
+                (0x2254, fifo),
+                (0x220c, 0x102),
+                (0x2210, 0),
+                (0x2278, 88 << 16 | 148),
+                (0x227c, 5760),
+                (0x2280, 192 << 16 | 2200),
+                (0x2284, 1920 << 16 | 44),
+                (0x2288, 41 << 16 | 1125),
+                (0x228c, 1080 << 16 | 5),
+                (0x2290, 32),
+                (0x2294, 1),
+                (0x22b0, 1920 << 16 | 44),
+                (0x22b4, 41 << 16 | 1080),
+                (0x22b8, 1125),
+            ]
+        );
+        assert_eq!(
+            &bytes[bytes.len() - 12..],
+            &[8, 1, 0, 8, 0x22, 0x58, 2, 1, 0, 0, 0, 0]
+        );
+    }
 }

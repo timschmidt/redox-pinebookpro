@@ -350,6 +350,7 @@ Base `9aa20b1a39cdbc55b7db23a798ef16e97ea1a198`. [Replay manifest](series.json).
 | [343](343-powerd-dptx.patch) | Control Cadence DisplayPort clocks through the power scheme (Codex) | 1a681936c |
 | [344](344-rk3399-display-probe.patch) | Probe the RK3399 transmitter and train the USB-C display link (Codex) | 72309ee75 |
 | [345](345-powerd-vopl-mirror.patch) | Borrow VOP Lite scanout for a connected DP client (Codex) | f329e29a3 |
+| [346](346-rk3399-dp-mirror.patch) | Drive an RGB8 mirror with the Cadence transmitter (Codex) | c48ebe6be |
 
 ### Review note for 298
 
@@ -894,3 +895,7 @@ Please review the firmware ABI checks and separation from USB-C power policy. Th
 ### Review note for 345
 
 Please review the VOPL output masks and clock decoder. The service already owns panel restore. This extends the displayport lease with panel inspection and optional output routing. No framebuffer or timing register is written. Cross-built and exercised on simulated registers including interrupted teardown. Real output and panel continuity tests are outstanding.
+
+### Review note for 346
+
+Please review transfer unit sizing and timing matching. Mirror mode is explicit, requires both exclusive leases and a running 1080p60 panel, and checks EDID and sink alignment. I cross-built for AArch64 Redox. The simulated tests cover packet bytes, both sync polarities, inadequate bandwidth and bounded EDID parsing. The live panel, external picture and USB coexistence still need testing on a protected connection.

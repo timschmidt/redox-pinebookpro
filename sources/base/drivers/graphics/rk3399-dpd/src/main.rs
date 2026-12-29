@@ -3,6 +3,7 @@
 //! maps only the Cadence transmitter, after a successful power lease.
 
 mod controller;
+mod video;
 
 use common::{MemoryType, PhysBorrowed, Prot};
 use controller::{Bus, Controller, FIRMWARE_SIZE};
@@ -110,7 +111,14 @@ fn connection(phy: &File, power: &File, session: u64) -> Result<(bool, u32)> {
     Ok((reverse, field(&state, "dp_irq_count=")?.parse()?))
 }
 
-fn run(train: bool, image: &[u8]) -> Result<()> {
+#[derive(Clone, Copy)]
+enum Action {
+    Probe,
+    Train,
+    Mirror(Option<Duration>),
+}
+
+fn run(action: Action, image: &[u8]) -> Result<()> {
     let mut power = acquire(POWER)?;
     let ready = snapshot(&power)?;
     let session = field(&ready, "dp_session=")?.parse::<u64>()?;
@@ -136,7 +144,7 @@ fn run(train: bool, image: &[u8]) -> Result<()> {
         );
         // Keep monitor and adapter serial numbers out of boot logs.
         println!("edid={}.{} extensions={}", edid[18], edid[19], edid[126]);
-        if train {
+        if !matches!(action, Action::Probe) {
             let link = controller.train(|| {
                 connection(&phy, &power, session)
                     .map(|_| ())
@@ -146,6 +154,46 @@ fn run(train: bool, image: &[u8]) -> Result<()> {
                 "trained_lanes={} symbol_khz={}",
                 link.lanes, link.symbol_khz
             );
+            if let Action::Mirror(duration) = action {
+                power.write_all(b"panel")?;
+                let panel = snapshot(&power)?;
+                let raster = video::Raster {
+                    htotal: field(&panel, "htotal=")?.parse()?,
+                    vtotal: field(&panel, "vtotal=")?.parse()?,
+                    pixel_khz: field(&panel, "pixel_khz=")?.parse()?,
+                };
+                println!("panel={raster:?}");
+                let mode = raster.select(&edid, |n| controller.edid(n))?;
+                connection(&phy, &power, session)?;
+                mode.configure(&mut controller, link)?;
+                power.write_all(format!("mirror {}", mode.positive).as_bytes())?;
+                // Allow VOPL to latch the route at the next frame boundary.
+                std::thread::sleep(Duration::from_millis(40));
+                let (_, mut irqs) = connection(&phy, &power, session)?;
+                controller.check_link(link)?;
+                controller.send(12, &[1])?;
+                println!("mirroring=1920x1080");
+                let start = Instant::now();
+                let mut last = start;
+                let monitor = (|| -> Result<()> {
+                    while duration.is_none_or(|limit| start.elapsed() < limit) {
+                        std::thread::sleep(Duration::from_millis(50));
+                        let (_, current) = connection(&phy, &power, session)?;
+                        if current != irqs || last.elapsed() >= Duration::from_secs(1) {
+                            controller.check_link(link)?;
+                            if current != irqs && controller.edid(0)? != edid {
+                                return Err("display changed during mirror".into());
+                            }
+                            irqs = current;
+                            last = Instant::now();
+                        }
+                    }
+                    Ok(())
+                })();
+                let idle = controller.send(12, &[0]);
+                monitor?;
+                idle?;
+            }
         }
         Ok(())
     })();
@@ -167,8 +215,20 @@ fn main() -> std::process::ExitCode {
                 println!("RK3399 DPTX firmware 3.1 verified");
                 Ok(())
             }
-            [arg] if arg == "--probe" || arg == "--train" => run(arg == "--train", &firmware()?),
-            _ => Err("usage: rk3399-dpd --check-firmware | --probe | --train".into()),
+            [arg] if arg == "--probe" => run(Action::Probe, &firmware()?),
+            [arg] if arg == "--train" => run(Action::Train, &firmware()?),
+            [arg] if arg == "--mirror" => run(Action::Mirror(None), &firmware()?),
+            [arg, secs] if arg == "--mirror" => {
+                let seconds = secs.parse::<std::num::NonZeroU64>()?;
+                run(
+                    Action::Mirror(Some(Duration::from_secs(seconds.get()))),
+                    &firmware()?,
+                )
+            }
+            _ => Err(
+                "usage: rk3399-dpd --check-firmware | --probe | --train | --mirror [SECONDS]"
+                    .into(),
+            ),
         }
     })();
     match result {

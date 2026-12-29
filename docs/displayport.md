@@ -135,3 +135,48 @@ See the [VOP Lite register definitions in the RK3399 TRM, part 3](https://rockch
 and the [output masks](https://github.com/torvalds/linux/blob/666539eecdf4db623f5e3c3e55cf9f2dfad24aa4/drivers/gpu/drm/rockchip/rockchip_vop_reg.c#L907-L922).
 These are driver-to-driver writes on one file description. Separate
 shell redirections would close the lease between commands.
+
+## Mirror test
+
+Use a protected, two-lane capable USB-C sink with a 1080p60 display.
+Run the probe and training checks first. Capture the reported link
+rate and lane count. Leave the operator at the machine and run a
+short mirror test with a moving window on the panel.
+
+```sh
+/usr/lib/drivers/rk3399-dpd --mirror 15
+```
+
+The optional argument is a positive whole number of seconds. Without
+it the process runs until stopped, disconnected or a link check fails.
+Success requires a stable external picture, the same content and color
+order as the panel, a working internal display throughout and a clean
+return to panel-only output. The `mirroring` log line records activation.
+Confirm the actual picture on the monitor. Exercise both plug orientations and verify
+SuperSpeed traffic on a multi-function adapter. Check termination with a
+cable removal, process exit and an incompatible monitor. Close the client
+before requesting `dp-exit`. No external audio or independent desktop is
+configured.
+
+The monitor must advertise an 8-bit-capable digital mode through an
+EDID detailed timing or CTA video descriptor 16. The implementation
+checks the 128-byte block headers and checksums, limits extension
+reads to four and requires the same horizontal and vertical totals
+and a pixel clock within 0.5% of the live 1080p panel. It uses the
+sink's sync placement within that raster. This allows the standard
+CTA porches on a 2200×1125 display even when the panel has different
+porches. A sink with a different line period is rejected.
+
+At 148.5 MHz the RGB stream needs 3.564 Gbit/s before 8b/10b encoding.
+Two HBR lanes supply 4.32 Gbit/s of payload. Two RBR lanes supply just
+2.592 Gbit/s. The driver searches even transfer unit sizes from 32 to 64
+and requires four stuffing symbols and a fractional utilization between
+0.10 and 0.85. It leaves video idle until the VOPL update has latched
+and the sink reports lane lock. During output it samples the leases every
+50 ms, checks lane lock at least once a second and rereads the EDID base
+block on HPD IRQ.
+
+The tests compare the complete RGB register sequence and exercise
+insufficient bandwidth, invalid EDID, malformed CTA blocks, mode changes
+and interrupted teardown. All physical display checks remain in the
+[single board session](board-checks.md).

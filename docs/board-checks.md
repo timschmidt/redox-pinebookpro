@@ -325,7 +325,11 @@ elapsed time has been established on the board.
    [one-shot source](usb-c.md#experimental-5-v-source) on the bench,
    including shutdown and both orientations. With a DP-capable test
    sink, also check [discovery](usb-c.md#displayport-discovery) and
-   [two-lane negotiation](usb-c.md#two-lane-mode-negotiation).
+   [two-lane negotiation](usb-c.md#two-lane-mode-negotiation). If HPD
+   goes high and the monitor supports 1080p60, run the
+   [probe, training and 15-second mirror checks](displayport.md#mirror-test).
+   Keep the analyzer attached and confirm that USB 3 survives both
+   orientations and that unplugging restores panel-only operation.
    Check headphone
    routing with UART mode disabled, pairing and reconnect, playback,
    media keys and microphone capture. Restore UART mode for debugging.
@@ -381,7 +385,9 @@ the daemon checks the controller again before it can supply VBUS.
 ## Remaining development
 
 Power-key wake from deep suspend remains unresolved. The 5 V USB PD
-sink and source are experimental. [DisplayPort negotiation](usb-c.md#two-lane-mode-negotiation) has host tests only. Video output remains open. Test USB-C
+sink and source are experimental. [DisplayPort negotiation](usb-c.md#two-lane-mode-negotiation) and
+[video output](displayport.md) have host simulations. QEMU checks the
+native firmware reader and board guard. Test USB-C
 separately from the I²C regression. Physical NVMe reliability also needs
 repeat cold boots on a known-good drive. QEMU uses a different controller
 and cannot settle those questions.
