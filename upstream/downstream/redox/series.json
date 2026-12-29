@@ -1,6 +1,6 @@
 {
   "base": "f71658dfca2b978bee55a4c19d95ab926a948c21",
-  "tree": "5a44f2c9e61a8d6932a940128f6ea3c9fa52e7d9",
+  "tree": "797116dc1595d1e0e00c048ae2e0604c42d47e00",
   "patches": [
     {
       "file": "001-src-cook-script-rs.patch",
@@ -1041,6 +1041,12 @@
       "file": "147-full-llvm-source.patch",
       "source": [
         "139c724293eb7cb41e6903c46c0f99702cb9a31e"
+      ]
+    },
+    {
+      "file": "148-winit-examples-lock.patch",
+      "source": [
+        "dcea750ca102ad399e7b9ca988b3bc9f02994139"
       ]
     }
   ]

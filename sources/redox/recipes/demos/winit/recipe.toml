@@ -4,6 +4,11 @@ description = "Examples from winit GUI library"
 [source]
 git = "https://gitlab.redox-os.org/redox-os/winit"
 branch = "redox-0.31.0-beta"
+# The examples build in the winit member of this workspace.
+script = """
+echo "d5dea8593423c6f132780e43eb631af76a1cd9bd946c16cbcf4c8b18955def43  ../winit.lock" | sha256sum -c -
+cp ../winit.lock Cargo.lock
+"""
 
 [build]
 template = "cargo"
@@ -18,4 +23,3 @@ cargoexamples = [
     "run_on_demand",
     "window",
 ]
-clearlocked = true

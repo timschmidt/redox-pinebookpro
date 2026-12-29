@@ -15,7 +15,7 @@ class ExtraDownloads(unittest.TestCase):
     def test_recipe_cargo_locks_are_installed_before_fetch(self):
         names = {"cosmic-text", "glutin", "orbclient", "lci", "perg", "ferris-says",
                  "rust-cairo-demo", "rusty-rain", "simdjson-rs", "spinners", "taffy",
-                 "rusty-checkers", "smallvil", "rsille"}
+                 "rusty-checkers", "smallvil", "rsille", "winit"}
         locations = {path.parent.name: path for path in (REDOX / "recipes").rglob("recipe.toml")
                      if path.parent.name in names}
         self.assertEqual(locations.keys(), names)
@@ -35,7 +35,9 @@ class ExtraDownloads(unittest.TestCase):
                         self.assertRegex(source, r"#[a-f0-9]{40}$")
                     self.assertNotIn("file://", source)
                 source = Path(tmp) / "source"
-                dest = source / config["build"].get("cargopath", "") / "Cargo.lock"
+                # Winit builds a member but resolves at the workspace root.
+                subdir = "" if name == "winit" else config["build"].get("cargopath", "")
+                dest = source / subdir / "Cargo.lock"
                 dest.parent.mkdir(parents=True)
                 for contents in [b"damaged", data]:
                     dep.write_bytes(contents)
