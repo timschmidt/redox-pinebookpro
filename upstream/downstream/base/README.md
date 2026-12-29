@@ -370,6 +370,7 @@ Base `9aa20b1a39cdbc55b7db23a798ef16e97ea1a198`. [Replay manifest](series.json).
 | [363](363-pcid-power-restore.patch) | Re-establish the RK3399 PCIe root and verify all function mappings (Codex) | ab3c870e3 |
 | [364](364-pcid-try-config.patch) | Let driver clients handle failure when reading a PCI register (Codex) | c43ba36b7 |
 | [365](365-ring-dma-extent.patch) | Validate complete DMA requests in the shared disk ring (Codex) | a66bc44e6 |
+| [366](366-nvme-write-fua.patch) | Request persistent completion of NVMe writes without a flush API (Codex) | 1261945c2 |
 
 ### Review note for 298
 
@@ -994,3 +995,7 @@ The new try_read_config lets a resumed client avoid BAR access when pcid cannot 
 ### Review note for 365
 
 The tests cover both sides of the partition and whole-disk limit, including the final valid block, a zero-length request and offsets outside the representable range. cargo test --locked -p driver-block --lib passed seven tests. The NVMe consumer cross-built.
+
+### Review note for 366
+
+This affects every nvmed client. There can be a throughput cost on drives with volatile caches. A future block flush API could permit batching. The command test, aarch64-unknown-redox build and six-CPU QEMU NVMe root boot with limited queues and mounted-access checks passed. Persistence through physical power loss was not tested.

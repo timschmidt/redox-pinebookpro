@@ -230,6 +230,16 @@ are available. The driver handles all 64 indices. It skips formats
 with metadata, since the current read and write paths only supply space
 for the logical block data.
 
+## NVMe write completion
+
+The disk interface has no separate flush operation. The updated NVMe
+driver sets Force Unit Access on writes from both buffered and ring
+I/O. A successful command now requires that write to reach persistent
+storage before completion. This can slow writes on drives with a
+volatile cache. It does not flush dirty pages that the filesystem
+has not sent to the driver. See the Write command in the
+[NVM Command Set specification](https://nvmexpress.org/wp-content/uploads/NVM-Express-NVM-Command-Set-Specification-Revision-1.2-2025.08.01-Ratified.pdf).
+
 ## DMA completion ordering
 
 The submission queue uses a barrier before the doorbell write. On the

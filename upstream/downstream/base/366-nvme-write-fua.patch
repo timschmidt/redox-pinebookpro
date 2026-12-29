@@ -1,0 +1,37 @@
+diff --git a/drivers/storage/nvmed/src/nvme/cmd.rs b/drivers/storage/nvmed/src/nvme/cmd.rs
+index 7c09e94bf681049769390caeb2b813c58aca8419..dd2974b25531abe37bd54082a8a1af23ca4fd2bc 100644
+--- a/drivers/storage/nvmed/src/nvme/cmd.rs
++++ b/drivers/storage/nvmed/src/nvme/cmd.rs
+@@ -154,10 +154,31 @@ impl NvmeCmd {
+             dptr: [ptr0, ptr1],
+             cdw10: lba as u32,
+             cdw11: (lba >> 32) as u32,
+-            cdw12: u32::from(blocks_1),
++            // The disk interface has no flush operation. Require the
++            // controller to commit this write before reporting success
++            // (NVMe NVM Write, CDW12 bit 30, Force Unit Access).
++            cdw12: (1 << 30) | u32::from(blocks_1),
+             cdw13: 0,
+             cdw14: 0,
+             cdw15: 0,
+         }
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn only_writes_request_persistent_completion() {
++        let lba = 0x1234_5678_9abc_def0;
++        for count in [0, 1, u16::MAX] {
++            let read = NvmeCmd::io_read(2, 3, lba, count, 0x1000, 0x2000);
++            let write = NvmeCmd::io_write(2, 3, lba, count, 0x1000, 0x2000);
++            let (r, w) = (read.cdw12, write.cdw12);
++            assert_eq!(r, u32::from(count));
++            assert_eq!(w, (1 << 30) | u32::from(count));
++            assert_eq!(u64::from(write.cdw10) | (u64::from(write.cdw11) << 32), lba);
++        }
++    }
++}

@@ -1,6 +1,6 @@
 {
   "base": "9aa20b1a39cdbc55b7db23a798ef16e97ea1a198",
-  "tree": "b9a4b749b5fa3b077f958318b2cf6b67f22af871",
+  "tree": "972c5b45095d0e15cd1ef98498ccd35817e8d879",
   "patches": [
     {
       "file": "001-hwd-only-start-pcid-when-the-device-tree-has-an-ecam-pci-host.patch",
@@ -2222,6 +2222,12 @@
       "file": "365-ring-dma-extent.patch",
       "source": [
         "a66bc44e635bffe73e1d861288eb622559de7381"
+      ]
+    },
+    {
+      "file": "366-nvme-write-fua.patch",
+      "source": [
+        "1261945c24a67c7ebb77b46db5dad3e244bb6a79"
       ]
     }
   ]
