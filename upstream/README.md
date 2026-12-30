@@ -59,11 +59,30 @@ Each folder has a `series.json` with the exact base, ordered patch files,
 original commit IDs and expected Git tree. Use a local checkout containing
 that base. A clean working tree is unnecessary for verification. The
 script uses a temporary index and object store, makes no network calls
-and changes no refs.
+and leaves the source checkout and its refs unchanged.
 
 ```sh
 python3 upstream/verify.py upstream/external/uutils-sed /path/to/sed
 ```
+
+To verify both queues together, make a directory of local repositories
+or symlinks named after the series folders. For example, link
+`kernel` to a kernel checkout containing its recorded base and
+`uutils-sed` to the sed checkout. Two series can link to the same
+repository when it contains both bases. Series with a null base start
+from an empty tree and need no link. Generated snapshot origins lack
+the original base history.
+
+```sh
+python3 upstream/verify.py --all --mail /path/to/local-repositories
+```
+
+The optional `--mail` flag applies external series with `git am` on
+detached temporary checkouts and compares the resulting trees. It
+does not send mail. Downstream diffs always use temporary indexes
+during a batch. Omit the flag to use index replay for both groups.
+Both modes require the base objects locally. The verifier disables
+lazy fetching and ignores the calling repository's Git index.
 
 For a disposable review checkout, detach at the recorded base and apply
 the numbered external patches with `git am` in lexical order. Review each
