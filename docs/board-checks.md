@@ -153,6 +153,32 @@ contained an isolated earlier `lid closed` message without a matching
 open event or synchronized observation. It cannot establish a
 successful cycle.
 
+### Lid transitions on the full system
+
+On December 30, 2026 the observer saw the panel go dark and come
+back on slot B (kernel `db9e0ba427f5a31ede5d53e08b287f110962b43e`).
+The driver log at `/scheme/logging/misc/power/rk3399-powerd.log`
+recorded these UTC times.
+
+| Closed | Opened | Elapsed |
+| --- | --- | ---: |
+| 11:31:19.123 | 11:31:24.103 | 4.980 s |
+| 11:31:25.483 | 11:31:29.083 | 3.600 s |
+| 11:34:03.904 | 11:34:04.377 | 0.473 s |
+
+The first two pairs fell within a temporary pull-up test. The UART
+return went silent before the test, so there is no independent
+readback of the intermediate value. At 11:33:14 the diagnostic over
+Wi-Fi showed the original pull-down. The register read back as
+`0x4a68` before and after the third pair. The observer confirmed
+the same panel behavior in this control test. On reopening, the
+scheme reported open and brightness 100.
+
+This confirms the switch can drive the backlight with the stock
+setting. It does not establish reliable detection at every lid angle
+or explain the earlier missed closures. Keep the original pin bias.
+These transitions do not request system sleep.
+
 ## Serial return path
 
 At 11:00 UTC on December 29 the host had the CH340 at 1,500,000 baud,
