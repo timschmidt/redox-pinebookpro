@@ -22,6 +22,22 @@ class BoardStatus(unittest.TestCase):
         with self.assertRaises(ValueError):
             receive(io.BytesIO(frame), "old")
 
+    def test_lid_pin_and_backlight(self):
+        report = ("0xff320010: 00008000\n0xff320050: 00004a68\n0xff730004: 00402009\n"
+                  "0xff730050: 007dbc83\nstate=open\nbrightness=100\n0xff730050: 0075bc83\n")
+        parse = STATUS["lid_snapshot"]
+        self.assertEqual(parse(report), dict(mux=0, bias="pull-down", direction="input",
+                                            level_before=1, level_after=1, lid="open", brightness=100))
+        close = report.replace("bc83", "bc81").replace("open", "closed").replace("100", "0")
+        close = close.replace("4a68", "4a64")
+        self.assertEqual(parse(close), dict(mux=0, bias="pull-up", direction="input",
+                                           level_before=0, level_after=0, lid="closed", brightness=0))
+        self.assertEqual(parse(report.replace("0075bc83", "0075bc81"))["level_after"], 0)
+        for bad in (report + report, report.split("brightness")[0], report.replace("ff730004", "ff730000")):
+            with self.assertRaises(ValueError):
+                parse(bad)
+        self.assertNotIn("-w", STATUS["LID_CHECKS"])
+
     def test_package_inventory(self):
         verify = STATUS["verify_packages"]
         report = "Redox kernel\n1: kernel\n2: base\n"

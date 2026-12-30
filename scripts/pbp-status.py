@@ -40,10 +40,39 @@ sha256sum /usr/lib/boot/{kernel,initfs} /usr/lib/drivers/rk3399-{powerd,audiod,m
 grep -Ei "panicked at|FUSB302 .*timeout|profiling enabled|cpufreq: .*timeout|suspend: freeze ended|suspend: park-test:" /scheme/sys/log | tail -12"""
 
 
-def command(board, host, port, marker, *, packages=False):
+# Pinebook Pro only. PMUGRF GPIO1A mux and bias, GPIO1 direction and
+# external input. Sample the input around the two power scheme reads.
+LID_CHECKS = ("uname -a; devmem 0xff320010; devmem 0xff320050; "
+              "devmem 0xff730004; devmem 0xff730050; "
+              "cat /scheme/power/lid /scheme/power/backlight; devmem 0xff730050")
+
+
+def lid_snapshot(report):
+    def values(pattern, count=1):
+        result = re.findall(pattern, report, re.MULTILINE)
+        if len(result) != count:
+            raise ValueError("Incomplete or ambiguous Pinebook lid report")
+        return result
+
+    def bits(register, shift, mask, count=1):
+        rows = values(rf"^0x{register}: ([a-fA-F0-9]{{8}})$", count)
+        return [(int(row, 16) >> shift) & mask for row in rows]
+
+    before, after = bits("ff730050", 1, 1, 2)
+    return dict(mux=bits("ff320010", 2, 3)[0],
+                bias=("disabled", "pull-up", "pull-down", "hold")[bits("ff320050", 2, 3)[0]],
+                direction=("input", "output")[bits("ff730004", 1, 1)[0]],
+                level_before=before, level_after=after,
+                lid=values(r"^state=(open|closed)$")[0],
+                brightness=int(values(r"^brightness=([0-9]{1,3})$")[0]))
+
+
+def command(board, host, port, marker, *, packages=False, lid=False):
     # Keep the command a single Ion line. Only the diagnostic output
     # travels over TCP. The board does not accept commands over Wi-Fi.
     checks = "uname -a; pkg --yes list" if packages else CHECKS.replace("\n", " ")
+    if lid:
+        checks = LID_CHECKS
     sender = (
         "import socket,sys;"
         "s=socket.socket();"
@@ -153,7 +182,7 @@ def verify_packages(report, expected):
         raise ValueError(f"Package mismatch (missing {missing}, unexpected {extra})")
 
 
-def query(board, host, fifo, name="status", data=None, *, freeze=False, packages=False):
+def query(board, host, fifo, name="status", data=None, *, freeze=False, packages=False, lid=False):
     port = 20000 + secrets.randbelow(30000)
     marker = secrets.token_hex(12)
     if name == "native":
@@ -163,7 +192,7 @@ def query(board, host, fifo, name="status", data=None, *, freeze=False, packages
             # unknown requests there as deep suspend.
             line = b"printf timeout=3 | cat > /scheme/power/freeze && " + line
     elif name == "status":
-        line = command(board, host, port, marker, packages=packages)
+        line = command(board, host, port, marker, packages=packages, lid=lid)
     else:
         line = test_command(board, host, port, marker, data, name)
     fd = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
@@ -202,6 +231,8 @@ if __name__ == "__main__":
     tests = parser.add_mutually_exclusive_group()
     tests.add_argument("--native", action="store_true",
                        help="request a read-only report using the optional standalone pbp-report")
+    tests.add_argument("--lid", action="store_true",
+                       help="sample GPIO1_A1 and powerd on a running Pinebook Pro full image")
     tests.add_argument("--check-packages", type=Path, metavar="RESULT",
                        help="compare pkg list with the full QEMU package-test result")
     tests.add_argument("--check-apps", type=Path, metavar="MANIFEST",
@@ -225,6 +256,8 @@ if __name__ == "__main__":
     try:
         if args.native:
             print(query(*endpoint, "native"), end="")
+        elif args.lid:
+            print(json.dumps(lid_snapshot(query(*endpoint, lid=True)), sort_keys=True))
         elif args.check_packages:
             result = json.loads(args.check_packages.read_text())
             expected = result.get("installed_packages")

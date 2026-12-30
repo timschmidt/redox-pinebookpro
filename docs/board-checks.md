@@ -119,6 +119,40 @@ uses GPIO1_A1, active low with a pull-up. Compare the live pin mux,
 direction, bias and input level before attributing the result to
 the Hall sensor or magnet.
 
+### Inspect the raw signal on the full image
+
+On December 30 the next normal boot selected B. The UART return path
+worked again. The driver reported GPIO1 pin 1 as active low and
+inactive at startup. At 11:17:28 UTC with the lid fully shut the
+following read-only checks on B returned:
+
+| Register or file | Value | GPIO1_A1 interpretation |
+| --- | --- | --- |
+| PMUGRF GPIO1A IOMUX, 0xff320010 | 0x00008000 | GPIO function |
+| PMUGRF GPIO1A P, 0xff320050 | 0x00004a68 | Bits 3:2 = 2, pull-down |
+| GPIO1 SWPORTA DDR, 0xff730004 | 0x00402009 | Input |
+| GPIO1 EXT PORTA, 0xff730050 | 0x007dbc83 twice | Bit 1 high, inactive |
+| `/scheme/power/lid` | `state=open` | Agrees with the pin |
+
+The [schematic](https://files.pine64.org/doc/PinebookPro/pinebookpro_schematic_v21a_20220419.pdf#page=10)
+routes HALL_SEN to GPIO1_A1. The [RK3399 pin controller](https://github.com/torvalds/linux/blob/master/drivers/pinctrl/pinctrl-rockchip.c)
+uses the default bias encoding for GPIO1. The observed bias differs
+from the device tree's pull-up. This alone does not explain a high
+input with an internal pull-down. The existing driver sets the mux
+but does not apply the bias phandle.
+
+To repeat on a full boot with the power driver active, run
+`scripts/pbp-status.py --lid` from the host before closing, while
+closed, and after reopening. This reads only the known, clocked
+registers above. The tool brackets the scheme reads with two input
+samples. Discard samples during movement and allow for two 20 ms
+polls of debounce. Look for stable levels 1, 0, 1 and states open,
+closed, open. Check brightness falls to zero and returns to the
+initial setting. Check the panel visually too. The serial log also
+contained an isolated earlier `lid closed` message without a matching
+open event or synchronized observation. It cannot establish a
+successful cycle.
+
 ## Serial return path
 
 At 11:00 UTC on December 29 the host had the CH340 at 1,500,000 baud,
