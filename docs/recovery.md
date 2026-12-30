@@ -131,6 +131,33 @@ BootROM, DRAM initialization, TF-A, U-Boot or physical MMC work together.
   other disk refuses an explicit `mark-good` and still has the expected
   state. Both images remain unchanged.
 
+### Stage a full update into A
+
+To exercise the reverse direction with a full system, start with desktop
+in B and size both slots for the larger update. Use the sector count of
+the minimal/full disk built above. The desktop and minimal inputs must
+have distinct identities from the full input. This check needs Python 3,
+the host tools used for [diagnostic trials](diagnostic-trial.md) and
+room for an 8 GiB trial copy and a private copy of the two-slot disk.
+
+```sh
+sectors=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["sectors"])' \
+    "$work/before-update.img.json")
+scripts/board_image.py --image "$images/minimal/harddrive.img" \
+    --slot-b "$images/desktop/harddrive.img" --default b --sectors "$sectors" \
+    --output "$work/before-full.img"
+scripts/check-image.py --redox "$work/redox" --profile full \
+    --trial-copy "$work/full-trial.img"
+scripts/test-redox-qemu.py --image "$work/before-full.img" --pci-slot 2 \
+    --install-test "$work/full-trial.img" --stage-first --manual-confirm \
+    --firmware "$efi" --cpus 6 --seconds 3600 --output "$work/check-full-install"
+```
+
+The trial copy disables automatic confirmation. The test must see B
+remain the default through staging and the first boot of A. It then
+runs `redox-slot mark-good` inside the guest and checks that A becomes
+the default. Keep the normal full image for regular boots.
+
 ### December 29–30 recovery checks
 
 The minimal, desktop and full builds from `252a9b3` booted with 22, 31
@@ -156,6 +183,20 @@ Both returned the same package lists as the original input disks. The interrupte
 reported both `resumed` and `trial_confirmed`. The two-slot disk passed
 trial confirmation, manual switch, read-only fallback and rollback.
 The desktop disk also passed Orbital keyboard and pointer hotplug.
+
+Both installation directions passed on private copies of 33,351,680-sector
+disks. The desktop update into B confirmed automatically. For the
+[full update into A](#stage-a-full-update-into-a), the guest took 1,067 s
+to copy 4.4 GiB. It reported A running unconfirmed with B still the
+default, then confirmed A on request. Both runs preserved the user
+marker and passed host readback of the kernel, initfs and slot manager.
+
+| Update test input | SHA-256 on this build |
+| --- | --- |
+| Minimal A, full B before desktop install | `c9652daa69ec1366eb9d008b6aa78ced8cc22d9759adf5fa95f18462509df293` |
+| Minimal A, desktop B before full install | `483a338bcced4451999de98d31b1bd181b7eb8a31747cc3661320f618a6dca88` |
+| Full trial copy | `080fe2492e8d227acbef5a7a030231176848342debb9fb307a82eb55f08db8e7` |
+
 These results cover QEMU and disk assembly. The
 [physical trial](board-checks.md#desktop-trial-on-emmc) used an earlier
 build.
