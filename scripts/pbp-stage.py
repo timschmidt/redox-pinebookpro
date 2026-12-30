@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stage a checked diagnostic image on the inactive eMMC slot over the lab link.
+"""Stage a checked diagnostic or production image on the inactive eMMC slot over the lab link.
 
 Without --replace-inactive, assemble and verify the transfer locally only.
 Requires a logged-in, idle Ion console on the full image. Never reboots.
@@ -15,14 +15,15 @@ import socket
 import stat
 import tempfile
 import time
+import tomllib
 import zipfile
 
 from board_image import SECTOR, source_parts, table
 from persistent_image import image_tool, redoxfs, sha256
-from stage_board import FILES
+from stage_board import FILES, PRODUCTION_FILES
 
 
-def build_package(image, directory):
+def build_package(image, directory, *, production=False):
     """Send only the selected root. Leave the GPT, firmware and ESP on the host."""
     _, part = source_parts(table(image), image.stat().st_size)
     offset = part["start"] * SECTOR
@@ -31,15 +32,20 @@ def build_package(image, directory):
     package = directory / "stage.pyz"
     with zipfile.ZipFile(package, "x", zipfile.ZIP_DEFLATED, compresslevel=1) as archive:
         archive.write(Path(__file__).with_name("stage_board.py"), "__main__.py")
-        for guest in FILES:
+        if production:
+            archive.writestr("production", b"")
+        for guest in PRODUCTION_FILES if production else FILES:
             local = directory / Path(guest).name
             redoxfs(tool, image, offset, "get", guest, local)
             if not local.stat().st_size:
                 raise ValueError(f"Empty {guest}")
             if guest.endswith("redox-slot") and b"staged, boot selection unchanged" not in local.read_bytes():
                 raise ValueError("Rebuild the image with redox-slot stage")
-            if guest.endswith(".service") and 'args = ["status"]' not in local.read_text():
-                raise ValueError("Expected a manual trial copy from check-image.py")
+            if guest.endswith(".service"):
+                service = tomllib.loads(local.read_text()).get("service", {})
+                action = "mark-good" if production else "status"
+                if service.get("cmd") != "redox-slot" or service.get("args") != [action]:
+                    raise ValueError(f"Expected a redox-slot {action} confirmation unit")
             archive.write(local, guest[1:])
         digest = hashlib.sha256()
         with image.open("rb") as src, archive.open("root.img", "w", force_zip64=True) as dst:
@@ -58,14 +64,15 @@ def build_package(image, directory):
     return package
 
 
-def check_evidence(image, evidence):
+def check_evidence(image, evidence, *, production=False):
     report = json.loads((evidence / "install.json").read_text())
     trial = json.loads((evidence / "trial/result.json").read_text())
     result = trial.get("verified_slots") or {}
+    manual = not production
     if (report.get("status") != "passed" or report.get("update_sha256") != sha256(image)
-            or not report.get("stage_first") or not result.get("manual_confirmation")
+            or not report.get("stage_first") or result.get("manual_confirmation") is not manual
             or not result.get("trial_confirmed")):
-        raise ValueError("Expected a passing --stage-first --manual-confirm test for this image")
+        raise ValueError("Expected a passing --stage-first test with matching confirmation mode")
 
 
 def command(board, host, port, target, token, size, digest):
@@ -74,7 +81,7 @@ def command(board, host, port, target, token, size, digest):
     # Both the target and the digest travel over UART. Accept no program
     # or parameters from the network unless all bytes match that digest.
     code = (
-        "import hashlib,os,socket,subprocess,sys,tempfile;"
+        "import hashlib,os,socket,subprocess,sys,tempfile,zipfile;"
         "s=socket.socket();"
         f"s.bind(('{board}',{port}));s.listen(1);s.settimeout(20);"
         "c,a=s.accept();s.close();c.settimeout(30);"
@@ -85,7 +92,10 @@ def command(board, host, port, target, token, size, digest):
         "w.close();"
         f"hashlib.file_digest(open(p,'rb'),'sha256').hexdigest()=='{digest}' or sys.exit(1);"
         f"c.sendall(b'{token} VERIFIED'+bytes([10]));"
-        f"r=subprocess.run(['python3',p,'{target}'],capture_output=True);d.cleanup();"
+        # Python 3.12 zipimport cannot launch a ZIP64 application. Extract
+        # only the fixed entry point from the verified archive instead.
+        "m=zipfile.ZipFile(p).extract('__main__.py',d.name);"
+        f"r=subprocess.run(['python3',m,p,'{target}'],capture_output=True);d.cleanup();"
         f"c.sendall(b'{token} '+(r.stdout if not r.returncode else b'FAILED '+r.stderr[-512:]));"
         "c.close()"
     )
@@ -117,7 +127,11 @@ def transfer(package, args):
                 raise TimeoutError("No reply from the serial console")
     with sock, sock.makefile("rb") as stream, package.open("rb") as src:
         sock.settimeout(60)
-        sock.sendfile(src)
+        # sendfile's timeout covers the entire transfer. Keep a stall
+        # timeout for each block even when the full disk takes minutes.
+        while chunk := src.read(1 << 20):
+            sock.sendall(chunk)
+        sock.settimeout(600)
         if stream.readline(128) != f"{token} VERIFIED\n".encode():
             raise ValueError("No verified transfer receipt")
         print("Board verified the archive. Waiting for stage and file readbacks.", flush=True)
@@ -130,7 +144,9 @@ def transfer(package, args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--image", required=True, type=Path, help="a diagnostic --trial-copy")
+    parser.add_argument("--image", required=True, type=Path, help="a diagnostic --trial-copy or production disk")
+    parser.add_argument("--production", action="store_true",
+                        help="require a normal auto-confirming image and matching QEMU trial")
     parser.add_argument("--evidence", required=True, type=Path, help="matching QEMU install test output")
     parser.add_argument("--replace-inactive", choices=["A", "B"], help="erase and replace this inactive slot")
     parser.add_argument("--board", type=ipaddress.IPv4Address, default="10.42.0.139")
@@ -138,10 +154,10 @@ def main():
     parser.add_argument("--fifo", type=Path, default=Path.home() / ".cache/pbp-serial/in.fifo")
     args = parser.parse_args()
     try:
-        check_evidence(args.image, args.evidence)
+        check_evidence(args.image, args.evidence, production=args.production)
         with tempfile.TemporaryDirectory() as tmp:
-            package = build_package(args.image, Path(tmp))
-            check_evidence(args.image, args.evidence)
+            package = build_package(args.image, Path(tmp), production=args.production)
+            check_evidence(args.image, args.evidence, production=args.production)
             print(f"Checked {package.stat().st_size} bytes for transfer", flush=True)
             if args.replace_inactive:
                 transfer(package, args)

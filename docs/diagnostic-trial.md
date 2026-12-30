@@ -99,3 +99,38 @@ cannot recover every firmware or early boot failure. Keep a working
 After checking power and the recovery path, the [optional light sleep
 check](light-sleep.md#checking-a-trial-over-wi-fi) can verify a single
 timer cycle on a newly built trial.
+
+## Stage a production image
+
+For a normal full installation, use an unchanged Make disk with the
+standard confirmation service. Start from [the recovery image build](recovery.md#build-from-a-clean-checkout)
+and create the [desktop fallback disk](recovery.md#stage-a-full-update-into-a)
+through the `before-full.img` step. Use new output directories.
+Do not create a diagnostic copy for this procedure.
+
+```sh
+full="$images/full/harddrive.img"
+scripts/test-redox-qemu.py --image "$work/before-full.img" --pci-slot 2 \
+    --install-test "$full" --stage-first --firmware "$efi" --cpus 6 \
+    --seconds 3600 --output "$work/check-production"
+scripts/pbp-stage.py --production --image "$full" --evidence "$work/check-production"
+```
+
+The dry run checks the exact disk digest, the QEMU installation and
+automatic confirmation, and the service action in the image. On the
+board the transfer needs temporary space for the compressed archive and
+the unpacked root outside the preserved home directories. Check available
+disk space, power and the recovery path first. Save any files unique to
+the target slot. To **replace A** from a normal full boot of B, use
+
+```sh
+scripts/pbp-stage.py --production --image "$full" --evidence "$work/check-production" \
+    --replace-inactive A
+```
+
+Wait for the verification receipt. The staging operation leaves B
+selected. Check `redox-slot status` on the laptop, then request one
+attempt with `redox-slot try a --tries 1`. Check status again before
+`shutdown -r`. On reaching the confirmation service, Redox selects A
+automatically. Verify the running slot and default with `redox-slot status`.
+The normal image uses `scripts/pbp-status.py` without `--native`.

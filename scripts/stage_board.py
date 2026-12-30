@@ -6,8 +6,9 @@ import sys
 import zipfile
 
 DISK = "/scheme/disk.emmc/0"
-FILES = ("/usr/bin/redox-slot", "/usr/bin/pbp-report", "/usr/lib/boot/kernel",
-         "/usr/lib/boot/initfs", "/usr/lib/init.d/35_redox-slot-good.service")
+PRODUCTION_FILES = ("/usr/bin/redox-slot", "/usr/lib/boot/kernel",
+                    "/usr/lib/boot/initfs", "/usr/lib/init.d/35_redox-slot-good.service")
+FILES = (*PRODUCTION_FILES, "/usr/bin/pbp-report")
 
 
 def check_target(status, target):
@@ -51,7 +52,8 @@ def stage(package, target):
         return proc.stdout.decode()
 
     with zipfile.ZipFile(package) as archive:
-        for guest in FILES:
+        files = PRODUCTION_FILES if "production" in archive.namelist() else FILES
+        for guest in files:
             with (directory / Path(guest).name).open("xb") as stream:
                 stream.write(archive.read(guest[1:]))
         binary.chmod(0o700)
@@ -63,7 +65,7 @@ def stage(package, target):
     receipt = run("stage", str(root))
     if f"slot {target} staged, boot selection unchanged" not in receipt:
         raise ValueError("Missing staging receipt")
-    for guest in FILES:
+    for guest in files:
         run("compare", target, str(directory / Path(guest).name), guest)
     wifi = "/etc/net/wifi.conf"
     run("compare", target, wifi, wifi)
@@ -72,4 +74,4 @@ def stage(package, target):
 
 
 if __name__ == "__main__":
-    stage(Path(sys.argv[0]).resolve(), sys.argv[1])
+    stage(Path(sys.argv[1]).resolve(), sys.argv[2])

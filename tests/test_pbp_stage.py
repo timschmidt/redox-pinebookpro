@@ -41,7 +41,7 @@ class StageTests(unittest.TestCase):
         code = line.removeprefix(b'python3 -c "').removesuffix(b'"\r')
         compile(code, "<board>", "exec")
         self.assertLess(code.index(digest.encode()), code.index(b"subprocess.run"))
-        self.assertIn(b"['python3',p,'A']", code)
+        self.assertIn(b"['python3',m,p,'A']", code)
 
     def test_evidence_for_the_same_manual_trial(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -58,9 +58,19 @@ class StageTests(unittest.TestCase):
             result.write_text(json.dumps({"verified_slots": dict(manual_confirmation=True,
                                                                 trial_confirmed=True)}))
             stage["check_evidence"](image, tmp)
-            image.write_bytes(b"changed")
+            with self.assertRaises(ValueError):
+                stage["check_evidence"](image, tmp, production=True)
+            result.write_text(json.dumps({"verified_slots": dict(trial_confirmed=True)}))
+            with self.assertRaises(ValueError):
+                stage["check_evidence"](image, tmp, production=True)
+            result.write_text(json.dumps({"verified_slots": dict(manual_confirmation=False,
+                                                                trial_confirmed=True)}))
+            stage["check_evidence"](image, tmp, production=True)
             with self.assertRaises(ValueError):
                 stage["check_evidence"](image, tmp)
+            image.write_bytes(b"changed")
+            with self.assertRaises(ValueError):
+                stage["check_evidence"](image, tmp, production=True)
 
     def test_zeros_and_short_or_different_root(self):
         data = b"x" * (1 << 20) + bytes(2 << 20)
@@ -74,7 +84,7 @@ class StageTests(unittest.TestCase):
                     board.unpack(io.BytesIO(bad), root.with_name(str(i)), len(data), digest)
 
     def test_no_stage_after_slot_change_and_no_scheduling(self):
-        def attempt(reports):
+        def attempt(reports, production=False):
             calls = []
             def fake(args, **kwargs):
                 self.assertEqual(args[1:3], ["--disk", board.DISK])
@@ -84,7 +94,9 @@ class StageTests(unittest.TestCase):
             with tempfile.TemporaryDirectory() as tmp:
                 package = Path(tmp) / "transfer.pyz"
                 with zipfile.ZipFile(package, "w") as archive:
-                    for guest in board.FILES:
+                    if production:
+                        archive.writestr("production", b"")
+                    for guest in board.PRODUCTION_FILES if production else board.FILES:
                         archive.writestr(guest[1:], b"simulated")
                     archive.writestr("root.img", b"root")
                     archive.writestr("root.sha256", hashlib.sha256(b"root").hexdigest())
@@ -99,3 +111,5 @@ class StageTests(unittest.TestCase):
             attempt(iter([BOOT, BOOT + "next boot: trial of slot A (1 boots left)\n"]))
         calls = attempt(iter([BOOT, BOOT, BOOT]))
         self.assertEqual(calls, ["status", "status", "stage"] + ["compare"] * 6 + ["status"])
+        calls = attempt(iter([BOOT, BOOT, BOOT]), production=True)
+        self.assertEqual(calls, ["status", "status", "stage"] + ["compare"] * 5 + ["status"])
