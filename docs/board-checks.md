@@ -107,6 +107,11 @@ and the physical Caps Lock LED changed as expected. Fn+F1 visibly
 dimmed the display and Fn+F2 restored it. The backlight responded to
 the keyboard independently of the failed lid test.
 
+A mouse on the right USB-A port moved the pointer and clicked both
+on first attachment and after reconnection. The built-in touchpad
+worked with the mouse unplugged. The test did not capture the mouse's
+negotiated speed or the hub transaction trace.
+
 [PINE64 locates the lid magnet](https://pine64.org/documentation/Pinebook_Pro/Features/Additional_hardware/#lid-closed-magnet)
 on the right display bezel, about 38 mm above the bottom. The
 [Linux device tree](https://github.com/torvalds/linux/blob/master/arch/arm64/boot/dts/rockchip/rk3399-pinebook-pro.dts)
@@ -404,7 +409,8 @@ retention and RTC timing still need the checks below.
    NVMe partition intact.
 3. Repeat the [lid and keyboard checks](#attended-lid-and-input-checks-december-30-2026-utc)
    on the updated image. Compare `/scheme/power/lid` and the backlight
-   before, during and after closing the lid. Try a low-speed mouse on the right USB-A hub.
+   before, during and after closing the lid. Repeat the mouse test on
+   the right USB-A hub with a known low-speed device and record the speed.
    Unplug and reconnect the USB-C Ethernet adapter in both orientations.
    Verify address renewal and a transfer after each reconnection.
 4. If available, bring a USB-C charger, inline PD analyzer, wired
