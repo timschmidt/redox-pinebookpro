@@ -43,6 +43,51 @@ Generated Git history, build paths, signing keys, filesystem UUIDs and
 timestamps can differ across builders. Use the captured hashes to identify
 this run. Check exact disk equality when reassembling the same inputs.
 
+## Check a full installation
+
+From the host, with the [serial console and Wi-Fi link](../../README.md#serial-input-with-wi-fi-replies)
+ready on a full boot, compare the package list with the same build's
+QEMU report. Compare the installed applications with the
+[reference hashes](applications.json) for the disk above.
+
+```sh
+scripts/pbp-status.py --check-packages "$work/evidence/full/result.json"
+scripts/pbp-status.py --check-apps docs/verification/applications.json
+```
+
+For a different build, generate its own reference on a private copy.
+This uses the build's RedoxFS FUSE tool and its hexadecimal 4096-byte
+block offset. The Make disk has 512-byte sectors. Use an empty mount
+directory and unmount it before discarding the copy.
+
+```sh
+(
+    set -eu
+    image="$work/redox/build/aarch64/full/harddrive.img"
+    scratch=$(mktemp -d)
+    mkdir "$scratch/mnt"
+    cp --sparse=always "$image" "$scratch/disk.img"
+    start=$(sfdisk --json "$image" | python3 -c '
+import json, sys
+table = json.load(sys.stdin)["partitiontable"]
+assert table["sectorsize"] == 512
+root, = [part for part in table["partitions"] if part["name"] == "REDOX"]
+print(root["start"])')
+    test "$((start % 8))" = 0
+    "$work/redox/build/fstools/bin/redoxfs" "$scratch/disk.img" "$scratch/mnt" \
+        "$(printf '%x' "$((start / 8))")"
+    trap 'fusermount3 -u "$scratch/mnt" && rm -f "$scratch/disk.img" && rmdir "$scratch/mnt" "$scratch"' EXIT
+    python3 scripts/application_inventory.py "$scratch/mnt" > "$work/applications.json"
+)
+scripts/pbp-status.py --check-apps "$work/applications.json"
+```
+
+The digest includes relative names in sorted traversal order, executable
+flags, SHA-256 of regular files and symbolic link targets. It covers
+the six listed directories, including game assets and the Servo binary
+behind the launcher. This checks installation. Individual programs may
+still need runtime tests, game data or a display server.
+
 ## Related development checks
 
 * Rebuilt base, cross-built rk3399-powerd and rk3399-audiod, and compared

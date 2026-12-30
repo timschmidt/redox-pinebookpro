@@ -1,0 +1,26 @@
+{
+  "usr/bin": {
+    "entries": 1231,
+    "sha256": "9d9a8a693896092f2907cd2e6fb351dfc5b755e3b9542d57b71f94ea675630ae"
+  },
+  "usr/games": {
+    "entries": 1949,
+    "sha256": "eccc14f5a6e67e0fccd08354e71913a1ffc34c3c758d181b91bbf712e13e2a78"
+  },
+  "usr/lib/servo/bin": {
+    "entries": 1,
+    "sha256": "59288a91b1745710dec9d2ead962f5939dba8bfc571573b0b6af401a6892e56b"
+  },
+  "usr/libexec": {
+    "entries": 253,
+    "sha256": "350ec0bda9eec65d6211d6144f79da70c5babce6282b5f843b20c6b86a65c7bc"
+  },
+  "usr/share/applications": {
+    "entries": 28,
+    "sha256": "4d9f9d74700cb6f4e204fdf595d33c8a5afc3a2a2ace4bb868b4810f503d523d"
+  },
+  "usr/share/ui/apps": {
+    "entries": 25,
+    "sha256": "8019932b18d24354546a7b638f016c0e680ca3655d28d6858cd512373740aa94"
+  }
+}

@@ -7,6 +7,7 @@ No login, reset or service changes. The serial daemon must own the board UART.
 import argparse
 import hashlib
 import ipaddress
+import json
 import os
 from pathlib import Path
 import re
@@ -28,6 +29,7 @@ EXPECTED = {
     "wake": b"0:PBP_WAKE_OK PMU_WAKEUP_CFG1 ",
     "timeout": b"0:PBP_TIMEOUT_OK PMU_WAKEUP_CFG4,TIMEOUT_CNT ",
     "go": b"0:PBP_GO_OK redox arm64 ",
+    "apps": b"0:{",
     "slots": b"0:disk: /scheme/disk.",
 }
 
@@ -38,10 +40,10 @@ sha256sum /usr/lib/boot/{kernel,initfs} /usr/lib/drivers/rk3399-{powerd,audiod,m
 grep -Ei "panicked at|FUSB302 .*timeout|profiling enabled|cpufreq: .*timeout|suspend: freeze ended|suspend: park-test:" /scheme/sys/log | tail -12"""
 
 
-def command(board, host, port, marker):
+def command(board, host, port, marker, *, packages=False):
     # Keep the command a single Ion line. Only the diagnostic output
     # travels over TCP. The board does not accept commands over Wi-Fi.
-    checks = CHECKS.replace("\n", " ")
+    checks = "uname -a; pkg --yes list" if packages else CHECKS.replace("\n", " ")
     sender = (
         "import socket,sys;"
         "s=socket.socket();"
@@ -96,6 +98,8 @@ def test_command(board, host, port, marker, data, name):
         raise ValueError("Expected a known, nonempty diagnostic")
     digest = hashlib.sha256(data).hexdigest()
     argv = "[p,p+'.data']" if name == "profiled" else "[p]"
+    if name == "apps":
+        argv = "['python3',p]"
     if name == "slots":
         argv = "[p,'status']"
     # Older daemons ignore unrecognised options and enter normal startup.
@@ -137,7 +141,19 @@ def receive(stream, marker, name="status"):
     return data.decode(errors="replace")
 
 
-def query(board, host, fifo, name="status", data=None, *, freeze=False):
+def verify_packages(report, expected):
+    rows = re.findall(r"^([0-9]+): ([a-zA-Z0-9_.+-]+)$", report, re.MULTILINE)
+    names = [package for _, package in rows]
+    if (not rows or [int(i) for i, _ in rows] != list(range(1, len(rows) + 1))
+            or len(names) != len(set(names))):
+        raise ValueError("Incomplete or duplicate package list")
+    if sorted(names) != expected:
+        missing = sorted(set(expected).difference(names))
+        extra = sorted(set(names).difference(expected))
+        raise ValueError(f"Package mismatch (missing {missing}, unexpected {extra})")
+
+
+def query(board, host, fifo, name="status", data=None, *, freeze=False, packages=False):
     port = 20000 + secrets.randbelow(30000)
     marker = secrets.token_hex(12)
     if name == "native":
@@ -147,7 +163,7 @@ def query(board, host, fifo, name="status", data=None, *, freeze=False):
             # unknown requests there as deep suspend.
             line = b"printf timeout=3 | cat > /scheme/power/freeze && " + line
     elif name == "status":
-        line = command(board, host, port, marker)
+        line = command(board, host, port, marker, packages=packages)
     else:
         line = test_command(board, host, port, marker, data, name)
     fd = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
@@ -170,7 +186,7 @@ def query(board, host, fifo, name="status", data=None, *, freeze=False):
                 raise TimeoutError("No reply. Check the UART login and hotspot addresses.")
             continue
         with conn:
-            conn.settimeout(25)
+            conn.settimeout(600 if name == "apps" else 25)
             if name not in ("status", "native"):
                 conn.sendall(data)
             with conn.makefile("rb") as stream:
@@ -186,6 +202,10 @@ if __name__ == "__main__":
     tests = parser.add_mutually_exclusive_group()
     tests.add_argument("--native", action="store_true",
                        help="request a read-only report using the optional standalone pbp-report")
+    tests.add_argument("--check-packages", type=Path, metavar="RESULT",
+                       help="compare pkg list with the full QEMU package-test result")
+    tests.add_argument("--check-apps", type=Path, metavar="MANIFEST",
+                       help="compare program and launcher trees with application_inventory.py output")
     tests.add_argument("--test-light", action="store_true",
                        help="use the trial reporter to verify one three-second power/freeze cycle")
     tests.add_argument("--test-profiled", action="store_true",
@@ -205,6 +225,24 @@ if __name__ == "__main__":
     try:
         if args.native:
             print(query(*endpoint, "native"), end="")
+        elif args.check_packages:
+            result = json.loads(args.check_packages.read_text())
+            expected = result.get("installed_packages")
+            if result.get("status") != "passed" or not expected:
+                raise ValueError("Expected a passing QEMU package test")
+            report = query(*endpoint, packages=True)
+            verify_packages(report, expected)
+            print(report.splitlines()[0])
+            print(f"Verified {len(expected)} installed package names")
+        elif args.check_apps:
+            expected = json.loads(args.check_apps.read_text())
+            data = Path(__file__).with_name("application_inventory.py").read_bytes()
+            actual = json.loads(query(*endpoint, "apps", data)[2:])
+            print(json.dumps(actual, indent=2, sort_keys=True))
+            if actual != expected:
+                changed = [name for name in sorted(set(expected) | set(actual))
+                           if expected.get(name) != actual.get(name)]
+                raise ValueError(f"Application inventory differs: {', '.join(changed)}")
         elif args.test_light:
             before = light_snapshot(query(*endpoint, "native"))
             report = query(*endpoint, "native", freeze=True)

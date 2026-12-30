@@ -22,6 +22,15 @@ class BoardStatus(unittest.TestCase):
         with self.assertRaises(ValueError):
             receive(io.BytesIO(frame), "old")
 
+    def test_package_inventory(self):
+        verify = STATUS["verify_packages"]
+        report = "Redox kernel\n1: kernel\n2: base\n"
+        verify(report, ["base", "kernel"])
+        for bad in ("", report.replace("2:", "3:"), report.replace("base", "kernel"),
+                    report + "3: extra\n", report.replace("base", "other")):
+            with self.assertRaises(ValueError):
+                verify(bad, ["base", "kernel"])
+
     def test_profile_requires_clean_exit(self):
         log = b"Found no CPUs with profiling enabled, exiting\n"
         receive = STATUS["receive"]
