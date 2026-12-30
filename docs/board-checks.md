@@ -90,6 +90,30 @@ after CRC errors at phase zero. Its initial log showed a signature of
 `0000` while a direct read returned `55 aa`. The updated MMC driver
 reads the sector again at the selected phase before reporting success.
 
+## Attended lid and input checks, December 30, 2026 UTC
+
+The [desktop trial](#desktop-trial-on-emmc) was still running in A
+with B as default. With the barrel adapter disconnected, the operator
+reported a working panel. `scripts/pbp-status.py --native` returned
+`state=open` from `/scheme/power/lid` at 11:05:00 with the lid open,
+at 11:05:30 and 11:05:32 with it fully closed, and at 11:06:07 after
+reopening. The panel was already lit when first visible. This build
+of the reporter did not include a backlight reading. These samples
+do not exclude a transient switch event.
+
+On the built-in keyboard the operator typed `abc`, toggled Caps Lock,
+typed the same keys again and toggled it back. Both the letter case
+and the physical Caps Lock LED changed as expected. Fn+F1 visibly
+dimmed the display and Fn+F2 restored it. The backlight responded to
+the keyboard independently of the failed lid test.
+
+[PINE64 locates the lid magnet](https://pine64.org/documentation/Pinebook_Pro/Features/Additional_hardware/#lid-closed-magnet)
+on the right display bezel, about 38 mm above the bottom. The
+[Linux device tree](https://github.com/torvalds/linux/blob/master/arch/arm64/boot/dts/rockchip/rk3399-pinebook-pro.dts)
+uses GPIO1_A1, active low with a pull-up. Compare the live pin mux,
+direction, bias and input level before attributing the result to
+the Hall sensor or magnet.
+
 ## Serial return path
 
 At 11:00 UTC on December 29 the host had the CH340 at 1,500,000 baud,
@@ -378,9 +402,9 @@ retention and RTC timing still need the checks below.
    Compare cold boots and warm restarts with a known-good drive if
    available. Power down before any hardware change. Leave the existing
    NVMe partition intact.
-3. At the keyboard, toggle Caps Lock and check both the LED and typed
-   letters. Close and reopen the lid and compare `/scheme/power/lid`
-   and the backlight. Try a low-speed mouse on the right USB-A hub.
+3. Repeat the [lid and keyboard checks](#attended-lid-and-input-checks-december-30-2026-utc)
+   on the updated image. Compare `/scheme/power/lid` and the backlight
+   before, during and after closing the lid. Try a low-speed mouse on the right USB-A hub.
    Unplug and reconnect the USB-C Ethernet adapter in both orientations.
    Verify address renewal and a transfer after each reconnection.
 4. If available, bring a USB-C charger, inline PD analyzer, wired
