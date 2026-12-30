@@ -1,5 +1,52 @@
 # Pinebook Pro hardware checks
 
+## Full installation on eMMC
+
+On December 30, 2026 UTC the laptop booted the 405-package full image
+in A and confirmed it as the default. B retains the prior full system.
+Both slots are 29 GiB. The new root reported 24.6 GiB free. The SD
+card and NVMe namespace were left in place. No boot firmware was flashed.
+
+The production input was the [full Make image](verification/images.json)
+with SHA-256 `482755ca103b94cc44b1fcf5ce0e9da43962653f24558666cf10931dc408d488`.
+Use the [production staging procedure](diagnostic-trial.md#stage-a-production-image).
+The QEMU test used desktop B and a 33,351,680-sector A/B disk. The
+4.4 GiB copy took 911 seconds in the guest. The guest confirmed A
+automatically after a separate stage and try. On the laptop the
+receiver verified the 2,323,906,143-byte archive and unpacked root.
+The slot manager verified the staged filesystem and compared its
+kernel, initfs, slot manager, confirmation service and Wi-Fi settings
+while B was still the default.
+
+At 12:04 UTC, after scheduling one attempt from B, `shutdown -r`
+left the screen black with the power light on. The keyboard did not
+respond. No fresh DHCP lease or serial output appeared during the
+watchdog window. A single attended power cycle restored the display
+stack and Wi-Fi. The boot stage that stalled is unknown. Capture UART
+from firmware through kernel startup on the next attended restart.
+The successful cold start does not establish reliable warm reboot.
+
+At 12:15 UTC the physical checks showed:
+
+* `redox-slot status` on `/scheme/disk.emmc/0` reported
+  `running: slot A (trial boot, confirmed)` and `default: slot A`.
+  The previous B filesystem retained its identity.
+* Redox 0.5.12 AArch64 kernel `d24141f8032597a9e8524c76254fd87515a2c42f`
+  ran with CPUs 0–5 online. The profiling service exited cleanly with
+  no CPUs enabled. The framebuffer driver, Orbital and orblogin ran.
+* [Both installation checks](verification/README.md#check-a-full-installation)
+  passed. All 405 package names matched the QEMU inventory. The six
+  directory digests matched across 3,487 files and links including
+  25 Orbital launchers and 28 desktop integration files. Programs were
+  not individually launched. The prior B installation had 404 packages
+  and lacked `rk3399-dptx-firmware`.
+* SHA-256 readback matched all 39 recorded `/usr` files, including the
+  boot files, drivers and DisplayPort firmware. This excludes the EFI
+  executable on the shared ESP.
+* The new system reported the lid open and brightness 100. The
+  [attended close and open cycles](#lid-transitions-on-the-full-system)
+  were observed on B before staging A.
+
 ## Physical checks, December 29, 2026 UTC
 
 The laptop responded through the USB Wi-Fi hotspot and input-only CH340

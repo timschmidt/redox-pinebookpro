@@ -1,5 +1,10 @@
 # A manually confirmed Pinebook Pro desktop trial
 
+**Check the slot names first.** The examples below start from B and
+replace A. The [December 30 installation](board-checks.md#full-installation-on-emmc)
+now boots A by default. Do not overwrite that installation when
+repeating an earlier experiment.
+
 This procedure is for a development laptop already running the full
 system on eMMC with an idle, logged-in serial console and Wi-Fi. It
 keeps the original bootloader, firmware and default system. The trial

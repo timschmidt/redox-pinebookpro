@@ -5,8 +5,10 @@
 This port of Redox OS runs on the PINE64 Pinebook Pro (Rockchip RK3399).
 The laptop boots from eMMC to the Orbital desktop with all six CPUs,
 a persistent RedoxFS root, keyboard, touchpad, backlight, audio, Wi-Fi,
-Bluetooth and USB. The SD card holds user data. The full system in
-slot B remains the default during [diagnostic trials](docs/diagnostic-trial.md).
+Bluetooth and USB. The SD card holds user data. The [405-package full installation](docs/board-checks.md#full-installation-on-emmc)
+in slot A is confirmed and selected by default. Slot B retains the
+previous full system. Check the running slot before following the
+[staging examples](docs/diagnostic-trial.md).
 Read the [battery and supply observations](docs/board-checks.md#battery-and-external-power)
 before relying on the charge indicator or testing on external power.
 
