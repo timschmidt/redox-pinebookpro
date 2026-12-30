@@ -1,33 +1,49 @@
-# Image verification, December 28–29, 2026
+# Image verification, December 29–30, 2026
 
-The [image fingerprints](images.json) identify the disk images booted
-in QEMU. The [package inventory](packages.tsv) gives the installer
-selection for each profile and the local repository's source identifiers
-and pkgar header digests. A dash denotes missing metadata, including
-dependency-only packages. The inventory records the package cache used
-during assembly. Keep that cache unchanged while collecting a report.
+The [disk and installed file hashes](images.json) and
+[package inventory](packages.tsv) come from an isolated build with the
+sources and recipe inputs at `252a9b3`. For reproduction, use
+`763c0b7` or later for the [build and verification scripts](../../README.md#build-and-verify-in-a-separate-directory).
+The script changes through that commit leave the image sources unchanged.
+See [recovery checks](../recovery.md#december-2930-recovery-checks) for the
+kernel tree and board disk hashes.
 
-These are builds of the port at `7f290e2` using the development
-checkouts. Minimal and desktop used the updated base package. Full also
-includes the corrected profiled daemon. The archive checksum changes
-affect future downloads. Older cached packages still say
-`no_tar_blake3_hash_info` in their metadata. The source snapshot and
-recipe are authoritative for rebuilding local changes.
+The build started with an empty work directory and Cargo home. It used
+`--offline-inputs` with the [pinned binary cache](../../inputs/README.md)
+and fetched recipe sources over the network. The first run selected
+minimal and desktop. The second used `--resume --all` to append full.
+All three regular disk images used the same kernel and EFI loader.
+FFmpeg, libxmlb and Servo built without manually supplied archives or
+Cargo checkouts. The final capture was repeated on the same full disk
+after fixing the parser to exclude SQLite's `+ json` configure line.
 
 ## Boot results
 
-All three persistent images reached the serial shell and completed
-`uname -a` and a two-second sleep without a startup panic. Each EFI
-partition carried the expected staged BOOTAA64.EFI. The full image
-logged a clean profiled exit with profiling disabled.
+| Profile | Disk size | Installed packages | CPUs online | Guest test |
+| --- | ---: | ---: | ---: | ---: |
+| minimal | 512 MiB | 22 | 6 | 15.40 s |
+| desktop | 1 GiB | 31 | 6 | 15.09 s |
+| full | 8 GiB | 405 | 6 | 17.23 s |
 
-| Profile | Disk size | Selected packages | CPUs online |
-| --- | ---: | ---: | ---: |
-| minimal | 512 MiB | 21 | 6 |
-| desktop | 1 GiB | 30 | 6 |
-| full | 8 GiB | 404 | 6 |
+Each NVMe snapshot reached serial login, listed packages with the
+guest's `pkg`, ran `uname -a` and completed a two-second sleep. Each
+sorted package list matched the corresponding Redox Installer log.
+All three EFI partitions matched the staged BOOTAA64.EFI. Full logged
+a clean profiled exit with profiling disabled. The
+[native compiler workload](#native-compilation-on-the-full-image)
+passed in 89.74 s. The [suspend suite](../light-sleep.md#run-all-ten-checks)
+and desktop hotplug results are from separate boots.
 
-## What was tested
+The inventory gives each package's source identifier and pkgar header
+digest at installation. A dash indicates missing metadata, including
+some dependency-only packages. The binary `bash-completion` metadata
+reports `no_tar_blake3_hash_info`. Its pkgar and metadata are both
+pinned in the [binary input lock](../../inputs/redox/sha256.json).
+Generated Git history, build paths, signing keys, filesystem UUIDs and
+timestamps can differ across builders. Use the captured hashes to identify
+this run. Check exact disk equality when reassembling the same inputs.
+
+## Related development checks
 
 * Rebuilt base, cross-built rk3399-powerd and rk3399-audiod, and compared
   the initfs RedoxFS executable against its staged recipe. The polled
@@ -51,7 +67,7 @@ logged a clean profiled exit with profiling disabled.
   appear in the log. The test checks the serial shell and startup panics.
   It does not qualify graphics, radio, sleep or physical storage.
 
-This run did not rebuild every third-party package from scratch. A fresh
+The earlier development run at `7f290e2` reused third-party builds. A fresh
 build can fetch different upstream binary packages and toolchains.
 Synthetic Git IDs also differ from the development history. Image UUIDs
 and timestamps vary. Use the reports to investigate changes, not as a
@@ -75,12 +91,12 @@ the cross toolchain's libraries. Use a fresh checkout to avoid reusing a
 binary package left by an older profile. The
 [runtime check](../../README.md#check-the-installed-files-and-runtime)
 compares the installed library to this recipe, then tests exception
-propagation and destructor cleanup in the guest. Both rebuilt minimal
-and desktop printed `PBP_UNWIND_OK`, `PBP_CXX_OK` and `PBP_SHELL_OK`.
+propagation and destructor cleanup in the guest. All three rebuilt
+profiles printed `PBP_UNWIND_OK`, `PBP_CXX_OK` and `PBP_SHELL_OK`.
 
 ## Auxiliary vector at startup
 
-On the clean full build, `gdk-pixbuf-query-loaders --update-cache`
+On an earlier full build, `gdk-pixbuf-query-loaders --update-cache`
 triggered a GLib error during boot. `getauxval(AT_SECURE)` returned zero
 with `errno=ENOENT`. The shell still came up and `pkg list` printed 404
 entries. Two separate six-CPU QEMU boots reproduced the crash.
