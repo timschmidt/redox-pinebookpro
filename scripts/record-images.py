@@ -20,10 +20,15 @@ def sha256(path):
 
 def selected_packages(log, profile):
     target = f"build/aarch64/{profile}/harddrive.img"
-    if (f"--config-name={profile} " not in log or
-            f"mv {target}.partial {target}" not in log or "Commit done." not in log):
+    # Recipe output can look exactly like package additions (SQLite
+    # configure prints "  + json"). Only read the final installer run,
+    # including both its bootloader and root filesystem transactions.
+    _, invocation, install = log.rpartition(f"--config-name={profile} ")
+    install, published, _ = install.partition(f"mv {target}.partial {target}")
+    install, committed, _ = install.rpartition("Commit done.")
+    if not (invocation and published and committed):
         raise ValueError(f"{profile}: expected a complete Make image build log")
-    packages = set(re.findall(r"^  \+ ([a-zA-Z0-9_.+-]+)$", log, re.MULTILINE))
+    packages = set(re.findall(r"^  \+ ([a-zA-Z0-9_.+-]+)$", install, re.MULTILINE))
     if not {"base", "kernel", "bootloader", "relibc"} <= packages:
         raise ValueError(f"{profile}: missing installer package list")
     return packages

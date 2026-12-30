@@ -387,8 +387,14 @@ Commit done.
 Commit done.
 mv build/aarch64/minimal/harddrive.img.partial build/aarch64/minimal/harddrive.img
 """
-        self.assertEqual(selected_packages(log, "minimal"),
-                         {"base", "bootloader", "kernel", "relibc", "libstdcxx"})
+        expected = {"base", "bootloader", "kernel", "relibc", "libstdcxx"}
+        self.assertEqual(selected_packages(log, "minimal"), expected)
+        noisy = "  - memsys3\n  + json\nLibrary feature flags: ...\n" + log + "  + unrelated\n"
+        self.assertEqual(selected_packages(noisy, "minimal"), expected)
+        self.assertEqual(selected_packages(log.replace("  + base", "  + old") + noisy, "minimal"),
+                         expected)
+        with self.assertRaises(ValueError):
+            selected_packages(log + "redox_installer --config-name=minimal --repo-binary\n", "minimal")
         with self.assertRaises(ValueError):
             selected_packages(log, "full")
         with self.assertRaises(ValueError):
